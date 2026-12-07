@@ -6,11 +6,37 @@
 | --- | --- |
 | `internal/workflow` | Typed role inputs and outputs, business state, request and result validation, interrupt payloads, and trace types |
 | `internal/mockagent` | Mock implementations, per-call scripts, delays, errors, scenario presets, and mock call cursors |
+| `internal/executor` | Role-independent contract, policy and session validation, subprocess lifetime and streams, and redaction |
+| `internal/executor/fake` | Scripted Fake Executor and built-in subprocess worker |
+| `internal/executor/contracttest` | Shared conformance tests using controlled adapter fixtures |
+| `internal/roleadapter` | Builder prompts, step allocation, and translation from executor results to workflow state |
 | `internal/orchestration` | Eino graph compilation, LocalState, routing, callbacks, interrupt handling, and checkpoint resume |
 | `internal/storage` | Run directories, atomic writes, version and integrity validation, and process locks |
 | `internal/cli` and `cmd/csm` | Run, status, and resume commands, payload decoding, process signals, JSON output, diagnostics, and exit codes |
 
-Eino imports live in `internal/orchestration`. Component implementations depend on the workflow interfaces, so a component can run in a unit test or another host without Eino. A package import test checks this boundary.
+Eino imports live in `internal/orchestration`. The executor core uses the Go standard library. Its subpackages build on that contract independently of workflow and Eino. A package import test checks these boundaries.
+
+## Executor contract
+
+`Executor` exposes `Name`, `Capabilities`, `Preflight`, and `Execute`. The workflow selects a role mode such as `executor` independently of the executor name, such as `fake`. The Builder adapter supplies the prompt, workspace, execution directories, policy, and session reference. It uses the same interface for the initial build, verifier rework, reviewer rework, and replanning.
+
+Mock roles exercise graph behavior through in-process scripts. The Fake Executor drives a real child process to exercise execution and persistence behavior. Its work remains simulated. Its default security boundary reports native sandbox enforcement and network isolation as false. The Verifier remains mock in P3, so even an executor run carries the simulation disclaimer.
+
+`ExecuteResult.Reported` carries unverified agent claims, including the summary, files changed, and commands run. `Observed` carries framework execution facts such as the step ID, exit code, timings, artifacts, security boundary, and session. A successful result has `OK=true`, `OutcomeCompleted`, `FailureNone`, and a nil Go error. Each non-success has `OK=false`, an outcome and failure kind, and a matching `*ExecutionError`. Timeout errors unwrap to `context.DeadlineExceeded`, and cancellation unwraps to `context.Canceled`. The Builder adapter returns an empty workflow output on failure. Orchestration preserves the error code in state and trace, including `protocol_error`, `policy_unsupported`, `env_error`, `paused_limit`, and `idle_timeout`.
+
+Executor policy declares required native sandbox and network isolation capabilities. Unsupported requirements fail closed before execution. Every Builder execution defaults to `new`, including rework with a saved session. The Builder adapter uses `continue` or `recover_turn` only when explicitly configured. `continue` requires a saved session and session resume capability. `recover_turn` requires a session ID, matching recovery key, and interrupted-turn recovery capability.
+
+A workflow resume re-enters a checkpointed graph node. On `csm resume`, `--builder-session-action` accepts `new` (the default) or `continue` for that invocation. With `continue`, Builder executions use the session reference from workflow state to reuse agent state in `SessionDataDir`. The invocation's choice is recorded in each step intent. Each subsequent resume defaults to `new`.
+
+The Unix subprocess runtime streams bounded stdout lines and retains a bounded stderr tail. Only effective-progress events reset the idle timer. Ordinary logs still contribute to the observed log count. A bounded event queue keeps callbacks independent of pipe draining and cancellation. The runtime uses a dedicated process group and sends `SIGINT`, then `SIGKILL` after a brief grace period. These signals manage process lifetime. Filesystem and network isolation require separate OS enforcement. The Fake Executor worker also detects owner death and terminates its process group.
+
+### Add an executor
+
+1. Implement `internal/executor/<name>/<name>.go`. Implement the four contract methods, validate policy and session requests, and translate agent output into the matching result and error. Reuse `executor.RunProcess` for local binaries. Report capabilities and enforcement based on the adapter's actual behavior.
+2. Add `internal/executor/<name>/<name>_test.go`. Run `contracttest.Run` with a factory and controlled scenario hooks. The suite always exercises preflight, result and error agreement, timeout, idle progress, process cleanup, credential redaction, and directory isolation. Each capability branch tests support or fail-closed behavior.
+3. Add the selector for the new executor in `internal/cli/cli.go` and cover its selection and persisted behavior in `internal/cli/cli_test.go`. The existing `BuilderExecutorAdapter` supplies prompts, session routing, and step allocation to any implementation of the contract. Document the new CLI name and any required options in `README.md` and `skills/csm/SKILL.md`.
+
+These are the integration points for the Codex adapter in P4 and for future autonomous Daphnis adaptation experiments. The Eino graph uses the same Builder interface for each adapter.
 
 ## Graph and state
 
@@ -64,6 +90,18 @@ The state root is selected by `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/
 | `trace.jsonl` | One ordered JSON trace event per line |
 | `run.json` | Commit point containing schema and graph versions, run and role metadata, limits, mock cursors, state snapshot, pending interrupt, and SHA-256 hashes and trace counters |
 
-CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the run directory, a file sync, an atomic rename, and a directory sync. Readers validate storage schema version `1`, graph version `csm-p2-v1`, trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot also requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
+CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. P3 requires `StorageSchemaVersion = 2` and `GraphVersion = "csm-p3-v1"`. Readers reject mismatches, including schema `1` and graph `csm-p2-v1`, and require a fresh run. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
 
 Resume parses IDs and payload syntax, acquires the lock, checks the committed snapshot, and validates the response against its pending interrupt. These steps leave run files unchanged on failure. CSM publishes `running` in `run.json` before calling Eino. While that process runs, status can report the active lock and the last committed trace. The operating system releases the lock if the process is killed. A leftover `running` snapshot and every terminal status are ineligible for resume.
+
+### Executor directories and credentials
+
+| Contract directory | Path under the run | Lifetime |
+| --- | --- | --- |
+| `InstanceConfigDir` | `executors/<executor>/config` | Shared configuration for this executor instance |
+| `SessionDataDir` | `executors/<executor>/sessions` | Session state retained across build steps and graph resumes for explicit reuse |
+| `StepArtifactDir` | `artifacts/step-NNN-<executor>` | Exclusive directory for a single execution attempt |
+
+Under the run lock, the store creates the step directory exclusively, writes its `intent.json`, and publishes the next sequence and last step ID in `run.json` before launch. The intent contains the run and step IDs, sequence, executor, workspace, execution mode, session action, and timestamp. A process crash can leave the intent and partial logs for inspection. A later run uses its own run ID and artifact history.
+
+Run and executor directories use `0700`, and framework files use `0600`. Only the non-sensitive policy, selected executor, workspace, scenario, session reference, and step cursor are persisted from the executor configuration. The runtime treats the environment as launch-only data. It redacts non-empty credential values identified by sensitive environment key names from events, captured stderr diagnostics, and error summaries. Adapters redact agent-reported fields before they enter workflow metadata. Raw stdout and stderr logs and agent result files preserve the subprocess bytes, which may contain credentials. Apply the same access restrictions to copies of those artifacts.

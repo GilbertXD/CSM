@@ -190,23 +190,41 @@ func (engine *Engine) invoke(ctx context.Context, run *runData, maxSteps int, op
 
 func (run *runData) failInvocation(err error) workflow.RunResult {
 	nodeError := run.trace.nodeError()
-	status, code := executionFailure(err)
 	if nodeError != nil {
-		return run.fail(status, nodeError.Code, nodeError.Message, nodeError.Node)
+		return run.fail(failureStatus(nodeError.Code), nodeError.Code, nodeError.Message, nodeError.Node)
 	}
+	status, code := executionFailure(err, "graph_error")
 	return run.fail(status, code, err.Error(), "")
 }
 
-func executionFailure(err error) (workflow.Status, string) {
+func executionFailure(err error, fallback string) (workflow.Status, string) {
+	var coded workflow.CodedError
+	code := fallback
 	switch {
+	case errors.As(err, &coded) && coded.ErrorCode() != "":
+		code = coded.ErrorCode()
 	case errors.Is(err, context.DeadlineExceeded):
-		return workflow.StatusTimedOut, string(workflow.StatusTimedOut)
+		code = "timed_out"
 	case errors.Is(err, context.Canceled):
-		return workflow.StatusCanceled, string(workflow.StatusCanceled)
+		code = "canceled"
 	case errors.Is(err, compose.ErrExceedMaxSteps):
-		return workflow.StatusMaxStepsExceeded, string(workflow.StatusMaxStepsExceeded)
+		code = string(workflow.StatusMaxStepsExceeded)
+	}
+	return failureStatus(code), code
+}
+
+func failureStatus(code string) workflow.Status {
+	switch code {
+	case "timed_out", "idle_timeout":
+		return workflow.StatusTimedOut
+	case "canceled":
+		return workflow.StatusCanceled
+	case "paused_limit":
+		return workflow.StatusPausedLimit
+	case string(workflow.StatusMaxStepsExceeded):
+		return workflow.StatusMaxStepsExceeded
 	default:
-		return workflow.StatusFailed, "graph_error"
+		return workflow.StatusFailed
 	}
 }
 
@@ -237,12 +255,15 @@ func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResul
 		RunID: run.id, RoleModes: run.modes, Interrupt: pending, ResumeCount: run.resumeCount,
 		State: state, Trace: run.trace.result(), Error: state.Error,
 	}
-	if run.modes.ExecutorMode() == "hybrid" {
+	if run.modes.ExecutorMode() != "mock" {
 		result.ExecutorMode = run.modes.ExecutorMode()
-		result.Simulated = run.modes.AnySimulated()
+		result.Simulated = result.Simulated || run.modes.AnySimulated()
+	}
+	if state.BuildResult != nil && state.BuildResult.Simulated {
+		result.Simulated = true
 	}
 	if result.Simulated {
-		result.Disclaimer = workflow.SimulatedRunDisclaimer
+		result.Disclaimer = run.modes.SimulationDisclaimer()
 	}
 	return result
 }
@@ -289,14 +310,28 @@ func plan(ctx context.Context, _ graphSignal) (graphSignal, error) {
 
 func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, builderNode, func(state *workflow.State) (string, error) {
-		output, err := currentRun(ctx).components.Builder.Build(ctx, workflow.BuilderInput{
+		run := currentRun(ctx)
+		input := workflow.BuilderInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(),
 			ExecutionMode: state.ExecutionMode, Feedback: state.LastFeedback,
-		})
+		}
+		if state.BuilderSession != nil {
+			input.Session = *state.BuilderSession
+		}
+		output, err := run.components.Builder.Build(ctx, input)
 		if err != nil {
+			if run.modes.Builder == workflow.RoleModeExecutor {
+				state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
+			}
 			return "", err
 		}
 		state.BuildResult = &output
+		if output.Observed != nil && output.Observed.Session != nil {
+			session := *output.Observed.Session
+			state.BuilderSession = &session
+		} else if run.modes.Builder == workflow.RoleModeExecutor {
+			state.BuilderSession = nil
+		}
 		state.VerifyResult, state.ReviewResult = nil, nil
 		return output.Summary, nil
 	})
@@ -305,7 +340,7 @@ func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 func verify(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, verifierNode, func(state *workflow.State) (string, error) {
 		output, err := currentRun(ctx).components.Verifier.Verify(ctx, workflow.VerifierInput{
-			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(), BuildResult: *state.BuildResult,
+			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(), BuildResult: state.BuildResult.Clone(),
 		})
 		if err != nil {
 			return "", err
@@ -319,7 +354,7 @@ func review(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, reviewerNode, func(state *workflow.State) (string, error) {
 		input := workflow.ReviewerInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(),
-			BuildResult: *state.BuildResult, VerifyResult: *state.VerifyResult,
+			BuildResult: state.BuildResult.Clone(), VerifyResult: *state.VerifyResult,
 		}
 		run := currentRun(ctx)
 		var output workflow.ReviewerOutput

@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	testGraphVersion = "test-graph-v1"
+	testGraphVersion = "csm-p3-v1"
 	testRunID        = "Run_1"
 )
 
@@ -259,7 +259,9 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 2)"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p3-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -318,6 +320,7 @@ func TestTerminalRunSnapshots(t *testing.T) {
 	for _, status := range []workflow.Status{
 		workflow.StatusCompleted, workflow.StatusAborted, workflow.StatusFailed,
 		workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusMaxStepsExceeded,
+		workflow.StatusPausedLimit,
 		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
 		workflow.StatusReplanBudgetExhausted,
 	} {
@@ -495,5 +498,119 @@ func changeTrace(edit func([]byte) []byte) func(*testing.T, *Store) {
 		data := edit(runFiles(t, store)[traceFile])
 		replaceFile(traceFile, data)(t, store)
 		changeMetadata(func(run *RunMetadata) { run.TraceSHA256 = digest(data) })(t, store)
+	}
+}
+
+func TestAllocateStepPersistsIntentAndCursor(t *testing.T) {
+	store, _ := createTestRun(t)
+	run := RunMetadata{
+		RunID: testRunID, Status: workflow.StatusRunning,
+		RoleModes:         workflow.RoleModes{Builder: workflow.RoleModeExecutor}.WithDefaults(),
+		ExecutorSelection: workflow.ExecutorSelection{Builder: "fake"}, Workspace: t.TempDir(),
+		BuilderPolicy: workflow.BuilderPolicy{IdleTimeoutMs: 100, ApprovalMode: "never"}, FakeScenario: "happy_path",
+		BuilderSession: &workflow.SessionRef{Executor: "fake", SessionID: "prior-session", Action: workflow.SessionActionNew},
+	}
+	trace := workflow.ExecutionTrace{StartedAt: time.Now()}
+	if err := store.Commit(run, trace); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.AllocateStep(testRunID, "fake", workflow.ExecutionModeBuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstIntent := readStepIntent(t, first, run, workflow.ExecutionModeBuild, workflow.SessionActionNew)
+	second, err := store.AllocateStepForSession(testRunID, "fake", workflow.ExecutionModeReviewRework, workflow.SessionActionContinue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readStepIntent(t, second, run, workflow.ExecutionModeReviewRework, workflow.SessionActionContinue)
+	if first.StepSeq != 1 || second.StepSeq != 2 || first.StepID != "step-001-fake" || second.StepID != "step-002-fake" ||
+		filepath.Dir(first.StepArtifactDir) != filepath.Join(store.root, testRunID, "artifacts") ||
+		first.StepArtifactDir == second.StepArtifactDir || first.SessionDataDir != second.SessionDataDir ||
+		first.InstanceConfigDir != second.InstanceConfigDir || first.InstanceConfigDir == first.SessionDataDir {
+		t.Fatalf("unexpected allocations: %+v %+v", first, second)
+	}
+	if got, err := os.ReadFile(filepath.Join(first.StepArtifactDir, "intent.json")); err != nil || !bytes.Equal(got, firstIntent) {
+		t.Fatalf("first step changed after a second allocation: %v", err)
+	}
+	before, err := store.LoadStatus(testRunID)
+	if err != nil || before.Metadata.NextStepSeq != 3 || before.Metadata.LastStepID != second.StepID || !before.ActiveLock {
+		t.Fatalf("reservation was not published: %+v, %v", before, err)
+	}
+
+	collision := filepath.Join(filepath.Dir(second.StepArtifactDir), "step-003-fake")
+	if err := os.Mkdir(collision, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(collision, "intent.json")
+	if err := os.WriteFile(sentinel, []byte("prior attempt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AllocateStep(testRunID, "fake", workflow.ExecutionModeReplan); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("allocation reused an existing directory: %v", err)
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "prior attempt" {
+		t.Fatalf("conflicting step was overwritten: %q, %v", got, err)
+	}
+	for _, name := range []string{"../escape", "other"} {
+		if _, err := store.AllocateStep(testRunID, name, workflow.ExecutionModeBuild); err == nil {
+			t.Fatalf("allocated a step for invalid executor %q", name)
+		}
+	}
+
+	run.Status = workflow.StatusCompleted
+	run.StateSnapshot.BuilderSession = &workflow.SessionRef{Executor: "fake", SessionID: "session-1", Action: workflow.SessionActionContinue}
+	if err := store.Commit(run, trace); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.LoadStatus(testRunID)
+	if err != nil || after.Metadata.NextStepSeq != 3 || after.Metadata.LastStepID != second.StepID ||
+		!reflect.DeepEqual(after.Metadata.BuilderSession, run.StateSnapshot.BuilderSession) ||
+		after.Metadata.ExecutorSelection != run.ExecutorSelection || after.Metadata.Workspace != run.Workspace ||
+		after.Metadata.BuilderPolicy != run.BuilderPolicy || after.Metadata.FakeScenario != run.FakeScenario {
+		t.Fatalf("commit lost executor metadata: %+v, %v", after, err)
+	}
+	runDir := filepath.Join(store.root, testRunID)
+	for _, file := range []string{metadataFile, traceFile, lockFile} {
+		assertMode(t, filepath.Join(runDir, file), 0o600)
+	}
+	assertMode(t, runDir, 0o700)
+}
+
+func readStepIntent(t *testing.T, step StepAllocation, run RunMetadata, mode workflow.ExecutionMode, action workflow.SessionAction) []byte {
+	t.Helper()
+	for _, path := range []string{step.InstanceConfigDir, step.SessionDataDir, step.StepArtifactDir} {
+		assertMode(t, path, 0o700)
+	}
+	path := filepath.Join(step.StepArtifactDir, "intent.json")
+	assertMode(t, path, 0o600)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var intent stepIntent
+	if err := json.Unmarshal(data, &intent); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 8 || intent.RunID != run.RunID || intent.StepID != step.StepID || intent.StepSeq != step.StepSeq ||
+		intent.Executor != run.ExecutorSelection.Builder || intent.Workspace != run.Workspace ||
+		intent.ExecutionMode != mode || intent.SessionAction != action || intent.CreatedAt.IsZero() {
+		t.Fatalf("wrong intent: %s", data)
+	}
+	return data
+}
+
+func assertMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != want {
+		t.Fatalf("%s permissions = %o, want %o", path, info.Mode().Perm(), want)
 	}
 }

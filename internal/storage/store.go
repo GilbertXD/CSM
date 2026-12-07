@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/mockagent"
@@ -18,13 +20,15 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 1
+	StorageSchemaVersion = 2
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
 )
 
 var ErrRunExists = errors.New("run already exists")
+
+func (*ErrRunLocked) ErrorCode() string { return "lock_conflict" }
 
 type RunMetadata struct {
 	StorageSchemaVersion int                        `json:"storage_schema_version"`
@@ -35,6 +39,13 @@ type RunMetadata struct {
 	Status               workflow.Status            `json:"status"`
 	Limits               workflow.RunLimits         `json:"limits"`
 	RoleModes            workflow.RoleModes         `json:"role_modes"`
+	ExecutorSelection    workflow.ExecutorSelection `json:"executor_selection,omitzero"`
+	Workspace            string                     `json:"workspace,omitempty"`
+	BuilderPolicy        workflow.BuilderPolicy     `json:"builder_policy,omitzero"`
+	FakeScenario         string                     `json:"fake_scenario,omitempty"`
+	NextStepSeq          int                        `json:"next_step_seq,omitempty"`
+	BuilderSession       *workflow.SessionRef       `json:"builder_session,omitempty"`
+	LastStepID           string                     `json:"last_step_id,omitempty"`
 	ExecutorMode         string                     `json:"executor_mode"`
 	Simulated            bool                       `json:"simulated"`
 	Disclaimer           string                     `json:"disclaimer"`
@@ -63,6 +74,7 @@ type RunSnapshot struct {
 type Store struct {
 	root         string
 	graphVersion string
+	metadataMu   sync.Mutex
 }
 
 func New(stateDir, graphVersion string) (*Store, error) {
@@ -108,9 +120,30 @@ func (s *Store) LockRun(runID string) (*RunLock, error) {
 // Commit publishes a snapshot while the caller holds the run lock. The
 // checkpoint, when present, has already been written by BlobStore.Set.
 func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
 	dir, err := s.existingRunPath(run.RunID)
 	if err != nil {
 		return err
+	}
+	// The graph may have allocated steps since the caller took its metadata
+	// snapshot. Preserve the allocation cursor from the durable record.
+	previous, err := loadMetadata(dir, run.RunID, s.graphVersion)
+	switch {
+	case err == nil:
+		run.NextStepSeq, run.LastStepID = previous.NextStepSeq, previous.LastStepID
+		if run.BuilderSession == nil {
+			run.BuilderSession = previous.BuilderSession
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if run.StateSnapshot.BuilderSession != nil ||
+		(run.StateSnapshot.BuildResult != nil && run.StateSnapshot.BuildResult.Observed != nil) {
+		run.BuilderSession = run.StateSnapshot.BuilderSession
+	}
+	if run.RoleModes.Builder == workflow.RoleModeExecutor && run.NextStepSeq == 0 {
+		run.NextStepSeq = 1
 	}
 	var traceData bytes.Buffer
 	encoder := json.NewEncoder(&traceData)
@@ -230,6 +263,8 @@ func (s *Store) ValidateForResume(runID, expectedGraphVersion string) (RunSnapsh
 // MarkRunning publishes the resume transition before graph execution. The
 // caller must first validate the snapshot and payload under the held run lock.
 func (s *Store) MarkRunning(runID string) error {
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
 	dir, err := s.existingRunPath(runID)
 	if err != nil {
 		return err
@@ -251,6 +286,110 @@ func (s *Store) MarkRunning(runID string) error {
 		return fmt.Errorf("mark run running: %w", err)
 	}
 	return nil
+}
+
+type StepAllocation = workflow.StepAllocation
+
+type stepIntent struct {
+	RunID         string                 `json:"run_id"`
+	StepID        string                 `json:"step_id"`
+	StepSeq       int                    `json:"step_seq"`
+	Executor      string                 `json:"executor"`
+	Workspace     string                 `json:"workspace"`
+	ExecutionMode workflow.ExecutionMode `json:"execution_mode"`
+	SessionAction workflow.SessionAction `json:"session_action"`
+	CreatedAt     time.Time              `json:"created_at"`
+}
+
+// AllocateStep reserves a step under the caller's held run lock.
+func (s *Store) AllocateStep(runID, executorName string, mode workflow.ExecutionMode) (StepAllocation, error) {
+	return s.AllocateStepForSession(runID, executorName, mode, "")
+}
+
+// AllocateStepForSession records the session action selected for this invocation.
+// The caller holds the run lock until execution and its final Commit complete.
+func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow.ExecutionMode, action workflow.SessionAction) (StepAllocation, error) {
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	if err := workflow.ValidateRunID(executorName); err != nil {
+		return StepAllocation{}, errors.New("executor name must be a safe directory name")
+	}
+	dir, err := s.existingRunPath(runID)
+	if err != nil {
+		return StepAllocation{}, err
+	}
+	run, err := loadMetadata(dir, runID, s.graphVersion)
+	if err != nil {
+		return StepAllocation{}, err
+	}
+	if run.Status != workflow.StatusRunning || run.RoleModes.Builder != workflow.RoleModeExecutor ||
+		run.ExecutorSelection.Builder != executorName || run.Workspace == "" {
+		return StepAllocation{}, errors.New("step allocation requires a running workflow with the selected executor and workspace")
+	}
+	if action == "" {
+		action = run.BuilderPolicy.SessionAction
+	}
+	if action == "" {
+		action = workflow.SessionActionNew
+	}
+	switch action {
+	case workflow.SessionActionNew, workflow.SessionActionContinue, workflow.SessionActionRecoverTurn:
+	default:
+		return StepAllocation{}, errors.New("invalid step session action")
+	}
+	switch mode {
+	case workflow.ExecutionModeBuild, workflow.ExecutionModeVerifyRework, workflow.ExecutionModeReviewRework, workflow.ExecutionModeReplan:
+	default:
+		return StepAllocation{}, errors.New("invalid builder execution mode")
+	}
+	if run.NextStepSeq < 1 || run.NextStepSeq == math.MaxInt {
+		return StepAllocation{}, errors.New("step sequence is out of range")
+	}
+
+	artifactRoot := filepath.Join(dir, "artifacts")
+	executorRoot := filepath.Join(dir, "executors")
+	instance := filepath.Join(executorRoot, executorName)
+	stepID := fmt.Sprintf("step-%03d-%s", run.NextStepSeq, executorName)
+	allocation := StepAllocation{
+		StepSeq: run.NextStepSeq, StepID: stepID,
+		StepArtifactDir:   filepath.Join(artifactRoot, stepID),
+		InstanceConfigDir: filepath.Join(instance, "config"),
+		SessionDataDir:    filepath.Join(instance, "sessions"),
+	}
+	for _, path := range []string{artifactRoot, executorRoot, instance, allocation.InstanceConfigDir, allocation.SessionDataDir} {
+		if err := ensurePrivateDir(path); err != nil {
+			return StepAllocation{}, err
+		}
+	}
+	if err := os.Mkdir(allocation.StepArtifactDir, 0o700); err != nil {
+		return StepAllocation{}, fmt.Errorf("reserve step artifact directory: %w", err)
+	}
+	now := time.Now().UTC()
+	intent, err := json.Marshal(stepIntent{
+		RunID: runID, StepID: stepID, StepSeq: run.NextStepSeq, Executor: executorName,
+		Workspace: run.Workspace, ExecutionMode: mode, SessionAction: action, CreatedAt: now,
+	})
+	if err != nil {
+		return StepAllocation{}, err
+	}
+	if err := writeAtomic(allocation.StepArtifactDir, "intent.json", append(intent, '\n')); err != nil {
+		return StepAllocation{}, fmt.Errorf("persist step intent: %w", err)
+	}
+	for _, path := range []string{artifactRoot, instance, executorRoot} {
+		if err := syncDirectory(path); err != nil {
+			return StepAllocation{}, fmt.Errorf("sync executor directories: %w", err)
+		}
+	}
+	run.NextStepSeq++
+	run.LastStepID, run.UpdatedAt = stepID, now
+	data, err := encodeMetadata(run)
+	if err != nil {
+		return StepAllocation{}, err
+	}
+	if err := writeAtomic(dir, metadataFile, data); err != nil {
+		return StepAllocation{}, fmt.Errorf("publish step reservation: %w", err)
+	}
+	return allocation, nil
 }
 
 // BlobStore reads and writes raw checkpoints addressed by run ID.
@@ -315,14 +454,28 @@ func (s *Store) existingRunPath(runID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return "", fmt.Errorf("open run directory: %w", err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("run path %q must be a directory", path)
+	if err := checkPrivateDir(path); err != nil {
+		return "", err
 	}
 	return path, nil
+}
+
+func ensurePrivateDir(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create private directory: %w", err)
+	}
+	return checkPrivateDir(path)
+}
+
+func checkPrivateDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("inspect private directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("%q must be a private 0700 directory", path)
+	}
+	return nil
 }
 
 func loadMetadata(dir, runID, graphVersion string) (RunMetadata, error) {
@@ -345,7 +498,7 @@ func loadMetadata(dir, runID, graphVersion string) (RunMetadata, error) {
 	}
 	switch run.Status {
 	case workflow.StatusRunning, workflow.StatusInterrupted, workflow.StatusCompleted, workflow.StatusAborted,
-		workflow.StatusFailed, workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusMaxStepsExceeded,
+		workflow.StatusFailed, workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusPausedLimit, workflow.StatusMaxStepsExceeded,
 		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
 		workflow.StatusReplanBudgetExhausted:
 	default:
@@ -459,6 +612,7 @@ func encodeMetadata(run RunMetadata) ([]byte, error) {
 }
 
 func writeAtomic(dir, name string, data []byte) error {
+	// CreateTemp exclusively opens the temporary file with mode 0600.
 	file, err := os.CreateTemp(dir, "."+name+"-*")
 	if err != nil {
 		return err

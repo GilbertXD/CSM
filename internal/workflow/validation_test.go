@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -36,6 +37,12 @@ func TestRoleModes(t *testing.T) {
 		{"external planner", RoleModes{Planner: RoleModeExternal}, "hybrid"},
 		{"external reviewer", RoleModes{Reviewer: RoleModeExternal}, "hybrid"},
 		{"both external", RoleModes{Planner: RoleModeExternal, Reviewer: RoleModeExternal}, "hybrid"},
+		{"executor builder", RoleModes{Builder: RoleModeExecutor}, "executor"},
+		{"executor builder with external planner", RoleModes{Builder: RoleModeExecutor, Planner: RoleModeExternal}, "hybrid"},
+		{"executor planner", RoleModes{Planner: RoleModeExecutor}, ""},
+		{"executor verifier", RoleModes{Verifier: RoleModeExecutor}, ""},
+		{"executor reviewer", RoleModes{Reviewer: RoleModeExecutor}, ""},
+		{"executor name is not a role mode", RoleModes{Builder: "fake"}, ""},
 		{"external builder", RoleModes{Builder: RoleModeExternal}, ""},
 		{"external verifier", RoleModes{Verifier: RoleModeExternal}, ""},
 		{"unknown planner", RoleModes{Planner: "real"}, ""},
@@ -54,6 +61,30 @@ func TestRoleModes(t *testing.T) {
 			if err != nil || !tc.modes.AnySimulated() || tc.modes.ExecutorMode() != tc.executor {
 				t.Fatalf("modes = %+v, simulated = %t, executor = %q, error = %v",
 					tc.modes, tc.modes.AnySimulated(), tc.modes.ExecutorMode(), err)
+			}
+		})
+	}
+}
+
+func TestExecutorRunRequestValidation(t *testing.T) {
+	workspace := t.TempDir()
+	for _, tc := range []struct {
+		name, selected, workspace, wantError string
+	}{
+		{"missing selection", "", workspace, "executor selection"},
+		{"missing workspace", "fake", "", "workspace is required"},
+		{"absent workspace", "fake", filepath.Join(workspace, "missing"), "inspect workspace"},
+		{"valid", "fake", workspace, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := RunRequest{
+				Requirement: "implement the plan", Limits: DefaultRunLimits(),
+				RoleModes: RoleModes{Builder: RoleModeExecutor}, ExecutorSelection: ExecutorSelection{Builder: tc.selected},
+				Workspace: tc.workspace,
+			}
+			err := req.Validate()
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("Validate = %v, want %q", err, tc.wantError)
 			}
 		})
 	}

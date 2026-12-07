@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -437,8 +438,10 @@ func TestCrossProcessP2(t *testing.T) {
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 1`, `"storage_schema_version": 2`, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-p2-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"storage schema", "run.json", `"storage_schema_version": 2`, `"storage_schema_version": 3`, "storage schema version"},
+			{"graph version", "run.json", `"graph_version": "csm-p3-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", `"storage_schema_version": 2`, `"storage_schema_version": 1`, "storage schema version 1 (expected 2)"},
+			{"P2 graph version", "run.json", `"graph_version": "csm-p3-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p3-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -808,4 +811,364 @@ func startAtBuilder(t *testing.T, binary string, args ...string) *runningCSM {
 		t.Fatalf("waiting for builder: %v, stderr %q", ctx.Err(), stderr.output.String())
 	}
 	return nil
+}
+
+func TestCrossProcessP3(t *testing.T) {
+	binary := buildCSM(t)
+
+	t.Run("executor arguments", func(t *testing.T) {
+		workspace := t.TempDir()
+		file := writeResponseFile(t, "a file is not a workspace")
+		for _, tc := range []struct {
+			name, message string
+			flags         []string
+		}{
+			{"missing executor", "executor selection", []string{"--workspace", workspace}},
+			{"missing workspace", "workspace is required", []string{"--builder-executor", "fake"}},
+			{"nonexistent workspace", "inspect workspace", []string{"--builder-executor", "fake", "--workspace", filepath.Join(workspace, "missing")}},
+			{"workspace file", "workspace must be a directory", []string{"--builder-executor", "fake", "--workspace", file}},
+			{"unknown executor", "unsupported builder executor", []string{"--builder-executor", "codex", "--workspace", workspace}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				run := newProcessRun(t, binary)
+				got, code := run.run(t, append([]string{"--builder-mode=executor"}, tc.flags...)...)
+				assertRejectedRun(t, got, code, "invalid_request")
+				if !strings.Contains(got.Error.Message, tc.message) {
+					t.Fatalf("error = %+v, want %q", got.Error, tc.message)
+				}
+				if _, err := os.Stat(filepath.Join(run.stateDir, run.id)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("invalid request created a run directory: %v", err)
+				}
+			})
+		}
+		run := newProcessRun(t, binary)
+		got, code := run.run(t, "--builder-mode=mock")
+		assertProcessTerminal(t, got, code, 0, workflow.StatusCompleted)
+		if got.ExecutorMode != "mock" || !got.Simulated || got.State.BuildResult.Observed != nil {
+			t.Fatalf("explicit mock mode changed: %+v", got)
+		}
+	})
+
+	t.Run("external planner and reviewer with explicit executor session continuation", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		workspace := filepath.Join(t.TempDir(), "project workspace")
+		if err := os.Mkdir(workspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const secret = "p3-inherited-fixture-credential-a063"
+		t.Setenv("CSM_FAKE_TEST_TOKEN", secret)
+
+		start := pauseForExecutor(t, run, workspace, "--fake-executor-scenario=credential_redaction",
+			"--builder-idle-timeout=2s", "--builder-approval-mode=never")
+		pendingStatus, code := run.status(t)
+		assertExecutorStatus(t, pendingStatus, code, workspace, 1, "")
+		if pendingStatus.BuilderSession != nil || pendingStatus.BuilderPolicy.IdleTimeoutMs != 2000 ||
+			pendingStatus.BuilderPolicy.ApprovalMode != "never" || pendingStatus.BuilderPolicy.SessionAction != workflow.SessionActionNew {
+			t.Fatalf("missing persisted executor policy: %+v", pendingStatus)
+		}
+		first, code := run.resume(t, start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+		assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 1)
+		stepOne := assertExecutorBuild(t, first, run, "step-001-fake", workflow.ExecutionModeBuild)
+		session := first.State.BuilderSession
+		if session.Action != workflow.SessionActionNew || session.Executor != "fake" {
+			t.Fatalf("first build session = %+v", session)
+		}
+		firstFiles := readExecutorArtifacts(t, stepOne)
+		assertIntent(t, run, workspace, stepOne, "step-001-fake", 1, workflow.ExecutionModeBuild, workflow.SessionActionNew, secret)
+		if !bytes.Contains(firstFiles["stdout.log"], []byte(secret)) || !strings.Contains(first.State.BuildResult.Reported.Summary, "[REDACTED]") ||
+			strings.Contains(first.State.BuildResult.Reported.Summary, secret) {
+			t.Fatal("credential fixture did not demonstrate raw artifact and redacted metadata boundaries")
+		}
+		firstStatus, code := run.status(t)
+		assertExecutorStatus(t, firstStatus, code, workspace, 2, "step-001-fake")
+		if !reflect.DeepEqual(firstStatus.BuilderSession, session) || !reflect.DeepEqual(firstStatus.BuilderPolicy, pendingStatus.BuilderPolicy) {
+			t.Fatalf("session or policy did not persist across resume: %+v", firstStatus)
+		}
+
+		before := run.files(t)
+		rejected, code := run.resume(t, first.Interrupt.InterruptID, "--decision=revise", "--summary=Revise", "--builder-session-action=recover_turn")
+		assertRejected(t, rejected, code, "invalid_arguments")
+		run.checkFiles(t, before)
+
+		instance := filepath.Join(run.stateDir, run.id, "executors", "fake")
+		sessionDir := filepath.Join(instance, "sessions")
+		for _, dir := range []string{filepath.Join(instance, "config"), sessionDir} {
+			assertExecutorFileMode(t, dir, 0o700)
+		}
+		savedSessionFile := filepath.Join(sessionDir, session.SessionID+".json")
+		assertExecutorFileMode(t, savedSessionFile, 0o600)
+		var savedSession struct {
+			PromptDigest string `json:"prompt_sha256"`
+		}
+		if err := json.Unmarshal(readExecutorFile(t, savedSessionFile), &savedSession); err != nil || savedSession.PromptDigest == "" {
+			t.Fatalf("missing persisted session prompt digest: %+v, %v", savedSession, err)
+		}
+
+		second, code := run.resume(t, first.Interrupt.InterruptID, "--decision=revise", "--summary=Revise", "--feedback=Add a check",
+			"--builder-session-action=continue")
+		assertProcessPause(t, second, code, workflow.InterruptReviewRequired, 1, 2)
+		stepTwo := assertExecutorBuild(t, second, run, "step-002-fake", workflow.ExecutionModeReviewRework)
+		assertIntent(t, run, workspace, stepTwo, "step-002-fake", 2, workflow.ExecutionModeReviewRework, workflow.SessionActionContinue, secret)
+		if second.State.BuilderSession.SessionID != session.SessionID ||
+			second.State.BuilderSession.Action != workflow.SessionActionContinue ||
+			!bytes.Contains(readExecutorFile(t, filepath.Join(stepTwo, "result.json")), []byte("Persisted prompt SHA-256: "+savedSession.PromptDigest)) {
+			t.Fatalf("explicit continuation did not use the persisted session: %+v", second.State.BuilderSession)
+		}
+		sessionFiles, err := os.ReadDir(sessionDir)
+		if err != nil || len(sessionFiles) != 1 || sessionFiles[0].Name() != session.SessionID+".json" {
+			t.Fatalf("expected one shared session file, got %v, %v", sessionFiles, err)
+		}
+
+		third, code := run.resume(t, second.Interrupt.InterruptID, "--decision=revise", "--summary=Revise again", "--feedback=Add another check")
+		assertProcessPause(t, third, code, workflow.InterruptReviewRequired, 1, 3)
+		stepThree := assertExecutorBuild(t, third, run, "step-003-fake", workflow.ExecutionModeReviewRework)
+		assertIntent(t, run, workspace, stepThree, "step-003-fake", 3, workflow.ExecutionModeReviewRework, workflow.SessionActionNew, secret)
+		newSession := third.State.BuilderSession
+		if newSession.Action != workflow.SessionActionNew || newSession.SessionID == session.SessionID {
+			t.Fatalf("default rework did not start a fresh session: %+v", newSession)
+		}
+		assertExecutorFileMode(t, filepath.Join(sessionDir, newSession.SessionID+".json"), 0o600)
+		assertExecutorFileMode(t, savedSessionFile, 0o600)
+		if !reflect.DeepEqual(firstFiles, readExecutorArtifacts(t, stepOne)) {
+			t.Fatal("rework changed the first step's artifacts")
+		}
+
+		done, code := run.resume(t, third.Interrupt.InterruptID, "--decision=approve", "--summary=Ready")
+		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+		assertProcessLifecycle(t, done, start, first, second, third)
+		if !done.Simulated || done.Disclaimer != done.RoleModes.SimulationDisclaimer() ||
+			!reflect.DeepEqual(done.State.BuildResult, third.State.BuildResult) || !done.State.VerifyResult.Simulated {
+			t.Fatalf("terminal result lost executor observations or simulation disclosure: %+v", done)
+		}
+		status, code := run.status(t)
+		assertExecutorStatus(t, status, code, workspace, 4, "step-003-fake")
+		if status.Status != workflow.StatusCompleted || !reflect.DeepEqual(status.BuilderSession, newSession) ||
+			!reflect.DeepEqual(status.BuilderPolicy, pendingStatus.BuilderPolicy) || !reflect.DeepEqual(status.State, done.State) {
+			t.Fatalf("committed executor status = %+v", status)
+		}
+		metadataBytes := readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
+		var metadata storage.RunMetadata
+		if err := json.Unmarshal(metadataBytes, &metadata); err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
+			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || metadata.FakeScenario != "credential_redaction" ||
+			metadata.StorageSchemaVersion != 2 || metadata.GraphVersion != "csm-p3-v1" {
+			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
+		}
+	})
+
+	t.Run("structured executor failures", func(t *testing.T) {
+		for _, tc := range []struct {
+			scenario, errorCode string
+			flags               []string
+			exit                int
+			status              workflow.Status
+		}{
+			{"protocol_error", "protocol_error", nil, 1, workflow.StatusFailed},
+			{"env_error", "env_error", nil, 1, workflow.StatusFailed},
+			{"paused_limit", "paused_limit", nil, 2, workflow.StatusPausedLimit},
+			{"happy_path", "policy_unsupported", []string{"--require-native-sandbox"}, 1, workflow.StatusFailed},
+			{"happy_path", "policy_unsupported", []string{"--require-network-isolation"}, 1, workflow.StatusFailed},
+			{"idle_timeout", "idle_timeout", []string{"--builder-idle-timeout=300ms"}, 124, workflow.StatusTimedOut},
+		} {
+			name := tc.errorCode
+			if len(tc.flags) > 0 {
+				name += tc.flags[0]
+			}
+			t.Run(name, func(t *testing.T) {
+				run := newProcessRun(t, binary)
+				workspace := t.TempDir()
+				start := pauseForExecutor(t, run, workspace, append([]string{"--fake-executor-scenario", tc.scenario}, tc.flags...)...)
+				got, code := run.resume(t, start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+				assertProcessTerminal(t, got, code, tc.exit, tc.status)
+				if got.Error == nil || got.Error.Code != tc.errorCode || got.Error.Node != "builder" ||
+					got.State.BuildResult != nil || !got.Simulated {
+					t.Fatalf("structured executor error %q was lost: %+v", tc.errorCode, got)
+				}
+				var found bool
+				for _, event := range got.Trace.Events {
+					if event.Type == workflow.TraceNodeError && event.Node == "builder" {
+						found = event.Status == tc.status && reflect.DeepEqual(event.Error, got.Error)
+					}
+				}
+				if !found || slices.Contains(got.Trace.NodeSequence, "verifier") {
+					t.Fatalf("failed executor produced an inconsistent trace: %+v", got.Trace)
+				}
+				status, code := run.status(t)
+				if code != 0 || status.Status != tc.status || !reflect.DeepEqual(status.Error, got.Error) ||
+					status.State.BuildResult != nil {
+					t.Fatalf("status lost the executor error: %+v", status)
+				}
+				if tc.errorCode == "policy_unsupported" && (status.NextStepSeq != 1 || status.LastStepID != "") {
+					t.Fatalf("unsupported policy reserved an execution step: %+v", status)
+				}
+			})
+		}
+	})
+
+	t.Run("SIGKILL preserves intent and prevents resume", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		workspace := t.TempDir()
+		start := pauseForExecutor(t, run, workspace, "--fake-executor-scenario=cancel_with_grandchild")
+		active := startAtBuilder(t, binary, run.resumeArgs(start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
+		artifact := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-fake")
+		waitForExecutorCondition(t, "fake grandchild to start", func() bool {
+			data, err := os.ReadFile(filepath.Join(artifact, "stdout.log"))
+			return err == nil && strings.Contains(string(data), "fake grandchild ready")
+		})
+		lock, err := os.OpenFile(filepath.Join(artifact, "grandchild.lock"), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Fatalf("expected the live grandchild to hold its lock: %v", err)
+		}
+		live, code := run.status(t)
+		assertExecutorStatus(t, live, code, workspace, 2, "step-001-fake")
+		if live.Status != workflow.StatusRunning || !live.ActiveLock {
+			t.Fatalf("executor run was not active before SIGKILL: %+v", live)
+		}
+		assertIntent(t, run, workspace, artifact, "step-001-fake", 1, workflow.ExecutionModeBuild, workflow.SessionActionNew, "")
+		intent := readExecutorFile(t, filepath.Join(artifact, "intent.json"))
+
+		if err := active.cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		<-active.done
+		var exitErr *exec.ExitError
+		if !errors.As(active.waitErr, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL || active.stdout.Len() != 0 {
+			t.Fatalf("expected SIGKILL during executor execution, got %v and %q", active.waitErr, &active.stdout)
+		}
+		waitForExecutorCondition(t, "the orphaned process group to release the grandchild lock", func() bool {
+			err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if err != nil && !errors.Is(err, syscall.EWOULDBLOCK) {
+				t.Fatal(err)
+			}
+			return err == nil
+		})
+		status, code := run.status(t)
+		assertExecutorStatus(t, status, code, workspace, 2, "step-001-fake")
+		if status.Status != workflow.StatusRunning || status.ActiveLock || status.State.BuildResult != nil {
+			t.Fatalf("unexpected abandoned run status: %+v", status)
+		}
+		before := run.files(t)
+		rejected, code := run.resume(t, start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+		assertRejected(t, rejected, code, "invalid_run_state")
+		run.checkFiles(t, before)
+		if after := readExecutorFile(t, filepath.Join(artifact, "intent.json")); !bytes.Equal(intent, after) {
+			t.Fatal("SIGKILL or rejected resume changed the pre-launch intent")
+		}
+	})
+}
+
+func pauseForExecutor(t *testing.T, run processRun, workspace string, flags ...string) workflow.RunResult {
+	t.Helper()
+	return run.pauseAtPlanner(t, append([]string{
+		"--reviewer-mode=external", "--builder-mode=executor", "--builder-executor=fake", "--workspace", workspace,
+	}, flags...)...)
+}
+
+func assertExecutorStatus(t *testing.T, status statusResult, code int, workspace string, seq int, stepID string) {
+	t.Helper()
+	if code != 0 || status.Workspace != workspace || status.ExecutorSelection.Builder != "fake" ||
+		status.RoleModes.Builder != workflow.RoleModeExecutor || status.ExecutorMode != "hybrid" ||
+		status.BuilderPolicy == nil || status.NextStepSeq != seq || status.LastStepID != stepID ||
+		!status.Simulated || status.Disclaimer != status.RoleModes.SimulationDisclaimer() {
+		t.Fatalf("executor status exit %d: %+v", code, status)
+	}
+}
+
+func assertExecutorBuild(t *testing.T, result workflow.RunResult, run processRun, stepID string, mode workflow.ExecutionMode) string {
+	t.Helper()
+	build := result.State.BuildResult
+	if build == nil || build.ExecutionMode != mode || build.Executor != "fake" || !build.Simulated || build.Reported == nil ||
+		!build.Reported.Unverified || len(build.Reported.FilesChanged) == 0 || len(build.Reported.CommandsRun) == 0 ||
+		build.Observed == nil || build.Observed.Session == nil || build.Observed.Session.SessionID == "" ||
+		!reflect.DeepEqual(build.Observed.Session, result.State.BuilderSession) || build.Observed.StepID != stepID ||
+		build.Observed.ExitCode != 0 || build.Observed.StdoutBytes == 0 || build.Observed.EffectiveProgressCount == 0 ||
+		build.Observed.SecurityBoundary.NativeSandboxEnforced || build.Observed.SecurityBoundary.NetworkIsolated ||
+		build.Observed.SecurityBoundary.SandboxMode != "none" || !result.State.VerifyResult.Simulated {
+		t.Fatalf("missing or incorrect executor build metadata: %+v", build)
+	}
+	wantDir := filepath.Join(run.stateDir, run.id, "artifacts", stepID)
+	if build.Observed.ArtifactDir != wantDir || !reflect.DeepEqual(result.Interrupt.ReviewerInput.BuildResult, *build) {
+		t.Fatalf("artifact path or reviewer input lost builder observation: %+v", build.Observed)
+	}
+	for _, path := range []string{build.Observed.StdoutLog, build.Observed.StderrLog, build.Observed.OutputFile} {
+		if filepath.Dir(path) != wantDir {
+			t.Fatalf("observed artifact outside the step directory: %q", path)
+		}
+		assertExecutorFileMode(t, path, 0o600)
+	}
+	return wantDir
+}
+
+func assertIntent(t *testing.T, run processRun, workspace, dir, id string, seq int, mode workflow.ExecutionMode, action workflow.SessionAction, secret string) {
+	t.Helper()
+	assertExecutorFileMode(t, dir, 0o700)
+	path := filepath.Join(dir, "intent.json")
+	assertExecutorFileMode(t, path, 0o600)
+	data := readExecutorFile(t, path)
+	var intent struct {
+		RunID         string                 `json:"run_id"`
+		StepID        string                 `json:"step_id"`
+		StepSeq       int                    `json:"step_seq"`
+		Executor      string                 `json:"executor"`
+		Workspace     string                 `json:"workspace"`
+		ExecutionMode workflow.ExecutionMode `json:"execution_mode"`
+		SessionAction workflow.SessionAction `json:"session_action"`
+		CreatedAt     time.Time              `json:"created_at"`
+	}
+	if err := json.Unmarshal(data, &intent); err != nil {
+		t.Fatal(err)
+	}
+	if intent.RunID != run.id || intent.StepID != id || intent.StepSeq != seq || intent.Executor != "fake" ||
+		intent.Workspace != workspace || intent.ExecutionMode != mode || intent.SessionAction != action ||
+		intent.CreatedAt.IsZero() || secret != "" && bytes.Contains(data, []byte(secret)) ||
+		bytes.Contains(data, []byte("CSM_FAKE_TEST_TOKEN")) {
+		t.Fatalf("invalid executor intent for step %s", id)
+	}
+}
+
+func readExecutorArtifacts(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string][]byte, len(entries))
+	for _, entry := range entries {
+		files[entry.Name()] = readExecutorFile(t, filepath.Join(dir, entry.Name()))
+	}
+	return files
+}
+
+func readExecutorFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func assertExecutorFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode().Perm() != want {
+		t.Fatalf("expected mode %o for %s: %v, %v", want, path, info, err)
+	}
+}
+
+func waitForExecutorCondition(t *testing.T, description string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

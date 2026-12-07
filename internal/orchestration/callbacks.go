@@ -128,10 +128,7 @@ func (trace *traceCollector) unfinishedNode() string {
 }
 
 func (trace *traceCollector) recordNodeError(node string, err error) {
-	status, code := executionFailure(err)
-	if status == workflow.StatusFailed {
-		code = "node_error"
-	}
+	status, code := executionFailure(err, "node_error")
 	message := err.Error()
 	trace.record(workflow.TraceEvent{
 		Type: workflow.TraceNodeError, Node: node, Status: status,

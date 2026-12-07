@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -250,11 +251,13 @@ func (panickingBuilder) Build(context.Context, workflow.BuilderInput) (workflow.
 }
 
 func TestEinoImportBoundary(t *testing.T) {
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-json", "./...")
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-buildvcs=false", "-json", "./...")
 	cmd.Dir = "../.."
-	output, err := cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("go list failed: %v\n%s", err, output)
+		t.Fatalf("go list failed: %v\n%s", err, &stderr)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(output))
 	for {
@@ -267,11 +270,12 @@ func TestEinoImportBoundary(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		if pkg.ImportPath == "github.com/GilbertXD/CSM/internal/orchestration" {
-			continue
-		}
+		const module = "github.com/GilbertXD/CSM/internal/"
+		inExecutor := pkg.ImportPath == module+"executor" || strings.HasPrefix(pkg.ImportPath, module+"executor/")
 		for _, imported := range slices.Concat(pkg.Imports, pkg.TestImports, pkg.XTestImports) {
-			if imported == "github.com/cloudwego/eino" || strings.HasPrefix(imported, "github.com/cloudwego/eino/") {
+			isEino := imported == "github.com/cloudwego/eino" || strings.HasPrefix(imported, "github.com/cloudwego/eino/")
+			isWorkflow := imported == module+"workflow" || strings.HasPrefix(imported, module+"workflow/")
+			if isEino && pkg.ImportPath != module+"orchestration" || inExecutor && isWorkflow {
 				t.Errorf("%s imports %s", pkg.ImportPath, imported)
 			}
 		}
@@ -649,9 +653,10 @@ type checkpointRun struct {
 	req     workflow.RunRequest
 	config  mockagent.Config
 	cursors mockagent.Cursors
+	builder workflow.Builder
 }
 
-func startCheckpointRun(t *testing.T, req workflow.RunRequest, config mockagent.Config) (*checkpointRun, workflow.RunResult) {
+func startCheckpointRun(t *testing.T, req workflow.RunRequest, config mockagent.Config, builder ...workflow.Builder) (*checkpointRun, workflow.RunResult) {
 	t.Helper()
 	store, err := storage.New(t.TempDir(), GraphVersion)
 	if err != nil {
@@ -664,6 +669,9 @@ func startCheckpointRun(t *testing.T, req workflow.RunRequest, config mockagent.
 	defer lock.Close()
 
 	run := &checkpointRun{store: store, req: req, config: config}
+	if len(builder) > 0 {
+		run.builder = builder[0]
+	}
 	components, cursors := run.components(t, config, mockagent.Cursors{})
 	result := run.engine(t).Run(t.Context(), req, components, nil)
 	run.save(t, result, cursors())
@@ -719,6 +727,9 @@ func (run *checkpointRun) components(t *testing.T, config mockagent.Config, curs
 	if run.req.RoleModes.Reviewer == workflow.RoleModeExternal {
 		components.Reviewer = nil
 	}
+	if run.builder != nil {
+		components.Builder = run.builder
+	}
 	return components, snapshot
 }
 
@@ -738,6 +749,7 @@ func (run *checkpointRun) save(t *testing.T, result workflow.RunResult, cursors 
 		RunID: result.RunID, Status: result.Status, TaskID: result.TaskID, Requirement: run.req.Requirement,
 		RoleModes: result.RoleModes, Limits: run.req.Limits, ResumeCount: result.ResumeCount,
 		MockConfig: run.config, MockCursors: cursors, PendingInterrupt: result.Interrupt,
+		ExecutorSelection: run.req.ExecutorSelection, Workspace: run.req.Workspace, BuilderPolicy: run.req.BuilderPolicy,
 		StateSnapshot: result.State, Error: result.Error,
 	}
 	if err := run.store.Commit(meta, result.Trace); err != nil {
@@ -850,4 +862,119 @@ func assertLifecycle(t *testing.T, result workflow.RunResult) []string {
 		t.Fatalf("incomplete lifecycle or mismatched completed steps: %+v", result.Trace)
 	}
 	return finished
+}
+
+type executorBuilderFunc func(context.Context, workflow.BuilderInput) (workflow.BuilderOutput, error)
+
+func (fn executorBuilderFunc) Build(ctx context.Context, input workflow.BuilderInput) (workflow.BuilderOutput, error) {
+	return fn(ctx, input)
+}
+
+type testCodedError struct {
+	error
+	code string
+}
+
+func (e testCodedError) ErrorCode() string { return e.code }
+func (e testCodedError) Unwrap() error     { return e.error }
+
+func TestBuilderErrorCodesInResultAndTrace(t *testing.T) {
+	engine := makeEngine(t)
+	for _, tc := range []struct {
+		code   string
+		status workflow.Status
+		cause  error
+	}{
+		{"protocol_error", workflow.StatusFailed, nil},
+		{"policy_unsupported", workflow.StatusFailed, nil},
+		{"env_error", workflow.StatusFailed, nil},
+		{"paused_limit", workflow.StatusPausedLimit, nil},
+		{"idle_timeout", workflow.StatusTimedOut, context.DeadlineExceeded},
+		{"timed_out", workflow.StatusTimedOut, context.DeadlineExceeded},
+		{"canceled", workflow.StatusCanceled, context.Canceled},
+		{"lock_conflict", workflow.StatusFailed, nil},
+		{"binary_not_found", workflow.StatusFailed, nil},
+		{"execution_error", workflow.StatusFailed, nil},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			req := request()
+			req.RoleModes.Builder = workflow.RoleModeExecutor
+			req.ExecutorSelection.Builder = "stub"
+			req.Workspace = t.TempDir()
+			components := preset(t, "happy_path")
+			components.Builder = executorBuilderFunc(func(context.Context, workflow.BuilderInput) (workflow.BuilderOutput, error) {
+				cause := tc.cause
+				if cause == nil {
+					cause = errors.New("builder invocation failed")
+				}
+				return workflow.BuilderOutput{}, fmt.Errorf("builder: %w", testCodedError{code: tc.code, error: cause})
+			})
+			got := engine.Run(t.Context(), req, components, nil)
+			if got.OK || got.Status != tc.status || got.State.Status != tc.status || got.ExecutorMode != "executor" ||
+				got.Error == nil || got.Error.Code != tc.code || got.Error.Node != builderNode || got.State.BuildResult != nil {
+				t.Fatalf("unexpected failed result: %+v", got)
+			}
+			count := 0
+			for _, event := range got.Trace.Events {
+				if event.Type == workflow.TraceNodeError {
+					count++
+					if event.Status != tc.status || !reflect.DeepEqual(event.Error, got.State.Error) {
+						t.Fatalf("inconsistent node error: %+v / %+v", event, got.State.Error)
+					}
+				}
+			}
+			if count != 1 {
+				t.Fatalf("got %d node error events, want 1", count)
+			}
+		})
+	}
+}
+
+func TestBuilderSessionAndObservationsRoundTripCheckpoint(t *testing.T) {
+	req := externalRequest(false, true)
+	req.RoleModes.Builder = workflow.RoleModeExecutor
+	req.ExecutorSelection.Builder = "stub"
+	req.Workspace = t.TempDir()
+	const sessionID = "session-from-checkpoint"
+	var calls int
+	builder := executorBuilderFunc(func(_ context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
+		calls++
+		action := workflow.SessionActionNew
+		if calls == 2 {
+			if in.Session.SessionID != sessionID || in.ExecutionMode != workflow.ExecutionModeReviewRework {
+				t.Fatalf("resumed input lost its session or execution mode: %+v", in)
+			}
+			action = workflow.SessionActionContinue
+		}
+		return workflow.BuilderOutput{
+			PlanVersion: in.Plan.Version, ExecutionMode: in.ExecutionMode, Summary: "simulated build", Simulated: true,
+			Executor: "stub",
+			Reported: &workflow.SelfReportedSummary{Unverified: true, Summary: "simulated build", FilesChanged: []string{"example.go"}},
+			Observed: &workflow.ObservedSummary{
+				StepID: fmt.Sprintf("step-%03d", calls), ArtifactDir: fmt.Sprintf("artifact-%03d", calls),
+				SecurityBoundary: workflow.SecurityBoundary{WorkspacePath: req.Workspace, Notes: []string{"simulated"}},
+				Session:          &workflow.SessionRef{Executor: "stub", SessionID: sessionID, Action: action},
+			},
+		}, nil
+	})
+	run, first := startCheckpointRun(t, req, mockagent.Config{}, builder)
+	assertPause(t, first, workflow.InterruptReviewRequired, 1, 3, 0)
+	next := run.resume(t, reviewReply(workflow.ReviewDecisionRevise, "revise"), func(req *ResumeRequest) {
+		// Eino restores the authoritative session from its checkpoint.
+		req.State.BuilderSession = &workflow.SessionRef{SessionID: "metadata-fallback"}
+	})
+	assertPause(t, next, workflow.InterruptReviewRequired, 1, 6, 1)
+	done := run.resume(t, reviewReply(workflow.ReviewDecisionApprove, ""), nil)
+	if done.Status != workflow.StatusCompleted || calls != 2 || done.State.BuilderSession == nil ||
+		done.State.BuilderSession.SessionID != sessionID || done.State.BuilderSession.Action != workflow.SessionActionContinue ||
+		!reflect.DeepEqual(done.State.BuildResult, next.State.BuildResult) ||
+		done.State.BuildResult.Reported.FilesChanged[0] != "example.go" ||
+		done.State.BuildResult.Observed.SecurityBoundary.Notes[0] != "simulated" ||
+		done.State.BuildResult.Observed.StepID != "step-002" {
+		t.Fatalf("executor metadata did not round-trip: calls=%d result=%+v", calls, done)
+	}
+	snapshot, err := run.store.LoadStatus(req.RunID)
+	if err != nil || !reflect.DeepEqual(snapshot.Metadata.BuilderSession, done.State.BuilderSession) {
+		t.Fatalf("session not saved to run metadata: %+v, %v", snapshot.Metadata, err)
+	}
 }

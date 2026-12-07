@@ -1,0 +1,212 @@
+// Package roleadapter adapts role-independent executors to workflow components.
+package roleadapter
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/workflow"
+)
+
+// StepAllocator reserves private directories and persists an intent before it
+// returns successfully. The caller binds it to the currently locked run.
+type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error)
+
+type BuilderExecutorAdapter struct {
+	Executor      executor.Executor
+	Workspace     string
+	Policy        executor.Policy
+	SessionAction workflow.SessionAction
+	AllocateStep  StepAllocator
+}
+
+var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
+
+func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
+	redactor := executor.NewRedactor(a.Policy.Env)
+	fail := func(code string, err error) (workflow.BuilderOutput, error) {
+		return workflow.BuilderOutput{}, &builderError{code: code, message: redactor.String(err.Error()), cause: err}
+	}
+	if a.Executor == nil || a.AllocateStep == nil {
+		return fail("env_error", errors.New("builder executor and step allocator are required"))
+	}
+
+	caps := a.Executor.Capabilities()
+	if err := executor.ValidatePolicy(caps, a.Policy); err != nil {
+		return fail(errorCode(err, "env_error"), err)
+	}
+	session := a.session(in.Session)
+	if session.Executor != a.Executor.Name() {
+		return fail("policy_unsupported", errors.New("builder session belongs to another executor"))
+	}
+	if err := executor.ValidateSessionRequest(caps, session); err != nil {
+		return fail(errorCode(err, "policy_unsupported"), err)
+	}
+	if err := a.Executor.Preflight(ctx, executor.PreflightRequest{Workspace: a.Workspace, Policy: a.Policy}); err != nil {
+		return fail(errorCode(err, "env_error"), err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(errorCode(err, "execution_error"), err)
+	}
+	step, err := a.AllocateStep(a.Executor.Name(), in.ExecutionMode, workflow.SessionAction(session.Action))
+	if err != nil {
+		code := "env_error"
+		if errors.Is(err, os.ErrExist) {
+			code = "lock_conflict"
+		}
+		return fail(errorCode(err, code), err)
+	}
+	dirs := executor.ExecutionDirs{
+		InstanceConfigDir: step.InstanceConfigDir, SessionDataDir: step.SessionDataDir, StepArtifactDir: step.StepArtifactDir,
+	}
+	if err := validateAllocation(a.Workspace, step, dirs); err != nil {
+		return fail(errorCode(err, "env_error"), err)
+	}
+
+	result, err := a.Executor.Execute(ctx, executor.ExecuteRequest{
+		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in),
+		Dirs: dirs, Policy: a.Policy, Session: session,
+	})
+	if err != nil || !result.OK {
+		code := string(result.FailureKind)
+		if code == "" || result.FailureKind == executor.FailureNone {
+			code = "execution_error"
+		}
+		if err == nil {
+			message := result.FailureMessage
+			if message == "" {
+				message = "builder executor returned an unsuccessful result"
+			}
+			err = errors.New(message)
+		}
+		return fail(errorCode(err, code), err)
+	}
+	if result.Outcome != executor.OutcomeCompleted || result.FailureKind != executor.FailureNone {
+		return fail("protocol_error", errors.New("inconsistent successful builder executor result"))
+	}
+
+	observed := result.Observed
+	summary := &workflow.ObservedSummary{
+		StepID: step.StepID, ExitCode: observed.ExitCode, DurationMs: observed.DurationMs,
+		EffectiveProgressCount: observed.EffectiveProgressCount, LogEventCount: observed.LogEventCount,
+		StdoutBytes: observed.StdoutBytes, StderrBytes: observed.StderrBytes, StderrTruncated: observed.StderrTruncated,
+		ArtifactDir: step.StepArtifactDir, StdoutLog: observed.Artifacts.StdoutLog,
+		StderrLog: observed.Artifacts.StderrLog, OutputFile: observed.Artifacts.OutputFile,
+		SecurityBoundary: workflow.SecurityBoundary(observed.SecurityBoundary),
+	}
+	if ref := observed.Session; ref.SessionID != "" {
+		summary.Session = &workflow.SessionRef{
+			Executor: a.Executor.Name(), SessionID: ref.SessionID, Action: workflow.SessionAction(ref.Action),
+			RecoveryKind: ref.RecoveryKind, RecoveryKey: ref.RecoveryKey,
+		}
+	}
+	out := workflow.BuilderOutput{
+		PlanVersion: in.Plan.Version, ExecutionMode: in.ExecutionMode, Feedback: in.Feedback,
+		Summary: "Builder executor completed.", Executor: a.Executor.Name(), Simulated: result.Simulated,
+		Observed: summary,
+	}
+	if result.Reported != nil {
+		report := redactor.Reported(*result.Reported)
+		out.Reported = &workflow.SelfReportedSummary{
+			Unverified: true, Summary: report.Summary, FilesChanged: report.FilesChanged,
+			CommandsRun: report.CommandsRun, RisksOrNotes: report.RisksOrNotes, ErrorType: report.ErrorType, ErrorDetail: report.ErrorDetail,
+		}
+		if report.Summary != "" {
+			out.Summary = report.Summary
+		}
+	}
+	return out.Clone(), nil
+}
+
+func (a *BuilderExecutorAdapter) session(previous workflow.SessionRef) executor.SessionRef {
+	action := a.SessionAction
+	if action == "" || action == workflow.SessionActionNew {
+		return executor.SessionRef{Executor: a.Executor.Name(), Action: executor.SessionActionNew}
+	}
+	name := previous.Executor
+	if name == "" {
+		name = a.Executor.Name()
+	}
+	return executor.SessionRef{
+		Executor: name, SessionID: previous.SessionID, Action: executor.SessionAction(action),
+		RecoveryKind: previous.RecoveryKind, RecoveryKey: previous.RecoveryKey,
+	}
+}
+
+func validateAllocation(workspace string, step workflow.StepAllocation, dirs executor.ExecutionDirs) error {
+	if step.StepSeq < 1 || step.StepID == "" || dirs.InstanceConfigDir == "" || dirs.SessionDataDir == "" {
+		return errors.New("step allocator returned incomplete execution directories or identity")
+	}
+	if err := executor.ValidateExecutionDirs(workspace, dirs); err != nil {
+		return err
+	}
+	info, err := os.Lstat(filepath.Join(dirs.StepArtifactDir, "intent.json"))
+	if err != nil {
+		return fmt.Errorf("inspect pre-launch step intent: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		return errors.New("pre-launch step intent must be a private 0600 file")
+	}
+	return nil
+}
+
+func builderPrompt(in workflow.BuilderInput) string {
+	var purpose string
+	switch in.ExecutionMode {
+	case workflow.ExecutionModeVerifyRework:
+		purpose = "Revise the implementation using the verifier feedback."
+	case workflow.ExecutionModeReviewRework:
+		purpose = "Revise the implementation using the reviewer feedback."
+	case workflow.ExecutionModeReplan:
+		purpose = "Implement the revised plan and address the feedback."
+	default:
+		purpose = "Implement the approved plan."
+	}
+	plan, _ := json.MarshalIndent(in.Plan, "", "  ")
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "%s\n\nTask ID: %s\nRequirement: %s\nExecution mode: %s\n\nPlan:\n%s\n", purpose, in.TaskID, in.Requirement, in.ExecutionMode, plan)
+	if in.Feedback != "" {
+		fmt.Fprintf(&prompt, "\nFeedback:\n%s\n", in.Feedback)
+	}
+	prompt.WriteString("\nReport the outcome, changed files, commands run, and any risks or blockers.")
+	return prompt.String()
+}
+
+type builderError struct {
+	code    string
+	message string
+	cause   error
+}
+
+func (e *builderError) Error() string     { return e.message }
+func (e *builderError) ErrorCode() string { return e.code }
+func (e *builderError) Unwrap() error {
+	switch e.code {
+	case "timed_out", "idle_timeout":
+		return context.DeadlineExceeded
+	case "canceled":
+		return context.Canceled
+	default:
+		return e.cause
+	}
+}
+
+func errorCode(err error, fallback string) string {
+	var coded workflow.CodedError
+	switch {
+	case errors.As(err, &coded) && coded.ErrorCode() != "":
+		return coded.ErrorCode()
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timed_out"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return fallback
+	}
+}

@@ -45,14 +45,79 @@ type BuilderInput struct {
 	Plan          Plan
 	ExecutionMode ExecutionMode
 	Feedback      string
+	Session       SessionRef
 }
 
 type BuilderOutput struct {
-	PlanVersion   int           `json:"plan_version"`
-	ExecutionMode ExecutionMode `json:"execution_mode"`
-	Feedback      string        `json:"feedback"`
-	Summary       string        `json:"summary"`
-	Simulated     bool          `json:"simulated"`
+	PlanVersion   int                  `json:"plan_version"`
+	ExecutionMode ExecutionMode        `json:"execution_mode"`
+	Feedback      string               `json:"feedback"`
+	Summary       string               `json:"summary"`
+	Simulated     bool                 `json:"simulated"`
+	Executor      string               `json:"executor,omitempty"`
+	Reported      *SelfReportedSummary `json:"reported,omitempty"`
+	Observed      *ObservedSummary     `json:"observed,omitempty"`
+}
+
+// SelfReportedSummary contains unverified claims supplied by the builder.
+type SelfReportedSummary struct {
+	Unverified   bool     `json:"unverified"`
+	Summary      string   `json:"summary"`
+	FilesChanged []string `json:"files_changed,omitempty"`
+	CommandsRun  []string `json:"commands_run,omitempty"`
+	RisksOrNotes []string `json:"risks_or_notes,omitempty"`
+	ErrorType    string   `json:"error_type,omitempty"`
+	ErrorDetail  string   `json:"error_detail,omitempty"`
+}
+
+type ObservedSummary struct {
+	StepID                 string           `json:"step_id"`
+	ExitCode               int              `json:"exit_code"`
+	DurationMs             int64            `json:"duration_ms"`
+	EffectiveProgressCount int64            `json:"effective_progress_count"`
+	LogEventCount          int64            `json:"log_event_count"`
+	StdoutBytes            int64            `json:"stdout_bytes"`
+	StderrBytes            int64            `json:"stderr_bytes"`
+	StderrTruncated        bool             `json:"stderr_truncated"`
+	ArtifactDir            string           `json:"artifact_dir"`
+	StdoutLog              string           `json:"stdout_log,omitempty"`
+	StderrLog              string           `json:"stderr_log,omitempty"`
+	OutputFile             string           `json:"output_file,omitempty"`
+	SecurityBoundary       SecurityBoundary `json:"security_boundary"`
+	Session                *SessionRef      `json:"session,omitempty"`
+}
+
+type SecurityBoundary struct {
+	NativeSandboxEnforced bool     `json:"native_sandbox_enforced"`
+	SandboxMode           string   `json:"sandbox_mode"`
+	NetworkIsolated       bool     `json:"network_isolated"`
+	ApprovalMode          string   `json:"approval_mode"`
+	WorkspacePath         string   `json:"workspace_path"`
+	Notes                 []string `json:"notes,omitempty"`
+}
+
+type SessionAction string
+
+const (
+	SessionActionNew         SessionAction = "new"
+	SessionActionContinue    SessionAction = "continue"
+	SessionActionRecoverTurn SessionAction = "recover_turn"
+)
+
+type SessionRef struct {
+	Executor     string        `json:"executor"`
+	SessionID    string        `json:"session_id"`
+	Action       SessionAction `json:"action"`
+	RecoveryKind string        `json:"recovery_kind,omitempty"`
+	RecoveryKey  string        `json:"recovery_key,omitempty"`
+}
+
+type StepAllocation struct {
+	StepSeq           int
+	StepID            string
+	InstanceConfigDir string
+	SessionDataDir    string
+	StepArtifactDir   string
 }
 
 type VerifierInput struct {
@@ -91,7 +156,22 @@ type RoleMode string
 const (
 	RoleModeMock     RoleMode = "mock"
 	RoleModeExternal RoleMode = "external"
+	RoleModeExecutor RoleMode = "executor"
 )
+
+type ExecutorSelection struct {
+	Builder string `json:"builder,omitempty"`
+}
+
+// BuilderPolicy contains only policy settings suitable for persisted metadata.
+type BuilderPolicy struct {
+	RequireNativeSandbox    bool          `json:"require_native_sandbox"`
+	RequireNetworkIsolation bool          `json:"require_network_isolation"`
+	NetworkAccess           bool          `json:"network_access"`
+	ApprovalMode            string        `json:"approval_mode,omitempty"`
+	IdleTimeoutMs           int64         `json:"idle_timeout_ms,omitempty"`
+	SessionAction           SessionAction `json:"session_action,omitempty"`
+}
 
 type RoleModes struct {
 	Planner  RoleMode `json:"planner"`
@@ -127,7 +207,17 @@ func (modes RoleModes) ExecutorMode() string {
 	if modes.Planner == RoleModeExternal || modes.Reviewer == RoleModeExternal {
 		return "hybrid"
 	}
+	if modes.Builder == RoleModeExecutor {
+		return "executor"
+	}
 	return "mock"
+}
+
+func (modes RoleModes) SimulationDisclaimer() string {
+	if modes.Builder == RoleModeExecutor {
+		return "This run includes simulated agent work or verification."
+	}
+	return SimulatedRunDisclaimer
 }
 
 type InterruptKind string
@@ -174,11 +264,14 @@ func DefaultRunLimits() RunLimits {
 }
 
 type RunRequest struct {
-	RunID       string    `json:"run_id"`
-	TaskID      string    `json:"task_id"`
-	Requirement string    `json:"requirement"`
-	Limits      RunLimits `json:"limits"`
-	RoleModes   RoleModes `json:"role_modes"`
+	RunID             string            `json:"run_id"`
+	TaskID            string            `json:"task_id"`
+	Requirement       string            `json:"requirement"`
+	Limits            RunLimits         `json:"limits"`
+	RoleModes         RoleModes         `json:"role_modes"`
+	ExecutorSelection ExecutorSelection `json:"executor_selection,omitzero"`
+	Workspace         string            `json:"workspace,omitempty"`
+	BuilderPolicy     BuilderPolicy     `json:"builder_policy,omitzero"`
 }
 
 const SimulatedRunDisclaimer = "This run simulates code development with mock agents."

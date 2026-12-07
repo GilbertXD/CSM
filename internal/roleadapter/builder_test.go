@@ -1,0 +1,225 @@
+package roleadapter
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
+)
+
+type stubExecutor struct {
+	caps    executor.Capabilities
+	execute func(context.Context, executor.ExecuteRequest) (executor.ExecuteResult, error)
+}
+
+func (stubExecutor) Name() string                                               { return "stub" }
+func (s stubExecutor) Capabilities() executor.Capabilities                      { return s.caps }
+func (stubExecutor) Preflight(context.Context, executor.PreflightRequest) error { return nil }
+func (s stubExecutor) Execute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	return s.execute(ctx, req)
+}
+
+func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
+	const secret = "runtime-only-adapter-token"
+	workspace, store, allocate := newAdapterStore(t)
+	modes := []workflow.ExecutionMode{
+		workflow.ExecutionModeBuild, workflow.ExecutionModeVerifyRework,
+		workflow.ExecutionModeReviewRework, workflow.ExecutionModeReplan,
+	}
+	var calls int
+	var previousDirs executor.ExecutionDirs
+	ex := stubExecutor{
+		caps: executor.Capabilities{SessionResume: true},
+		execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+			index := calls
+			calls++
+			intentPath := filepath.Join(req.Dirs.StepArtifactDir, "intent.json")
+			intent, err := os.ReadFile(intentPath)
+			if err != nil {
+				t.Fatalf("intent must be durable before execution: %v", err)
+			}
+			info, err := os.Lstat(intentPath)
+			if err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("intent permissions: %v, %v", info, err)
+			}
+			var parsed struct {
+				StepID        string                 `json:"step_id"`
+				StepSeq       int                    `json:"step_seq"`
+				SessionAction executor.SessionAction `json:"session_action"`
+				Mode          workflow.ExecutionMode `json:"execution_mode"`
+			}
+			if err := json.Unmarshal(intent, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := store.LoadStatus("run")
+			if err != nil || snapshot.Metadata.LastStepID != req.StepID || snapshot.Metadata.NextStepSeq != index+2 {
+				t.Fatalf("step cursor was not published before Execute: %+v, %v", snapshot, err)
+			}
+			if parsed.StepID != req.StepID || parsed.StepSeq != index+1 || parsed.SessionAction != req.Session.Action ||
+				parsed.Mode != modes[index] || strings.Contains(string(intent), secret) {
+				t.Fatalf("unexpected intent: %s", intent)
+			}
+			if index != 0 && (req.Dirs.StepArtifactDir == previousDirs.StepArtifactDir ||
+				req.Dirs.InstanceConfigDir != previousDirs.InstanceConfigDir || req.Dirs.SessionDataDir != previousDirs.SessionDataDir) {
+				t.Fatalf("incorrect execution directories: %+v", req.Dirs)
+			}
+			if want := (executor.SessionRef{Executor: "stub", Action: executor.SessionActionNew}); req.Session != want {
+				t.Fatalf("default session for %s = %+v, want %+v", modes[index], req.Session, want)
+			}
+			if req.Workspace != workspace || req.Policy.Env["API_TOKEN"] != secret ||
+				!strings.Contains(req.Prompt, string(modes[index])) || !strings.Contains(req.Prompt, "test feedback") ||
+				!strings.Contains(req.Prompt, "plan step") || !strings.Contains(req.Prompt, "test requirement") ||
+				strings.Contains(req.Prompt, secret) {
+				t.Fatal("incorrect builder request")
+			}
+			previousDirs = req.Dirs
+			return executor.ExecuteResult{
+				OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone, Executor: "stub", Simulated: true,
+				Reported: &executor.ReportedOutcome{Summary: "implemented", FilesChanged: []string{"tested.go"}, CommandsRun: []string{secret}},
+				Observed: executor.ObservedExecution{
+					StepID: req.StepID, ExitCode: 0, SecurityBoundary: executor.SecurityBoundary{WorkspacePath: workspace},
+					Session: executor.SessionRef{Executor: "stub", SessionID: "session", Action: req.Session.Action},
+				},
+			}, nil
+		},
+	}
+	adapter := BuilderExecutorAdapter{
+		Executor: ex, Workspace: workspace, AllocateStep: allocate,
+		Policy: executor.Policy{Env: map[string]string{"API_TOKEN": secret}},
+	}
+	in := workflow.BuilderInput{
+		TaskID: "task", Requirement: "test requirement", Feedback: "test feedback",
+		Plan: workflow.Plan{Version: 2, Steps: []string{"plan step"}},
+	}
+	for _, mode := range modes {
+		in.ExecutionMode = mode
+		out, err := adapter.Build(t.Context(), in)
+		if err != nil || !out.Simulated || out.Executor != "stub" || out.PlanVersion != 2 || out.ExecutionMode != mode ||
+			out.Reported == nil || !out.Reported.Unverified || out.Reported.FilesChanged[0] != "tested.go" ||
+			out.Reported.CommandsRun[0] != "[REDACTED]" || out.Observed == nil || out.Observed.Session == nil ||
+			out.Observed.Session.SessionID != "session" || out.Observed.ArtifactDir != previousDirs.StepArtifactDir ||
+			out.Observed.SecurityBoundary.WorkspacePath != workspace {
+			t.Fatalf("incorrect mapped builder result: %+v, %v", out, err)
+		}
+		in.Session = *out.Observed.Session
+	}
+}
+
+func TestBuilderExecutorAdapterExplicitSessionAction(t *testing.T) {
+	previous := workflow.SessionRef{
+		Executor: "stub", SessionID: "saved-session", RecoveryKind: "interrupted_turn", RecoveryKey: "saved-key",
+	}
+	for _, action := range []workflow.SessionAction{workflow.SessionActionContinue, workflow.SessionActionRecoverTurn} {
+		t.Run(string(action), func(t *testing.T) {
+			adapter := BuilderExecutorAdapter{Executor: stubExecutor{}, SessionAction: action}
+			want := executor.SessionRef{
+				Executor: previous.Executor, SessionID: previous.SessionID, Action: executor.SessionAction(action),
+				RecoveryKind: previous.RecoveryKind, RecoveryKey: previous.RecoveryKey,
+			}
+			if got := adapter.session(previous); got != want {
+				t.Fatalf("session = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestBuilderExecutorAdapterMapsFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		result     executor.ExecuteResult
+		err, cause error
+	}{
+		{"reported failure", "paused_limit", executor.ExecuteResult{Outcome: executor.OutcomePausedLimit, FailureKind: executor.FailurePausedLimit}, nil, nil},
+		{"structured error", "protocol_error", executor.ExecuteResult{}, &executor.ExecutionError{Kind: executor.FailureProtocolError, Message: "bad JSON"}, nil},
+		{"error with successful flag", "canceled", executor.ExecuteResult{OK: true}, context.Canceled, context.Canceled},
+		{"idle timeout", "idle_timeout", executor.ExecuteResult{}, &executor.ExecutionError{Kind: executor.FailureIdleTimeout}, context.DeadlineExceeded},
+		{"timeout without error", "timed_out", executor.ExecuteResult{FailureKind: executor.FailureTimeout}, nil, context.DeadlineExceeded},
+		{"inconsistent success", "protocol_error", executor.ExecuteResult{OK: true, Outcome: executor.OutcomeFailed}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace, _, allocate := newAdapterStore(t)
+			adapter := BuilderExecutorAdapter{
+				Workspace: workspace, AllocateStep: allocate,
+				Executor: stubExecutor{execute: func(context.Context, executor.ExecuteRequest) (executor.ExecuteResult, error) {
+					return tc.result, tc.err
+				}},
+			}
+			out, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+			var coded workflow.CodedError
+			if out != (workflow.BuilderOutput{}) || !errors.As(err, &coded) || coded.ErrorCode() != tc.code ||
+				tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Fatalf("Build = %+v, %v, want zero output and %q", out, err, tc.code)
+			}
+		})
+	}
+}
+
+func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
+	workspace := t.TempDir()
+	adapter := BuilderExecutorAdapter{
+		Workspace: workspace,
+		Executor: stubExecutor{execute: func(context.Context, executor.ExecuteRequest) (executor.ExecuteResult, error) {
+			t.Fatal("unreserved step was launched")
+			return executor.ExecuteResult{}, nil
+		}},
+		AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+			return workflow.StepAllocation{}, &storage.ErrRunLocked{RunID: "run"}
+		},
+	}
+	for _, tc := range []struct {
+		policy executor.Policy
+		code   string
+	}{
+		{executor.Policy{RequireNativeSandbox: true}, "policy_unsupported"},
+		{executor.Policy{}, "lock_conflict"},
+	} {
+		adapter.Policy = tc.policy
+		_, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+		var coded workflow.CodedError
+		if !errors.As(err, &coded) || coded.ErrorCode() != tc.code {
+			t.Fatalf("Build error = %v, want %s", err, tc.code)
+		}
+	}
+
+	adapter.AllocateStep = func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+		return workflow.StepAllocation{
+			StepID: "step-without-intent", StepSeq: 1, StepArtifactDir: filepath.Join(workspace, "step"),
+			SessionDataDir: filepath.Join(workspace, "sessions"), InstanceConfigDir: filepath.Join(workspace, "config"),
+		}, nil
+	}
+	_, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+	var coded workflow.CodedError
+	if !errors.As(err, &coded) || coded.ErrorCode() != "env_error" {
+		t.Fatalf("Build error = %v, want env_error for missing intent", err)
+	}
+}
+
+func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
+	t.Helper()
+	store, err := storage.New(t.TempDir(), "csm-p3-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.CreateRun("run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	workspace := t.TempDir()
+	if err := store.Commit(storage.RunMetadata{
+		RunID: "run", Status: workflow.StatusRunning, Workspace: workspace,
+		RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, ExecutorSelection: workflow.ExecutorSelection{Builder: "stub"},
+	}, workflow.ExecutionTrace{}); err != nil {
+		t.Fatal(err)
+	}
+	return workspace, store, func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {
+		return store.AllocateStepForSession("run", name, mode, action)
+	}
+}

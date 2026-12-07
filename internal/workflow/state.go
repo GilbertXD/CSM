@@ -17,7 +17,14 @@ const (
 	StatusFailed                      Status = "failed"
 	StatusTimedOut                    Status = "timed_out"
 	StatusCanceled                    Status = "canceled"
+	StatusPausedLimit                 Status = "paused_limit"
 )
+
+// CodedError carries a stable workflow error code across integration layers.
+type CodedError interface {
+	error
+	ErrorCode() string
+}
 
 type ErrorInfo struct {
 	Code    string `json:"code"`
@@ -37,19 +44,20 @@ type Quotas struct {
 
 // State holds business data for one workflow run. It can be serialized as JSON.
 type State struct {
-	TaskID        string          `json:"task_id"`
-	Requirement   string          `json:"requirement"`
-	Plan          *Plan           `json:"plan"`
-	PlanVersion   int             `json:"plan_version"`
-	PlanHistory   []Plan          `json:"plan_history"`
-	BuildResult   *BuilderOutput  `json:"build_result"`
-	VerifyResult  *VerifierOutput `json:"verify_result"`
-	ReviewResult  *ReviewerOutput `json:"review_result"`
-	Quotas        Quotas          `json:"quotas"`
-	ExecutionMode ExecutionMode   `json:"execution_mode"`
-	LastFeedback  string          `json:"last_feedback"`
-	Status        Status          `json:"status"`
-	Error         *ErrorInfo      `json:"error"`
+	TaskID         string          `json:"task_id"`
+	Requirement    string          `json:"requirement"`
+	Plan           *Plan           `json:"plan"`
+	PlanVersion    int             `json:"plan_version"`
+	PlanHistory    []Plan          `json:"plan_history"`
+	BuildResult    *BuilderOutput  `json:"build_result"`
+	BuilderSession *SessionRef     `json:"builder_session,omitempty"`
+	VerifyResult   *VerifierOutput `json:"verify_result"`
+	ReviewResult   *ReviewerOutput `json:"review_result"`
+	Quotas         Quotas          `json:"quotas"`
+	ExecutionMode  ExecutionMode   `json:"execution_mode"`
+	LastFeedback   string          `json:"last_feedback"`
+	Status         Status          `json:"status"`
+	Error          *ErrorInfo      `json:"error"`
 }
 
 // Clone returns a snapshot whose pointers and slices can be changed independently.
@@ -63,11 +71,31 @@ func (s State) Clone() State {
 	for index := range cloned.PlanHistory {
 		cloned.PlanHistory[index] = s.PlanHistory[index].Clone()
 	}
-	cloned.BuildResult = clonePointer(s.BuildResult)
+	if s.BuildResult != nil {
+		output := s.BuildResult.Clone()
+		cloned.BuildResult = &output
+	}
+	cloned.BuilderSession = clonePointer(s.BuilderSession)
 	cloned.VerifyResult = clonePointer(s.VerifyResult)
 	cloned.ReviewResult = clonePointer(s.ReviewResult)
 	cloned.Error = clonePointer(s.Error)
 	return cloned
+}
+
+// Clone copies the builder output and its nested execution metadata.
+func (o BuilderOutput) Clone() BuilderOutput {
+	o.Reported = clonePointer(o.Reported)
+	if o.Reported != nil {
+		o.Reported.FilesChanged = slices.Clone(o.Reported.FilesChanged)
+		o.Reported.CommandsRun = slices.Clone(o.Reported.CommandsRun)
+		o.Reported.RisksOrNotes = slices.Clone(o.Reported.RisksOrNotes)
+	}
+	o.Observed = clonePointer(o.Observed)
+	if o.Observed != nil {
+		o.Observed.Session = clonePointer(o.Observed.Session)
+		o.Observed.SecurityBoundary.Notes = slices.Clone(o.Observed.SecurityBoundary.Notes)
+	}
+	return o
 }
 
 // Clone returns a plan with independent steps and acceptance criteria.

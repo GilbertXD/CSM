@@ -3,8 +3,11 @@ package workflow
 import (
 	"errors"
 	"fmt"
+	"math"
+	"os"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -19,16 +22,16 @@ func ValidateRunID(runID string) error {
 func (modes RoleModes) Validate() error {
 	modes = modes.WithDefaults()
 	for _, role := range []struct {
-		name          string
-		mode          RoleMode
-		allowExternal bool
+		name      string
+		mode      RoleMode
+		alternate RoleMode
 	}{
-		{"planner", modes.Planner, true},
-		{"builder", modes.Builder, false},
-		{"verifier", modes.Verifier, false},
-		{"reviewer", modes.Reviewer, true},
+		{"planner", modes.Planner, RoleModeExternal},
+		{"builder", modes.Builder, RoleModeExecutor},
+		{"verifier", modes.Verifier, ""},
+		{"reviewer", modes.Reviewer, RoleModeExternal},
 	} {
-		if role.mode != RoleModeMock && !(role.allowExternal && role.mode == RoleModeExternal) {
+		if role.mode != RoleModeMock && role.mode != role.alternate {
 			return fmt.Errorf("unsupported %s mode %q", role.name, role.mode)
 		}
 	}
@@ -51,6 +54,29 @@ func (req RunRequest) Validate() error {
 	}
 	if err := req.RoleModes.Validate(); err != nil {
 		return err
+	}
+	if req.RoleModes.Builder == RoleModeExecutor {
+		if strings.TrimSpace(req.ExecutorSelection.Builder) == "" {
+			return errors.New("builder executor selection is required in executor mode")
+		}
+		if strings.TrimSpace(req.Workspace) == "" {
+			return errors.New("workspace is required in executor mode")
+		}
+		info, err := os.Stat(req.Workspace)
+		if err != nil {
+			return fmt.Errorf("inspect workspace: %w", err)
+		}
+		if !info.IsDir() {
+			return errors.New("workspace must be a directory")
+		}
+		if req.BuilderPolicy.IdleTimeoutMs < 0 || req.BuilderPolicy.IdleTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
+			return errors.New("builder idle timeout is out of range")
+		}
+		switch req.BuilderPolicy.SessionAction {
+		case "", SessionActionNew, SessionActionContinue, SessionActionRecoverTurn:
+		default:
+			return errors.New("unsupported builder session action")
+		}
 	}
 	return req.Limits.Validate()
 }
