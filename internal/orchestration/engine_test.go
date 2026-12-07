@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/mockagent"
+	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/cloudwego/eino/compose"
 )
@@ -384,4 +385,469 @@ func (agents *recordingAgents) Review(ctx context.Context, input workflow.Review
 	output, err := agents.delegate.Reviewer.Review(ctx, input)
 	agents.reviews = append(agents.reviews, output)
 	return output, err
+}
+
+func TestExternalRoleCombinations(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		planner, reviewer bool
+	}{
+		{"planner", true, false},
+		{"reviewer", false, true},
+		{"both", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := externalRequest(tc.planner, tc.reviewer)
+			run, result := startCheckpointRun(t, req, mockagent.Config{})
+			segment := 0
+			if tc.planner {
+				pending := assertPause(t, result, workflow.InterruptPlanRequired, 1, 0, segment)
+				in := pending.PlannerInput
+				if in == nil || in.TaskID != req.TaskID || in.Requirement != req.Requirement ||
+					in.PlanVersion != 1 || in.PreviousPlan != nil || pending.ReviewerInput != nil {
+					t.Fatalf("external planner input = %+v", in)
+				}
+				result = run.resume(t, planReply("external plan"), nil)
+				segment++
+			}
+			if tc.reviewer {
+				pending := assertPause(t, result, workflow.InterruptReviewRequired, 1, 3, segment)
+				in := pending.ReviewerInput
+				if in == nil || in.TaskID != req.TaskID || in.Requirement != req.Requirement ||
+					in.Plan.Version != 1 || !in.BuildResult.Simulated || !in.VerifyResult.Passed || !in.VerifyResult.Simulated ||
+					pending.PlannerInput != nil {
+					t.Fatalf("external reviewer input = %+v", in)
+				}
+				result = run.resume(t, reviewReply(workflow.ReviewDecisionApprove, ""), nil)
+				segment++
+			}
+			assertExternalResult(t, result, workflow.StatusCompleted, 5, segment, "planner builder verifier reviewer finalize")
+			if result.State.ReviewResult == nil || result.State.ReviewResult.Simulated == tc.reviewer ||
+				result.State.ReviewResult.PlanVersion != 1 || result.RoleModes != req.RoleModes.WithDefaults() {
+				t.Fatalf("result role metadata = %+v, review = %+v", result.RoleModes, result.State.ReviewResult)
+			}
+			if tc.planner && result.State.Plan.Summary != "external plan" {
+				t.Fatalf("external plan was not accepted: %+v", result.State.Plan)
+			}
+			want := mockagent.Cursors{Planner: 1, Builder: 1, Verifier: 1, Reviewer: 1}
+			if tc.planner {
+				want.Planner = 0
+			}
+			if tc.reviewer {
+				want.Reviewer = 0
+			}
+			if run.cursors != want {
+				t.Fatalf("mock cursors = %+v, want %+v", run.cursors, want)
+			}
+		})
+	}
+}
+
+func TestExternalRevisePreservesCursorsAndQuotas(t *testing.T) {
+	req := externalRequest(true, true)
+	req.Limits.MaxReviewReworks = 1
+	config := mockagent.Config{
+		Verifier: mockagent.AgentConfig{Calls: []mockagent.CallConfig{{Outcome: "fail"}, {Outcome: "pass"}}},
+	}
+	run, result := startCheckpointRun(t, req, config)
+	assertPause(t, result, workflow.InterruptPlanRequired, 1, 0, 0)
+	result = run.resume(t, planReply("initial plan"), nil)
+	first := assertPause(t, result, workflow.InterruptReviewRequired, 1, 5, 1)
+	if result.State.Quotas.VerifyReworkCount != 1 || run.cursors != (mockagent.Cursors{Builder: 2, Verifier: 2}) {
+		t.Fatalf("state before revise = %+v, cursors = %+v", result.State.Quotas, run.cursors)
+	}
+
+	result = run.resume(t, reviewReply(workflow.ReviewDecisionRevise, "tighten the checks"), func(req *ResumeRequest) {
+		req.State = workflow.State{TaskID: "stale-task", PlanVersion: 99}
+	})
+	second := assertPause(t, result, workflow.InterruptReviewRequired, 1, 8, 2)
+	if first.InterruptID == second.InterruptID || result.State.TaskID != req.TaskID ||
+		result.State.Quotas.VerifyReworkCount != 1 || result.State.Quotas.ReviewReworkCount != 1 || result.State.Quotas.ReworkCount != 2 ||
+		run.cursors != (mockagent.Cursors{Builder: 3, Verifier: 3}) {
+		t.Fatalf("restored rework state = %+v, cursors = %+v", result.State, run.cursors)
+	}
+	build := second.ReviewerInput.BuildResult
+	if build.ExecutionMode != workflow.ExecutionModeReviewRework || build.Feedback != "tighten the checks" {
+		t.Fatalf("external reviewer received wrong reworked build: %+v", build)
+	}
+
+	result = run.resume(t, reviewReply(workflow.ReviewDecisionRevise, "try another revision"), nil)
+	assertExternalResult(t, result, workflow.StatusReviewReworkBudgetExhausted, 10, 3,
+		"planner builder verifier builder verifier reviewer builder verifier reviewer finalize")
+	if result.State.Quotas.ReviewReworkCount != 1 || run.cursors != (mockagent.Cursors{Builder: 3, Verifier: 3}) {
+		t.Fatalf("exhausted review rework changed cursors or quotas: %+v, %+v", result.State.Quotas, run.cursors)
+	}
+}
+
+func TestExternalReplanRestoresAuthoritativeState(t *testing.T) {
+	req := externalRequest(true, true)
+	req.Limits.MaxReplans = 1
+	run, result := startCheckpointRun(t, req, mockagent.Config{})
+	assertPause(t, result, workflow.InterruptPlanRequired, 1, 0, 0)
+	result = run.resume(t, planReply("first plan"), nil)
+	assertPause(t, result, workflow.InterruptReviewRequired, 1, 3, 1)
+	result = run.resume(t, reviewReply(workflow.ReviewDecisionReplan, "choose a simpler approach"), nil)
+	pending := assertPause(t, result, workflow.InterruptPlanRequired, 2, 4, 2)
+	in := pending.PlannerInput
+	if in == nil || in.PreviousPlan == nil || in.PreviousPlan.Version != 1 || in.PreviousPlan.Summary != "first plan" ||
+		in.Feedback != "choose a simpler approach" || result.State.Quotas.ReplanCount != 1 ||
+		len(result.State.PlanHistory) != 1 {
+		t.Fatalf("replan input = %+v, state = %+v", in, result.State)
+	}
+
+	result = run.resume(t, planReply("second plan"), func(req *ResumeRequest) {
+		req.State = workflow.State{TaskID: "stale-task", PlanVersion: 99}
+	})
+	pending = assertPause(t, result, workflow.InterruptReviewRequired, 2, 7, 3)
+	if pending.ReviewerInput.BuildResult.ExecutionMode != workflow.ExecutionModeReplan ||
+		pending.ReviewerInput.BuildResult.PlanVersion != 2 || pending.ReviewerInput.VerifyResult.PlanVersion != 2 ||
+		result.State.ReviewResult != nil || result.State.Quotas.ReplanCount != 1 {
+		t.Fatalf("unexpected state for plan v2: %+v", result.State)
+	}
+	result = run.resume(t, reviewReply(workflow.ReviewDecisionApprove, ""), nil)
+	assertExternalResult(t, result, workflow.StatusCompleted, 9, 4,
+		"planner builder verifier reviewer planner builder verifier reviewer finalize")
+	history := result.State.PlanHistory
+	if len(history) != 2 || history[0].Version != 1 || history[0].Summary != "first plan" ||
+		history[1].Version != 2 || history[1].Summary != "second plan" || result.State.PlanVersion != 2 ||
+		result.State.Quotas.ReplanCount != 1 || run.cursors != (mockagent.Cursors{Builder: 2, Verifier: 2}) {
+		t.Fatalf("replan state = %+v, cursors = %+v", result.State, run.cursors)
+	}
+}
+
+func TestExternalAbort(t *testing.T) {
+	for _, tc := range []struct {
+		node    string
+		kind    workflow.InterruptKind
+		version int
+		count   int
+		nodes   string
+	}{
+		{plannerNode, workflow.InterruptPlanRequired, 1, 0, ""},
+		{reviewerNode, workflow.InterruptReviewRequired, 1, 3, "planner builder verifier"},
+	} {
+		t.Run(tc.node, func(t *testing.T) {
+			run, result := startCheckpointRun(t, externalRequest(tc.node == plannerNode, tc.node == reviewerNode), mockagent.Config{})
+			assertPause(t, result, tc.kind, tc.version, tc.count, 0)
+			state, cursors := result.State, run.cursors
+			result = run.resume(t, workflow.ResumePayload{Abort: true, AbortReason: "External agent stopped the run."}, nil)
+			assertExternalResult(t, result, workflow.StatusAborted, tc.count, 1, tc.nodes)
+			wantError := &workflow.ErrorInfo{Code: "aborted", Message: "External agent stopped the run.", Node: tc.node}
+			if !reflect.DeepEqual(result.Error, wantError) || run.cursors != cursors {
+				t.Fatalf("abort error = %+v, cursors = %+v", result.Error, run.cursors)
+			}
+			state.Status, state.Error = workflow.StatusAborted, wantError
+			if !reflect.DeepEqual(state, result.State) {
+				t.Fatalf("abort mutated business state: %+v, want %+v", result.State, state)
+			}
+		})
+	}
+}
+
+func TestExternalMaxStepsAcrossResumes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		limit     int
+		revise    bool
+		exhausted bool
+		steps     int
+		status    workflow.Status
+		nodes     string
+	}{
+		{"exact five", 5, false, false, 5, workflow.StatusCompleted, "planner builder verifier reviewer finalize"},
+		{"four stops before finalize", 4, false, false, 4, workflow.StatusMaxStepsExceeded, "planner builder verifier reviewer"},
+		{"zero remaining", 5, false, true, 3, workflow.StatusMaxStepsExceeded, "planner builder verifier"},
+		{"repeated resumes share one limit", 7, true, false, 7, workflow.StatusMaxStepsExceeded, "planner builder verifier reviewer builder verifier reviewer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := externalRequest(true, true)
+			req.Limits.MaxSteps = tc.limit
+			run, result := startCheckpointRun(t, req, mockagent.Config{})
+			assertPause(t, result, workflow.InterruptPlanRequired, 1, 0, 0)
+			result = run.resume(t, planReply("limit test"), nil)
+			assertPause(t, result, workflow.InterruptReviewRequired, 1, 3, 1)
+			segment := 2
+			if tc.revise {
+				result = run.resume(t, reviewReply(workflow.ReviewDecisionRevise, "revise once"), nil)
+				assertPause(t, result, workflow.InterruptReviewRequired, 1, 6, 2)
+				segment++
+			}
+			prior := result
+			result = run.resume(t, reviewReply(workflow.ReviewDecisionApprove, ""), func(req *ResumeRequest) {
+				if tc.exhausted {
+					req.Limits.MaxSteps = req.Trace.CompletedSteps
+				}
+			})
+			assertExternalResult(t, result, tc.status, tc.steps, segment, tc.nodes)
+			if tc.status == workflow.StatusMaxStepsExceeded && (result.Error == nil || result.Error.Code != "max_steps_exceeded") {
+				t.Fatalf("step limit error = %+v", result.Error)
+			}
+			if tc.exhausted && !slices.Equal(result.Trace.NodeSequence, prior.Trace.NodeSequence) {
+				t.Fatalf("zero remaining steps allowed a node start: %v", result.Trace.NodeSequence)
+			}
+		})
+	}
+}
+
+func TestExternalResumeFailsIfCheckpointIsMissing(t *testing.T) {
+	req := externalRequest(false, true)
+	_, paused := startCheckpointRun(t, req, mockagent.Config{})
+	pending := assertPause(t, paused, workflow.InterruptReviewRequired, 1, 3, 0)
+	emptyStore, err := storage.New(t.TempDir(), GraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewEngineWithStore(t.Context(), emptyStore.BlobStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := reviewReply(workflow.ReviewDecisionApprove, "")
+	payload.InterruptID = pending.InterruptID
+	result := engine.Resume(t.Context(), ResumeRequest{
+		RunID: req.RunID, RoleModes: req.RoleModes, Limits: req.Limits,
+		State: paused.State, Trace: paused.Trace, Pending: *pending, Payload: payload,
+	}, preset(t, "happy_path"), nil)
+	assertExternalResult(t, result, workflow.StatusFailed, 3, 1, "planner builder verifier")
+	if result.Error == nil || !strings.Contains(result.Error.Message, "checkpoint for run") ||
+		!slices.Equal(paused.Trace.NodeSequence, result.Trace.NodeSequence) {
+		t.Fatalf("missing checkpoint did not fail before node execution: %+v", result)
+	}
+}
+
+func TestExternalNodeReinterruptsWithoutResumeData(t *testing.T) {
+	req := externalRequest(false, true)
+	run, paused := startCheckpointRun(t, req, mockagent.Config{})
+	pending := assertPause(t, paused, workflow.InterruptReviewRequired, 1, 3, 0)
+	lock, err := run.store.LockRun(req.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := run.store.MarkRunning(req.RunID); err != nil {
+		t.Fatal(err)
+	}
+	components, cursors := run.components(t, run.config, run.cursors)
+	trace := newResumeTraceCollector(paused.Trace, 1, nil)
+	trace.record(workflow.TraceEvent{
+		Type: workflow.TraceResumed, Status: workflow.StatusRunning, InterruptID: pending.InterruptID,
+	})
+	// Exercise Eino's rerun directly without installing ResumeWithData.
+	result := run.engine(t).invoke(t.Context(), &runData{
+		id: req.RunID, modes: req.RoleModes.WithDefaults(), state: paused.State,
+		components: components, trace: trace, resumeCount: 1,
+	}, req.Limits.MaxSteps-paused.Trace.CompletedSteps, compose.WithCheckPointID(req.RunID))
+	next := assertPause(t, result, workflow.InterruptReviewRequired, 1, 3, 1)
+	if next.InterruptID == pending.InterruptID || !reflect.DeepEqual(next.ReviewerInput, pending.ReviewerInput) ||
+		!reflect.DeepEqual(result.State, paused.State) || cursors() != run.cursors {
+		t.Fatalf("rerun without data consumed work or changed state: %+v", result)
+	}
+	run.save(t, result, cursors())
+}
+
+type checkpointRun struct {
+	store   *storage.Store
+	req     workflow.RunRequest
+	config  mockagent.Config
+	cursors mockagent.Cursors
+}
+
+func startCheckpointRun(t *testing.T, req workflow.RunRequest, config mockagent.Config) (*checkpointRun, workflow.RunResult) {
+	t.Helper()
+	store, err := storage.New(t.TempDir(), GraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.CreateRun(req.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	run := &checkpointRun{store: store, req: req, config: config}
+	components, cursors := run.components(t, config, mockagent.Cursors{})
+	result := run.engine(t).Run(t.Context(), req, components, nil)
+	run.save(t, result, cursors())
+	return run, result
+}
+
+func (run *checkpointRun) resume(t *testing.T, payload workflow.ResumePayload, customize func(*ResumeRequest)) workflow.RunResult {
+	t.Helper()
+	lock, err := run.store.LockRun(run.req.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	prior, err := run.store.ValidateForResume(run.req.RunID, GraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := prior.Metadata
+	payload.InterruptID = meta.PendingInterrupt.InterruptID
+	req := ResumeRequest{
+		RunID: meta.RunID, RoleModes: meta.RoleModes, Limits: meta.Limits, ResumeCount: meta.ResumeCount,
+		Trace: prior.Trace, State: meta.StateSnapshot, Pending: *meta.PendingInterrupt, Payload: payload,
+	}
+	if customize != nil {
+		customize(&req)
+	}
+	components, cursors := run.components(t, meta.MockConfig, meta.MockCursors)
+	if err := run.store.MarkRunning(meta.RunID); err != nil {
+		t.Fatal(err)
+	}
+	var diagnostic []workflow.TraceEvent
+	result := run.engine(t).Resume(t.Context(), req, components, func(event workflow.TraceEvent) {
+		diagnostic = append(diagnostic, event)
+	})
+	last := len(prior.Trace.Events)
+	if len(result.Trace.Events) <= last || !reflect.DeepEqual(result.Trace.Events[:last], prior.Trace.Events) ||
+		!reflect.DeepEqual(result.Trace.Events[last:], diagnostic) {
+		t.Fatalf("resume did not preserve prior trace and emit only new events: %+v", result)
+	}
+	run.save(t, result, cursors())
+	return result
+}
+
+func (run *checkpointRun) components(t *testing.T, config mockagent.Config, cursors mockagent.Cursors) (workflow.Components, func() mockagent.Cursors) {
+	t.Helper()
+	components, snapshot, err := mockagent.NewComponentsWithCursors(config, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.req.RoleModes.Planner == workflow.RoleModeExternal {
+		components.Planner = nil
+	}
+	if run.req.RoleModes.Reviewer == workflow.RoleModeExternal {
+		components.Reviewer = nil
+	}
+	return components, snapshot
+}
+
+func (run *checkpointRun) engine(t *testing.T) *Engine {
+	t.Helper()
+	engine, err := NewEngineWithStore(t.Context(), run.store.BlobStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine
+}
+
+func (run *checkpointRun) save(t *testing.T, result workflow.RunResult, cursors mockagent.Cursors) {
+	t.Helper()
+	run.cursors = cursors
+	meta := storage.RunMetadata{
+		RunID: result.RunID, Status: result.Status, TaskID: result.TaskID, Requirement: run.req.Requirement,
+		RoleModes: result.RoleModes, Limits: run.req.Limits, ResumeCount: result.ResumeCount,
+		MockConfig: run.config, MockCursors: cursors, PendingInterrupt: result.Interrupt,
+		StateSnapshot: result.State, Error: result.Error,
+	}
+	if err := run.store.Commit(meta, result.Trace); err != nil {
+		t.Fatalf("commit run with status %q: %v (engine error: %+v)", result.Status, err, result.Error)
+	}
+}
+
+func externalRequest(planner, reviewer bool) workflow.RunRequest {
+	req := request()
+	req.RunID = "external-run"
+	if planner {
+		req.RoleModes.Planner = workflow.RoleModeExternal
+	}
+	if reviewer {
+		req.RoleModes.Reviewer = workflow.RoleModeExternal
+	}
+	return req
+}
+
+func planReply(summary string) workflow.ResumePayload {
+	return workflow.ResumePayload{PlanOutput: &workflow.PlannerOutput{
+		Plan:      workflow.Plan{Version: 99, Summary: summary, Steps: []string{"Implement the requirement."}},
+		Simulated: true,
+	}}
+}
+
+func reviewReply(decision workflow.ReviewDecision, feedback string) workflow.ResumePayload {
+	return workflow.ResumePayload{ReviewOutput: &workflow.ReviewerOutput{
+		PlanVersion: 99, Decision: decision, Summary: "External review.", Feedback: feedback, Simulated: true,
+	}}
+}
+
+func assertPause(t *testing.T, result workflow.RunResult, kind workflow.InterruptKind, version, steps, segment int) *workflow.PendingInterrupt {
+	t.Helper()
+	if result.OK || result.Status != workflow.StatusInterrupted || result.State.Status != workflow.StatusInterrupted ||
+		result.Interrupt == nil || result.Error != nil || result.State.Error != nil ||
+		result.Interrupt.Kind != kind || result.Interrupt.PlanVersion != version || result.Interrupt.InterruptID == "" ||
+		result.Trace.CompletedSteps != steps || result.ResumeCount != segment || !result.Trace.FinishedAt.IsZero() {
+		t.Fatalf("unexpected pause at %s v%d: %+v", kind, version, result)
+	}
+	assertLifecycle(t, result)
+	last := result.Trace.Events[len(result.Trace.Events)-1]
+	if last.Type != workflow.TraceInterrupted || last.InterruptID != result.Interrupt.InterruptID ||
+		last.Node != result.Interrupt.Node || last.PlanVersion != version {
+		t.Fatalf("interrupt trace entry = %+v, pending = %+v", last, result.Interrupt)
+	}
+	return result.Interrupt
+}
+
+func assertExternalResult(t *testing.T, result workflow.RunResult, status workflow.Status, steps, segment int, nodes string) {
+	t.Helper()
+	if result.Status != status || result.State.Status != status || result.OK != (status == workflow.StatusCompleted) ||
+		result.Interrupt != nil || result.Trace.CompletedSteps != steps || result.ResumeCount != segment ||
+		!reflect.DeepEqual(result.Error, result.State.Error) {
+		t.Fatalf("unexpected terminal result for %s: %+v", status, result)
+	}
+	finished := assertLifecycle(t, result)
+	if !slices.Equal(finished, strings.Fields(nodes)) {
+		t.Fatalf("completed nodes = %v, want %s", finished, nodes)
+	}
+}
+
+func assertLifecycle(t *testing.T, result workflow.RunResult) []string {
+	t.Helper()
+	if result.ExecutorMode != "hybrid" || !result.Simulated || result.Disclaimer == "" || result.RunID == "" ||
+		result.Trace.StartedAt.IsZero() || len(result.Trace.Events) == 0 {
+		t.Fatalf("missing hybrid run metadata or trace: %+v", result)
+	}
+	var finished []string
+	segment := 0
+	pendingID := ""
+	startRoutes := 0
+	for i, event := range result.Trace.Events {
+		if event.Type == workflow.TraceResumed {
+			segment++
+			if pendingID == "" || event.InterruptID != pendingID || event.Status != workflow.StatusRunning {
+				t.Fatalf("resume event did not follow its interrupt: %+v", event)
+			}
+			pendingID = ""
+		} else if pendingID != "" {
+			t.Fatalf("unexpected event between interrupt and resume: %+v", event)
+		}
+		if event.Sequence != i+1 || event.Segment != segment {
+			t.Fatalf("unordered trace event: %+v", event)
+		}
+		switch event.Type {
+		case workflow.TraceInterrupted:
+			if event.Status != workflow.StatusInterrupted || event.InterruptID == "" || event.Error != nil {
+				t.Fatalf("interrupt event has invalid status, ID, or error: %+v", event)
+			}
+			pendingID = event.InterruptID
+		case workflow.TraceNodeError:
+			t.Fatalf("unexpected node error: %+v", event)
+		case workflow.TraceNodeFinished:
+			finished = append(finished, event.Node)
+		case workflow.TraceRouteSelected:
+			if event.FromNode == compose.START {
+				startRoutes++
+			}
+		case workflow.TraceRunFinished:
+			if i != len(result.Trace.Events)-1 || result.Status == workflow.StatusInterrupted ||
+				event.Status != result.Status || !event.Timestamp.Equal(result.Trace.FinishedAt) {
+				t.Fatalf("unexpected run_finished event: %+v", event)
+			}
+		}
+	}
+	last := result.Trace.Events[len(result.Trace.Events)-1]
+	if startRoutes != 1 || (result.Status != workflow.StatusInterrupted && last.Type != workflow.TraceRunFinished) ||
+		segment != result.ResumeCount || len(finished) != result.Trace.CompletedSteps {
+		t.Fatalf("incomplete lifecycle or mismatched completed steps: %+v", result.Trace)
+	}
+	return finished
 }

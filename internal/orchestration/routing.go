@@ -57,9 +57,11 @@ func stopForBudget(state *workflow.State, node string, status workflow.Status, m
 }
 
 func selectRoute(ctx context.Context, signal graphSignal, policy func(*workflow.State) (string, string)) (string, error) {
+	run := currentRun(ctx)
 	var next, reason string
 	var event workflow.TraceEvent
 	err := compose.ProcessState(ctx, func(_ context.Context, state *workflow.State) error {
+		defer run.syncState(state)
 		beforeQuotas, beforeStatus := state.Quotas, state.Status
 		beforeFeedback := state.LastFeedback
 		next, reason = policy(state)
@@ -71,7 +73,7 @@ func selectRoute(ctx context.Context, signal graphSignal, policy func(*workflow.
 	if err != nil {
 		return "", err
 	}
-	trace := currentRun(ctx).trace
+	trace := run.trace
 	if event.Type != "" {
 		trace.record(event)
 	}

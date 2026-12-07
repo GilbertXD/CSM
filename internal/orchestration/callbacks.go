@@ -2,7 +2,9 @@ package orchestration
 
 import (
 	"context"
+	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,6 +20,7 @@ type traceCollector struct {
 	lastError   *workflow.ErrorInfo
 	planVersion int
 	status      workflow.Status
+	segment     int
 	diagnostic  func(workflow.TraceEvent)
 }
 
@@ -30,25 +33,50 @@ func newTraceCollector(diagnostic func(workflow.TraceEvent)) *traceCollector {
 	}
 }
 
+func newResumeTraceCollector(prior workflow.ExecutionTrace, segment int, diagnostic func(workflow.TraceEvent)) *traceCollector {
+	trace := newTraceCollector(diagnostic)
+	if prior.StartedAt.IsZero() {
+		prior.StartedAt = trace.trace.StartedAt
+	}
+	prior.Events = slices.Clone(prior.Events)
+	prior.NodeSequence = slices.Clone(prior.NodeSequence)
+	trace.trace = prior
+	trace.segment = segment
+	return trace
+}
+
 func callbackLambda[O any](body func(context.Context, graphSignal) (O, error)) *compose.Lambda {
 	// Eino's opt-in flag tells the graph that the lambda emits its own callbacks.
 	return compose.InvokableLambda(func(ctx context.Context, signal graphSignal) (O, error) {
 		ctx = callbacks.OnStart(ctx, signal)
 		output, err := body(ctx, signal)
-		if err != nil {
-			callbacks.OnError(ctx, err)
-		} else {
+		if err == nil {
 			callbacks.OnEnd(ctx, output)
+		} else if !isRunControlError(err) {
+			callbacks.OnError(ctx, err)
 		}
 		return output, err
 	}, compose.WithLambdaCallbackEnable(true))
+}
+
+func isRunControlError(err error) bool {
+	if errors.Is(err, errExternalAbort) {
+		return true
+	}
+	if _, ok := compose.IsInterruptRerunError(err); ok {
+		return true
+	}
+	_, ok := compose.ExtractInterruptInfo(err)
+	return ok
 }
 
 func (trace *traceCollector) handler() callbacks.Handler {
 	return callbacks.NewHandlerBuilder().
 		OnStartFn(func(ctx context.Context, info *callbacks.RunInfo, input callbacks.CallbackInput) context.Context {
 			if isGraphCallback(info) {
-				trace.recordFixedRoute(compose.START)
+				if trace.segment == 0 {
+					trace.recordFixedRoute(compose.START)
+				}
 			} else if isNodeCallback(info) {
 				event := workflow.TraceEvent{Type: workflow.TraceNodeStarted, Node: info.Name}
 				if signal, ok := input.(graphSignal); ok {
@@ -66,6 +94,9 @@ func (trace *traceCollector) handler() callbacks.Handler {
 			return ctx
 		}).
 		OnErrorFn(func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+			if isRunControlError(err) {
+				return ctx
+			}
 			if isNodeCallback(info) {
 				trace.recordNodeError(info.Name, err)
 			} else if isGraphCallback(info) {
@@ -146,9 +177,11 @@ func (trace *traceCollector) record(event workflow.TraceEvent) {
 	now := time.Now()
 	event.Sequence = len(trace.trace.Events) + 1
 	event.Timestamp = now
-	if event.Type == workflow.TraceStateUpdated || event.Type == workflow.TraceRunFinished {
+	event.Segment = trace.segment
+	switch event.Type {
+	case workflow.TraceStateUpdated, workflow.TraceInterrupted, workflow.TraceResumed, workflow.TraceRunFinished:
 		trace.planVersion, trace.status = event.PlanVersion, event.Status
-	} else {
+	default:
 		event.PlanVersion = trace.planVersion
 		if event.Status == "" {
 			event.Status = trace.status
@@ -159,7 +192,10 @@ func (trace *traceCollector) record(event workflow.TraceEvent) {
 		trace.trace.NodeSequence = append(trace.trace.NodeSequence, event.Node)
 		trace.trace.StepsExecuted++
 		trace.nodeStarts[event.Node] = now
-	case workflow.TraceNodeFinished, workflow.TraceNodeError:
+	case workflow.TraceNodeFinished, workflow.TraceNodeError, workflow.TraceInterrupted:
+		if event.Type == workflow.TraceNodeFinished {
+			trace.trace.CompletedSteps++
+		}
 		if start, ok := trace.nodeStarts[event.Node]; ok {
 			event.DurationMs = now.Sub(start).Milliseconds()
 			delete(trace.nodeStarts, event.Node)

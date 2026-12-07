@@ -3,6 +3,7 @@ package mockagent
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +194,84 @@ func TestJSONConfigAndScriptIsolation(t *testing.T) {
 		if _, err := NewComponents(badConfig); err == nil {
 			t.Errorf("accepted invalid script %+v", badConfig)
 		}
+	}
+}
+
+func TestScriptCursorSnapshotAndRestore(t *testing.T) {
+	config := Config{
+		Planner:  AgentConfig{Calls: []CallConfig{{}, {Error: "second plan"}}},
+		Builder:  AgentConfig{Calls: []CallConfig{{}, {}, {Error: "third build"}}},
+		Verifier: AgentConfig{Calls: []CallConfig{{Outcome: "fail"}, {Outcome: "pass"}}},
+		Reviewer: AgentConfig{Calls: []CallConfig{{Outcome: "revise"}, {Outcome: "replan"}}},
+	}
+	agents, snapshot, err := NewComponentsWithCursors(config, Cursors{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got != (Cursors{}) {
+		t.Fatalf("fresh cursors = %+v", got)
+	}
+	ctx := t.Context()
+	verify, review := roleInputs()
+	if _, err := agents.Planner.Plan(ctx, workflow.PlannerInput{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := agents.Builder.Build(ctx, workflow.BuilderInput{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := agents.Verifier.Verify(ctx, verify); err != nil || out.Passed {
+		t.Fatalf("first verify = %+v, err = %v", out, err)
+	}
+	if out, err := agents.Reviewer.Review(ctx, review); err != nil || out.Decision != workflow.ReviewDecisionRevise {
+		t.Fatalf("first review = %+v, err = %v", out, err)
+	}
+	cursors := snapshot()
+	if want := (Cursors{Planner: 1, Builder: 2, Verifier: 1, Reviewer: 1}); cursors != want {
+		t.Fatalf("cursors = %+v, want %+v", cursors, want)
+	}
+	restored, restoredSnapshot, err := NewComponentsWithCursors(config, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restoredSnapshot(); got != cursors {
+		t.Fatalf("restored cursors = %+v, want %+v", got, cursors)
+	}
+	if _, err := restored.Planner.Plan(ctx, workflow.PlannerInput{}); err == nil || !strings.Contains(err.Error(), "call 2: second plan") {
+		t.Fatalf("restored planner error = %v", err)
+	}
+	if _, err := restored.Builder.Build(ctx, workflow.BuilderInput{}); err == nil || !strings.Contains(err.Error(), "call 3: third build") {
+		t.Fatalf("restored builder error = %v", err)
+	}
+	if out, err := restored.Verifier.Verify(ctx, verify); err != nil || !out.Passed {
+		t.Fatalf("restored verify = %+v, err = %v", out, err)
+	}
+	if out, err := restored.Reviewer.Review(ctx, review); err != nil || out.Decision != workflow.ReviewDecisionReplan {
+		t.Fatalf("restored review = %+v, err = %v", out, err)
+	}
+	if want, got := (Cursors{Planner: 2, Builder: 3, Verifier: 2, Reviewer: 2}), restoredSnapshot(); got != want {
+		t.Fatalf("cursors after restored calls = %+v, want %+v", got, want)
+	}
+	if got := snapshot(); got != cursors {
+		t.Fatalf("restored calls changed original cursors to %+v", got)
+	}
+}
+
+func TestScriptCursorExhaustion(t *testing.T) {
+	agents, snapshot, err := NewComponentsWithCursors(Config{}, Cursors{Builder: math.MaxUint64 - 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if _, err := agents.Builder.Build(ctx, workflow.BuilderInput{}); err != nil {
+		t.Fatalf("last available builder call: %v", err)
+	}
+	if _, err := agents.Builder.Build(ctx, workflow.BuilderInput{}); err == nil || !strings.Contains(err.Error(), "cursor exhausted") {
+		t.Fatalf("exhausted builder cursor error = %v", err)
+	}
+	if got := snapshot().Builder; got != math.MaxUint64 {
+		t.Fatalf("exhausted builder cursor = %d", got)
 	}
 }
 

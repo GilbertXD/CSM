@@ -4,10 +4,11 @@
 
 | Package | Responsibility |
 | --- | --- |
-| `internal/workflow` | Typed inputs and outputs for four component interfaces, serializable business state, request and result contracts, and trace types |
-| `internal/mockagent` | Mock implementations, per-call scripts, delays, errors, and scenario presets |
-| `internal/orchestration` | Graph compilation, state access, routing policy, callback handling, and terminal results |
-| `internal/cli` and `cmd/csm` | Flag validation, component selection, process signals, JSON output, diagnostics, and exit codes |
+| `internal/workflow` | Typed role inputs and outputs, business state, request and result validation, interrupt payloads, and trace types |
+| `internal/mockagent` | Mock implementations, per-call scripts, delays, errors, scenario presets, and mock call cursors |
+| `internal/orchestration` | Eino graph compilation, LocalState, routing, callbacks, interrupt handling, and checkpoint resume |
+| `internal/storage` | Run directories, atomic writes, version and integrity validation, and process locks |
+| `internal/cli` and `cmd/csm` | Run, status, and resume commands, payload decoding, process signals, JSON output, diagnostics, and exit codes |
 
 Eino imports live in `internal/orchestration`. Component implementations depend on the workflow interfaces, so a component can run in a unit test or another host without Eino. A package import test checks this boundary.
 
@@ -29,29 +30,40 @@ flowchart LR
 
 Each node is a named `compose.InvokableLambda`. A small edge signal identifies its predecessor. The role nodes construct concrete inputs from business state and store accepted outputs for the next role. The finalizer emits a cloned `workflow.State` as the graph output.
 
-`WithGenLocalState` binds the run's state from the invocation context. Nodes and branches read and update it through `compose.ProcessState`. One compiled runnable can serve concurrent invocations, each with its own state, trace, and stateful component instances. A successful replan records the next plan version and clears prior plan results. The plan history keeps independent snapshots. State holds JSON data and structured errors. Runtime objects such as components and callbacks live in the invocation context.
+`WithGenLocalState` initializes `*workflow.State` from the invocation context on a fresh run. On resume, Eino restores LocalState from the checkpoint. Nodes and branches access that authoritative state through `compose.ProcessState`, then synchronize a snapshot back to the invocation. On interruption, CSM takes the authoritative snapshot from `compose.ExtractInterruptInfo`. The persisted JSON state supplies a status view and a fallback for outcomes that occur before Eino restores the graph.
+
+Each invocation has its own state, trace collector, and component instances. A successful replan records the next version, clears prior build, verification, and review results, and keeps independent plan history entries. Mock agent instances snapshot their consumed call indices into `run.json`. Resume creates new component instances from the persisted configuration and cursors.
 
 ## Routing, limits, and observability
 
 - Verification failure can consume one verification rework and send feedback to the builder. A passing verification moves to review.
 - A review revision can consume one review rework and send feedback to the builder. A replan can consume one replan and send feedback to the planner. Approval moves to the finalizer.
 - Each budget is checked before scheduling a loop. Zero allows no loops for that route. Exhaustion sets a route-specific terminal status and sends the current state to the finalizer. Rework counters are cumulative across plan versions, with the total equal to the sum of both rework counters.
-- Eino enforces `compose.WithRuntimeMaxSteps`. Each executed graph node uses one step in this topology, including the finalizer. The engine maps `compose.ErrExceedMaxSteps` to `max_steps_exceeded`.
+- One completed graph node consumes one step, including the finalizer. `node_finished` increments the trace's `completed_steps`. A pause leaves its node unfinished, and that node counts once when its rerun completes. The legacy `steps_executed` field counts node starts, including rerun attempts.
+- Eino applies `compose.WithRuntimeMaxSteps` per invocation. CSM subtracts previously completed steps from the original max before resuming. If the remaining budget is zero or negative, CSM returns `max_steps_exceeded` without invoking Eino. A successful Planner, Builder, Verifier, Reviewer, and finalizer path consumes five steps in either mode.
 - A per-run `callbacks.Handler`, built with `callbacks.NewHandlerBuilder` and provided via `compose.WithCallbacks`, records node starts, finishes, errors, and timings. The lambda wrappers emit lifecycle callbacks with `compose.WithLambdaCallbackEnable(true)`. Graph and branch code emit route selections and state updates. A mutex protects event order and timestamps. The optional diagnostic hook feeds CLI stderr.
-- The engine records a terminal status and a `run_finished` event for every returned run. When Eino returns early because of a node error, deadline, cancellation, or step limit, the engine uses the current state and trace to produce the result without invoking additional role nodes. Components receive the invocation context and must cooperate with cancellation.
-
-## Connecting real executors
-
-1. Add adapters that implement the relevant `workflow.Planner`, `workflow.Builder`, `workflow.Verifier`, or `workflow.Reviewer` interface. Keep Codex CLI and Daphnis v0.2.0 subprocess arguments, output parsing, and lifecycle handling inside those adapters.
-2. Map each tool's result into the typed workflow output. For example, the verifier returns pass or fail with feedback, and the reviewer returns approve, revise, or replan. Return an error when the executor fails to run or cannot produce a usable result. Carry context deadlines and cancellation to the subprocess.
-3. Update CLI component construction to supply the real adapters and corresponding `ExecutorMode` and `Simulated` metadata. Keep the mock factory and presets available for deterministic testing. Existing graph edges and quota policy can serve those adapters through the same interfaces.
+- The interrupted result has `status: "interrupted"` and `error: null`. Its segment ends with `interrupted`. Resume keeps all prior events and starts the next numbered segment with `resumed`. Sequence numbers increase across segments. The node wrapper skips its error callback for interrupt and abort signals, and CSM filters those signals in the graph callback handler. Only terminal outcomes emit `run_finished`.
+- Components receive the invocation context. Node errors, deadlines, cancellation, and exhausted step limits terminate the run with its latest state and trace.
 
 ## Interrupts, checkpoints, and resume
 
-Business state is JSON-serializable, which makes it suitable as the graph's business payload for an Eino checkpoint. Eino checkpoints also contain pending node inputs, channels, and interruption metadata. A CSM result or trace alone cannot restore graph execution.
+The Planner and Reviewer can run in `mock` or `external` mode. An external node builds a typed request from LocalState, then returns `compose.StatefulInterrupt` with the request and a small node state containing the node name and target plan version. Eino provides the root interrupt ID. CSM exposes it with the typed request as `interrupt` in CLI JSON.
 
-A future phase can configure a persistent `compose.CheckPointStore` with `WithCheckPointStore` and verify serialization of the complete checkpoint with the default or a custom `compose.Serializer` supplied via `WithSerializer`. Custom types held in interfaces, such as state and graph input in the checkpoint, need stable serialization identities. Keep checkpoint and graph schema versions compatible and test round trips across processes.
+The next invocation loads the checkpoint with `compose.WithCheckPointID(runID)` and passes the reply using `compose.ResumeWithData(ctx, interruptID, payload)`. Eino reruns the waiting node. The node uses `compose.GetInterruptState` to recover its saved position and `compose.GetResumeContext` to retrieve the typed reply. An entry without resume data re-interrupts before changing business state. A valid reply updates LocalState and continues through the same Eino edges and branches used in mock mode. An explicit abort terminates with `aborted`.
 
-For a deliberate Antigravity pause, the orchestration layer can return `compose.Interrupt` or `compose.StatefulInterrupt` at a safe node boundary. The stateful variant stores the component's resumption payload, which the rerun receives through `GetInterruptState`. CSM would expose the checkpoint and interrupt IDs to Antigravity, bind a new runtime context, and invoke the graph with `WithCheckPointID` plus a context prepared by `compose.Resume` or `compose.ResumeWithData`. Restored Eino state must also become the authoritative source for later CSM result snapshots. Node wrappers and status handling would need to recognize interruption as a resumable outcome.
+The graph installs a filesystem-backed `compose.CheckPointStore` with `compose.WithCheckPointStore`. Eino v0.9.23 uses its default `serialization.InternalSerializer` to persist graph state, node inputs, channels, and interrupt state. Initialization registers `workflow.State`, `graphSignal`, `workflow.PendingInterrupt`, `nodeInterruptState`, and `workflow.ResumePayload` once with `schema.RegisterName`. The serialized checkpoint supplies the execution position. The JSON snapshot and trace supply the public workflow view.
 
-This release runs in one process without checkpoint persistence or a resume command. Component instances, mock call positions, and the trace collector live in memory. A cross-process resume needs a policy for restoring those positions and preserving trace continuity, consistent quota and step accounting across invocations, and idempotency for executor side effects when an interrupted node is rerun. OS signal cancellation and timeouts terminate the current run.
+## Filesystem consistency
+
+The state root is selected by `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/runs`. Each run gets a new directory under that root. CSM validates the ID before resolving the directory and refuses to reuse an existing path.
+
+| File | Contents |
+| --- | --- |
+| `run.lock` | Stable lock file protected by a non-blocking exclusive Unix `flock` during execution |
+| `checkpoint.bin` | Raw Eino checkpoint bytes, present once the graph has paused |
+| `trace.jsonl` | One ordered JSON trace event per line |
+| `run.json` | Commit point containing schema and graph versions, run and role metadata, limits, mock cursors, state snapshot, pending interrupt, and SHA-256 hashes and trace counters |
+
+CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the run directory, a file sync, an atomic rename, and a directory sync. Readers validate storage schema version `1`, graph version `csm-p2-v1`, trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot also requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
+
+Resume parses IDs and payload syntax, acquires the lock, checks the committed snapshot, and validates the response against its pending interrupt. These steps leave run files unchanged on failure. CSM publishes `running` in `run.json` before calling Eino. While that process runs, status can report the active lock and the last committed trace. The operating system releases the lock if the process is killed. A leftover `running` snapshot and every terminal status are ineligible for resume.

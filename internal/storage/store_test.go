@@ -1,0 +1,499 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/mockagent"
+	"github.com/GilbertXD/CSM/internal/workflow"
+)
+
+const (
+	testGraphVersion = "test-graph-v1"
+	testRunID        = "Run_1"
+)
+
+func TestCreateRunAndLock(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "new", "runs")
+	store, err := New(root, testGraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRun("../escape"); err == nil {
+		t.Fatal("CreateRun accepted a traversal ID")
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid ID changed state directory: %v", err)
+	}
+	lock, err := store.CreateRun(testRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+
+	if _, err := store.CreateRun(testRunID); !errors.Is(err, ErrRunExists) {
+		t.Fatalf("duplicate CreateRun error = %v", err)
+	}
+	if _, err := store.LockRun("missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LockRun for missing run error = %v", err)
+	}
+	if _, err := store.LockRun(testRunID); err == nil {
+		t.Fatal("second LockRun acquired a held lock")
+	} else {
+		var locked *ErrRunLocked
+		if !errors.As(err, &locked) || locked.RunID != testRunID {
+			t.Fatalf("LockRun error = %v, want ErrRunLocked for %q", err, testRunID)
+		}
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.LockRun(testRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The child opens the lock independently of the parent, as a new CLI process
+// would. With no child environment, this entry point belongs to the parent.
+func TestRunLockAcrossProcesses(t *testing.T) {
+	if root := os.Getenv("CSM_TEST_LOCK_ROOT"); root != "" {
+		store, err := New(root, testGraphVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := store.LockRun(testRunID)
+		if os.Getenv("CSM_TEST_LOCK_HELD") == "yes" {
+			var locked *ErrRunLocked
+			if !errors.As(err, &locked) {
+				t.Fatalf("child LockRun error = %v, want ErrRunLocked", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	store, lock := createTestRun(t)
+	child := func(held string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunLockAcrossProcesses$")
+		cmd.Env = append(os.Environ(), "CSM_TEST_LOCK_ROOT="+store.root, "CSM_TEST_LOCK_HELD="+held)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child lock check with lock held = %s: %v\n%s", held, err, output)
+		}
+	}
+	child("yes")
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	child("no")
+}
+
+func TestRunSnapshotLifecycle(t *testing.T) {
+	store, lock := createTestRun(t)
+	paused, trace := pausedRun()
+	initial := paused
+	initial.Status = workflow.StatusRunning
+	initial.PendingInterrupt = nil
+	initial.StateSnapshot.Status = workflow.StatusRunning
+	if err := store.Commit(initial, workflow.ExecutionTrace{StartedAt: trace.StartedAt}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := store.LoadStatus(testRunID)
+	if err != nil || status.Metadata.Status != workflow.StatusRunning || !status.ActiveLock || len(status.Trace.Events) != 0 {
+		t.Fatalf("initial status = %+v, err = %v", status, err)
+	}
+	if _, err := store.ValidateForResume(testRunID, testGraphVersion); err == nil {
+		t.Fatal("running snapshot was resumable")
+	}
+	before := runFiles(t, store)
+	if err := store.Commit(paused, trace); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("committing a pause without a checkpoint: %v", err)
+	}
+	if !reflect.DeepEqual(runFiles(t, store), before) {
+		t.Fatal("missing checkpoint commit changed the running snapshot")
+	}
+
+	blobs := store.BlobStore()
+	checkpoint := []byte{0, 1, 2, 255}
+	if err := blobs.Set(t.Context(), testRunID, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Commit(paused, trace); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.ValidateForResume(testRunID, testGraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := loaded.Metadata
+	if got.StorageSchemaVersion != StorageSchemaVersion || got.GraphVersion != testGraphVersion ||
+		got.RunID != testRunID || got.TraceEventCount != 3 || got.TraceLastSequence != 3 ||
+		got.CheckpointSHA256 != digest(checkpoint) || got.Status != workflow.StatusInterrupted ||
+		got.CompletedSteps != 1 || got.MockCursors != paused.MockCursors || got.UpdatedAt.IsZero() ||
+		!reflect.DeepEqual(got.StateSnapshot, paused.StateSnapshot) || !reflect.DeepEqual(got.MockConfig, paused.MockConfig) ||
+		!reflect.DeepEqual(got.PendingInterrupt, paused.PendingInterrupt) || !reflect.DeepEqual(loaded.Trace, trace) {
+		t.Fatalf("loaded snapshot = %+v", loaded)
+	}
+	published := runFiles(t, store)
+	if err := store.MarkRunning(testRunID); err != nil {
+		t.Fatal(err)
+	}
+	status, err = store.LoadStatus(testRunID)
+	if err != nil || status.Metadata.Status != workflow.StatusRunning || !status.ActiveLock ||
+		status.Metadata.PendingInterrupt == nil || status.Metadata.UpdatedAt.Before(got.UpdatedAt) {
+		t.Fatalf("running status = %+v, err = %v", status, err)
+	}
+	want := got
+	want.Status = workflow.StatusRunning
+	want.UpdatedAt = status.Metadata.UpdatedAt
+	if !reflect.DeepEqual(status.Metadata, want) || !reflect.DeepEqual(status.Trace, trace) {
+		t.Fatalf("MarkRunning unexpectedly changed snapshot metadata or trace: %+v", status)
+	}
+	afterMark := runFiles(t, store)
+	if !bytes.Equal(published[traceFile], afterMark[traceFile]) || !bytes.Equal(published[checkpointFile], afterMark[checkpointFile]) {
+		t.Fatal("MarkRunning changed published trace or checkpoint")
+	}
+	// The resumed graph can publish its next checkpoint before committing
+	// the trace and metadata for the next pause.
+	if err := blobs.Set(t.Context(), testRunID, []byte("next checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	afterCheckpoint := runFiles(t, store)
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new store sees the same running metadata after the execution lock
+	// disappears, as it would after the operating system releases it on exit.
+	reopened, err := New(store.root, testGraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err = reopened.LoadStatus(testRunID)
+	if err != nil || status.ActiveLock || status.Metadata.Status != workflow.StatusRunning {
+		t.Fatalf("abandoned running status = %+v, err = %v", status, err)
+	}
+	resumeLock, err := reopened.LockRun(testRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumeLock.Close()
+	if _, err := reopened.ValidateForResume(testRunID, testGraphVersion); err == nil || !strings.Contains(err.Error(), "running") {
+		t.Fatalf("crashed run resume error = %v", err)
+	}
+	if err := reopened.MarkRunning(testRunID); err == nil {
+		t.Fatal("MarkRunning accepted an already-running snapshot")
+	}
+	if files := runFiles(t, reopened); !reflect.DeepEqual(files, afterCheckpoint) {
+		t.Fatal("validation of abandoned run changed files")
+	}
+}
+
+func TestBlobStore(t *testing.T) {
+	store, _ := createTestRun(t)
+	blobs := store.BlobStore()
+	ctx := t.Context()
+	for _, id := range []string{testRunID, "missing"} {
+		if data, found, err := blobs.Get(ctx, id); data != nil || found || err != nil {
+			t.Fatalf("absent checkpoint %s = %v, %t, %v", id, data, found, err)
+		}
+	}
+	if err := blobs.Set(ctx, testRunID, nil); err == nil {
+		t.Fatal("accepted empty checkpoint")
+	}
+	for _, original := range [][]byte{[]byte("first"), {0, 255, 3}} {
+		if err := blobs.Set(ctx, testRunID, original); err != nil {
+			t.Fatal(err)
+		}
+		if data, found, err := blobs.Get(ctx, testRunID); !bytes.Equal(data, original) || !found || err != nil {
+			t.Fatalf("checkpoint = %v, %t, %v, want %v", data, found, err, original)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := blobs.Set(canceled, testRunID, []byte("new")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Set after cancellation = %v", err)
+	}
+	if _, _, err := blobs.Get(canceled, testRunID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Get after cancellation = %v", err)
+	}
+	if data, _, err := blobs.Get(ctx, testRunID); err != nil || !bytes.Equal(data, []byte{0, 255, 3}) {
+		t.Fatalf("canceled write changed checkpoint: %v, %v", data, err)
+	}
+	for _, id := range []string{"../escape", "missing"} {
+		if err := blobs.Set(ctx, id, []byte("new")); err == nil {
+			t.Fatalf("Set accepted ID %q", id)
+		}
+	}
+}
+
+func TestSnapshotRejectsCorruption(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*testing.T, *Store)
+		want string
+	}{
+		{"checkpoint bytes", replaceFile(checkpointFile, []byte("tampered")), "checkpoint.bin SHA-256"},
+		{"empty checkpoint", replaceFile(checkpointFile, nil), "checkpoint.bin is empty"},
+		{"missing checkpoint", removeFile(checkpointFile), "read checkpoint.bin"},
+		{"trace bytes", replaceFile(traceFile, []byte("tampered")), "trace.jsonl SHA-256"},
+		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
+		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
+		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
+		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
+		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
+		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
+		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
+		{"trace last sequence", changeMetadata(func(run *RunMetadata) { run.TraceLastSequence-- }), "event count or last sequence"},
+		{"completed steps", changeMetadata(func(run *RunMetadata) { run.CompletedSteps-- }), "completed step count"},
+		{"missing interrupt", changeMetadata(func(run *RunMetadata) { run.PendingInterrupt = nil }), "pending interrupt ID"},
+		{"wrong interrupt", changeMetadata(func(run *RunMetadata) { run.PendingInterrupt.InterruptID = "other" }), "last trace event"},
+		{"error on pause", changeMetadata(func(run *RunMetadata) { run.Error = &workflow.ErrorInfo{Message: "failed"} }), "workflow error"},
+		{"invalid trace JSON", changeTrace(func(data []byte) []byte { return append(data, []byte("{\n")...) }), "parse trace.jsonl"},
+		{"blank trace line", changeTrace(func(data []byte) []byte { return append(data, '\n') }), "parse trace.jsonl"},
+		{"noncontiguous sequence", changeTrace(func(data []byte) []byte {
+			return bytes.Replace(data, []byte(`"sequence":2`), []byte(`"sequence":3`), 1)
+		}), "line 2 has sequence 3"},
+		{"wrong final event", changeTrace(func(data []byte) []byte {
+			return bytes.Replace(data, []byte(`"type":"interrupted"`), []byte(`"type":"run_finished"`), 1)
+		}), "last trace event"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := createTestRun(t)
+			savePaused(t, store)
+			tc.edit(t, store)
+			before := runFiles(t, store)
+			if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("LoadStatus error = %v, want %q", err, tc.want)
+			}
+			if _, err := store.ValidateForResume(testRunID, testGraphVersion); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("ValidateForResume error = %v, want %q", err, tc.want)
+			}
+			if after := runFiles(t, store); !reflect.DeepEqual(before, after) {
+				t.Error("failed validation mutated snapshot")
+			}
+		})
+	}
+}
+
+func TestTraceSupportsLongEvents(t *testing.T) {
+	store, _ := createTestRun(t)
+	run, trace := pausedRun()
+	trace.Events[0].Summary = strings.Repeat("feedback ", 10_000)
+	if err := store.BlobStore().Set(t.Context(), testRunID, []byte("checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Commit(run, trace); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.ValidateForResume(testRunID, testGraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(trace, snapshot.Trace) {
+		t.Fatal("trace with a long event did not round-trip")
+	}
+}
+
+func TestTerminalRunSnapshots(t *testing.T) {
+	for _, status := range []workflow.Status{
+		workflow.StatusCompleted, workflow.StatusAborted, workflow.StatusFailed,
+		workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusMaxStepsExceeded,
+		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
+		workflow.StatusReplanBudgetExhausted,
+	} {
+		t.Run(string(status), func(t *testing.T) {
+			store, _ := createTestRun(t)
+			run, trace := pausedRun()
+			run.Status = status
+			run.StateSnapshot.Status = status
+			run.PendingInterrupt = nil
+			trace.FinishedAt = trace.StartedAt.Add(time.Second)
+			trace.DurationMs = 1000
+			trace.Events[2] = workflow.TraceEvent{
+				Sequence: 3, Type: workflow.TraceRunFinished, Timestamp: trace.FinishedAt, Status: status, DurationMs: 1000,
+			}
+			if err := store.Commit(run, trace); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := store.LoadStatus(testRunID)
+			if err != nil || snapshot.Metadata.Status != status || !reflect.DeepEqual(snapshot.Trace, trace) {
+				t.Fatalf("terminal status = %+v, err = %v", snapshot, err)
+			}
+			if _, err := store.ValidateForResume(testRunID, testGraphVersion); err == nil || !strings.Contains(err.Error(), string(status)) {
+				t.Fatalf("terminal resume error = %v", err)
+			}
+		})
+	}
+}
+
+func TestContainmentAndNoSymlinkReads(t *testing.T) {
+	store, _ := createTestRun(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(store.root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"../escape", `parent\child`, "alias"} {
+		if _, err := store.LoadStatus(id); err == nil {
+			t.Errorf("LoadStatus accepted %q", id)
+		}
+		if _, err := store.ValidateForResume(id, testGraphVersion); err == nil {
+			t.Errorf("ValidateForResume accepted %q", id)
+		}
+		if _, err := store.LockRun(id); err == nil {
+			t.Errorf("LockRun accepted %q", id)
+		}
+	}
+	if _, err := store.CreateRun("alias"); !errors.Is(err, ErrRunExists) {
+		t.Fatalf("CreateRun with an existing symlink error = %v", err)
+	}
+	foreign := filepath.Join(outside, checkpointFile)
+	if err := os.WriteFile(foreign, []byte("foreign checkpoint"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(foreign, filepath.Join(store.root, testRunID, checkpointFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.BlobStore().Get(t.Context(), testRunID); err == nil {
+		t.Fatal("BlobStore.Get followed a checkpoint symlink")
+	}
+	if err := store.BlobStore().Set(t.Context(), testRunID, []byte("local checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(foreign); err != nil || string(data) != "foreign checkpoint" {
+		t.Fatalf("atomic local write modified foreign checkpoint: %q, %v", data, err)
+	}
+}
+
+func createTestRun(t *testing.T) (*Store, *RunLock) {
+	t.Helper()
+	store, err := New(t.TempDir(), testGraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.CreateRun(testRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	return store, lock
+}
+
+func pausedRun() (RunMetadata, workflow.ExecutionTrace) {
+	const interruptID = "interrupt-1"
+	started := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	run := RunMetadata{
+		RunID: testRunID, TaskID: "task-1", Requirement: "implement storage", Status: workflow.StatusInterrupted,
+		Limits: workflow.DefaultRunLimits(), RoleModes: workflow.RoleModes{Planner: workflow.RoleModeExternal}.WithDefaults(),
+		ExecutorMode: "hybrid", Simulated: true, Disclaimer: workflow.SimulatedRunDisclaimer,
+		MockConfig:  mockagent.Config{Verifier: mockagent.AgentConfig{Calls: []mockagent.CallConfig{{Outcome: "fail"}}}},
+		MockCursors: mockagent.Cursors{Builder: 1},
+		PendingInterrupt: &workflow.PendingInterrupt{
+			InterruptID: interruptID, Kind: workflow.InterruptPlanRequired, Node: "planner", PlanVersion: 2,
+			AllowedActions: []string{"plan", "abort"},
+			PlannerInput:   &workflow.PlannerInput{PlanVersion: 2, PreviousPlan: &workflow.Plan{Version: 1}},
+		},
+		StateSnapshot: workflow.State{
+			TaskID: "task-1", Requirement: "implement storage", Status: workflow.StatusInterrupted,
+			Quotas: workflow.Quotas{ReplanCount: 1},
+		},
+	}
+	trace := workflow.ExecutionTrace{
+		StartedAt: started, NodeSequence: []string{"builder"}, StepsExecuted: 1, CompletedSteps: 1,
+		Events: []workflow.TraceEvent{
+			{Sequence: 1, Timestamp: started, Type: workflow.TraceNodeStarted, Node: "builder"},
+			{Sequence: 2, Timestamp: started.Add(time.Millisecond), Type: workflow.TraceNodeFinished, Node: "builder"},
+			{Sequence: 3, Timestamp: started.Add(2 * time.Millisecond), Type: workflow.TraceInterrupted, InterruptID: interruptID},
+		},
+	}
+	return run, trace
+}
+
+func savePaused(t *testing.T, store *Store) {
+	t.Helper()
+	run, trace := pausedRun()
+	if err := store.BlobStore().Set(t.Context(), testRunID, []byte("checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Commit(run, trace); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runFiles(t *testing.T, store *Store) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	for _, name := range []string{checkpointFile, traceFile, metadataFile, lockFile} {
+		data, err := os.ReadFile(filepath.Join(store.root, testRunID, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = data
+	}
+	return files
+}
+
+func replaceFile(name string, data []byte) func(*testing.T, *Store) {
+	return func(t *testing.T, store *Store) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(store.root, testRunID, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func removeFile(name string) func(*testing.T, *Store) {
+	return func(t *testing.T, store *Store) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(store.root, testRunID, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func changeMetadata(edit func(*RunMetadata)) func(*testing.T, *Store) {
+	return func(t *testing.T, store *Store) {
+		t.Helper()
+		var run RunMetadata
+		if err := json.Unmarshal(runFiles(t, store)[metadataFile], &run); err != nil {
+			t.Fatal(err)
+		}
+		edit(&run)
+		data, err := json.Marshal(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replaceFile(metadataFile, data)(t, store)
+	}
+}
+
+func changeTrace(edit func([]byte) []byte) func(*testing.T, *Store) {
+	return func(t *testing.T, store *Store) {
+		t.Helper()
+		data := edit(runFiles(t, store)[traceFile])
+		replaceFile(traceFile, data)(t, store)
+		changeMetadata(func(run *RunMetadata) { run.TraceSHA256 = digest(data) })(t, store)
+	}
+}

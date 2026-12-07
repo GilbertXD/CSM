@@ -3,6 +3,7 @@ package mockagent
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -26,7 +27,17 @@ func (s *script) next(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	callNumber := s.count.Add(1)
+	var callNumber uint64
+	for {
+		consumed := s.count.Load()
+		if consumed == math.MaxUint64 {
+			return "", fmt.Errorf("mock %s call cursor exhausted", s.role)
+		}
+		callNumber = consumed + 1
+		if s.count.CompareAndSwap(consumed, callNumber) {
+			break
+		}
+	}
 	call := s.defaultCall
 	if callNumber <= uint64(len(s.calls)) {
 		call = s.calls[callNumber-1]

@@ -7,7 +7,9 @@ type Status string
 const (
 	StatusPending                     Status = "pending"
 	StatusRunning                     Status = "running"
+	StatusInterrupted                 Status = "interrupted"
 	StatusCompleted                   Status = "completed"
+	StatusAborted                     Status = "aborted"
 	StatusVerifyReworkBudgetExhausted Status = "verify_rework_budget_exhausted"
 	StatusReviewReworkBudgetExhausted Status = "review_rework_budget_exhausted"
 	StatusReplanBudgetExhausted       Status = "replan_budget_exhausted"

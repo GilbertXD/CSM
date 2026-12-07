@@ -1,0 +1,122 @@
+package workflow
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestValidateRunID(t *testing.T) {
+	for _, id := range []string{"a", "0", "Run_012-xyz", strings.Repeat("A", 64)} {
+		if err := ValidateRunID(id); err != nil {
+			t.Errorf("ValidateRunID(%q) = %v", id, err)
+		}
+	}
+	for _, id := range []string{
+		"", ".", "..", "../escape", "parent/child", `parent\child`, "/absolute",
+		"-leading", "_leading", "a.b", "a b", " a", "a\t", "a\n", "a\x00", "é",
+		strings.Repeat("A", 65),
+	} {
+		if err := ValidateRunID(id); err == nil {
+			t.Errorf("ValidateRunID(%q) accepted an invalid ID", id)
+		}
+	}
+}
+
+func TestRoleModes(t *testing.T) {
+	if got := (RoleModes{}).WithDefaults(); got != DefaultRoleModes() {
+		t.Fatalf("default modes = %+v", got)
+	}
+	for _, tc := range []struct {
+		name     string
+		modes    RoleModes
+		executor string
+	}{
+		{"omitted", RoleModes{}, "mock"},
+		{"explicit mock", DefaultRoleModes(), "mock"},
+		{"external planner", RoleModes{Planner: RoleModeExternal}, "hybrid"},
+		{"external reviewer", RoleModes{Reviewer: RoleModeExternal}, "hybrid"},
+		{"both external", RoleModes{Planner: RoleModeExternal, Reviewer: RoleModeExternal}, "hybrid"},
+		{"external builder", RoleModes{Builder: RoleModeExternal}, ""},
+		{"external verifier", RoleModes{Verifier: RoleModeExternal}, ""},
+		{"unknown planner", RoleModes{Planner: "real"}, ""},
+		{"unknown builder", RoleModes{Builder: "real"}, ""},
+		{"unknown verifier", RoleModes{Verifier: "real"}, ""},
+		{"unknown reviewer", RoleModes{Reviewer: "real"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.modes.Validate()
+			if tc.executor == "" {
+				if err == nil {
+					t.Fatal("accepted unsupported role modes")
+				}
+				return
+			}
+			if err != nil || !tc.modes.AnySimulated() || tc.modes.ExecutorMode() != tc.executor {
+				t.Fatalf("modes = %+v, simulated = %t, executor = %q, error = %v",
+					tc.modes, tc.modes.AnySimulated(), tc.modes.ExecutorMode(), err)
+			}
+		})
+	}
+}
+
+func TestRunRequestValidation(t *testing.T) {
+	req := RunRequest{Requirement: "develop the feature", Limits: DefaultRunLimits()}
+	if err := req.Validate(); err != nil {
+		t.Fatalf("P1 request with omitted run ID and role modes: %v", err)
+	}
+	req.RunID = "run-2"
+	req.RoleModes.Planner = RoleModeExternal
+	if err := req.Validate(); err != nil {
+		t.Fatalf("request with explicit run ID and external planner: %v", err)
+	}
+	req.RunID = "../escape"
+	if err := req.Validate(); err == nil {
+		t.Fatal("request accepted an invalid run ID")
+	}
+	req.RunID = "run-3"
+	req.RoleModes.Verifier = RoleModeExternal
+	if err := req.Validate(); err == nil {
+		t.Fatal("request accepted an external verifier")
+	}
+}
+
+func TestValidateResumePayload(t *testing.T) {
+	plan := &PlannerOutput{Plan: Plan{Summary: "Plan the change", Steps: []string{"", "Implement the change"}}}
+	review := &ReviewerOutput{Decision: ReviewDecisionApprove, Summary: "Ready"}
+	for _, tc := range []struct {
+		name    string
+		kind    InterruptKind
+		payload ResumePayload
+		valid   bool
+	}{
+		{"plan", InterruptPlanRequired, ResumePayload{InterruptID: "pending", PlanOutput: plan}, true},
+		{"approve", InterruptReviewRequired, ResumePayload{InterruptID: "pending", ReviewOutput: review}, true},
+		{"revise", InterruptReviewRequired, ResumePayload{InterruptID: "pending", ReviewOutput: &ReviewerOutput{Decision: ReviewDecisionRevise, Summary: "Revise"}}, true},
+		{"replan", InterruptReviewRequired, ResumePayload{InterruptID: "pending", ReviewOutput: &ReviewerOutput{Decision: ReviewDecisionReplan, Summary: "Replan"}}, true},
+		{"abort planner", InterruptPlanRequired, ResumePayload{InterruptID: "pending", Abort: true}, true},
+		{"abort reviewer", InterruptReviewRequired, ResumePayload{InterruptID: "pending", Abort: true, AbortReason: "Stopped"}, true},
+		{"wrong ID", InterruptPlanRequired, ResumePayload{InterruptID: "other", PlanOutput: plan}, false},
+		{"missing ID", InterruptPlanRequired, ResumePayload{PlanOutput: plan}, false},
+		{"abort wrong ID", InterruptReviewRequired, ResumePayload{InterruptID: "other", Abort: true}, false},
+		{"abort with plan", InterruptPlanRequired, ResumePayload{InterruptID: "pending", Abort: true, PlanOutput: plan}, false},
+		{"abort with review", InterruptReviewRequired, ResumePayload{InterruptID: "pending", Abort: true, ReviewOutput: review}, false},
+		{"missing plan", InterruptPlanRequired, ResumePayload{InterruptID: "pending"}, false},
+		{"missing review", InterruptReviewRequired, ResumePayload{InterruptID: "pending"}, false},
+		{"review for planner", InterruptPlanRequired, ResumePayload{InterruptID: "pending", ReviewOutput: review}, false},
+		{"plan for reviewer", InterruptReviewRequired, ResumePayload{InterruptID: "pending", PlanOutput: plan}, false},
+		{"both outputs", InterruptReviewRequired, ResumePayload{InterruptID: "pending", PlanOutput: plan, ReviewOutput: review}, false},
+		{"blank plan summary", InterruptPlanRequired, ResumePayload{InterruptID: "pending", PlanOutput: &PlannerOutput{Plan: Plan{Summary: "\t", Steps: []string{"Step"}}}}, false},
+		{"missing steps", InterruptPlanRequired, ResumePayload{InterruptID: "pending", PlanOutput: &PlannerOutput{Plan: Plan{Summary: "Plan"}}}, false},
+		{"blank steps", InterruptPlanRequired, ResumePayload{InterruptID: "pending", PlanOutput: &PlannerOutput{Plan: Plan{Summary: "Plan", Steps: []string{"", "\n \t"}}}}, false},
+		{"invalid decision", InterruptReviewRequired, ResumePayload{InterruptID: "pending", ReviewOutput: &ReviewerOutput{Decision: "reject", Summary: "Done"}}, false},
+		{"blank review summary", InterruptReviewRequired, ResumePayload{InterruptID: "pending", ReviewOutput: &ReviewerOutput{Decision: ReviewDecisionApprove, Summary: " "}}, false},
+		{"unknown kind", "unknown", ResumePayload{InterruptID: "pending", PlanOutput: plan}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending := PendingInterrupt{InterruptID: "pending", Kind: tc.kind}
+			if err := ValidateResumePayload(pending, tc.payload); (err == nil) != tc.valid {
+				t.Fatalf("ValidateResumePayload() = %v, want valid = %t", err, tc.valid)
+			}
+		})
+	}
+}

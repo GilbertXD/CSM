@@ -34,23 +34,44 @@ type graphSignal struct {
 type runKey struct{}
 
 type runData struct {
-	state      workflow.State
-	components workflow.Components
-	trace      *traceCollector
+	id          string
+	modes       workflow.RoleModes
+	state       workflow.State
+	components  workflow.Components
+	trace       *traceCollector
+	resumeCount int
+	interruptID string
 }
 
 func currentRun(ctx context.Context) *runData {
 	return ctx.Value(runKey{}).(*runData)
 }
 
+func (run *runData) syncState(state *workflow.State) {
+	run.state = state.Clone()
+}
+
 // Engine holds a compiled graph that can serve independent concurrent runs.
 type Engine struct {
-	runnable compose.Runnable[graphSignal, workflow.State]
+	runnable          compose.Runnable[graphSignal, workflow.State]
+	checkpointEnabled bool
 }
 
 func NewEngine(ctx context.Context) (*Engine, error) {
+	return newEngine(ctx, nil)
+}
+
+func NewEngineWithStore(ctx context.Context, blobs BlobStore) (*Engine, error) {
+	if blobs == nil {
+		return nil, errors.New("checkpoint store is required")
+	}
+	return newEngine(ctx, blobs)
+}
+
+func newEngine(ctx context.Context, blobs BlobStore) (*Engine, error) {
 	graph := compose.NewGraph[graphSignal, workflow.State](compose.WithGenLocalState(func(ctx context.Context) *workflow.State {
-		return &currentRun(ctx).state
+		state := currentRun(ctx).state.Clone()
+		return &state
 	}))
 	for _, node := range []struct {
 		name string
@@ -81,17 +102,24 @@ func NewEngine(ctx context.Context) (*Engine, error) {
 	})); err != nil {
 		return nil, fmt.Errorf("add reviewer branch: %w", err)
 	}
-	runnable, err := graph.Compile(ctx, compose.WithNodeTriggerMode(compose.AnyPredecessor), compose.WithGraphName(graphName))
+	options := []compose.GraphCompileOption{
+		compose.WithNodeTriggerMode(compose.AnyPredecessor), compose.WithGraphName(graphName),
+	}
+	if blobs != nil {
+		options = append(options, compose.WithCheckPointStore(checkpointStore{BlobStore: blobs}))
+	}
+	runnable, err := graph.Compile(ctx, options...)
 	if err != nil {
 		return nil, fmt.Errorf("compile orchestration graph: %w", err)
 	}
-	return &Engine{runnable: runnable}, nil
+	return &Engine{runnable: runnable, checkpointEnabled: blobs != nil}, nil
 }
 
 // Run executes the compiled graph with the supplied components and diagnostic
 // hook. Stateful component instances, such as mock scripts, belong to one run.
 func (engine *Engine) Run(ctx context.Context, req workflow.RunRequest, components workflow.Components, diagnostic func(workflow.TraceEvent)) workflow.RunResult {
 	run := &runData{
+		id: req.RunID, modes: req.RoleModes.WithDefaults(),
 		state: workflow.State{
 			TaskID: req.TaskID, Requirement: req.Requirement,
 			Quotas: workflow.Quotas{
@@ -113,22 +141,51 @@ func (engine *Engine) Run(ctx context.Context, req workflow.RunRequest, componen
 	if err := req.Validate(); err != nil {
 		return run.fail(workflow.StatusFailed, "invalid_request", err.Error(), "")
 	}
-	if components.Planner == nil || components.Builder == nil || components.Verifier == nil || components.Reviewer == nil {
-		return run.fail(workflow.StatusFailed, "invalid_components", "all four workflow components are required", "")
+	if run.modes.ExecutorMode() == "hybrid" && (!engine.checkpointEnabled || req.RunID == "") {
+		return run.fail(workflow.StatusFailed, "invalid_request", "external roles require a run ID and checkpoint store", "")
+	}
+	if err := validateComponents(run.modes, components); err != nil {
+		return run.fail(workflow.StatusFailed, "invalid_components", err.Error(), "")
 	}
 	if err := ctx.Err(); err != nil {
 		return run.failInvocation(err)
 	}
 	run.state.Status = workflow.StatusRunning
 	run.recordStateUpdate("", "Workflow started.")
-	ctx = context.WithValue(ctx, runKey{}, run)
-	state, err := engine.runnable.Invoke(ctx, graphSignal{From: compose.START},
-		compose.WithRuntimeMaxSteps(req.Limits.MaxSteps), compose.WithCallbacks(run.trace.handler()))
-	if err != nil {
-		return run.failInvocation(err)
+	if engine.checkpointEnabled && req.RunID != "" {
+		return engine.invoke(ctx, run, req.Limits.MaxSteps, compose.WithWriteToCheckPointID(req.RunID))
 	}
-	run.state = state
-	return run.finish()
+	return engine.invoke(ctx, run, req.Limits.MaxSteps)
+}
+
+func validateComponents(modes workflow.RoleModes, components workflow.Components) error {
+	if components.Builder == nil || components.Verifier == nil ||
+		(modes.Planner == workflow.RoleModeMock && components.Planner == nil) ||
+		(modes.Reviewer == workflow.RoleModeMock && components.Reviewer == nil) {
+		if modes.ExecutorMode() == "mock" {
+			return errors.New("all four workflow components are required")
+		}
+		return errors.New("mock components are required for each role in mock mode")
+	}
+	return nil
+}
+
+func (engine *Engine) invoke(ctx context.Context, run *runData, maxSteps int, options ...compose.Option) workflow.RunResult {
+	ctx = context.WithValue(ctx, runKey{}, run)
+	options = append(options, compose.WithRuntimeMaxSteps(maxSteps), compose.WithCallbacks(run.trace.handler()))
+	state, err := engine.runnable.Invoke(ctx, graphSignal{From: compose.START}, options...)
+	switch info, interrupted := compose.ExtractInterruptInfo(err); {
+	case interrupted:
+		return run.pause(info)
+	case errors.Is(err, errExternalAbort) && run.state.Status == workflow.StatusAborted:
+		run.recordStateUpdate(run.state.Error.Node, run.state.Error.Message)
+		return run.finish()
+	case err != nil:
+		return run.failInvocation(err)
+	default:
+		run.syncState(&state)
+		return run.finish()
+	}
 }
 
 func (run *runData) failInvocation(err error) workflow.RunResult {
@@ -161,19 +218,28 @@ func (run *runData) fail(status workflow.Status, code, message, node string) wor
 }
 
 func (run *runData) finish() workflow.RunResult {
-	state := run.state.Clone()
 	summary := "Workflow finished."
-	if state.Error != nil {
-		summary = state.Error.Message
+	if run.state.Error != nil {
+		summary = run.state.Error.Message
 	}
 	run.trace.record(workflow.TraceEvent{
-		Type: workflow.TraceRunFinished, PlanVersion: state.PlanVersion, Status: state.Status,
-		Summary: summary, Error: state.Error,
+		Type: workflow.TraceRunFinished, PlanVersion: run.state.PlanVersion, Status: run.state.Status,
+		Summary: summary, Error: run.state.Error,
 	})
+	return run.result(nil)
+}
+
+func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResult {
+	state := run.state.Clone()
 	result := workflow.RunResult{
 		OK: state.Status == workflow.StatusCompleted, Simulated: run.components.Simulated,
 		ExecutorMode: run.components.ExecutorMode, TaskID: state.TaskID, Status: state.Status,
+		RunID: run.id, RoleModes: run.modes, Interrupt: pending, ResumeCount: run.resumeCount,
 		State: state, Trace: run.trace.result(), Error: state.Error,
+	}
+	if run.modes.ExecutorMode() == "hybrid" {
+		result.ExecutorMode = run.modes.ExecutorMode()
+		result.Simulated = run.modes.AnySimulated()
 	}
 	if result.Simulated {
 		result.Disclaimer = workflow.SimulatedRunDisclaimer
@@ -191,12 +257,29 @@ func plan(ctx context.Context, _ graphSignal) (graphSignal, error) {
 			previous := state.Plan.Clone()
 			input.PreviousPlan = &previous
 		}
-		output, err := currentRun(ctx).components.Planner.Plan(ctx, input)
-		if err != nil {
-			return "", err
+		run := currentRun(ctx)
+		var output workflow.PlannerOutput
+		if run.modes.Planner == workflow.RoleModeExternal {
+			payload, saved, err := externalResponse(ctx, state, workflow.PendingInterrupt{
+				Node: plannerNode, Kind: workflow.InterruptPlanRequired, PlanVersion: input.PlanVersion,
+				Reason: "external_planner", Summary: "A plan is required from the external planner.",
+				AllowedActions: []string{"plan", "abort"}, PlannerInput: &input,
+			})
+			if err != nil {
+				return "", err
+			}
+			output = *payload.PlanOutput
+			output.Plan.Version = saved.PlanVersion
+			output.Simulated = false
+		} else {
+			var err error
+			output, err = run.components.Planner.Plan(ctx, input)
+			if err != nil {
+				return "", err
+			}
+			output.Plan.Version = input.PlanVersion
 		}
 		accepted := output.Plan.Clone()
-		accepted.Version = input.PlanVersion
 		state.Plan, state.PlanVersion = &accepted, accepted.Version
 		state.PlanHistory = append(state.PlanHistory, accepted.Clone())
 		state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
@@ -234,12 +317,30 @@ func verify(ctx context.Context, _ graphSignal) (graphSignal, error) {
 
 func review(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, reviewerNode, func(state *workflow.State) (string, error) {
-		output, err := currentRun(ctx).components.Reviewer.Review(ctx, workflow.ReviewerInput{
+		input := workflow.ReviewerInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(),
 			BuildResult: *state.BuildResult, VerifyResult: *state.VerifyResult,
-		})
-		if err != nil {
-			return "", err
+		}
+		run := currentRun(ctx)
+		var output workflow.ReviewerOutput
+		if run.modes.Reviewer == workflow.RoleModeExternal {
+			payload, saved, err := externalResponse(ctx, state, workflow.PendingInterrupt{
+				Node: reviewerNode, Kind: workflow.InterruptReviewRequired, PlanVersion: input.Plan.Version,
+				Reason: "external_reviewer", Summary: "A decision is required from the external reviewer.",
+				AllowedActions: []string{"approve", "revise", "replan", "abort"}, ReviewerInput: &input,
+			})
+			if err != nil {
+				return "", err
+			}
+			output = *payload.ReviewOutput
+			output.PlanVersion = saved.PlanVersion
+			output.Simulated = false
+		} else {
+			var err error
+			output, err = run.components.Reviewer.Review(ctx, input)
+			if err != nil {
+				return "", err
+			}
 		}
 		switch output.Decision {
 		case workflow.ReviewDecisionApprove, workflow.ReviewDecisionRevise, workflow.ReviewDecisionReplan:
@@ -264,8 +365,10 @@ func finalize(ctx context.Context, _ graphSignal) (workflow.State, error) {
 }
 
 func updateState(ctx context.Context, node string, update func(*workflow.State) (string, error)) (graphSignal, error) {
+	run := currentRun(ctx)
 	var event workflow.TraceEvent
 	err := compose.ProcessState(ctx, func(_ context.Context, state *workflow.State) error {
+		defer run.syncState(state)
 		summary, err := update(state)
 		if err != nil {
 			return err
@@ -276,6 +379,6 @@ func updateState(ctx context.Context, node string, update func(*workflow.State) 
 	if err != nil {
 		return graphSignal{}, err
 	}
-	currentRun(ctx).trace.record(event)
+	run.trace.record(event)
 	return graphSignal{From: node}, nil
 }

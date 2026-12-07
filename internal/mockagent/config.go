@@ -15,6 +15,14 @@ import (
 
 const ExecutorMode = "mock"
 
+// Cursors records the number of calls consumed by each mock role.
+type Cursors struct {
+	Planner  uint64 `json:"planner"`
+	Builder  uint64 `json:"builder"`
+	Verifier uint64 `json:"verifier"`
+	Reviewer uint64 `json:"reviewer"`
+}
+
 type Config struct {
 	Planner  AgentConfig `json:"planner"`
 	Builder  AgentConfig `json:"builder"`
@@ -58,21 +66,38 @@ func ParseConfig(data []byte) (Config, error) {
 // NewComponents creates a fresh script instance for one run. Each agent tracks
 // its own calls and the returned agents do not retain references to the config.
 func NewComponents(config Config) (workflow.Components, error) {
+	components, _, err := NewComponentsWithCursors(config, Cursors{})
+	return components, err
+}
+
+// NewComponentsWithCursors restores consumed call counts and returns a
+// function that snapshots the current counts.
+func NewComponentsWithCursors(config Config, cursors Cursors) (workflow.Components, func() Cursors, error) {
 	planner, err := newScript("planner", config.Planner, "success")
 	if err != nil {
-		return workflow.Components{}, err
+		return workflow.Components{}, nil, err
 	}
 	builder, err := newScript("builder", config.Builder, "success")
 	if err != nil {
-		return workflow.Components{}, err
+		return workflow.Components{}, nil, err
 	}
 	verifier, err := newScript("verifier", config.Verifier, "pass", "fail")
 	if err != nil {
-		return workflow.Components{}, err
+		return workflow.Components{}, nil, err
 	}
 	reviewer, err := newScript("reviewer", config.Reviewer, "approve", "revise", "replan")
 	if err != nil {
-		return workflow.Components{}, err
+		return workflow.Components{}, nil, err
+	}
+	planner.count.Store(cursors.Planner)
+	builder.count.Store(cursors.Builder)
+	verifier.count.Store(cursors.Verifier)
+	reviewer.count.Store(cursors.Reviewer)
+	snapshot := func() Cursors {
+		return Cursors{
+			Planner: planner.count.Load(), Builder: builder.count.Load(),
+			Verifier: verifier.count.Load(), Reviewer: reviewer.count.Load(),
+		}
 	}
 	return workflow.Components{
 		Planner:      &MockPlanner{script: planner},
@@ -81,7 +106,7 @@ func NewComponents(config Config) (workflow.Components, error) {
 		Reviewer:     &MockReviewer{script: reviewer},
 		ExecutorMode: ExecutorMode,
 		Simulated:    true,
-	}, nil
+	}, snapshot, nil
 }
 
 func newScript(role string, config AgentConfig, outcomes ...string) (*script, error) {
