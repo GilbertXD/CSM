@@ -154,10 +154,21 @@ type Artifacts struct {
 }
 
 type Usage struct {
-	InputTokens       int64
-	CachedInputTokens int64
-	OutputTokens      int64
-	TotalTokens       int64
+	InputTokens           int64
+	CachedInputTokens     int64
+	OutputTokens          int64
+	TotalTokens           int64
+	ReasoningOutputTokens int64
+	Known                 bool
+}
+
+// UncachedInputTokens returns the observed input less cached input when both
+// counts are consistent.
+func (u Usage) UncachedInputTokens() (int64, bool) {
+	if !u.Known || u.CachedInputTokens < 0 || u.InputTokens < u.CachedInputTokens {
+		return 0, false
+	}
+	return u.InputTokens - u.CachedInputTokens, true
 }
 
 // ObservedExecution describes execution facts collected by the framework.

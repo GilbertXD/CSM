@@ -217,31 +217,40 @@ func (s *Store) LoadStatus(runID string) (RunSnapshot, error) {
 	if err != nil {
 		return RunSnapshot{}, err
 	}
+	if err := validateStatusSnapshot(dir, snapshot); err != nil {
+		return RunSnapshot{}, err
+	}
+	snapshot.ActiveLock, err = probeRunLock(dir, runID)
+	if err != nil {
+		return RunSnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+func validateStatusSnapshot(dir string, snapshot RunSnapshot) error {
 	run := snapshot.Metadata
 	if run.Status == workflow.StatusInterrupted {
 		if err := validatePause(run, snapshot.Trace.Events); err != nil {
-			return RunSnapshot{}, err
+			return err
 		}
 	}
 	if run.Status != workflow.StatusRunning {
-		if err := verifyCheckpoint(dir, run); err != nil {
-			return RunSnapshot{}, err
-		}
+		return verifyCheckpoint(dir, run)
 	}
+	return nil
+}
 
+func probeRunLock(dir, runID string) (bool, error) {
 	lock, err := openRunLock(dir, runID)
 	var contention *ErrRunLocked
 	switch {
 	case err == nil:
-		if err := lock.Close(); err != nil {
-			return RunSnapshot{}, err
-		}
+		return false, lock.Close()
 	case errors.As(err, &contention):
-		snapshot.ActiveLock = true
+		return true, nil
 	default:
-		return RunSnapshot{}, err
+		return false, err
 	}
-	return snapshot, nil
 }
 
 // ValidateForResume checks the trace, metadata, and checkpoint before any
@@ -341,9 +350,7 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 	default:
 		return StepAllocation{}, errors.New("invalid step session action")
 	}
-	switch mode {
-	case workflow.ExecutionModeBuild, workflow.ExecutionModeVerifyRework, workflow.ExecutionModeReviewRework, workflow.ExecutionModeReplan:
-	default:
+	if !validExecutionMode(mode) {
 		return StepAllocation{}, errors.New("invalid builder execution mode")
 	}
 	if run.NextStepSeq < 1 || run.NextStepSeq == math.MaxInt {
@@ -487,26 +494,51 @@ func checkPrivateDir(path string) error {
 }
 
 func loadMetadata(dir, runID, graphVersion string) (RunMetadata, error) {
+	run, err := readMetadata(dir)
+	if err != nil {
+		return RunMetadata{}, err
+	}
+	if err := validateMetadataVersion(run, graphVersion); err != nil {
+		return RunMetadata{}, err
+	}
+	if err := validateMetadata(run, runID); err != nil {
+		return RunMetadata{}, err
+	}
+	return run, nil
+}
+
+func readMetadata(dir string) (RunMetadata, error) {
 	data, err := readRegularFile(filepath.Join(dir, metadataFile))
 	if err != nil {
 		return RunMetadata{}, fmt.Errorf("read run.json: %w", err)
 	}
+	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte{'{'}) {
+		return RunMetadata{}, errors.New("run.json must contain a JSON object")
+	}
 	var run RunMetadata
 	if err := json.Unmarshal(data, &run); err != nil {
-		return RunMetadata{}, fmt.Errorf("parse run.json: %w", err)
+		return run, fmt.Errorf("parse run.json: %w", err)
 	}
+	return run, nil
+}
+
+func validateMetadataVersion(run RunMetadata, graphVersion string) error {
 	if run.StorageSchemaVersion != StorageSchemaVersion {
-		return RunMetadata{}, fmt.Errorf("incompatible storage schema version %d (expected %d)", run.StorageSchemaVersion, StorageSchemaVersion)
+		return fmt.Errorf("incompatible storage schema version %d (expected %d)", run.StorageSchemaVersion, StorageSchemaVersion)
 	}
 	if graphVersion == "" || run.GraphVersion != graphVersion {
-		return RunMetadata{}, fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
+		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
 	switch run.GraphVersion {
 	case "csm-p2-v1", "csm-p3-v1":
-		return RunMetadata{}, fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
+		return fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
 	}
+	return nil
+}
+
+func validateMetadata(run RunMetadata, runID string) error {
 	if run.RunID != runID {
-		return RunMetadata{}, fmt.Errorf("run.json run ID %q does not match %q", run.RunID, runID)
+		return fmt.Errorf("run.json run ID %q does not match %q", run.RunID, runID)
 	}
 	switch run.Status {
 	case workflow.StatusRunning, workflow.StatusInterrupted, workflow.StatusCompleted, workflow.StatusAborted,
@@ -514,15 +546,15 @@ func loadMetadata(dir, runID, graphVersion string) (RunMetadata, error) {
 		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
 		workflow.StatusReplanBudgetExhausted:
 	default:
-		return RunMetadata{}, fmt.Errorf("unsupported persisted run status %q", run.Status)
+		return fmt.Errorf("unsupported persisted run status %q", run.Status)
 	}
 	if err := run.BuilderExecutorConfig.Validate(); err != nil {
-		return RunMetadata{}, fmt.Errorf("invalid persisted builder executor configuration: %w", err)
+		return fmt.Errorf("invalid persisted builder executor configuration: %w", err)
 	}
 	if run.ResumeCount < 0 {
-		return RunMetadata{}, errors.New("run.json resume count must be non-negative")
+		return errors.New("run.json resume count must be non-negative")
 	}
-	return run, nil
+	return nil
 }
 
 func loadSnapshot(dir, runID, graphVersion string) (RunSnapshot, error) {
@@ -530,6 +562,10 @@ func loadSnapshot(dir, runID, graphVersion string) (RunSnapshot, error) {
 	if err != nil {
 		return RunSnapshot{}, err
 	}
+	return loadTrace(dir, run)
+}
+
+func loadTrace(dir string, run RunMetadata) (RunSnapshot, error) {
 	data, err := readRegularFile(filepath.Join(dir, traceFile))
 	if err != nil {
 		return RunSnapshot{}, fmt.Errorf("read trace.jsonl: %w", err)
@@ -571,6 +607,15 @@ func loadSnapshot(dir, runID, graphVersion string) (RunSnapshot, error) {
 		return RunSnapshot{}, errors.New("trace.jsonl completed step count does not match run.json")
 	}
 	return RunSnapshot{Metadata: run, Trace: trace}, nil
+}
+
+func validExecutionMode(mode workflow.ExecutionMode) bool {
+	switch mode {
+	case workflow.ExecutionModeBuild, workflow.ExecutionModeVerifyRework, workflow.ExecutionModeReviewRework, workflow.ExecutionModeReplan:
+		return true
+	default:
+		return false
+	}
 }
 
 func validatePause(run RunMetadata, events []workflow.TraceEvent) error {

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +32,162 @@ func TestConnectivity(t *testing.T) {
 		if code := Run(t.Context(), args, &stdout, &stderr); code != 0 || stdout.String() != pingJSON || stderr.Len() != 0 {
 			t.Fatalf("args %v: exit %d, stdout %q, stderr %q", args, code, &stdout, &stderr)
 		}
+	}
+}
+
+func TestCLIHelp(t *testing.T) {
+	var checkCommand func(t *testing.T, spec *CommandSpec, path []string)
+	checkCommand = func(t *testing.T, spec *CommandSpec, path []string) {
+		t.Helper()
+		invoke := func(args ...string) string {
+			t.Helper()
+			var stdout, stderr bytes.Buffer
+			if code := Run(t.Context(), args, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("csm %v: exit %d, stderr %q, stdout %q", args, code, &stderr, &stdout)
+			}
+			return stdout.String()
+		}
+
+		text := invoke(append([]string{"help"}, path...)...)
+		for _, heading := range []string{spec.Summary, "Usage: " + spec.Usage, "Flags:", "Exit codes:", "Examples:"} {
+			if !strings.Contains(text, heading) {
+				t.Errorf("missing %q in help: %s", heading, text)
+			}
+		}
+		for _, name := range []string{"--help", "-h"} {
+			if got := invoke(append(slices.Clone(path), name)...); got != text {
+				t.Errorf("%s output differs from the help command: %s", name, got)
+			}
+		}
+
+		args := append([]string{"help", "--json"}, path...)
+		raw := invoke(args...)
+		if again := invoke(args...); raw != again {
+			t.Error("JSON help is not deterministic")
+		}
+		var doc struct {
+			CommandSpec
+			ConfigSchema map[string]string `json:"config_schema"`
+		}
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		if err := decoder.Decode(&doc); err != nil {
+			t.Fatalf("decode JSON help: %v", err)
+		}
+		var trailing json.RawMessage
+		if err := decoder.Decode(&trailing); err != io.EOF {
+			t.Fatalf("JSON help must be a single document: %v", err)
+		}
+		if doc.Name != spec.Name || doc.Usage != spec.Usage || len(doc.Subcommands) != len(spec.Subcommands) ||
+			!slices.Equal(doc.Aliases, spec.Aliases) || doc.AliasFor != spec.AliasFor || !slices.Equal(doc.ExitCodes, spec.ExitCodes) {
+			t.Errorf("unexpected command metadata: %+v", doc.CommandSpec)
+		}
+		for _, key := range []string{"builder_model", "builder_effort", "codex.binary_path", "codex.proxy.https_proxy"} {
+			if doc.ConfigSchema[key] == "" {
+				t.Errorf("missing configuration key %q", key)
+			}
+		}
+
+		documented := make(map[string]FlagSpec, len(doc.Flags))
+		for _, option := range doc.Flags {
+			if _, duplicate := documented[option.Name]; duplicate {
+				t.Errorf("duplicate flag: %s", option.Name)
+			}
+			documented[option.Name] = option
+			if !strings.Contains(text, option.Name+" <"+option.Type+">") {
+				t.Errorf("flag %s missing from text help", option.Name)
+			}
+		}
+		realFlags := spec.newFlagSet()
+		realFlags.VisitAll(func(f *flag.Flag) {
+			option, ok := documented[f.Name]
+			delete(documented, f.Name)
+			value := f.Value.(flag.Getter).Get()
+			wantType := reflect.TypeOf(value).Kind().String()
+			if _, duration := value.(time.Duration); duration {
+				wantType = "duration"
+			}
+			required := slices.Contains([]string{"interrupt-id", "task"}, f.Name) ||
+				(f.Name == "run-id" && spec.Name != "run")
+			if !ok || option.Type != wantType || fmt.Sprint(option.Default) != f.DefValue ||
+				option.Description != f.Usage || option.Required != required {
+				t.Errorf("%s: documented %+v, parsed %s %s (%s), required %t", f.Name, option, wantType, f.DefValue, f.Usage, required)
+			}
+		})
+		if len(documented) != 0 {
+			t.Errorf("help lists flags the parser does not register: %v", documented)
+		}
+		for i := range spec.Subcommands {
+			sub := &spec.Subcommands[i]
+			t.Run(sub.Name, func(t *testing.T) {
+				checkCommand(t, sub, append(slices.Clone(path), sub.Name))
+			})
+		}
+	}
+	checkCommand(t, &rootCommand, nil)
+
+	for _, args := range [][]string{
+		{"help", "absent"},
+		{"help", "--json", "runs", "absent"},
+		{"absent", "--help"},
+		{"runs", "absent", "-h"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := Run(t.Context(), args, &stdout, &stderr); code != 1 || stderr.Len() != 0 {
+			t.Fatalf("csm %v: exit %d, stdout %q, stderr %q", args, code, &stdout, &stderr)
+		}
+		var result struct {
+			Error workflow.ErrorInfo `json:"error"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || result.Error.Code != "unknown_command" {
+			t.Fatalf("csm %v: unexpected error response %q (%v)", args, &stdout, err)
+		}
+	}
+}
+
+func TestCLIHelpFlagValue(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CSM_CONFIG", "")
+	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	for _, value := range []string{"--help", "-h"} {
+		result, code := runInProcess(t, t.Context(), "run", "--task", value)
+		if code != 0 || result.State.Requirement != value {
+			t.Fatalf("literal task %q: exit %d, result %+v", value, code, result)
+		}
+	}
+}
+
+func TestCLIVersion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CSM_STATE_DIR", filepath.Join(home, "state-override"))
+	t.Setenv("CSM_CONFIG", filepath.Join(home, "config-override"))
+
+	var stdout, stderr bytes.Buffer
+	if code := Run(t.Context(), []string{"version"}, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("version: exit %d, stdout %q, stderr %q", code, &stdout, &stderr)
+	}
+	var version struct {
+		Name                 string   `json:"name"`
+		Version              string   `json:"version"`
+		Commit               string   `json:"commit"`
+		GoVersion            string   `json:"go_version"`
+		StorageSchemaVersion int      `json:"storage_schema_version"`
+		GraphVersion         string   `json:"graph_version"`
+		SkillProtocolVersion string   `json:"skill_protocol_version"`
+		DefaultStateDir      string   `json:"default_state_dir"`
+		DefaultConfigPath    string   `json:"default_config_path"`
+		Executors            []string `json:"executors"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &version); err != nil {
+		t.Fatal(err)
+	}
+	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 3 ||
+		version.GraphVersion != "csm-p4-v1" || version.SkillProtocolVersion != "p4.5" ||
+		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
+		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
+		!slices.Equal(version.Executors, []string{"codex", "fake"}) {
+		t.Fatalf("unexpected version response: %+v", version)
 	}
 }
 
@@ -1254,7 +1412,10 @@ func TestCrossProcessP4(t *testing.T) {
 				t.Helper()
 				build := result.State.BuildResult
 				if build == nil || build.Simulated || build.Executor != "codex" || build.Observed == nil ||
-					build.Observed.Usage != (workflow.TokenUsage{InputTokens: 15, CachedInputTokens: 5, OutputTokens: 3, TotalTokens: 18}) ||
+					build.Observed.Usage != (workflow.TokenUsage{
+						InputTokens: 15, CachedInputTokens: 5, UncachedInputTokens: 10, OutputTokens: 3, TotalTokens: 18,
+						ReasoningOutputTokens: 2, Known: true,
+					}) ||
 					build.Observed.Session == nil || build.Observed.Session.SessionID != "cli-offline-thread" || build.Observed.Session.Action != action ||
 					result.State.VerifyResult == nil || !result.State.VerifyResult.Simulated ||
 					!strings.Contains(result.Disclaimer, "real code execution") || !strings.Contains(result.Disclaimer, "Mock Verifier") {
@@ -1294,6 +1455,23 @@ func TestCrossProcessP4(t *testing.T) {
 				done, code := resume(next.Interrupt.InterruptID, "--decision=approve", "--summary=Approve the fixture")
 				assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
 				checkBuild(done, workflow.SessionActionContinue)
+			}
+			final, code := run.status(t)
+			if code != 0 || final.TokenUsage == nil || final.TokenUsage.LastStep == nil || len(final.TokenUsage.Steps) != 2 {
+				t.Fatalf("missing final Codex step usage: %+v (%d)", final.TokenUsage, code)
+			}
+			usage := final.TokenUsage
+			completeness, known := "complete", 2
+			if missingSession {
+				completeness, known = "partial", 1
+			}
+			if usage.LastStep.Known == missingSession || usage.LastStep.OK == missingSession ||
+				usage.RunTotal.Completeness != completeness || usage.RunTotal.KnownSteps != known ||
+				usage.RunTotal.Scope != "executor_only" || !usage.RunTotal.ExcludesExternalRoles ||
+				usage.RunTotal.InputTokens != int64(15*known) || usage.RunTotal.CachedInputTokens != int64(5*known) ||
+				usage.RunTotal.UncachedInputTokens != int64(10*known) || !usage.RunTotal.UncachedInputKnown ||
+				usage.RunTotal.ReasoningOutputTokens != int64(2*known) || usage.RunTotal.TotalTokens != int64(18*known) {
+				t.Fatalf("wrong cumulative Codex usage: %+v", usage)
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
@@ -1362,7 +1540,9 @@ func TestCLIControlledCodexProcess(t *testing.T) {
 	}
 	os.Stdout.WriteString(`{"type":"thread.started","thread_id":"cli-offline-thread"}
 {"type":"item.completed","item":{"type":"agent_message","text":"fixture output"}}
-{"type":"turn.completed","usage":{"input_tokens":15,"cached_input_tokens":5,"output_tokens":3}}
+{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"cached_input_tokens":30,"output_tokens":15,"reasoning_output_tokens":5}}}
+{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"cached_input_tokens":30,"output_tokens":15,"reasoning_output_tokens":5}}}
+{"type":"turn.completed","usage":{"input_tokens":15,"cached_input_tokens":5,"output_tokens":3,"output_tokens_details":{"reasoning_tokens":2}}}
 `)
 	os.Exit(0)
 }
@@ -1371,28 +1551,498 @@ func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"builder_model":"env-model","codex":{"preflight_enabled":false}}`))
 	explicit := writeResponseFile(t, `{"builder_model":"explicit-model","codex":{"proxy":{"https_proxy":"http://explicit.invalid"},"preflight_timeout_ms":350}}`)
-	flags := flag.NewFlagSet("csm run", flag.ContinueOnError)
-	options := bindRuntimeFlags(flags)
+	flags := rootCommand.child("run").newFlagSet()
 	if err := flags.Parse([]string{"--config", explicit, "--builder-model=flag-model", "--codex-preflight=false", "--codex-disable-project-docs"}); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := options.resolve(flags)
+	cfg, err := resolveRuntimeConfig(flags)
 	if err != nil || cfg.BuilderModel != "flag-model" || cfg.Codex.Proxy.HTTPSProxy != "http://explicit.invalid" ||
 		cfg.Codex.PreflightEnabled || cfg.Codex.AllowProjectDocs || cfg.Codex.PreflightTimeoutMs != 350 {
 		t.Fatalf("configuration precedence: %+v (%v)", cfg, err)
 	}
-	flags = flag.NewFlagSet("csm run", flag.ContinueOnError)
-	cfg, err = bindRuntimeFlags(flags).resolve(flags)
+	flags = rootCommand.child("run").newFlagSet()
+	cfg, err = resolveRuntimeConfig(flags)
 	if err != nil || cfg.BuilderModel != "env-model" || cfg.Codex.PreflightEnabled || !cfg.Codex.AllowProjectDocs {
 		t.Fatalf("environment config: %+v (%v)", cfg, err)
 	}
 	for _, data := range []string{`{"codex":`, `{"codex":{"proxy":{"https_proxy":"http://user:password-fixture@proxy.invalid"}}}`,
 		`{"codex":{"openai_api_key":"password-fixture"}}`} {
 		t.Setenv("CSM_CONFIG", writeResponseFile(t, data))
-		flags := flag.NewFlagSet("csm run", flag.ContinueOnError)
-		if _, err := bindRuntimeFlags(flags).resolve(flags); err == nil ||
+		flags := rootCommand.child("run").newFlagSet()
+		if _, err := resolveRuntimeConfig(flags); err == nil ||
 			strings.Contains(err.Error(), "password-fixture") {
 			t.Fatalf("invalid config exposed credentials or was accepted: %v", err)
 		}
+	}
+}
+
+func TestCLIExecutorDiscovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CSM_CONFIG", "")
+	t.Setenv("OPENAI_API_KEY", "discovery-api-secret")
+	// A preflight attempt would fail parsing this URL before making a connection.
+	t.Setenv("OPENAI_BASE_URL", "https://secret:discovery-target-secret@example.invalid")
+	workspace := t.TempDir()
+	binary := filepath.Join(workspace, "codex")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf launched > \"$0.launched\"\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", workspace)
+	authFile := writeResponseFile(t, `{"tokens":{"access_token":"discovery-oauth-secret"}}`)
+	config := writeResponseFile(t, fmt.Sprintf(
+		`{"builder_model":"offline-model","codex":{"binary_path":%q,"auth_source":%q,"proxy":{"https_proxy":"http://proxy.invalid:8080"}}}`,
+		binary, authFile))
+
+	var listed struct {
+		Executors        []executorListItem `json:"executors"`
+		LiveAuthVerified *bool              `json:"live_auth_verified"`
+		Note             string             `json:"note"`
+	}
+	readDiscovery(t, 0, &listed, "executors", "list", "--config", config)
+	if len(listed.Executors) != 2 || listed.LiveAuthVerified == nil || *listed.LiveAuthVerified || listed.Note == "" {
+		t.Fatalf("executor list: %+v", listed)
+	}
+	codexItem, fakeItem := listed.Executors[0], listed.Executors[1]
+	if codexItem.Name != "codex" || !slices.Equal(codexItem.Roles, []string{"builder"}) || codexItem.Simulated ||
+		!codexItem.BinaryAvailable || codexItem.BinaryPath != binary || !codexItem.DefaultNetworkIsolated ||
+		codexItem.DefaultSandboxMode != "workspace-write" || !codexItem.Capabilities.SessionResume {
+		t.Fatalf("Codex list entry: %+v", codexItem)
+	}
+	if fakeItem.Name != "fake" || !fakeItem.Simulated || !fakeItem.BinaryAvailable ||
+		fakeItem.DefaultSandboxMode != "none" || fakeItem.DefaultNetworkIsolated {
+		t.Fatalf("Fake list entry: %+v", fakeItem)
+	}
+
+	var codexInfo, fakeInfo executorInspection
+	readDiscovery(t, 0, &codexInfo, "executors", "inspect", "codex", "--config", config)
+	auth := codexInfo.AuthPrerequisites
+	if codexInfo.Name != "codex" || codexInfo.Simulated || !codexInfo.Binary.Available ||
+		codexInfo.Binary.ResolvedPath != binary || codexInfo.Binary.Source != "config" ||
+		!auth.LocalPrerequisitesMet || !auth.EnvAPIKeySet || !auth.AuthFilePresent || auth.AuthFilePath != authFile ||
+		auth.LiveAuthVerified || !strings.Contains(auth.Note, "token validity") ||
+		codexInfo.SecurityBoundaryDefaults.ApprovalMode != "never" ||
+		!slices.Contains(codexInfo.SupportedConfigKeys, "codex.proxy.https_proxy") ||
+		!slices.ContainsFunc(codexInfo.SupportedFlags, func(spec FlagSpec) bool { return spec.Name == "codex-bin" }) ||
+		len(codexInfo.UnsupportedPolicies) == 0 {
+		t.Fatalf("Codex inspect response: %+v", codexInfo)
+	}
+	effective, ok := codexInfo.EffectiveConfig.(map[string]any)
+	if !ok || effective["builder_model"] != "offline-model" {
+		t.Fatalf("Codex effective configuration: %+v", codexInfo.EffectiveConfig)
+	}
+	readDiscovery(t, 0, &codexInfo, "executors", "inspect", "codex")
+	if codexInfo.Binary.Source != "path" || codexInfo.Binary.ResolvedPath != binary {
+		t.Fatalf("PATH binary lookup: %+v", codexInfo.Binary)
+	}
+
+	readDiscovery(t, 0, &fakeInfo, "executors", "inspect", "--config", config, "fake")
+	if !fakeInfo.Simulated || fakeInfo.Binary.Source != "built_in" || !fakeInfo.AuthPrerequisites.LocalPrerequisitesMet ||
+		fakeInfo.AuthPrerequisites.LiveAuthVerified || len(fakeInfo.SupportedConfigKeys) != 0 ||
+		slices.ContainsFunc(fakeInfo.SupportedFlags, func(spec FlagSpec) bool { return spec.Name == "codex-bin" }) {
+		t.Fatalf("Fake inspect response: %+v", fakeInfo)
+	}
+	var unknown struct {
+		Error workflow.ErrorInfo `json:"error"`
+	}
+	readDiscovery(t, 1, &unknown, "executors", "inspect", "absent")
+	if unknown.Error.Code != "unknown_executor" {
+		t.Fatalf("unknown executor: %+v", unknown)
+	}
+	if _, err := os.Stat(binary + ".launched"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("discovery launched the controlled binary or marker lookup failed: %v", err)
+	}
+}
+
+func TestCLIExecutorReadiness(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CSM_CONFIG", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OPENAI_BASE_URL", "https://secret:discovery-target-secret@example.invalid")
+	workspace := t.TempDir()
+	binary := filepath.Join(workspace, "codex-fixture")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf launched > \"$0.launched\"\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authFile := writeResponseFile(t, `{"OPENAI_API_KEY":"discovery-oauth-secret"}`)
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		code      int
+		failed    []string
+		skipped   []string
+		workspace bool
+	}{
+		{
+			name: "codex", args: []string{"codex", "--workspace", workspace, "--timeout", "2s", "--codex-bin", binary,
+				"--codex-auth-source", authFile, "--codex-preflight=false", "--codex-preflight-timeout", "500ms",
+				"--codex-http-proxy", "http://proxy.invalid", "--codex-https-proxy", "http://proxy.invalid",
+				"--codex-all-proxy", "socks5://proxy.invalid", "--codex-no-proxy", "localhost"},
+			skipped: []string{"preflight"}, workspace: true,
+		},
+		{
+			name: "fake", args: []string{"fake"},
+			skipped: []string{"proxy", "preflight"},
+		},
+		{
+			name: "missing_binary_and_credentials", code: 1,
+			args:   []string{"codex", "--codex-bin", binary + ".missing", "--codex-preflight=false"},
+			failed: []string{"binary", "auth_prerequisites"}, skipped: []string{"preflight"},
+		},
+		{
+			name: "bad_config", code: 1,
+			args:   []string{"codex", "--config", writeResponseFile(t, `{"codex":{"key":"discovery-config-secret"}}`)},
+			failed: []string{"config"}, skipped: []string{"binary", "auth_prerequisites", "proxy", "preflight"},
+		},
+		{
+			name: "bad_proxy", code: 1,
+			args:   []string{"codex", "--codex-https-proxy", "https://secret:discovery-proxy-secret@proxy.invalid"},
+			failed: []string{"config", "proxy"}, skipped: []string{"binary", "auth_prerequisites", "preflight"},
+		},
+		{
+			name: "unusable_workspace", code: 1,
+			args:   []string{"codex", "--workspace", "/", "--codex-bin", binary, "--codex-auth-source", authFile, "--codex-preflight=false"},
+			failed: []string{"workspace"}, skipped: []string{"preflight"}, workspace: true,
+		},
+		{
+			name: "explicit_preflight", code: 1,
+			args:   []string{"codex", "--codex-bin", binary, "--codex-auth-source", authFile, "--codex-preflight=true", "--workspace", workspace},
+			failed: []string{"preflight"}, workspace: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var report executorReadiness
+			readDiscovery(t, tc.code, &report, append([]string{"executors", "check"}, tc.args...)...)
+			if report.OK != (tc.code == 0) || report.Executor != tc.args[0] || report.LiveAuthVerified {
+				t.Fatalf("readiness outcome: %+v", report)
+			}
+			names := []string{"config", "binary", "auth_prerequisites", "proxy"}
+			if tc.workspace {
+				names = append(names, "workspace")
+			}
+			names = append(names, "preflight")
+			if len(report.Checks) != len(names) {
+				t.Fatalf("unexpected checks: %+v", report.Checks)
+			}
+			for i, check := range report.Checks {
+				failed := slices.Contains(tc.failed, check.Name)
+				skipped := slices.Contains(tc.skipped, check.Name)
+				if check.Name != names[i] || check.Skipped != skipped || check.OK == failed ||
+					check.Message == "" || (failed && check.Hint == "") {
+					t.Errorf("unexpected %s check: %+v", names[i], check)
+				}
+				if tc.name == "explicit_preflight" && check.Name == "preflight" && !strings.Contains(check.Message, "preflight target") {
+					t.Errorf("expected the Codex preflight's target validation to run: %+v", check)
+				}
+			}
+		})
+	}
+	if _, err := os.Stat(binary + ".launched"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("readiness launched the controlled binary or marker lookup failed: %v", err)
+	}
+}
+
+func TestCLIConfigDiscovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CSM_CONFIG", "")
+	t.Setenv("CSM_STATE_DIR", "")
+	t.Setenv("OPENAI_API_KEY", "discovery-api-secret")
+	var shown struct {
+		configLocation
+		StateDir       string        `json:"state_dir"`
+		StateDirSource string        `json:"state_dir_source"`
+		Config         runtimeConfig `json:"config"`
+	}
+	var validation struct {
+		configLocation
+		Valid  bool     `json:"valid"`
+		Errors []string `json:"errors"`
+	}
+
+	readDiscovery(t, 0, &shown, "config", "show")
+	if shown.ConfigPath != filepath.Join(home, ".csm", "config.json") || shown.ConfigSource != "default" ||
+		shown.ConfigFound || shown.StateDir != filepath.Join(home, ".csm", "runs") || shown.StateDirSource != "default" ||
+		shown.Config.Codex.InstanceName != "codex" || !shown.Config.Codex.PreflightEnabled ||
+		shown.Config.Codex.PreflightTimeoutMs != 15000 {
+		t.Fatalf("default config: %+v", shown)
+	}
+	readDiscovery(t, 0, &validation, "config", "validate")
+	if !validation.Valid || validation.ConfigFound || validation.Errors == nil || len(validation.Errors) != 0 {
+		t.Fatalf("missing default config should be valid: %+v", validation)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".csm")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config commands created state or configuration: %v", err)
+	}
+
+	envConfig := writeResponseFile(t, `{"builder_model":"from-env","codex":{"preflight_enabled":false}}`)
+	flagConfig := writeResponseFile(t, `{"builder_model":"from-flag","builder_effort":"medium","codex":{"preflight_timeout_ms":350}}`)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("CSM_CONFIG", envConfig)
+	t.Setenv("CSM_STATE_DIR", stateDir)
+	readDiscovery(t, 0, &shown, "config", "show")
+	if !shown.ConfigFound || shown.ConfigSource != "env" || shown.ConfigPath != envConfig ||
+		shown.StateDirSource != "env" || shown.StateDir != stateDir || shown.Config.BuilderModel != "from-env" ||
+		shown.Config.Codex.PreflightEnabled {
+		t.Fatalf("environment config: %+v", shown)
+	}
+	readDiscovery(t, 0, &shown, "config", "show", "--config", flagConfig, "--state-dir", stateDir+"-flag")
+	if shown.ConfigSource != "flag" || shown.ConfigPath != flagConfig || shown.StateDirSource != "flag" ||
+		shown.StateDir != stateDir+"-flag" || shown.Config.BuilderModel != "from-flag" ||
+		shown.Config.BuilderEffort != "medium" || shown.Config.Codex.PreflightTimeoutMs != 350 {
+		t.Fatalf("flag overrides: %+v", shown)
+	}
+	readDiscovery(t, 0, &validation, "config", "validate", "--config", flagConfig)
+	if !validation.Valid || !validation.ConfigFound || validation.ConfigPath != flagConfig || validation.ConfigSource != "flag" {
+		t.Fatalf("valid config: %+v", validation)
+	}
+
+	for _, data := range []string{
+		`{"codex":`,
+		`{"codex":{"credential":"discovery-config-secret"}}`,
+		`{"codex":{"proxy":{"http_proxy":"http://secret:discovery-proxy-secret@proxy.invalid"}}}`,
+		`{"codex":{"preflight_timeout_ms":-1}}`,
+		`{"codex":{"instance_name":"../invalid"}}`,
+	} {
+		path := writeResponseFile(t, data)
+		readDiscovery(t, 1, &validation, "config", "validate", "--config", path)
+		if validation.Valid || !validation.ConfigFound || validation.ConfigPath != path || len(validation.Errors) == 0 {
+			t.Errorf("invalid config result: %+v", validation)
+		}
+		var failure struct {
+			Error workflow.ErrorInfo `json:"error"`
+		}
+		readDiscovery(t, 1, &failure, "config", "show", "--config", path)
+		if failure.Error.Code != "invalid_config" {
+			t.Errorf("invalid config show result: %+v", failure)
+		}
+	}
+	readDiscovery(t, 1, &validation, "config", "validate", "--config", flagConfig+".missing")
+	if validation.Valid || validation.ConfigFound || len(validation.Errors) == 0 {
+		t.Fatalf("missing explicit config should be invalid: %+v", validation)
+	}
+}
+
+func readDiscovery(t *testing.T, wantCode int, result any, args ...string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if code := Run(t.Context(), args, &stdout, &stderr); code != wantCode || stderr.Len() != 0 {
+		t.Fatalf("csm %v: exit %d, want %d, stderr %q, stdout %q", args, code, wantCode, &stderr, &stdout)
+	}
+	for _, secret := range []string{
+		"discovery-api-secret", "discovery-oauth-secret", "discovery-proxy-secret", "discovery-config-secret", "discovery-target-secret",
+	} {
+		if strings.Contains(stdout.String(), secret) {
+			t.Fatal("discovery output contained a credential")
+		}
+	}
+	if err := json.Unmarshal(stdout.Bytes(), result); err != nil {
+		t.Fatalf("decode discovery output: %v", err)
+	}
+}
+
+func TestCLIRunsListResilience(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CSM_CONFIG", "")
+	root := t.TempDir()
+	t.Setenv("CSM_STATE_DIR", root)
+	store, err := storage.New(root, "csm-p4-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	makeRun := func(id string, status workflow.Status, minute int, active bool) string {
+		t.Helper()
+		lock, err := store.CreateRun(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if active {
+			t.Cleanup(func() { lock.Close() })
+		} else {
+			defer lock.Close()
+		}
+		run := storage.RunMetadata{RunID: id, Status: status, RoleModes: workflow.DefaultRoleModes()}
+		if err := store.Commit(run, workflow.ExecutionTrace{StartedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, id, "run.json")
+		if err := json.Unmarshal(readExecutorFile(t, path), &run); err != nil {
+			t.Fatal(err)
+		}
+		run.UpdatedAt = base.Add(time.Duration(minute) * time.Minute)
+		data, err := json.Marshal(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Dir(path)
+	}
+
+	makeRun("healthy-a", workflow.StatusCompleted, 3, false)
+	makeRun("healthy-b", workflow.StatusCompleted, 3, false)
+	makeRun("active", workflow.StatusRunning, 5, true)
+	makeRun("crashed", workflow.StatusRunning, 4, false)
+	broken := makeRun("broken-trace", workflow.StatusCompleted, 2, true)
+	if err := os.WriteFile(filepath.Join(broken, "trace.jsonl"), []byte("{truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := makeRun("missing-trace", workflow.StatusFailed, 1, false)
+	if err := os.Remove(filepath.Join(missing, "trace.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	uncommitted, err := store.CreateRun("uncommitted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { uncommitted.Close() })
+	corrupt := makeRun("corrupt", workflow.StatusRunning, 0, false)
+	if err := os.WriteFile(filepath.Join(corrupt, "run.json"), []byte(`{"storage_schema_version":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []int{1, 2} {
+		id := fmt.Sprintf("legacy-%d", version)
+		path := filepath.Join(root, id)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacy := fmt.Sprintf(`{"run_id":%q,"status":"completed","storage_schema_version":%d,"graph_version":"csm-p%d-v1","updated_at":"2000-01-01T00:00:00Z"}`, id, version, version+1)
+		if err := os.WriteFile(filepath.Join(path, "run.json"), []byte(legacy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "stray-directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "stray-file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pending, code := runInProcess(t, t.Context(), "run", "--task", "Pause for external planning", "--run-id", "pending", "--planner-mode", "external")
+	if code != 10 || pending.Interrupt.Kind != workflow.InterruptPlanRequired {
+		t.Fatalf("pending run fixture: %+v (exit %d)", pending, code)
+	}
+	var list storage.RunListResult
+	readDiscovery(t, 0, &list, "runs", "list", "--state-dir", root)
+	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "corrupt", "uncommitted"}
+	if list.StateDir != root || list.Total != len(wantOrder) || len(list.Runs) != len(wantOrder) {
+		t.Fatalf("list: %+v", list)
+	}
+	items := make(map[string]storage.RunListItem, len(list.Runs))
+	for i, run := range list.Runs {
+		if run.RunID != wantOrder[i] {
+			t.Errorf("run %d: got %q, want %q", i, run.RunID, wantOrder[i])
+		}
+		items[run.RunID] = run
+	}
+	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
+		item := items[id]
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 3 || item.GraphVersion != "csm-p4-v1" {
+			t.Errorf("healthy item %s: %+v", id, item)
+		}
+	}
+	if !items["active"].ActiveLock || items["crashed"].ActiveLock ||
+		items["active"].Status != workflow.StatusRunning || items["crashed"].Status != workflow.StatusRunning ||
+		items["pending"].PendingInterruptKind != workflow.InterruptPlanRequired || items["pending"].RoleModes.Planner != workflow.RoleModeExternal {
+		t.Fatalf("incorrect status or lock details: %+v", items)
+	}
+	for _, id := range []string{"broken-trace", "missing-trace"} {
+		item := items[id]
+		if !item.Compatible || item.Readable || !strings.Contains(item.Error, "trace.jsonl") ||
+			item.ActiveLock != (id == "broken-trace") {
+			t.Errorf("trace error item %s: %+v", id, item)
+		}
+	}
+	for i, id := range []string{"legacy-1", "legacy-2"} {
+		item := items[id]
+		if item.Compatible || !item.Readable || item.StorageSchemaVersion != i+1 || !strings.Contains(item.Error, "incompatible") {
+			t.Errorf("legacy item %s: %+v", id, item)
+		}
+	}
+	if items["corrupt"].Readable || items["corrupt"].Error == "" || !items["uncommitted"].ActiveLock ||
+		items["uncommitted"].Readable || items["uncommitted"].Error == "" {
+		t.Fatalf("corrupt or uncommitted run details: %+v %+v", items["corrupt"], items["uncommitted"])
+	}
+	readDiscovery(t, 0, &list, "runs", "list", "--status", "running", "--limit", "1")
+	if list.Total != 2 || len(list.Runs) != 1 || list.Runs[0].RunID != "active" {
+		t.Fatalf("status filter and limit: %+v", list)
+	}
+	readDiscovery(t, 0, &list, "runs", "list", "--state-dir", filepath.Join(root, "absent"))
+	if list.Total != 0 || list.Runs == nil || len(list.Runs) != 0 {
+		t.Fatalf("list missing root: %+v", list)
+	}
+}
+
+func TestCLIRunsInspectMultiStep(t *testing.T) {
+	binary := buildCSM(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CSM_CONFIG", "")
+	run := newProcessRun(t, binary)
+	result, code := run.run(t, "--builder-executor", "fake", "--workspace", t.TempDir(), "--mock-scenario", "verify_rework")
+	assertProcessTerminal(t, result, code, 0, workflow.StatusCompleted)
+
+	args := []string{"--run-id", run.id, "--state-dir", run.stateDir}
+	getStatus := func(command ...string) []byte {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := Run(t.Context(), append(command, args...), &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("%v: exit %d, stdout %q, stderr %q", command, code, &stdout, &stderr)
+		}
+		return stdout.Bytes()
+	}
+	status := getStatus("status")
+	if inspected := getStatus("runs", "inspect"); !bytes.Equal(status, inspected) {
+		t.Fatalf("runs inspect differs from status: %s and %s", inspected, status)
+	}
+	var snapshot statusResult
+	if err := json.Unmarshal(status, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.TokenUsage == nil {
+		t.Fatal("status did not report token usage")
+	}
+	usage := snapshot.TokenUsage
+	if len(usage.Steps) != 2 || usage.LastStep == nil || usage.LastStep.StepID != "step-002-fake" ||
+		usage.LastStep.ExecutionMode != workflow.ExecutionModeVerifyRework || usage.LastStep.Usage.TotalTokens != 30 ||
+		usage.RunTotal.Completeness != "complete" || usage.RunTotal.Scope != "executor_only" ||
+		!usage.RunTotal.ExcludesExternalRoles || usage.RunTotal.KnownSteps != 2 || usage.RunTotal.TotalTokens != 60 ||
+		!usage.RunTotal.UncachedInputKnown || usage.RunTotal.UncachedInputTokens != 40 {
+		t.Fatalf("multiple steps in one invocation: %+v", usage)
+	}
+	for _, step := range usage.Steps {
+		assertExecutorFileMode(t, filepath.Join(run.stateDir, run.id, "artifacts", step.StepID, "usage.json"), 0o600)
+	}
+
+	// Recreate the observable state of a pre-P4.5 v3 run. The snapshot
+	// retains only the most recent build's usage.
+	for _, step := range usage.Steps {
+		if err := os.Remove(filepath.Join(run.stateDir, run.id, "artifacts", step.StepID, "usage.json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metaPath := filepath.Join(run.stateDir, run.id, "run.json")
+	var meta storage.RunMetadata
+	if err := json.Unmarshal(readExecutorFile(t, metaPath), &meta); err != nil {
+		t.Fatal(err)
+	}
+	legacy := &meta.StateSnapshot.BuildResult.Observed.Usage
+	legacy.Known, legacy.UncachedInputTokens = false, 0
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(getStatus("runs", "inspect"), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	usage = snapshot.TokenUsage
+	if usage.LastStep == nil || !usage.LastStep.Known || usage.LastStep.Usage.UncachedInputTokens != 20 ||
+		usage.RunTotal.Completeness != "partial" || usage.RunTotal.TotalTokens != 30 ||
+		usage.RunTotal.KnownSteps != 1 || usage.RunTotal.UnknownSteps != 1 {
+		t.Fatalf("pre-P4.5 v3 usage fallback: %+v", usage)
 	}
 }

@@ -436,7 +436,7 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 			CommandsRun:  []string{"simulated command"},
 		},
 		Session: executor.SessionRef{Executor: Name, Action: executor.SessionAction(opts.action)},
-		Usage:   executor.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30},
+		Usage:   executor.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30, Known: true},
 	}
 	if opts.scenario == scenarioCredentialEcho {
 		token := os.Getenv(echoTokenEnv)

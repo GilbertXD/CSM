@@ -639,3 +639,120 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 		t.Fatalf("%s permissions = %o, want %o", path, info.Mode().Perm(), want)
 	}
 }
+
+func TestRecordAndSummarizeRunUsage(t *testing.T) {
+	store, _ := createTestRun(t)
+	meta := RunMetadata{
+		RunID: testRunID, Status: workflow.StatusRunning, Workspace: t.TempDir(),
+		RoleModes:         workflow.RoleModes{Builder: workflow.RoleModeExecutor}.WithDefaults(),
+		ExecutorSelection: workflow.ExecutorSelection{Builder: "fake"},
+	}
+	if err := store.Commit(meta, workflow.ExecutionTrace{StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	summary := func() workflow.RunTokenUsageSummary { return store.SummarizeRunUsage(testRunID, meta) }
+	if got := summary(); got.LastStep != nil || got.Steps == nil || got.RunTotal.Completeness != "none" {
+		t.Fatalf("run without allocations: %+v", got)
+	}
+	allocate := func(mode workflow.ExecutionMode) StepAllocation {
+		t.Helper()
+		step, err := store.AllocateStep(testRunID, "fake", mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return step
+	}
+	first := allocate(workflow.ExecutionModeBuild)
+	if got := summary(); got.LastStep == nil || got.LastStep.Known || got.RunTotal.Completeness != "unknown" {
+		t.Fatalf("run without usage observations: %+v", got)
+	}
+	usage := workflow.TokenUsage{
+		InputTokens: 20, CachedInputTokens: 5, OutputTokens: 8, ReasoningOutputTokens: 4, TotalTokens: 28, Known: true,
+	}
+	for range 2 {
+		if err := store.RecordStepUsage(testRunID, first.StepID, "fake", workflow.ExecutionModeBuild, true, usage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertMode(t, filepath.Join(first.StepArtifactDir, "usage.json"), 0o600)
+	if got := summary(); got.RunTotal.Completeness != "complete" || got.RunTotal.KnownSteps != 1 || got.RunTotal.TotalTokens != 28 {
+		t.Fatalf("recorded and retried same step: %+v", got)
+	}
+
+	copyDir := filepath.Join(filepath.Dir(first.StepArtifactDir), "step-000-copy")
+	if err := os.Mkdir(copyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"intent.json", "usage.json"} {
+		data, err := os.ReadFile(filepath.Join(first.StepArtifactDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "usage.json" {
+			data = bytes.Replace(data, []byte(`"total_tokens":28`), []byte(`"total_tokens":999`), 1)
+		}
+		if err := os.WriteFile(filepath.Join(copyDir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	second := allocate(workflow.ExecutionModeVerifyRework)
+	third := allocate(workflow.ExecutionModeReviewRework)
+	meta.StateSnapshot.BuildResult = &workflow.BuilderOutput{Observed: &workflow.ObservedSummary{
+		StepID: second.StepID,
+		Usage:  workflow.TokenUsage{InputTokens: 7, CachedInputTokens: 2, OutputTokens: 5, TotalTokens: 12},
+	}}
+	if err := store.RecordStepUsage(testRunID, third.StepID, "fake", workflow.ExecutionModeReviewRework, false, workflow.TokenUsage{}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := summary()
+	want := workflow.TokenUsageBreakdown{
+		InputTokens: 27, CachedInputTokens: 7, UncachedInputTokens: 20, UncachedInputKnown: true,
+		OutputTokens: 13, ReasoningOutputTokens: 4, TotalTokens: 40,
+	}
+	if got.RunTotal.TokenUsageBreakdown != want || got.RunTotal.Scope != "executor_only" ||
+		!got.RunTotal.ExcludesExternalRoles || !strings.Contains(got.RunTotal.Note, "agy") ||
+		got.RunTotal.Completeness != "partial" || got.RunTotal.KnownSteps != 2 || got.RunTotal.UnknownSteps != 1 ||
+		got.RunTotal.TotalSteps != 3 || len(got.Steps) != 3 || got.LastStep == nil || got.LastStep.StepID != third.StepID {
+		t.Fatalf("run usage from unique steps: %+v", got)
+	}
+	if got.Steps[0].StepID != first.StepID || !got.Steps[0].OK || got.Steps[0].Usage.TotalTokens != 28 ||
+		got.Steps[1].StepID != second.StepID || !got.Steps[1].Known || !got.Steps[1].OK || got.Steps[1].Usage.UncachedInputTokens != 5 ||
+		got.Steps[2].Known || got.Steps[2].OK || got.Steps[2].Usage.UncachedInputKnown {
+		t.Fatalf("per-step usage and fallback: %+v", got.Steps)
+	}
+
+	if err := os.Remove(filepath.Join(third.StepArtifactDir, "usage.json")); err != nil {
+		t.Fatal(err)
+	}
+	meta.Error = &workflow.ErrorInfo{Diagnostics: &workflow.FailureDiagnostics{
+		StepID: third.StepID, Usage: workflow.TokenUsage{InputTokens: 4, CachedInputTokens: 5, OutputTokens: 1, TotalTokens: 5},
+	}}
+	got = summary()
+	if !got.LastStep.Known || got.LastStep.OK || got.LastStep.Usage.UncachedInputKnown || got.LastStep.Usage.UncachedInputTokens != 0 ||
+		got.RunTotal.Completeness != "complete" || got.RunTotal.KnownSteps != 3 || got.RunTotal.UncachedInputKnown ||
+		got.RunTotal.TotalTokens != 45 {
+		t.Fatalf("legacy failed step with inconsistent cached usage: %+v", got)
+	}
+	if err := store.RecordStepUsage(testRunID, "../"+first.StepID, "fake", workflow.ExecutionModeBuild, true, usage); err == nil {
+		t.Fatal("usage writer accepted an unsafe step ID")
+	}
+	if err := store.RecordStepUsage(testRunID, first.StepID, "fake", workflow.ExecutionModeReplan, true, usage); err == nil {
+		t.Fatal("usage writer accepted an execution mode that disagrees with the allocation")
+	}
+}
+
+func TestListRunsMissingStateDir(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "missing")
+	store, err := New(root, testGraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ListRuns(ListRunsOptions{})
+	if err != nil || got.StateDir != root || got.Total != 0 || got.Runs == nil || len(got.Runs) != 0 {
+		t.Fatalf("list missing state root: %+v, %v", got, err)
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("listing changed the missing root: %v", err)
+	}
+}

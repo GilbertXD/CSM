@@ -216,7 +216,7 @@ func TestFakeExecutorReportsSimulation(t *testing.T) {
 		got.Observed.SecurityBoundary.SandboxMode != "none" {
 		t.Fatalf("inconsistent simulation: %+v, %v", got, err)
 	}
-	if want := (executor.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30}); got.Observed.Usage != want {
+	if want := (executor.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30, Known: true}); got.Observed.Usage != want {
 		t.Fatalf("observed simulated usage = %+v, want %+v", got.Observed.Usage, want)
 	}
 	log, err := os.ReadFile(got.Observed.Artifacts.StdoutLog)

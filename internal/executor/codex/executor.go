@@ -122,7 +122,10 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 
 	child, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stream := eventStream{cancel: cancel, turnDone: make(chan struct{}), transportLimit: cfg.MaxConsecutiveTransportErrors}
+	stream := eventStream{
+		cancel: cancel, turnDone: make(chan struct{}), transportLimit: cfg.MaxConsecutiveTransportErrors,
+		continuing: req.Session.Action == executor.SessionActionContinue,
+	}
 	if stream.transportLimit == 0 {
 		stream.transportLimit = 3
 	}

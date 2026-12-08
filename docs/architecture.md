@@ -12,10 +12,20 @@
 | `internal/executor/contracttest` | Shared conformance tests using controlled adapter fixtures |
 | `internal/roleadapter` | Builder prompts, step allocation, and translation from executor results to workflow state |
 | `internal/orchestration` | Eino graph compilation, LocalState, routing, callbacks, interrupt handling, and checkpoint resume |
-| `internal/storage` | Run directories, atomic writes, version and integrity validation, and process locks |
-| `internal/cli` and `cmd/csm` | Run, status, and resume commands, payload decoding, process signals, JSON output, diagnostics, and exit codes |
+| `internal/storage` | Run directories, atomic writes, snapshot validation, process locks, run listing, and step usage |
+| `internal/cli` and `cmd/csm` | Command specs, executor descriptors, discovery, workflow commands, signal handling, and JSON output |
 
 Eino imports live in `internal/orchestration`. The executor core uses the Go standard library. Its subpackages build on that contract independently of workflow and Eino. A package import test checks these boundaries.
+
+## CLI discovery and versioning
+
+`CommandSpec` defines the command tree, aliases, usage, exit codes, and examples. Its `FlagSpec` entries build the real Go `FlagSet` for each command. Text help and deterministic `help --json` read those same flag registrations for names, types, defaults, and descriptions. JSON help also publishes required flags and dotted `config_schema` keys derived from the runtime configuration types. Help exits before dispatch, so asking for help on a workflow command requires no workspace, config, or run state.
+
+`csm version` uses Go build metadata for the version, revision, and toolchain and reports the storage and graph versions, skill protocol, default paths, and registered executor names. Release the binary and Antigravity skill from the same revision and check `skill_protocol_version` and available executor capabilities in the environment that runs `agy`. See [the CLI and skill installation workflow](../README.md#install-or-update).
+
+Each built-in `ExecutorDescriptor` provides its capabilities, security defaults, supported flags and config keys, local inspection hooks, and Builder factory. `executors list` and `executors inspect` read those descriptors, and `run` and `resume` use them to choose the Builder. The descriptors define the boundary for a future P5 Registry and instance lifecycle.
+
+`executors list` and `executors inspect` use local lookup, filesystem metadata, and credential-presence checks with zero subprocess launches or network requests. `config show` and `config validate` share the loader used for new runs and stay offline. Only the explicit discovery command `executors check` may use the network. It checks configuration, binary, auth prerequisites, proxy, an optional workspace, and upstream connectivity when preflight is enabled. A successful preflight demonstrates connectivity. All readiness and inspection responses leave live authentication, token validity, and quota unverified.
 
 ## Executor contract
 
@@ -35,7 +45,7 @@ The Unix subprocess runtime streams bounded stdout lines and retains a bounded s
 
 1. Implement `internal/executor/<name>/<name>.go`. Implement the four contract methods, validate policy and session requests, and translate agent output into the matching result and error. Reuse `executor.RunProcess` for local binaries. Report capabilities and enforcement based on the adapter's actual behavior.
 2. Add `internal/executor/<name>/<name>_test.go`. Run `contracttest.Run` with a factory and controlled scenario hooks. The suite always exercises preflight, result and error agreement, timeout, idle progress, process cleanup, credential redaction, and directory isolation. Each capability branch tests support or fail-closed behavior.
-3. Add the selector for the new executor in `internal/cli/cli.go` and cover its selection and persisted behavior in `internal/cli/cli_test.go`. The existing `BuilderExecutorAdapter` supplies prompts, session routing, and step allocation to any implementation of the contract. Document the new CLI name and any required options in `README.md` and `skills/csm/SKILL.md`.
+3. Add its descriptor in `internal/cli/executors.go` and verify discovery, selection, and persistence in the CLI tests. Define new flags through the command specs. The existing `BuilderExecutorAdapter` supplies prompts, session routing, and step allocation to any implementation of the contract.
 
 The Eino graph uses the same Builder interface for each adapter.
 
@@ -91,9 +101,11 @@ The state root is selected by `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/
 | `trace.jsonl` | One ordered JSON trace event per line |
 | `run.json` | Commit point containing schema and graph versions, run and role metadata, limits, mock cursors, state snapshot, pending interrupt, and SHA-256 hashes and trace counters |
 
-CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. P4 requires `StorageSchemaVersion = 3` and `GraphVersion = "csm-p4-v1"`. Readers reject incompatible metadata and checkpoints, including schemas `1` and `2` and graphs `csm-p2-v1` and `csm-p3-v1`. Start a fresh run after a version mismatch. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
+CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. P4.5 keeps `StorageSchemaVersion = 3` and `GraphVersion = "csm-p4-v1"`, including the Eino checkpoint format. Status and resume reject incompatible metadata and checkpoints, including schemas `1` and `2` and graphs `csm-p2-v1` and `csm-p3-v1`. Start a fresh run after a version mismatch. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
 
 Resume parses IDs and payload syntax, acquires the lock, checks the committed snapshot, and validates the response against its pending interrupt. These steps leave run files unchanged on failure. CSM publishes `running` in `run.json` before calling Eino. While that process runs, status can report the active lock and the last committed trace. The operating system releases the lock if the process is killed. A leftover `running` snapshot and every terminal status are ineligible for resume.
+
+`runs list` returns an empty list for an absent state root. It checks each run independently and probes locks without waiting or creating files. Legacy versions, unreadable metadata, broken traces, and publication races are reported on the affected entry. A readable older snapshot can have `compatible: false`. Running snapshots remain visible, with `active_lock` distinguishing an execution that holds its lock from an unlocked snapshot. Stray files and directories without run markers are ignored. The list filters by status, sorts by `updated_at` descending and then by run ID ascending, and reports the match count before applying a limit. `runs inspect` shares the handler and flag definitions of `status`.
 
 ### Executor directories and credentials
 
@@ -107,16 +119,25 @@ Under the run lock, the store creates the step directory exclusively, writes its
 
 Run and executor directories use `0700`, and framework files use `0600`. The run metadata stores the selected executor, workspace, non-sensitive Builder policy and runtime configuration, session reference, and step cursor. The runtime treats the environment as launch-only data. It redacts non-empty credential values identified by sensitive environment key names from events, captured stderr diagnostics, and error summaries. Adapters redact agent-reported fields before they enter workflow metadata. Raw stdout and stderr logs and agent result files preserve the subprocess bytes, which may contain credentials. Apply the same access restrictions to copies of those artifacts.
 
+### Executor token accounting
+
+The Builder adapter forwards usage from both successful and failed allocated steps to storage. Storage atomically publishes a private `usage.json` in the existing artifact directory. Each file is keyed to the step intent, so retrying a write replaces that step's observation. Workflow state retains the latest successful observation or failure diagnostics with additive counters that older v3 data can omit.
+
+Status derives `token_usage.steps` from unique intents in allocation order and exposes the latest entry as `last_step`. Older v3 runs without a usage record can recover a matching step's usage from the saved build observation or failure diagnostics. For older steps whose usage was never persisted, only their allocations are known.
+
+`run_total` sums the known entries and reports the numbers of known, unknown, and total steps. Completeness is `complete` when every step has usage, `partial` when at least one known and one unknown step exist, `unknown` when only unknown steps exist, and `none` when the run has no allocations. Uncached input is derived when total input and cached input are consistent. The aggregate flags uncached input as known when every contributing known step has a valid uncached count. Reasoning output is a subset of output tokens. The scope is `executor_only`, which covers the Codex Builder's observations and the Fake Executor's simulated counts. Usage by external Planner and Reviewer processes, including `agy`, is outside this scope.
 
 ## Codex CLI Executor
 
-Select Codex with `--builder-executor codex --workspace <directory>`. CSM uses the same Builder adapter and subprocess runtime as the Fake Executor. The adapter interprets Codex JSONL for turn state, thread ID, progress, and input, cached input, output, and total tokens. It validates the final JSON against the Builder result schema. Ordinary reconnect and model-refresh messages leave the effective-progress timer alone. Repeated upstream transport failures end the attempt with an environment error. After a completed turn and a valid result, a short grace period lets Codex exit.
+Select Codex with `--builder-executor codex --workspace <directory>`. CSM uses the same Builder adapter and subprocess runtime as the Fake Executor. The adapter interprets Codex JSONL for turn state, thread ID, progress, and token usage. It validates the final JSON against the Builder result schema. Ordinary reconnect and model-refresh messages leave the effective-progress timer alone. Repeated upstream transport failures end the attempt with an environment error. After a completed turn and a valid result, a short grace period lets Codex exit.
+
+The adapter prefers explicit turn usage. Cumulative snapshots update counters by maximum, and repeated observations never add a second copy of the same counts. During continuation, the adapter can subtract a pre-turn baseline or use step-level usage such as `last_token_usage`. A continued session whose only evidence is a session total without a baseline has unknown step usage. The adapter also reads `reasoning_output_tokens` or the fallback `output_tokens_details.reasoning_tokens` when available.
 
 ### Codex home and artifacts
 
 - `InstanceConfigDir` contains the CSM-managed output-schema template.
 - `SessionDataDir` is the private per-run `CODEX_HOME`. It retains Codex sessions across Builder steps and separate CLI invocations. An explicit continuation uses `codex exec resume <thread_id>` with the current sandbox policies and requires a matching thread ID in the events. Missing sessions, failed turns, and invalid results end the attempt.
-- `StepArtifactDir` contains the prompt's output schema, result JSON, pre-launch intent, and raw logs. It also has a private `tmp/` passed as `TMPDIR` and exposed to tools as a writable directory.
+- `StepArtifactDir` contains the prompt's output schema, result JSON, pre-launch intent, usage record, and raw logs. It also has a private `tmp/` passed as `TMPDIR` and exposed to tools as a writable directory.
 
 Codex receives an allowlisted environment with isolated `HOME`, `CODEX_HOME`, and `TMPDIR`. Supply `OPENAI_API_KEY` in the launch environment to use API key authentication. For OAuth, CSM defaults to the desktop `~/.codex/auth.json` or accepts a source path via `--codex-auth-source`. It copies the file atomically as a regular `0600` file and rejects a symlink at the isolated destination. New steps reuse the private copy so a Codex refresh can update its own credentials. The copy shares the upstream account and account-level limits. When present, CSM can also copy the desktop model cache.
 
@@ -124,7 +145,7 @@ The adapter enforces `workspace-write`, approval mode `never`, and `sandbox_work
 
 ### Runtime configuration
 
-CSM reads `--config`, then `CSM_CONFIG`, then `~/.csm/config.json` if present. Flags override values from the selected file. Invalid JSON or proxy URLs with embedded credentials fail validation. This example configures an HTTPS proxy and an explicit binary.
+CSM reads `--config`, then `CSM_CONFIG`, then `~/.csm/config.json` if present. Flags override values from the selected file. Validation rejects malformed JSON, unknown fields, invalid instance names and timeouts, and proxy URLs with embedded credentials. This example configures an HTTPS proxy and an explicit binary.
 
 ```json
 {

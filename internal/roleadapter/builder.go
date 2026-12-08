@@ -24,6 +24,7 @@ type BuilderExecutorAdapter struct {
 	Policy        executor.Policy
 	SessionAction workflow.SessionAction
 	AllocateStep  StepAllocator
+	OnStepUsage   func(stepID, executorName string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage)
 }
 
 var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
@@ -70,6 +71,12 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		InstanceConfigDir: step.InstanceConfigDir, SessionDataDir: step.SessionDataDir, StepArtifactDir: step.StepArtifactDir,
 	}
 	diagnostics = &workflow.FailureDiagnostics{StepID: step.StepID, ExitCode: -1, ArtifactDir: step.StepArtifactDir}
+	ok := false
+	if a.OnStepUsage != nil {
+		defer func() {
+			a.OnStepUsage(step.StepID, a.Executor.Name(), in.ExecutionMode, ok, diagnostics.Usage)
+		}()
+	}
 	if err := validateAllocation(a.Workspace, step, dirs); err != nil {
 		return fail(errorCode(err, "env_error"), err)
 	}
@@ -82,7 +89,13 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	diagnostics.ExitCode = observed.ExitCode
 	diagnostics.StderrTail = redactor.String(observed.StderrTail)
 	diagnostics.StdoutLog, diagnostics.StderrLog, diagnostics.OutputFile = observed.Artifacts.StdoutLog, observed.Artifacts.StderrLog, observed.Artifacts.OutputFile
-	diagnostics.Usage, diagnostics.Session = workflow.TokenUsage(observed.Usage), a.observedSession(observed.Session)
+	usage := observed.Usage
+	uncached, _ := usage.UncachedInputTokens()
+	diagnostics.Usage = workflow.TokenUsage{
+		InputTokens: usage.InputTokens, CachedInputTokens: usage.CachedInputTokens, UncachedInputTokens: uncached,
+		OutputTokens: usage.OutputTokens, TotalTokens: usage.TotalTokens, ReasoningOutputTokens: usage.ReasoningOutputTokens, Known: usage.Known,
+	}
+	diagnostics.Session = a.observedSession(observed.Session)
 	if err != nil || !result.OK {
 		code := string(result.FailureKind)
 		if code == "" || result.FailureKind == executor.FailureNone {
@@ -126,6 +139,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 			out.Summary = report.Summary
 		}
 	}
+	ok = true
 	return out.Clone(), nil
 }
 

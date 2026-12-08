@@ -43,6 +43,34 @@ type FailureDiagnostics struct {
 	Session     *SessionRef `json:"session,omitempty"`
 }
 
+// StepTokenUsage records the outcome and usage of one allocated executor step.
+type StepTokenUsage struct {
+	StepID        string              `json:"step_id"`
+	Executor      string              `json:"executor"`
+	ExecutionMode ExecutionMode       `json:"execution_mode"`
+	OK            bool                `json:"ok"`
+	Known         bool                `json:"known"`
+	Usage         TokenUsageBreakdown `json:"usage"`
+}
+
+// RunTokenUsageSummary is derived from per-step artifacts at inspection time.
+type RunTokenUsageSummary struct {
+	LastStep *StepTokenUsage    `json:"last_step"`
+	Steps    []StepTokenUsage   `json:"steps"`
+	RunTotal ExecutorTokenTotal `json:"run_total"`
+}
+
+type ExecutorTokenTotal struct {
+	Scope                 string `json:"scope"`
+	ExcludesExternalRoles bool   `json:"excludes_external_roles"`
+	Note                  string `json:"note"`
+	KnownSteps            int    `json:"known_steps"`
+	UnknownSteps          int    `json:"unknown_steps"`
+	TotalSteps            int    `json:"total_steps"`
+	Completeness          string `json:"completeness"`
+	TokenUsageBreakdown
+}
+
 type ErrorInfo struct {
 	Code        string              `json:"code"`
 	Message     string              `json:"message"`

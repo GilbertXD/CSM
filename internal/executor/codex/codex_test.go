@@ -510,3 +510,72 @@ func TestPreflightTimeoutAndCredentials(t *testing.T) {
 		t.Fatalf("disabled preflight: %v, dials=%d", err, dials)
 	}
 }
+
+func TestUsageEvents(t *testing.T) {
+	const (
+		snapshot = `{"type":"token_count","info":{"total_token_usage":{"input_tokens":24,"cached_input_tokens":6,"output_tokens":12,"reasoning_output_tokens":3}}}`
+		older    = `{"type":"event_msg","payload":{"info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":9,"reasoning_output_tokens":2}}}}`
+		last     = `{"type":"token_count","last_token_usage":{"input_tokens":15,"cached_input_tokens":4,"output_tokens":4,"output_tokens_details":{"reasoning_tokens":2}}}`
+		finished = `{"type":"turn.completed"}`
+		started  = `{"type":"turn.started"}`
+	)
+	for _, tc := range []struct {
+		name       string
+		continuing bool
+		lines      []string
+		want       executor.Usage
+	}{
+		{
+			name:  "unknown",
+			lines: []string{finished},
+		},
+		{
+			name:  "known zero",
+			lines: []string{`{"type":"turn.completed","usage":{}}`},
+			want:  executor.Usage{Known: true},
+		},
+		{
+			name:  "repeated and out of order cumulative snapshots",
+			lines: []string{started, older, snapshot, older, last, snapshot, finished, finished},
+			want:  executor.Usage{InputTokens: 24, CachedInputTokens: 6, OutputTokens: 12, ReasoningOutputTokens: 3, TotalTokens: 36, Known: true},
+		},
+		{
+			name: "turn usage takes precedence over snapshots and captures reasoning details",
+			lines: []string{
+				started, snapshot, last,
+				`{"type":"turn.completed","usage":{"input_tokens":18,"cached_input_tokens":4,"output_tokens":7,"total_tokens":26,"output_tokens_details":{"reasoning_tokens":2}}}`,
+				snapshot, finished,
+			},
+			want: executor.Usage{InputTokens: 18, CachedInputTokens: 4, OutputTokens: 7, ReasoningOutputTokens: 2, TotalTokens: 26, Known: true},
+		},
+		{
+			name: "continuation computes delta from pre-turn baseline", continuing: true,
+			lines: []string{older, started, snapshot, snapshot, older, finished},
+			want:  executor.Usage{InputTokens: 4, CachedInputTokens: 1, OutputTokens: 3, ReasoningOutputTokens: 1, TotalTokens: 7, Known: true},
+		},
+		{
+			name: "continued session with no baseline uses last usage", continuing: true,
+			lines: []string{started, snapshot, last, last, finished},
+			want:  executor.Usage{InputTokens: 15, CachedInputTokens: 4, OutputTokens: 4, ReasoningOutputTokens: 2, TotalTokens: 19, Known: true},
+		},
+		{
+			name: "continued session with only life-to-date usage", continuing: true,
+			lines: []string{started, snapshot, finished},
+		},
+		{
+			name:  "failed turn also reports usage",
+			lines: []string{`{"type":"turn.failed","message":"fixture failed","usage":{"input_tokens":13,"cached_input_tokens":2,"output_tokens":6,"reasoning_output_tokens":0,"output_tokens_details":{"reasoning_tokens":4}}}`},
+			want:  executor.Usage{InputTokens: 13, CachedInputTokens: 2, OutputTokens: 6, TotalTokens: 19, Known: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := eventStream{continuing: tc.continuing, turnDone: make(chan struct{})}
+			for _, line := range tc.lines {
+				stream.classify(line)
+			}
+			if stream.usage != tc.want {
+				t.Fatalf("usage = %+v, want %+v", stream.usage, tc.want)
+			}
+		})
+	}
+}

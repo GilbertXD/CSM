@@ -73,10 +73,35 @@ type SelfReportedSummary struct {
 }
 
 type TokenUsage struct {
-	InputTokens       int64 `json:"input_tokens"`
-	CachedInputTokens int64 `json:"cached_input_tokens"`
-	OutputTokens      int64 `json:"output_tokens"`
-	TotalTokens       int64 `json:"total_tokens"`
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	TotalTokens           int64 `json:"total_tokens"`
+	UncachedInputTokens   int64 `json:"uncached_input_tokens,omitempty"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens,omitempty"`
+	Known                 bool  `json:"known,omitempty"`
+}
+
+// TokenUsageBreakdown reports each counter explicitly, including zero counts.
+type TokenUsageBreakdown struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	UncachedInputTokens   int64 `json:"uncached_input_tokens"`
+	UncachedInputKnown    bool  `json:"uncached_input_known"`
+	OutputTokens          int64 `json:"output_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+	TotalTokens           int64 `json:"total_tokens"`
+}
+
+func (u TokenUsage) Breakdown() TokenUsageBreakdown {
+	uncached, ok := (executor.Usage{
+		InputTokens: u.InputTokens, CachedInputTokens: u.CachedInputTokens, Known: u.Known,
+	}).UncachedInputTokens()
+	return TokenUsageBreakdown{
+		InputTokens: u.InputTokens, CachedInputTokens: u.CachedInputTokens,
+		UncachedInputTokens: uncached, UncachedInputKnown: ok,
+		OutputTokens: u.OutputTokens, ReasoningOutputTokens: u.ReasoningOutputTokens, TotalTokens: u.TotalTokens,
+	}
 }
 
 type ObservedSummary struct {

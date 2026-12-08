@@ -33,7 +33,7 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 		workflow.ExecutionModeBuild, workflow.ExecutionModeVerifyRework,
 		workflow.ExecutionModeReviewRework, workflow.ExecutionModeReplan,
 	}
-	var calls int
+	var calls, usageCalls int
 	var previousDirs executor.ExecutionDirs
 	ex := stubExecutor{
 		caps: executor.Capabilities{SessionResume: true},
@@ -86,14 +86,24 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 				Observed: executor.ObservedExecution{
 					StepID: req.StepID, ExitCode: 0, SecurityBoundary: executor.SecurityBoundary{WorkspacePath: workspace},
 					Session: executor.SessionRef{Executor: "stub", SessionID: "session", Action: req.Session.Action},
-					Usage:   executor.Usage{InputTokens: 12, CachedInputTokens: 3, OutputTokens: 4, TotalTokens: 16},
+					Usage:   executor.Usage{InputTokens: 12, CachedInputTokens: 3, OutputTokens: 4, TotalTokens: 16, ReasoningOutputTokens: 2, Known: true},
 				},
 			}, nil
 		},
 	}
+	wantUsage := workflow.TokenUsage{
+		InputTokens: 12, CachedInputTokens: 3, UncachedInputTokens: 9, OutputTokens: 4, TotalTokens: 16, ReasoningOutputTokens: 2, Known: true,
+	}
 	adapter := BuilderExecutorAdapter{
 		Executor: ex, Workspace: workspace, AllocateStep: allocate,
 		Policy: executor.Policy{Model: "test-model", Effort: "high", Env: map[string]string{"API_TOKEN": secret}},
+		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) {
+			if usageCalls >= len(modes) || calls != usageCalls+1 || mode != modes[usageCalls] ||
+				stepID != filepath.Base(previousDirs.StepArtifactDir) || name != "stub" || !ok || usage != wantUsage {
+				t.Fatalf("usage callback for %s %s: success %t, usage %+v", name, stepID, ok, usage)
+			}
+			usageCalls++
+		},
 	}
 	in := workflow.BuilderInput{
 		TaskID: "task", Requirement: "test requirement", Feedback: "test feedback",
@@ -106,7 +116,7 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 			out.Reported == nil || !out.Reported.Unverified || out.Reported.FilesChanged[0] != "tested.go" ||
 			out.Reported.CommandsRun[0] != "[REDACTED]" || out.Observed == nil || out.Observed.Session == nil ||
 			out.Observed.Session.SessionID != "session" || out.Observed.ArtifactDir != previousDirs.StepArtifactDir ||
-			out.Observed.SecurityBoundary.WorkspacePath != workspace || out.Observed.Usage != (workflow.TokenUsage{InputTokens: 12, CachedInputTokens: 3, OutputTokens: 4, TotalTokens: 16}) {
+			out.Observed.SecurityBoundary.WorkspacePath != workspace || out.Observed.Usage != wantUsage || usageCalls != calls {
 			t.Fatalf("incorrect mapped builder result: %+v, %v", out, err)
 		}
 		in.Session = *out.Observed.Session
@@ -228,18 +238,28 @@ func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 func TestBuilderFailureDiagnostics(t *testing.T) {
 	workspace, _, allocate := newAdapterStore(t)
 	const secret = "adapter-diagnostic-secret"
+	var usageCalls int
+	wantUsage := workflow.TokenUsage{
+		InputTokens: 13, CachedInputTokens: 3, UncachedInputTokens: 10, OutputTokens: 6, TotalTokens: 19, ReasoningOutputTokens: 2, Known: true,
+	}
 	adapter := BuilderExecutorAdapter{
 		Workspace: workspace, AllocateStep: allocate, Policy: executor.Policy{Env: map[string]string{"API_TOKEN": secret}},
 		Executor: stubExecutor{execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
 			return executor.ExecuteResult{
 				Outcome: executor.OutcomeFailed, FailureKind: executor.FailureExecutionError,
 				Observed: executor.ObservedExecution{
-					ExitCode: 43, StderrTail: "credential " + secret, Usage: executor.Usage{TotalTokens: 19},
+					ExitCode: 43, StderrTail: "credential " + secret, Usage: executor.Usage{InputTokens: 13, CachedInputTokens: 3, OutputTokens: 6, TotalTokens: 19, ReasoningOutputTokens: 2, Known: true},
 					Session:   executor.SessionRef{SessionID: "failed-thread", Action: executor.SessionActionNew},
 					Artifacts: executor.Artifacts{StderrLog: filepath.Join(req.Dirs.StepArtifactDir, "stderr.log")},
 				},
 			}, &executor.ExecutionError{Outcome: executor.OutcomeFailed, Kind: executor.FailureExecutionError, Message: "error " + secret}
 		}},
+		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) {
+			if stepID != "step-001-stub" || name != "stub" || mode != workflow.ExecutionModeBuild || ok || usage != wantUsage {
+				t.Fatalf("failed step callback: %s %s %s %+v", name, stepID, mode, usage)
+			}
+			usageCalls++
+		},
 	}
 	output, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
 	var failure workflow.DiagnosticError
@@ -248,7 +268,7 @@ func TestBuilderFailureDiagnostics(t *testing.T) {
 	}
 	diag := failure.FailureDiagnostics()
 	if diag == nil || diag.StepID != "step-001-stub" || diag.ExitCode != 43 || diag.StderrTail != "credential [REDACTED]" ||
-		diag.StderrLog != filepath.Join(diag.ArtifactDir, "stderr.log") || diag.Usage.TotalTokens != 19 ||
+		diag.StderrLog != filepath.Join(diag.ArtifactDir, "stderr.log") || diag.Usage != wantUsage || usageCalls != 1 ||
 		diag.Session == nil || diag.Session.SessionID != "failed-thread" {
 		t.Fatalf("missing diagnostic data: %+v", diag)
 	}
