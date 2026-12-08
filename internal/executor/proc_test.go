@@ -55,6 +55,8 @@ func TestProcessHelper(t *testing.T) {
 		}
 		fmt.Printf("prompt: %s\n", input)
 		fmt.Fprint(os.Stderr, "stderr: "+os.Getenv("PRIVATE_TOKEN"))
+	case "environment":
+		fmt.Fprintf(os.Stderr, "%s|%s|%s", os.Getenv("CSM_INHERITED_VAR"), os.Getenv("CSM_SELECTED_VAR"), os.Getenv("PRIVATE_TOKEN"))
 	case "noisy":
 		for {
 			fmt.Fprintln(os.Stdout, "noise")
@@ -434,5 +436,30 @@ func assertProcessFailure(t *testing.T, err error, outcome OutcomeStatus, kind F
 	}
 	if cause != nil && !errors.Is(err, cause) {
 		t.Fatalf("error = %v, want wrapped %v", err, cause)
+	}
+}
+
+func TestProcessBaseEnvironment(t *testing.T) {
+	t.Setenv("CSM_INHERITED_VAR", "from-host")
+	t.Setenv("CSM_SELECTED_VAR", "from-host")
+	const secret = "replacement-credential-for-process"
+	for _, tc := range []struct {
+		name, inherited string
+		base            []string
+	}{
+		{name: "inherit", inherited: "from-host"},
+		{name: "replace", base: []string{"CSM_SELECTED_VAR=from-base", "PRIVATE_TOKEN=old-value"}},
+		{name: "empty", base: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := processRequest(t, "environment")
+			req.BaseEnv = tc.base
+			req.Policy.Env["CSM_SELECTED_VAR"] = "from-policy"
+			req.Policy.Env["PRIVATE_TOKEN"] = secret
+			got, err := RunProcess(t.Context(), req)
+			if want := tc.inherited + "|from-policy|[REDACTED]"; err != nil || got.StderrTail != want {
+				t.Fatalf("stderr tail = %q, want %q, error %v", got.StderrTail, want, err)
+			}
+		})
 	}
 }

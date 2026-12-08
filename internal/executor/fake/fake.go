@@ -87,6 +87,7 @@ func (f *Executor) Capabilities() executor.Capabilities {
 	}
 	return executor.Capabilities{
 		OutputSchema: true, StreamingEvents: true, SessionResume: true, InterruptedTurnRecovery: true,
+		PausedLimit: true,
 	}
 }
 
@@ -235,6 +236,7 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 	report := redactor.Reported(reply.Reported)
 	result.Reported = &report
 	result.Observed.Session = reply.Session
+	result.Observed.Usage = reply.Usage
 	if reply.Outcome == executor.OutcomePausedLimit {
 		return fail(failure(executor.OutcomePausedLimit, executor.FailurePausedLimit, report.Summary))
 	}
@@ -305,6 +307,7 @@ type workerReply struct {
 	Outcome  executor.OutcomeStatus   `json:"outcome"`
 	Reported executor.ReportedOutcome `json:"reported"`
 	Session  executor.SessionRef      `json:"session"`
+	Usage    executor.Usage           `json:"usage"`
 }
 
 func readWorkerReply(path string) (workerReply, error) {
@@ -433,6 +436,7 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 			CommandsRun:  []string{"simulated command"},
 		},
 		Session: executor.SessionRef{Executor: Name, Action: executor.SessionAction(opts.action)},
+		Usage:   executor.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30},
 	}
 	if opts.scenario == scenarioCredentialEcho {
 		token := os.Getenv(echoTokenEnv)

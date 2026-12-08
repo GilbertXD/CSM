@@ -78,7 +78,22 @@ func (req RunRequest) Validate() error {
 			return errors.New("unsupported builder session action")
 		}
 	}
+	if err := req.BuilderExecutorConfig.Validate(); err != nil {
+		return err
+	}
 	return req.Limits.Validate()
+}
+
+func (cfg ExecutorRuntimeConfig) Validate() error {
+	if cfg.InstanceName != "" {
+		if err := ValidateRunID(cfg.InstanceName); err != nil {
+			return errors.New("invalid builder executor instance name")
+		}
+	}
+	if cfg.PreflightTimeoutMs < 0 || cfg.PreflightTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
+		return errors.New("builder executor preflight timeout is out of range")
+	}
+	return cfg.Proxy.Validate()
 }
 
 func (limits RunLimits) Validate() error {

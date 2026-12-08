@@ -15,7 +15,7 @@ Run `csm run --task "Simulate adding a health check"` to execute a mock workflow
 - Use `--timeout 30s` on `run` or `resume` to bound that invocation. SIGINT or SIGTERM requests cancellation.
 - Use `--mock-scenario` to select `happy_path` (default), `verify_rework`, `review_revise`, `replan`, `verify_budget_exhausted`, `review_budget_exhausted`, `replan_budget_exhausted`, `builder_error`, or `slow`. Pass a JSON file path or inline JSON object with `--mock-config` to replace the scenario with a custom script.
 
-Capture stdout, stderr, and the process exit code separately. Parse stdout as one JSON object even when the process exits nonzero. Use `status`, `error`, `state`, and `trace` for factual reporting. CSM writes its `[MOCK]` diagnostics to stderr.
+Capture stdout, stderr, and the process exit code separately. Parse stdout as one JSON object even when the process exits nonzero. Use `status`, `error`, `state`, and `trace` for factual reporting. CSM writes diagnostics to stderr with `[CSM]` for Codex runs and `[MOCK]` for mock and Fake Executor runs.
 
 ## Exercise the Fake Executor
 
@@ -27,13 +27,31 @@ The Builder's `reported` section is unverified self-report. Its `observed` secti
 
 Executor storage has three directories per run. `InstanceConfigDir` stores shared configuration. `SessionDataDir` keeps sessions across steps and resumes. `StepArtifactDir` holds a unique step's logs, result, and pre-launch `intent.json`. CSM persists the selection, workspace, non-sensitive policy, and session metadata. Treat raw logs and raw results as private because they can contain credentials. Events, diagnostic tails, and summaries apply credential redaction.
 
-P3 requires storage schema `2` and graph version `csm-p3-v1`. A P2 run with schema `1` or graph `csm-p2-v1` fails closed. Start a fresh run with the current version.
+P4 requires storage schema `3` and graph version `csm-p4-v1`. Start a fresh run if CSM rejects an older schema or graph version.
 
-When adding an executor, implement the contract in `internal/executor/<name>/<name>.go` and run `contracttest.Run` against controlled fixtures in `<name>_test.go`. Add its selection in `internal/cli/cli.go` and test it in `internal/cli/cli_test.go`. The Builder adapter handles workflow integration for P4 Codex and future Daphnis adapters. [Architecture and integration details](../../docs/architecture.md#add-an-executor).
+When adding an executor, implement the contract in `internal/executor/<name>/<name>.go` and run `contracttest.Run` against controlled fixtures in `<name>_test.go`. Add its selection in `internal/cli/cli.go` and test it in `internal/cli/cli_test.go`. The shared Builder adapter handles workflow integration. [Architecture and integration details](../../docs/architecture.md#add-an-executor).
+
+## Run a Codex Builder with external agy roles
+
+Start CSM with External Planner (`agy`), Codex Builder, Mock Verifier, and External Reviewer (`agy`).
+
+```sh
+csm run --task "Implement the requested change" --run-id feature-run \
+  --planner-mode external --builder-executor codex --workspace /path/to/workspace \
+  --reviewer-mode external
+```
+
+When CSM pauses at `plan_required`, use the Planner input as the task for `agy` and ask it to write the plan JSON. Resume with the current interrupt ID and `--plan-file`. CSM runs the Codex Builder and Mock Verifier, then pauses at `review_required`. Give `agy` the Reviewer input and the evidence it needs to assess the change. Resume with the review JSON or decision flags. The Codex Builder performs real code execution. The Mock Verifier provides simulated verification.
+
+Set `--builder-model` and `--builder-effort` or put `builder_model` and `builder_effort` in `~/.csm/config.json`. Select a different config with `--config` or `CSM_CONFIG`. The `codex` object accepts `binary_path`, `auth_source`, `proxy` with `http_proxy`, `https_proxy`, `all_proxy`, and `no_proxy`, `preflight_enabled`, `preflight_timeout_ms`, and `allow_project_docs`. The corresponding CLI overrides are `--codex-bin`, `--codex-auth-source`, `--codex-http-proxy`, `--codex-https-proxy`, `--codex-all-proxy`, `--codex-no-proxy`, `--codex-preflight`, `--codex-preflight-timeout`, and `--codex-disable-project-docs`. Use URLs without embedded credentials. CSM persists the resolved settings for cross-process resume.
+
+Supply `OPENAI_API_KEY` via the process environment or use the default private copy of `~/.codex/auth.json`. An explicit auth source is a path. Keep API keys and credential contents out of configuration, prompts, and review payloads.
+
+Each Builder invocation starts a fresh Codex session by default. If the user requests continuation, pass `--builder-session-action=continue` on the resume command that triggers the next Builder step. CSM uses the saved thread ID from that run and reports a failure if continuation fails. Examine `error.diagnostics` for the exit code, redacted stderr tail, usage, session, and private artifact paths.
 
 ## Act as Planner or Reviewer
 
-For a new run, choose `--planner-mode external`, `--reviewer-mode external`, or both as requested. Omitted roles default to mock. The Builder can use the Fake Executor, and the Verifier uses a mock agent. A run with an external role reports `executor_mode: "hybrid"` and `simulated: true`. If the user supplies an existing run ID, begin with `csm status`.
+For a new run, choose `--planner-mode external`, `--reviewer-mode external`, or both as requested. Omitted roles default to mock. The Builder can use the Codex or Fake Executor, and the Verifier uses a mock agent. A run with an external role reports `executor_mode: "hybrid"` and `simulated: true`. If the user supplies an existing run ID, begin with `csm status`.
 
 1. Use the latest result or `csm status --run-id <run-id>` to obtain the current `interrupt`. Proceed only when `status` is `interrupted` and use that interrupt's exact `interrupt_id`.
 2. For `plan_required`, read `planner_input` and prepare a plan for the supplied requirement and plan version. If a previous plan and feedback are present, address the feedback in the new plan. Submit JSON with a non-blank `summary`, at least one non-blank entry in `steps`, and any `acceptance_criteria`. Use `csm resume --run-id <run-id> --interrupt-id <interrupt-id> --plan-json '<JSON>'` or supply the JSON path with `--plan-file`.

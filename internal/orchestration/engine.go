@@ -34,13 +34,14 @@ type graphSignal struct {
 type runKey struct{}
 
 type runData struct {
-	id          string
-	modes       workflow.RoleModes
-	state       workflow.State
-	components  workflow.Components
-	trace       *traceCollector
-	resumeCount int
-	interruptID string
+	builderExecutor string
+	id              string
+	modes           workflow.RoleModes
+	state           workflow.State
+	components      workflow.Components
+	trace           *traceCollector
+	resumeCount     int
+	interruptID     string
 }
 
 func currentRun(ctx context.Context) *runData {
@@ -119,7 +120,7 @@ func newEngine(ctx context.Context, blobs BlobStore) (*Engine, error) {
 // hook. Stateful component instances, such as mock scripts, belong to one run.
 func (engine *Engine) Run(ctx context.Context, req workflow.RunRequest, components workflow.Components, diagnostic func(workflow.TraceEvent)) workflow.RunResult {
 	run := &runData{
-		id: req.RunID, modes: req.RoleModes.WithDefaults(),
+		id: req.RunID, modes: req.RoleModes.WithDefaults(), builderExecutor: req.ExecutorSelection.Builder,
 		state: workflow.State{
 			TaskID: req.TaskID, Requirement: req.Requirement,
 			Quotas: workflow.Quotas{
@@ -191,6 +192,9 @@ func (engine *Engine) invoke(ctx context.Context, run *runData, maxSteps int, op
 func (run *runData) failInvocation(err error) workflow.RunResult {
 	nodeError := run.trace.nodeError()
 	if nodeError != nil {
+		if run.state.Error != nil && run.state.Error.Node == nodeError.Node {
+			nodeError.Diagnostics = run.state.Error.Diagnostics
+		}
 		return run.fail(failureStatus(nodeError.Code), nodeError.Code, nodeError.Message, nodeError.Node)
 	}
 	status, code := executionFailure(err, "graph_error")
@@ -230,7 +234,11 @@ func failureStatus(code string) workflow.Status {
 
 func (run *runData) fail(status workflow.Status, code, message, node string) workflow.RunResult {
 	run.state.Status = status
-	run.state.Error = &workflow.ErrorInfo{Code: code, Message: message, Node: node}
+	var diagnostics *workflow.FailureDiagnostics
+	if run.state.Error != nil && run.state.Error.Node == node {
+		diagnostics = run.state.Error.Diagnostics
+	}
+	run.state.Error = &workflow.ErrorInfo{Code: code, Message: message, Node: node, Diagnostics: diagnostics}
 	run.recordStateUpdate(node, message)
 	return run.finish()
 }
@@ -257,13 +265,17 @@ func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResul
 	}
 	if run.modes.ExecutorMode() != "mock" {
 		result.ExecutorMode = run.modes.ExecutorMode()
-		result.Simulated = result.Simulated || run.modes.AnySimulated()
+		result.Simulated = result.Simulated || run.modes.AnySimulatedWithBuilder(state.BuildResult != nil && state.BuildResult.Simulated)
 	}
 	if state.BuildResult != nil && state.BuildResult.Simulated {
 		result.Simulated = true
 	}
 	if result.Simulated {
-		result.Disclaimer = run.modes.SimulationDisclaimer()
+		realBuilder := run.builderExecutor != "" && run.builderExecutor != "fake"
+		if state.BuildResult != nil {
+			realBuilder = !state.BuildResult.Simulated
+		}
+		result.Disclaimer = run.modes.SimulationDisclaimerForBuilder(realBuilder)
 	}
 	return result
 }
@@ -320,6 +332,11 @@ func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 		}
 		output, err := run.components.Builder.Build(ctx, input)
 		if err != nil {
+			var diagnostic workflow.DiagnosticError
+			if errors.As(err, &diagnostic) {
+				_, code := executionFailure(err, "node_error")
+				state.Error = &workflow.ErrorInfo{Code: code, Message: err.Error(), Node: builderNode, Diagnostics: diagnostic.FailureDiagnostics()}
+			}
 			if run.modes.Builder == workflow.RoleModeExecutor {
 				state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
 			}

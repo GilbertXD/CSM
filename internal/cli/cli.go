@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/codex"
 	"github.com/GilbertXD/CSM/internal/executor/fake"
 	"github.com/GilbertXD/CSM/internal/mockagent"
 	"github.com/GilbertXD/CSM/internal/orchestration"
@@ -32,7 +33,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) == 0 || (len(args) == 1 && args[0] == "ping") {
 		if _, err := fmt.Fprintln(stdout, `{"status":"ok","name":"CSM"}`); err != nil {
-			fmt.Fprintf(stderr, "[MOCK] Write connectivity response: %q\n", err.Error())
+			fmt.Fprintf(stderr, "[CSM] Write connectivity response: %q\n", err.Error())
 			return 1
 		}
 		return 0
@@ -78,7 +79,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 func writeJSON(stdout, stderr io.Writer, result any) bool {
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
-		fmt.Fprintf(stderr, "[MOCK] Write workflow result: %q\n", err.Error())
+		fmt.Fprintf(stderr, "[CSM] Write workflow result: %q\n", err.Error())
 		return false
 	}
 	return true
@@ -95,7 +96,7 @@ func runWorkflow(ctx context.Context, args []string, stderr io.Writer) workflow.
 	plannerMode := flags.String("planner-mode", string(workflow.RoleModeMock), "planner mode (mock or external)")
 	reviewerMode := flags.String("reviewer-mode", string(workflow.RoleModeMock), "reviewer mode (mock or external)")
 	builderMode := flags.String("builder-mode", string(workflow.RoleModeMock), "builder mode (mock or executor)")
-	builderExecutor := flags.String("builder-executor", "", "executor implementation (fake)")
+	builderExecutor := flags.String("builder-executor", "", "executor implementation (fake or codex)")
 	workspace := flags.String("workspace", "", "existing workspace directory for the executor")
 	builderIdleTimeout := flags.Duration("builder-idle-timeout", 0, "executor timeout without effective progress")
 	requireNativeSandbox := flags.Bool("require-native-sandbox", false, "require the executor to enforce a native sandbox")
@@ -110,6 +111,7 @@ func runWorkflow(ctx context.Context, args []string, stderr io.Writer) workflow.
 	timeout := flags.Duration("timeout", 0, "run timeout (zero disables the timeout)")
 	scenario := flags.String("mock-scenario", "happy_path", "named mock scenario")
 	configSource := flags.String("mock-config", "", "mock configuration JSON or file path")
+	runtimeOptions := bindRuntimeFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return cliFailure(req, "invalid_arguments", err, stderr)
 	}
@@ -136,23 +138,34 @@ func runWorkflow(ctx context.Context, args []string, stderr io.Writer) workflow.
 	req.RoleModes = workflow.DefaultRoleModes()
 	req.RoleModes.Planner, req.RoleModes.Reviewer = workflow.RoleMode(*plannerMode), workflow.RoleMode(*reviewerMode)
 	req.RoleModes.Builder = workflow.RoleMode(*builderMode)
+	if *builderExecutor != "" && !flagWasSet(flags, "builder-mode") {
+		req.RoleModes.Builder = workflow.RoleModeExecutor
+	}
 	if *plannerMode == "" || *reviewerMode == "" {
 		return cliFailure(req, "invalid_arguments", errors.New("planner and reviewer modes must be mock or external"), stderr)
 	}
 	if *builderMode == "" {
 		return cliFailure(req, "invalid_arguments", errors.New("builder mode must be mock or executor"), stderr)
 	}
+	runtimeCfg, err := runtimeOptions.resolve(flags)
+	if err != nil {
+		req.ExecutorSelection.Builder = *builderExecutor
+		return cliFailure(req, "invalid_config", err, stderr)
+	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
 		req.ExecutorSelection.Builder = *builderExecutor
 		req.Workspace = *workspace
 		idleTimeout := *builderIdleTimeout
-		if *fakeScenario == fake.ScenarioIdleTimeout && !flagWasSet(flags, "builder-idle-timeout") {
+		if *builderExecutor == fake.Name && *fakeScenario == fake.ScenarioIdleTimeout && !flagWasSet(flags, "builder-idle-timeout") {
 			idleTimeout = 500 * time.Millisecond
 		}
 		req.BuilderPolicy = workflow.BuilderPolicy{
 			RequireNativeSandbox: *requireNativeSandbox, RequireNetworkIsolation: *requireNetworkIsolation,
 			ApprovalMode: *builderApprovalMode, IdleTimeoutMs: idleTimeout.Milliseconds(),
-			SessionAction: workflow.SessionActionNew,
+			SessionAction: workflow.SessionActionNew, Model: runtimeCfg.BuilderModel, Effort: runtimeCfg.BuilderEffort,
+		}
+		if *builderExecutor == codex.Name {
+			req.BuilderExecutorConfig = runtimeCfg.Codex
 		}
 		if idleTimeout > 0 && req.BuilderPolicy.IdleTimeoutMs == 0 {
 			req.BuilderPolicy.IdleTimeoutMs = 1
@@ -165,6 +178,13 @@ func runWorkflow(ctx context.Context, args []string, stderr io.Writer) workflow.
 	}
 	if err := req.Validate(); err != nil {
 		return cliFailure(req, "invalid_request", err, stderr)
+	}
+	if realBuilder(req) {
+		path, err := codex.ResolveBinary(req.BuilderExecutorConfig.BinaryPath)
+		if err != nil {
+			return cliFailure(req, string(executor.FailureBinaryNotFound), err, stderr)
+		}
+		req.BuilderExecutorConfig.BinaryPath = path
 	}
 	ex, err := selectedBuilder(req, *fakeScenario)
 	if err != nil {
@@ -216,11 +236,14 @@ func runWorkflow(ctx context.Context, args []string, stderr io.Writer) workflow.
 		RunID: req.RunID, TaskID: req.TaskID, Requirement: req.Requirement, Limits: req.Limits, RoleModes: req.RoleModes,
 		Status: workflow.StatusRunning, StateSnapshot: initialState(req, workflow.StatusRunning),
 		ExecutorMode: req.RoleModes.ExecutorMode(), Simulated: req.RoleModes.AnySimulated(),
-		Disclaimer: req.RoleModes.SimulationDisclaimer(), MockConfig: config,
+		Disclaimer: req.RoleModes.SimulationDisclaimerForBuilder(realBuilder(req)), MockConfig: config,
 	}
 	if ex != nil {
 		meta.ExecutorSelection, meta.Workspace, meta.BuilderPolicy = req.ExecutorSelection, req.Workspace, req.BuilderPolicy
-		meta.FakeScenario = *fakeScenario
+		meta.BuilderExecutorConfig = req.BuilderExecutorConfig
+		if ex.Name() == fake.Name {
+			meta.FakeScenario = *fakeScenario
+		}
 		components.Builder = executorBuilder(req, ex, store)
 	}
 	if err := store.Commit(meta, workflow.ExecutionTrace{StartedAt: time.Now()}); err != nil {
@@ -228,7 +251,7 @@ func runWorkflow(ctx context.Context, args []string, stderr io.Writer) workflow.
 	}
 	ctx, cancel := executionContext(ctx, *timeout)
 	defer cancel()
-	result := engine.Run(ctx, req, components, diagnosticWriter(stderr))
+	result := engine.Run(ctx, req, components, diagnosticWriter(stderr, req))
 	if err := commitResult(store, meta, result, cursors()); err != nil {
 		return cliFailure(req, "storage_error", err, stderr)
 	}
@@ -236,24 +259,25 @@ func runWorkflow(ctx context.Context, args []string, stderr io.Writer) workflow.
 }
 
 type statusResult struct {
-	RunID             string                     `json:"run_id"`
-	Status            workflow.Status            `json:"status"`
-	ActiveLock        bool                       `json:"active_lock"`
-	RoleModes         workflow.RoleModes         `json:"role_modes"`
-	ResumeCount       int                        `json:"resume_count"`
-	Interrupt         *workflow.PendingInterrupt `json:"interrupt"`
-	State             workflow.State             `json:"state"`
-	Trace             *workflow.ExecutionTrace   `json:"trace"`
-	Error             *workflow.ErrorInfo        `json:"error"`
-	ExecutorSelection workflow.ExecutorSelection `json:"executor_selection,omitzero"`
-	Workspace         string                     `json:"workspace,omitempty"`
-	BuilderPolicy     *workflow.BuilderPolicy    `json:"builder_policy,omitempty"`
-	NextStepSeq       int                        `json:"next_step_seq,omitempty"`
-	LastStepID        string                     `json:"last_step_id,omitempty"`
-	BuilderSession    *workflow.SessionRef       `json:"builder_session,omitempty"`
-	ExecutorMode      string                     `json:"executor_mode,omitempty"`
-	Simulated         bool                       `json:"simulated,omitempty"`
-	Disclaimer        string                     `json:"disclaimer,omitempty"`
+	RunID                 string                         `json:"run_id"`
+	Status                workflow.Status                `json:"status"`
+	ActiveLock            bool                           `json:"active_lock"`
+	RoleModes             workflow.RoleModes             `json:"role_modes"`
+	ResumeCount           int                            `json:"resume_count"`
+	Interrupt             *workflow.PendingInterrupt     `json:"interrupt"`
+	State                 workflow.State                 `json:"state"`
+	Trace                 *workflow.ExecutionTrace       `json:"trace"`
+	Error                 *workflow.ErrorInfo            `json:"error"`
+	ExecutorSelection     workflow.ExecutorSelection     `json:"executor_selection,omitzero"`
+	Workspace             string                         `json:"workspace,omitempty"`
+	BuilderPolicy         *workflow.BuilderPolicy        `json:"builder_policy,omitempty"`
+	BuilderExecutorConfig workflow.ExecutorRuntimeConfig `json:"builder_executor_config,omitzero"`
+	NextStepSeq           int                            `json:"next_step_seq,omitempty"`
+	LastStepID            string                         `json:"last_step_id,omitempty"`
+	BuilderSession        *workflow.SessionRef           `json:"builder_session,omitempty"`
+	ExecutorMode          string                         `json:"executor_mode,omitempty"`
+	Simulated             bool                           `json:"simulated,omitempty"`
+	Disclaimer            string                         `json:"disclaimer,omitempty"`
 }
 
 func statusWorkflow(args []string) statusResult {
@@ -283,6 +307,7 @@ func statusWorkflow(args []string) statusResult {
 	}
 	if meta.RoleModes.Builder == workflow.RoleModeExecutor {
 		result.ExecutorSelection, result.Workspace, result.BuilderPolicy = meta.ExecutorSelection, meta.Workspace, &meta.BuilderPolicy
+		result.BuilderExecutorConfig = meta.BuilderExecutorConfig
 		result.NextStepSeq, result.LastStepID, result.BuilderSession = meta.NextStepSeq, meta.LastStepID, meta.BuilderSession
 		result.ExecutorMode, result.Simulated, result.Disclaimer = meta.ExecutorMode, meta.Simulated, meta.Disclaimer
 	}
@@ -293,7 +318,7 @@ func resumeWorkflow(ctx context.Context, args []string, stderr io.Writer) workfl
 	var req workflow.RunRequest
 	failure := func(code string, err error) workflow.RunResult {
 		result := failureResult(req, code, err)
-		fmt.Fprintf(stderr, "[MOCK] Resume failed: %q\n", err.Error())
+		fmt.Fprintf(stderr, "%s Resume failed: %q\n", diagnosticPrefix(req), err.Error())
 		return result
 	}
 	flags := flag.NewFlagSet("csm resume", flag.ContinueOnError)
@@ -350,6 +375,7 @@ func resumeWorkflow(ctx context.Context, args []string, stderr io.Writer) workfl
 	req = workflow.RunRequest{
 		RunID: meta.RunID, TaskID: meta.TaskID, Requirement: meta.Requirement, RoleModes: meta.RoleModes, Limits: meta.Limits,
 		ExecutorSelection: meta.ExecutorSelection, Workspace: meta.Workspace, BuilderPolicy: meta.BuilderPolicy,
+		BuilderExecutorConfig: meta.BuilderExecutorConfig,
 	}
 	if err := workflow.ValidateResumePayload(*meta.PendingInterrupt, payload); err != nil {
 		return failure("invalid_resume", err)
@@ -380,9 +406,9 @@ func resumeWorkflow(ctx context.Context, args []string, stderr io.Writer) workfl
 	ctx, cancel := executionContext(ctx, *timeout)
 	defer cancel()
 	result := engine.Resume(ctx, orchestration.ResumeRequest{
-		RunID: req.RunID, RoleModes: req.RoleModes, Limits: req.Limits, Pending: *meta.PendingInterrupt,
+		RunID: req.RunID, RoleModes: req.RoleModes, ExecutorSelection: req.ExecutorSelection, Limits: req.Limits, Pending: *meta.PendingInterrupt,
 		Payload: payload, State: meta.StateSnapshot, Trace: snapshot.Trace, ResumeCount: meta.ResumeCount,
-	}, components, diagnosticWriter(stderr))
+	}, components, diagnosticWriter(stderr, req))
 	if err := commitResult(store, meta, result, cursors()); err != nil {
 		return failure("storage_error", err)
 	}
@@ -533,8 +559,16 @@ func selectedBuilder(req workflow.RunRequest, scenario string) (executor.Executo
 	if req.RoleModes.Builder != workflow.RoleModeExecutor {
 		return nil, nil
 	}
-	if req.ExecutorSelection.Builder == fake.Name {
+	switch req.ExecutorSelection.Builder {
+	case fake.Name:
 		return fake.New(fake.Config{Scenario: scenario}), nil
+	case codex.Name:
+		cfg := req.BuilderExecutorConfig
+		return codex.New(codex.Config{
+			BinaryPath: cfg.BinaryPath, InstanceName: cfg.InstanceName, AuthSource: cfg.AuthSource, Proxy: cfg.Proxy,
+			PreflightEnabled: &cfg.PreflightEnabled, PreflightTimeout: time.Duration(cfg.PreflightTimeoutMs) * time.Millisecond,
+			AllowProjectDocs: &cfg.AllowProjectDocs,
+		}), nil
 	}
 	return nil, fmt.Errorf("unsupported builder executor %q", req.ExecutorSelection.Builder)
 }
@@ -545,6 +579,7 @@ func executorBuilder(req workflow.RunRequest, ex executor.Executor, store *stora
 		Policy: executor.Policy{
 			RequireNativeSandbox: req.BuilderPolicy.RequireNativeSandbox, RequireNetworkIsolation: req.BuilderPolicy.RequireNetworkIsolation,
 			NetworkAccess: req.BuilderPolicy.NetworkAccess, ApprovalMode: req.BuilderPolicy.ApprovalMode,
+			Model: req.BuilderPolicy.Model, Effort: req.BuilderPolicy.Effort,
 			IdleTimeout: time.Duration(req.BuilderPolicy.IdleTimeoutMs) * time.Millisecond,
 		},
 		AllocateStep: func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {
@@ -608,8 +643,20 @@ func executionContext(ctx context.Context, timeout time.Duration) (context.Conte
 	return ctx, func() {}
 }
 
-func diagnosticWriter(stderr io.Writer) func(workflow.TraceEvent) {
-	return func(event workflow.TraceEvent) { logDiagnostic(stderr, event) }
+func realBuilder(req workflow.RunRequest) bool {
+	return req.RoleModes.Builder == workflow.RoleModeExecutor && req.ExecutorSelection.Builder == codex.Name
+}
+
+func diagnosticPrefix(req workflow.RunRequest) string {
+	if realBuilder(req) {
+		return "[CSM]"
+	}
+	return "[MOCK]"
+}
+
+func diagnosticWriter(stderr io.Writer, req workflow.RunRequest) func(workflow.TraceEvent) {
+	prefix := diagnosticPrefix(req)
+	return func(event workflow.TraceEvent) { logDiagnostic(stderr, prefix, event) }
 }
 
 func flagWasSet(flags *flag.FlagSet, name string) bool {
@@ -644,7 +691,7 @@ func cliFailure(req workflow.RunRequest, code string, err error, stderr io.Write
 		Sequence: 1, Timestamp: now, Type: workflow.TraceRunFinished,
 		Status: workflow.StatusFailed, Summary: result.Error.Message, Error: result.Error,
 	}
-	logDiagnostic(stderr, event)
+	logDiagnostic(stderr, diagnosticPrefix(req), event)
 	result.Trace = workflow.ExecutionTrace{
 		StartedAt: now, FinishedAt: now, NodeSequence: []string{}, Events: []workflow.TraceEvent{event},
 	}
@@ -657,7 +704,7 @@ func failureResult(req workflow.RunRequest, code string, err error) workflow.Run
 	state.Error = info
 	modes := req.RoleModes.WithDefaults()
 	return workflow.RunResult{
-		Simulated: modes.AnySimulated(), ExecutorMode: modes.ExecutorMode(), Disclaimer: modes.SimulationDisclaimer(),
+		Simulated: modes.AnySimulated(), ExecutorMode: modes.ExecutorMode(), Disclaimer: modes.SimulationDisclaimerForBuilder(realBuilder(req)),
 		RunID: req.RunID, TaskID: req.TaskID, RoleModes: modes, Status: workflow.StatusFailed, Error: info,
 		State: state, Trace: workflow.ExecutionTrace{NodeSequence: []string{}, Events: []workflow.TraceEvent{}},
 	}
@@ -674,23 +721,23 @@ func initialState(req workflow.RunRequest, status workflow.Status) workflow.Stat
 	}
 }
 
-func logDiagnostic(stderr io.Writer, event workflow.TraceEvent) {
+func logDiagnostic(stderr io.Writer, prefix string, event workflow.TraceEvent) {
 	switch event.Type {
 	case workflow.TraceNodeStarted:
-		fmt.Fprintf(stderr, "[MOCK] %s started\n", event.Node)
+		fmt.Fprintf(stderr, "%s %s started\n", prefix, event.Node)
 	case workflow.TraceNodeFinished:
-		fmt.Fprintf(stderr, "[MOCK] %s finished (%d ms)\n", event.Node, event.DurationMs)
+		fmt.Fprintf(stderr, "%s %s finished (%d ms)\n", prefix, event.Node, event.DurationMs)
 	case workflow.TraceRouteSelected:
-		fmt.Fprintf(stderr, "[MOCK] %s -> %s\n", event.FromNode, event.ToNode)
+		fmt.Fprintf(stderr, "%s %s -> %s\n", prefix, event.FromNode, event.ToNode)
 	case workflow.TraceInterrupted:
-		fmt.Fprintf(stderr, "[MOCK] Run interrupted at %s\n", event.Node)
+		fmt.Fprintf(stderr, "%s Run interrupted at %s\n", prefix, event.Node)
 	case workflow.TraceResumed:
-		fmt.Fprintf(stderr, "[MOCK] Run resumed at %s\n", event.Node)
+		fmt.Fprintf(stderr, "%s Run resumed at %s\n", prefix, event.Node)
 	case workflow.TraceRunFinished:
 		if event.Error != nil {
-			fmt.Fprintf(stderr, "[MOCK] Run finished with %s (%d ms) %q\n", event.Status, event.DurationMs, event.Error.Message)
+			fmt.Fprintf(stderr, "%s Run finished with %s (%d ms) %q\n", prefix, event.Status, event.DurationMs, event.Error.Message)
 		} else {
-			fmt.Fprintf(stderr, "[MOCK] Run finished with %s (%d ms)\n", event.Status, event.DurationMs)
+			fmt.Fprintf(stderr, "%s Run finished with %s (%d ms)\n", prefix, event.Status, event.DurationMs)
 		}
 	}
 }

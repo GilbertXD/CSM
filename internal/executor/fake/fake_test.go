@@ -33,12 +33,17 @@ func TestFakeExecutorContract(t *testing.T) {
 	if defaultCaps.NativeSandbox || defaultCaps.NetworkIsolation {
 		t.Fatalf("default Fake Executor claimed OS security enforcement: %+v", defaultCaps)
 	}
+	if !defaultCaps.PausedLimit {
+		t.Fatal("default Fake Executor must advertise its scripted usage-limit pause")
+	}
 	osBoundaryProfile := defaultCaps
 	osBoundaryProfile.NativeSandbox = true
 	osBoundaryProfile.NetworkIsolation = true
 	noSessionProfile := defaultCaps
 	noSessionProfile.SessionResume = false
 	noSessionProfile.InterruptedTurnRecovery = false
+	noPauseProfile := defaultCaps
+	noPauseProfile.PausedLimit = false
 	profiles := []struct {
 		name string
 		caps *executor.Capabilities
@@ -46,12 +51,16 @@ func TestFakeExecutorContract(t *testing.T) {
 		{name: "default"},
 		{name: "emulated_os_boundary", caps: &osBoundaryProfile},
 		{name: "unsupported_sessions", caps: &noSessionProfile},
+		{name: "unsupported_limit_pause", caps: &noPauseProfile},
 	}
 	for _, profile := range profiles {
 		t.Run(profile.name, func(t *testing.T) {
 			t.Parallel()
 			contracttest.Run(t, contracttest.SuiteConfig{
 				New: func(t *testing.T, scenario contracttest.Scenario) executor.Executor {
+					if profile.caps != nil && !profile.caps.PausedLimit && scenario == contracttest.PausedLimit {
+						t.Fatal("contract requested a usage-limit pause without the capability")
+					}
 					cfg := helperConfig(t, string(scenario))
 					if scenario == contracttest.MissingBinary {
 						cfg.Binary = filepath.Join(t.TempDir(), "no-fake-worker")
@@ -206,6 +215,9 @@ func TestFakeExecutorReportsSimulation(t *testing.T) {
 		got.Observed.SecurityBoundary.NativeSandboxEnforced || got.Observed.SecurityBoundary.NetworkIsolated ||
 		got.Observed.SecurityBoundary.SandboxMode != "none" {
 		t.Fatalf("inconsistent simulation: %+v, %v", got, err)
+	}
+	if want := (executor.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30}); got.Observed.Usage != want {
+		t.Fatalf("observed simulated usage = %+v, want %+v", got.Observed.Usage, want)
 	}
 	log, err := os.ReadFile(got.Observed.Artifacts.StdoutLog)
 	if err != nil || !strings.Contains(string(log), "fake worker produced a result") {

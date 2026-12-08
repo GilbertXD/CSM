@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	testGraphVersion = "csm-p3-v1"
+	testGraphVersion = "csm-p4-v1"
 	testRunID        = "Run_1"
 )
 
@@ -259,9 +259,14 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 2)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 3)"},
+		{"proxy credentials", changeMetadata(func(run *RunMetadata) {
+			run.BuilderExecutorConfig.Proxy.HTTPSProxy = "http://user:synthetic-credential@proxy.invalid"
+		}), "proxy URL without embedded credentials"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p3-v1")`},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 3)"},
+		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p4-v1")`},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p4-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -313,6 +318,26 @@ func TestTraceSupportsLongEvents(t *testing.T) {
 	}
 	if !reflect.DeepEqual(trace, snapshot.Trace) {
 		t.Fatal("trace with a long event did not round-trip")
+	}
+}
+
+func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
+	for _, version := range []string{"csm-p2-v1", "csm-p3-v1"} {
+		t.Run(version, func(t *testing.T) {
+			store, _ := createTestRun(t)
+			savePaused(t, store)
+			changeMetadata(func(run *RunMetadata) { run.GraphVersion = version })(t, store)
+			legacy, err := New(store.root, version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := legacy.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), "legacy graph version") {
+				t.Fatalf("LoadStatus accepted legacy graph %q: %v", version, err)
+			}
+			if _, err := legacy.ValidateForResume(testRunID, version); err == nil || !strings.Contains(err.Error(), "legacy graph version") {
+				t.Fatalf("ValidateForResume accepted legacy graph %q: %v", version, err)
+			}
+		})
 	}
 }
 

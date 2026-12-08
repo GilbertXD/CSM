@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -239,11 +240,16 @@ func runInProcess(t *testing.T, ctx context.Context, args ...string) (workflow.R
 
 func checkDiagnostics(t *testing.T, stderr string, wantLogs, allowSonicWarning bool) {
 	t.Helper()
+	checkDiagnosticPrefix(t, stderr, "[MOCK] ", wantLogs, allowSonicWarning)
+}
+
+func checkDiagnosticPrefix(t *testing.T, stderr, prefix string, wantLogs, allowSonicWarning bool) {
+	t.Helper()
 	logs := 0
 	for _, line := range strings.Split(strings.TrimSuffix(stderr, "\n"), "\n") {
 		switch {
 		case line == "":
-		case strings.HasPrefix(line, "[MOCK] "):
+		case strings.HasPrefix(line, prefix):
 			logs++
 		case allowSonicWarning && strings.HasPrefix(line, "WARNING: sonic/ast only supports ") &&
 			strings.HasSuffix(line, "will fallback to encoding/json"):
@@ -438,10 +444,12 @@ func TestCrossProcessP2(t *testing.T) {
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 2`, `"storage_schema_version": 3`, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-p3-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", `"storage_schema_version": 2`, `"storage_schema_version": 1`, "storage schema version 1 (expected 2)"},
-			{"P2 graph version", "run.json", `"graph_version": "csm-p3-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p3-v1")`},
+			{"storage schema", "run.json", `"storage_schema_version": 3`, `"storage_schema_version": 4`, "storage schema version"},
+			{"graph version", "run.json", `"graph_version": "csm-p4-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", `"storage_schema_version": 3`, `"storage_schema_version": 1`, "storage schema version 1 (expected 3)"},
+			{"P3 storage schema", "run.json", `"storage_schema_version": 3`, `"storage_schema_version": 2`, "storage schema version 2 (expected 3)"},
+			{"P3 graph version", "run.json", `"graph_version": "csm-p4-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p4-v1")`},
+			{"P2 graph version", "run.json", `"graph_version": "csm-p4-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p4-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -675,11 +683,16 @@ func (run processRun) checkFiles(t *testing.T, before map[string][]byte) {
 
 func executeWorkflow(t *testing.T, binary string, args ...string) (workflow.RunResult, int) {
 	t.Helper()
+	return executeWorkflowWithPrefix(t, binary, "[MOCK] ", args...)
+}
+
+func executeWorkflowWithPrefix(t *testing.T, binary, prefix string, args ...string) (workflow.RunResult, int) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(t.Context(), binary, args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	code := processExitCode(t, cmd.Run())
-	checkDiagnostics(t, stderr.String(), true, true)
+	checkDiagnosticPrefix(t, stderr.String(), prefix, true, true)
 	return decodeResult(t, &stdout), code
 }
 
@@ -827,7 +840,7 @@ func TestCrossProcessP3(t *testing.T) {
 			{"missing workspace", "workspace is required", []string{"--builder-executor", "fake"}},
 			{"nonexistent workspace", "inspect workspace", []string{"--builder-executor", "fake", "--workspace", filepath.Join(workspace, "missing")}},
 			{"workspace file", "workspace must be a directory", []string{"--builder-executor", "fake", "--workspace", file}},
-			{"unknown executor", "unsupported builder executor", []string{"--builder-executor", "codex", "--workspace", workspace}},
+			{"unknown executor", "unsupported builder executor", []string{"--builder-executor", "unknown", "--workspace", workspace}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -953,7 +966,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || metadata.FakeScenario != "credential_redaction" ||
-			metadata.StorageSchemaVersion != 2 || metadata.GraphVersion != "csm-p3-v1" {
+			metadata.StorageSchemaVersion != 3 || metadata.GraphVersion != "csm-p4-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1170,5 +1183,216 @@ func waitForExecutorCondition(t *testing.T, description string, check func() boo
 			t.Fatalf("timed out waiting for %s", description)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCrossProcessP4(t *testing.T) {
+	binary := buildCSM(t)
+	for _, missingSession := range []bool{false, true} {
+		name := "continue"
+		if missingSession {
+			name = "continue_missing_session"
+		}
+		t.Run(name, func(t *testing.T) {
+			run := newProcessRun(t, binary)
+			home, workspace := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("CSM_CONFIG", "")
+			t.Setenv("OPENAI_API_KEY", "csm-p4-offline-api-key")
+			desktop := filepath.Join(home, ".codex")
+			if err := os.Mkdir(desktop, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			auth := filepath.Join(desktop, "auth.json")
+			const authFixture = `{"tokens":{"access_token":"csm-p4-desktop-auth-fixture"}}`
+			if err := os.WriteFile(auth, []byte(authFixture), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfgDir := filepath.Join(home, ".csm")
+			if err := os.Mkdir(cfgDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var cfg runtimeConfig
+			cfg.BuilderModel, cfg.BuilderEffort = "offline-model", "high"
+			cfg.Codex.InstanceName, cfg.Codex.BinaryPath = "offline-codex", cliFakeCodex(t)
+			cfg.Codex.AuthSource = auth
+			cfg.Codex.Proxy.HTTPSProxy = "http://proxy.invalid:8888"
+			cfg.Codex.Proxy.NOProxy = "internal.invalid"
+			cfg.Codex.PreflightTimeoutMs = 2400
+			cfgPath := filepath.Join(cfgDir, "config.json")
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			args := []string{"run", "--run-id", run.id, "--task", "Execute the offline fixture",
+				"--planner-mode=external", "--reviewer-mode=external", "--builder-executor=codex", "--workspace", workspace}
+			var stdout, stderr bytes.Buffer
+			cmd := exec.CommandContext(t.Context(), binary, args...)
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			code := processExitCode(t, cmd.Run())
+			start := decodeResult(t, &stdout)
+			assertProcessPause(t, start, code, workflow.InterruptPlanRequired, 1, 0)
+			if !strings.Contains(stderr.String(), "[CSM] planner started") || strings.Contains(stderr.String(), "[MOCK]") {
+				t.Fatalf("unexpected real executor log prefix: %s", &stderr)
+			}
+			if err := os.Remove(cfgPath); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CSM_CONFIG", filepath.Join(home, "missing-resume-config.json"))
+
+			resume := func(id string, flags ...string) (workflow.RunResult, int) {
+				t.Helper()
+				return executeWorkflowWithPrefix(t, binary, "[CSM] ", run.resumeArgs(id, flags...)...)
+			}
+			first, code := resume(start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+			assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 1)
+			checkBuild := func(result workflow.RunResult, action workflow.SessionAction) {
+				t.Helper()
+				build := result.State.BuildResult
+				if build == nil || build.Simulated || build.Executor != "codex" || build.Observed == nil ||
+					build.Observed.Usage != (workflow.TokenUsage{InputTokens: 15, CachedInputTokens: 5, OutputTokens: 3, TotalTokens: 18}) ||
+					build.Observed.Session == nil || build.Observed.Session.SessionID != "cli-offline-thread" || build.Observed.Session.Action != action ||
+					result.State.VerifyResult == nil || !result.State.VerifyResult.Simulated ||
+					!strings.Contains(result.Disclaimer, "real code execution") || !strings.Contains(result.Disclaimer, "Mock Verifier") {
+					t.Fatalf("missing Codex observations or simulation disclosure: %+v", result)
+				}
+			}
+			checkBuild(first, workflow.SessionActionNew)
+			status, code := run.status(t)
+			if code != 0 || status.BuilderExecutorConfig != cfg.Codex ||
+				status.BuilderPolicy == nil || status.BuilderPolicy.Model != cfg.BuilderModel || status.BuilderPolicy.Effort != cfg.BuilderEffort {
+				t.Fatalf("persisted config did not round-trip (exit %d): %+v", code, status)
+			}
+			session := filepath.Join(run.stateDir, run.id, "executors", cfg.Codex.InstanceName, "sessions")
+			if missingSession {
+				if err := os.Remove(filepath.Join(session, "session")); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			next, code := resume(first.Interrupt.InterruptID, "--decision=revise", "--summary=Revise the fixture",
+				"--feedback=Make a follow-up change", "--builder-session-action=continue")
+			if missingSession {
+				assertProcessTerminal(t, next, code, 1, workflow.StatusFailed)
+				if next.State.BuildResult != nil || next.Error == nil || next.Error.Code != "execution_error" || next.Error.Diagnostics == nil ||
+					next.Error.Diagnostics.ExitCode != 44 || next.Error.Diagnostics.StepID != "step-002-codex" ||
+					next.Error.Diagnostics.StderrLog == "" || next.Error.Diagnostics.OutputFile == "" ||
+					!strings.Contains(next.Error.Diagnostics.StderrTail, "[REDACTED]") ||
+					strings.Contains(next.Error.Diagnostics.StderrTail, "csm-p4-offline-api-key") {
+					t.Fatalf("resume diagnostics were lost: %+v", next)
+				}
+				if _, err := os.Stat(filepath.Join(session, "session")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("failed resume fell back to a new thread")
+				}
+			} else {
+				assertProcessPause(t, next, code, workflow.InterruptReviewRequired, 1, 2)
+				checkBuild(next, workflow.SessionActionContinue)
+				done, code := resume(next.Interrupt.InterruptID, "--decision=approve", "--summary=Approve the fixture")
+				assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+				checkBuild(done, workflow.SessionActionContinue)
+			}
+			var meta storage.RunMetadata
+			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 3 || meta.GraphVersion != "csm-p4-v1" ||
+				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
+				t.Fatal("invalid persisted Codex metadata or leaked credentials")
+			}
+			if string(readExecutorFile(t, auth)) != authFixture {
+				t.Fatal("host auth.json changed")
+			}
+		})
+	}
+}
+
+func cliFakeCodex(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fake-codex")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nexport GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") +
+		"' -test.run=^TestCLIControlledCodexProcess$ -- csm-p4 \"$@\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCLIControlledCodexProcess(t *testing.T) {
+	i := slices.Index(os.Args, "--")
+	if i < 0 || len(os.Args) <= i+1 || os.Args[i+1] != "csm-p4" {
+		return
+	}
+	args := os.Args[i+2:]
+	home, tmp := os.Getenv("CODEX_HOME"), os.Getenv("TMPDIR")
+	if home == "" || tmp == "" || os.Getenv("HTTPS_PROXY") != "http://proxy.invalid:8888" ||
+		os.Getenv("https_proxy") != "http://proxy.invalid:8888" || os.Getenv("NO_PROXY") != "internal.invalid" {
+		t.Fatal("persisted proxy environment was not restored")
+	}
+	for _, value := range []string{"-s", "workspace-write", "sandbox_workspace_write.network_access=false",
+		"project_doc_max_bytes=0", "offline-model", `model_reasoning_effort="high"`, "--ignore-user-config", "--ignore-rules"} {
+		if !slices.Contains(args, value) {
+			t.Fatalf("missing argument %q", value)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	session := filepath.Join(home, "session")
+	if resume := slices.Index(args, "resume"); resume >= 0 {
+		if args[len(args)-2] != "cli-offline-thread" || slices.Index(args, "-s") >= resume ||
+			slices.Index(args, `sandbox_mode="workspace-write"`) <= resume {
+			t.Fatalf("incorrect resume arguments: %q", args)
+		}
+		if _, err := os.Stat(session); err != nil {
+			os.Stderr.WriteString("session is missing: " + os.Getenv("OPENAI_API_KEY") + "\n")
+			os.Exit(44)
+		}
+	} else if err := os.WriteFile(session, []byte("persisted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output := args[slices.Index(args, "-o")+1]
+	if err := os.WriteFile(output, []byte(`{"status":"completed","summary":"offline codex execution","files_changed":[],"commands_run":[],"risks_or_notes":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout.WriteString(`{"type":"thread.started","thread_id":"cli-offline-thread"}
+{"type":"item.completed","item":{"type":"agent_message","text":"fixture output"}}
+{"type":"turn.completed","usage":{"input_tokens":15,"cached_input_tokens":5,"output_tokens":3}}
+`)
+	os.Exit(0)
+}
+
+func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"builder_model":"env-model","codex":{"preflight_enabled":false}}`))
+	explicit := writeResponseFile(t, `{"builder_model":"explicit-model","codex":{"proxy":{"https_proxy":"http://explicit.invalid"},"preflight_timeout_ms":350}}`)
+	flags := flag.NewFlagSet("csm run", flag.ContinueOnError)
+	options := bindRuntimeFlags(flags)
+	if err := flags.Parse([]string{"--config", explicit, "--builder-model=flag-model", "--codex-preflight=false", "--codex-disable-project-docs"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := options.resolve(flags)
+	if err != nil || cfg.BuilderModel != "flag-model" || cfg.Codex.Proxy.HTTPSProxy != "http://explicit.invalid" ||
+		cfg.Codex.PreflightEnabled || cfg.Codex.AllowProjectDocs || cfg.Codex.PreflightTimeoutMs != 350 {
+		t.Fatalf("configuration precedence: %+v (%v)", cfg, err)
+	}
+	flags = flag.NewFlagSet("csm run", flag.ContinueOnError)
+	cfg, err = bindRuntimeFlags(flags).resolve(flags)
+	if err != nil || cfg.BuilderModel != "env-model" || cfg.Codex.PreflightEnabled || !cfg.Codex.AllowProjectDocs {
+		t.Fatalf("environment config: %+v (%v)", cfg, err)
+	}
+	for _, data := range []string{`{"codex":`, `{"codex":{"proxy":{"https_proxy":"http://user:password-fixture@proxy.invalid"}}}`,
+		`{"codex":{"openai_api_key":"password-fixture"}}`} {
+		t.Setenv("CSM_CONFIG", writeResponseFile(t, data))
+		flags := flag.NewFlagSet("csm run", flag.ContinueOnError)
+		if _, err := bindRuntimeFlags(flags).resolve(flags); err == nil ||
+			strings.Contains(err.Error(), "password-fixture") {
+			t.Fatalf("invalid config exposed credentials or was accepted: %v", err)
+		}
 	}
 }

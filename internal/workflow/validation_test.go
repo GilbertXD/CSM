@@ -151,3 +151,33 @@ func TestValidateResumePayload(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutorRuntimeConfigValidation(t *testing.T) {
+	cfg := ExecutorRuntimeConfig{InstanceName: "codex-local", PreflightEnabled: true, PreflightTimeoutMs: 15000}
+	cfg.Proxy.HTTPSProxy = "http://proxy.invalid:8080"
+	cfg.Proxy.NOProxy = ".internal.invalid,192.0.2.0/24"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Proxy.HTTPSProxy = "http://user:secret-fixture@proxy.invalid"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "credentials") || strings.Contains(err.Error(), "secret-fixture") {
+		t.Fatalf("credential rejection: %v", err)
+	}
+	cfg.Proxy.HTTPSProxy = ""
+	cfg.InstanceName = "../outside"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("instance path traversal accepted")
+	}
+}
+
+func TestStateCloneIncludesFailureDiagnostics(t *testing.T) {
+	state := State{Error: &ErrorInfo{Diagnostics: &FailureDiagnostics{
+		StepID: "step-1", Usage: TokenUsage{TotalTokens: 10}, Session: &SessionRef{SessionID: "original"},
+	}}}
+	clone := state.Clone()
+	clone.Error.Diagnostics.Session.SessionID = "changed"
+	clone.Error.Diagnostics.Usage.TotalTokens = 20
+	if state.Error.Diagnostics.Usage.TotalTokens != 10 || state.Error.Diagnostics.Session.SessionID != "original" {
+		t.Fatal("cloned diagnostics aliased the original state")
+	}
+}

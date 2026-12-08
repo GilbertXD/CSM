@@ -22,19 +22,7 @@ type Capabilities struct {
 	SessionResume           bool
 	InterruptedTurnRecovery bool
 	StreamingEvents         bool
-}
-
-type Policy struct {
-	RequireNativeSandbox    bool
-	RequireNetworkIsolation bool
-	NetworkAccess           bool
-	SandboxMode             string
-	ApprovalMode            string
-	Timeout                 time.Duration
-	IdleTimeout             time.Duration
-	MaxStderrBytes          int
-	MaxStdoutLineBytes      int
-	Env                     map[string]string `json:"-"`
+	PausedLimit             bool // Reports an execution paused by a usage limit.
 }
 
 type SecurityBoundary struct {
@@ -166,8 +154,10 @@ type Artifacts struct {
 }
 
 type Usage struct {
-	InputTokens  int64
-	OutputTokens int64
+	InputTokens       int64
+	CachedInputTokens int64
+	OutputTokens      int64
+	TotalTokens       int64
 }
 
 // ObservedExecution describes execution facts collected by the framework.

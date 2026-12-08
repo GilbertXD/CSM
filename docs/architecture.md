@@ -7,6 +7,7 @@
 | `internal/workflow` | Typed role inputs and outputs, business state, request and result validation, interrupt payloads, and trace types |
 | `internal/mockagent` | Mock implementations, per-call scripts, delays, errors, scenario presets, and mock call cursors |
 | `internal/executor` | Role-independent contract, policy and session validation, subprocess lifetime and streams, and redaction |
+| `internal/executor/codex` | Codex CLI command, isolated credentials and sessions, connectivity preflight, and JSONL result handling |
 | `internal/executor/fake` | Scripted Fake Executor and built-in subprocess worker |
 | `internal/executor/contracttest` | Shared conformance tests using controlled adapter fixtures |
 | `internal/roleadapter` | Builder prompts, step allocation, and translation from executor results to workflow state |
@@ -20,9 +21,9 @@ Eino imports live in `internal/orchestration`. The executor core uses the Go sta
 
 `Executor` exposes `Name`, `Capabilities`, `Preflight`, and `Execute`. The workflow selects a role mode such as `executor` independently of the executor name, such as `fake`. The Builder adapter supplies the prompt, workspace, execution directories, policy, and session reference. It uses the same interface for the initial build, verifier rework, reviewer rework, and replanning.
 
-Mock roles exercise graph behavior through in-process scripts. The Fake Executor drives a real child process to exercise execution and persistence behavior. Its work remains simulated. Its default security boundary reports native sandbox enforcement and network isolation as false. The Verifier remains mock in P3, so even an executor run carries the simulation disclaimer.
+Mock roles exercise graph behavior through in-process scripts. The Fake Executor drives a real child process to exercise execution and persistence behavior. Its work remains simulated. Its default security boundary reports native sandbox enforcement and network isolation as false. The Codex CLI Executor performs real Builder work. The Mock Verifier provides simulated verification, and Codex self-reports need independent verification.
 
-`ExecuteResult.Reported` carries unverified agent claims, including the summary, files changed, and commands run. `Observed` carries framework execution facts such as the step ID, exit code, timings, artifacts, security boundary, and session. A successful result has `OK=true`, `OutcomeCompleted`, `FailureNone`, and a nil Go error. Each non-success has `OK=false`, an outcome and failure kind, and a matching `*ExecutionError`. Timeout errors unwrap to `context.DeadlineExceeded`, and cancellation unwraps to `context.Canceled`. The Builder adapter returns an empty workflow output on failure. Orchestration preserves the error code in state and trace, including `protocol_error`, `policy_unsupported`, `env_error`, `paused_limit`, and `idle_timeout`.
+`ExecuteResult.Reported` carries unverified agent claims, including the summary, files changed, and commands run. `Observed` carries framework execution facts such as the step ID, exit code, timings, artifacts, security boundary, session, and token usage. A successful result has `OK=true`, `OutcomeCompleted`, `FailureNone`, and a nil Go error. Each non-success has `OK=false`, an outcome and failure kind, and a matching `*ExecutionError`. Timeout errors unwrap to `context.DeadlineExceeded`, and cancellation unwraps to `context.Canceled`. The Builder adapter leaves the workflow build result empty on failure and records the failed step, artifact paths, redacted stderr tail, exit code, session, and usage on `error.diagnostics` when a step has been allocated. Orchestration preserves the error code in state and trace, including `protocol_error`, `policy_unsupported`, `env_error`, `paused_limit`, and `idle_timeout`.
 
 Executor policy declares required native sandbox and network isolation capabilities. Unsupported requirements fail closed before execution. Every Builder execution defaults to `new`, including rework with a saved session. The Builder adapter uses `continue` or `recover_turn` only when explicitly configured. `continue` requires a saved session and session resume capability. `recover_turn` requires a session ID, matching recovery key, and interrupted-turn recovery capability.
 
@@ -36,7 +37,7 @@ The Unix subprocess runtime streams bounded stdout lines and retains a bounded s
 2. Add `internal/executor/<name>/<name>_test.go`. Run `contracttest.Run` with a factory and controlled scenario hooks. The suite always exercises preflight, result and error agreement, timeout, idle progress, process cleanup, credential redaction, and directory isolation. Each capability branch tests support or fail-closed behavior.
 3. Add the selector for the new executor in `internal/cli/cli.go` and cover its selection and persisted behavior in `internal/cli/cli_test.go`. The existing `BuilderExecutorAdapter` supplies prompts, session routing, and step allocation to any implementation of the contract. Document the new CLI name and any required options in `README.md` and `skills/csm/SKILL.md`.
 
-These are the integration points for the Codex adapter in P4 and for future autonomous Daphnis adaptation experiments. The Eino graph uses the same Builder interface for each adapter.
+The Eino graph uses the same Builder interface for each adapter.
 
 ## Graph and state
 
@@ -90,7 +91,7 @@ The state root is selected by `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/
 | `trace.jsonl` | One ordered JSON trace event per line |
 | `run.json` | Commit point containing schema and graph versions, run and role metadata, limits, mock cursors, state snapshot, pending interrupt, and SHA-256 hashes and trace counters |
 
-CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. P3 requires `StorageSchemaVersion = 2` and `GraphVersion = "csm-p3-v1"`. Readers reject mismatches, including schema `1` and graph `csm-p2-v1`, and require a fresh run. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
+CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. P4 requires `StorageSchemaVersion = 3` and `GraphVersion = "csm-p4-v1"`. Readers reject incompatible metadata and checkpoints, including schemas `1` and `2` and graphs `csm-p2-v1` and `csm-p3-v1`. Start a fresh run after a version mismatch. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
 
 Resume parses IDs and payload syntax, acquires the lock, checks the committed snapshot, and validates the response against its pending interrupt. These steps leave run files unchanged on failure. CSM publishes `running` in `run.json` before calling Eino. While that process runs, status can report the active lock and the last committed trace. The operating system releases the lock if the process is killed. A leftover `running` snapshot and every terminal status are ineligible for resume.
 
@@ -98,10 +99,51 @@ Resume parses IDs and payload syntax, acquires the lock, checks the committed sn
 
 | Contract directory | Path under the run | Lifetime |
 | --- | --- | --- |
-| `InstanceConfigDir` | `executors/<executor>/config` | Shared configuration for this executor instance |
-| `SessionDataDir` | `executors/<executor>/sessions` | Session state retained across build steps and graph resumes for explicit reuse |
+| `InstanceConfigDir` | `executors/<instance>/config` | Shared configuration for this executor instance |
+| `SessionDataDir` | `executors/<instance>/sessions` | Session state retained across build steps and graph resumes for explicit reuse |
 | `StepArtifactDir` | `artifacts/step-NNN-<executor>` | Exclusive directory for a single execution attempt |
 
 Under the run lock, the store creates the step directory exclusively, writes its `intent.json`, and publishes the next sequence and last step ID in `run.json` before launch. The intent contains the run and step IDs, sequence, executor, workspace, execution mode, session action, and timestamp. A process crash can leave the intent and partial logs for inspection. A later run uses its own run ID and artifact history.
 
-Run and executor directories use `0700`, and framework files use `0600`. Only the non-sensitive policy, selected executor, workspace, scenario, session reference, and step cursor are persisted from the executor configuration. The runtime treats the environment as launch-only data. It redacts non-empty credential values identified by sensitive environment key names from events, captured stderr diagnostics, and error summaries. Adapters redact agent-reported fields before they enter workflow metadata. Raw stdout and stderr logs and agent result files preserve the subprocess bytes, which may contain credentials. Apply the same access restrictions to copies of those artifacts.
+Run and executor directories use `0700`, and framework files use `0600`. The run metadata stores the selected executor, workspace, non-sensitive Builder policy and runtime configuration, session reference, and step cursor. The runtime treats the environment as launch-only data. It redacts non-empty credential values identified by sensitive environment key names from events, captured stderr diagnostics, and error summaries. Adapters redact agent-reported fields before they enter workflow metadata. Raw stdout and stderr logs and agent result files preserve the subprocess bytes, which may contain credentials. Apply the same access restrictions to copies of those artifacts.
+
+
+## Codex CLI Executor
+
+Select Codex with `--builder-executor codex --workspace <directory>`. CSM uses the same Builder adapter and subprocess runtime as the Fake Executor. The adapter interprets Codex JSONL for turn state, thread ID, progress, and input, cached input, output, and total tokens. It validates the final JSON against the Builder result schema. Ordinary reconnect and model-refresh messages leave the effective-progress timer alone. Repeated upstream transport failures end the attempt with an environment error. After a completed turn and a valid result, a short grace period lets Codex exit.
+
+### Codex home and artifacts
+
+- `InstanceConfigDir` contains the CSM-managed output-schema template.
+- `SessionDataDir` is the private per-run `CODEX_HOME`. It retains Codex sessions across Builder steps and separate CLI invocations. An explicit continuation uses `codex exec resume <thread_id>` with the current sandbox policies and requires a matching thread ID in the events. Missing sessions, failed turns, and invalid results end the attempt.
+- `StepArtifactDir` contains the prompt's output schema, result JSON, pre-launch intent, and raw logs. It also has a private `tmp/` passed as `TMPDIR` and exposed to tools as a writable directory.
+
+Codex receives an allowlisted environment with isolated `HOME`, `CODEX_HOME`, and `TMPDIR`. Supply `OPENAI_API_KEY` in the launch environment to use API key authentication. For OAuth, CSM defaults to the desktop `~/.codex/auth.json` or accepts a source path via `--codex-auth-source`. It copies the file atomically as a regular `0600` file and rejects a symlink at the isolated destination. New steps reuse the private copy so a Codex refresh can update its own credentials. The copy shares the upstream account and account-level limits. When present, CSM can also copy the desktop model cache.
+
+The adapter enforces `workspace-write`, approval mode `never`, and `sandbox_workspace_write.network_access=false` for tool calls. The Codex CLI itself still needs upstream access for model requests and may need it for OAuth refresh. It ignores user configuration and execution policy rules and disables extension features on the command line. Project `AGENTS.md` remains enabled by default under the same sandbox settings. Use `--codex-disable-project-docs` to set `project_doc_max_bytes=0`.
+
+### Runtime configuration
+
+CSM reads `--config`, then `CSM_CONFIG`, then `~/.csm/config.json` if present. Flags override values from the selected file. Invalid JSON or proxy URLs with embedded credentials fail validation. This example configures an HTTPS proxy and an explicit binary.
+
+```json
+{
+  "builder_model": "your-codex-model",
+  "builder_effort": "high",
+  "codex": {
+    "instance_name": "codex",
+    "binary_path": "/path/to/codex",
+    "proxy": {
+      "https_proxy": "http://proxy.example:8080",
+      "no_proxy": "localhost,.internal.example"
+    },
+    "preflight_enabled": true,
+    "preflight_timeout_ms": 15000,
+    "allow_project_docs": true
+  }
+}
+```
+
+The binary resolves from an explicit path, Codex on `PATH`, or the macOS desktop CLI if available. The optional `auth_source` field is a path to the source credential file. Additional proxy fields are `http_proxy` and `all_proxy`. CSM publishes the resolved binary, proxy settings, model, effort, auth source path, and preflight and project-doc settings in `run.json`. Resume restores those settings. Keep credentials in the launch environment or source file. CSM leaves unselected host proxy variables out of the child environment.
+
+Preflight uses the configured child proxy environment to check TCP and applicable proxy tunneling and TLS before launch. Its default deadline is 15 seconds. It uses `OPENAI_BASE_URL` when supplied, with an upstream default based on the authentication mode. Use `--codex-preflight=false` to disable the check. Default tests use a controlled subprocess and in-memory proxy connections. The real Codex smoke test uses host authentication and can consume tokens. Run it explicitly with `go test -tags codexsmoke -run '^TestRealCodexCLI$' ./internal/executor/codex`.

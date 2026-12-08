@@ -1,0 +1,512 @@
+package codex
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/contracttest"
+)
+
+func TestExecutorContract(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "codex-contract-api-key")
+	contracttest.Run(t, contracttest.SuiteConfig{
+		New: func(t *testing.T, scenario contracttest.Scenario) executor.Executor {
+			fixture := map[contracttest.Scenario]string{
+				contracttest.MalformedOutput: "malformed", contracttest.ExecutionError: "fail", contracttest.NoisyIdle: "noisy",
+				contracttest.Grandchild: "grandchild", contracttest.CredentialEcho: "echo",
+			}[scenario]
+			cfg := Config{PreflightEnabled: new(false), CopyModelsCache: new(false)}
+			if scenario == contracttest.MissingBinary {
+				cfg.BinaryPath = filepath.Join(t.TempDir(), "missing-codex")
+			} else {
+				cfg.BinaryPath = fakeBinary(t, fixture)
+			}
+			return New(cfg)
+		},
+		Configure: func(t *testing.T, scenario contracttest.Scenario, req *executor.ExecuteRequest) contracttest.ScenarioHooks {
+			if value := req.Policy.Env[contracttest.CredentialEnv]; value != "" {
+				req.Policy.Env["OPENAI_API_KEY"] = value
+			}
+			dirs := req.Dirs
+			hooks := contracttest.ScenarioHooks{CheckDirectories: func(t *testing.T) {
+				checkMode(t, filepath.Join(dirs.InstanceConfigDir, "output.schema.json"), 0o600)
+				checkMode(t, filepath.Join(dirs.SessionDataDir, "test-codex-thread.prompt"), 0o600)
+				checkMode(t, filepath.Join(dirs.StepArtifactDir, "schema.json"), 0o600)
+				checkMode(t, filepath.Join(dirs.StepArtifactDir, "tmp"), os.ModeDir|0o700)
+			}}
+			if scenario == contracttest.Grandchild {
+				ready := filepath.Join(req.Workspace, "grandchild.ready")
+				hooks.WaitForGrandchild = func(ctx context.Context) error {
+					tick := time.NewTicker(5 * time.Millisecond)
+					defer tick.Stop()
+					for {
+						if _, err := os.Stat(ready); err == nil {
+							return nil
+						}
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-tick.C:
+						}
+					}
+				}
+				hooks.CheckGrandchildExited = func(t *testing.T) {
+					checkMode(t, ready, 0o600)
+					f, err := os.Open(filepath.Join(filepath.Dir(ready), "grandchild.lock"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
+					deadline := time.Now().Add(time.Second)
+					for {
+						err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+						if err == nil {
+							return
+						}
+						if time.Now().After(deadline) {
+							t.Fatalf("grandchild retained its lock: %v", err)
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+			}
+			return hooks
+		},
+	})
+}
+
+func testRequest(t *testing.T) executor.ExecuteRequest {
+	t.Helper()
+	root := t.TempDir()
+	return executor.ExecuteRequest{
+		StepID: "step-1", Workspace: makeDirectory(t, root, "workspace"), Prompt: "write a fixture",
+		Dirs: executor.ExecutionDirs{
+			InstanceConfigDir: filepath.Join(root, "config"), SessionDataDir: filepath.Join(root, "home"),
+			StepArtifactDir: filepath.Join(root, "step-1"),
+		},
+		Policy: executor.Policy{Timeout: 5 * time.Second, Env: map[string]string{"OPENAI_API_KEY": "test-codex-api-key"}},
+	}
+}
+
+func makeDirectory(t *testing.T, root, name string) string {
+	t.Helper()
+	path := filepath.Join(root, name)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func checkMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode() != want {
+		t.Fatalf("%s mode = %v (%v), want %v", path, info, err, want)
+	}
+}
+
+func writeFixture(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIsolationAndSecrets(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("CSM_UNRELATED_SECRET", "host-secret")
+	t.Setenv("HTTPS_PROXY", "http://host-proxy.invalid")
+	t.Setenv("http_proxy", "http://host-proxy.invalid")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	desktop := makeDirectory(t, home, ".codex")
+	original := filepath.Join(desktop, "auth.json")
+	const secret = "oauth-fixture-token-1"
+	writeFixture(t, original, `{"tokens":{"access_token":"`+secret+`"}}`)
+	writeFixture(t, filepath.Join(desktop, "models_cache.json"), `{"models":[]}`)
+	wantOriginal, err := os.ReadFile(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := New(Config{BinaryPath: fakeBinary(t, "file_echo"), PreflightEnabled: new(false)})
+	req := testRequest(t)
+	req.Policy.Env = map[string]string{"CSM_POLICY_UNRELATED": "omit-me"}
+	events := make(chan executor.Event, 32)
+	req.OnEvent = func(event executor.Event) { events <- event }
+	got, err := ex.Execute(t.Context(), req)
+	if err != nil || got.Simulated || got.Observed.Usage.TotalTokens != 12 || got.Observed.Usage.CachedInputTokens != 4 {
+		t.Fatalf("unexpected execution result: %+v (%v)", got, err)
+	}
+	if got.Reported == nil || !strings.Contains(got.Reported.Summary, "[REDACTED]") ||
+		strings.Contains(got.Reported.Summary, secret) || strings.Contains(got.Observed.StderrTail, secret) {
+		t.Fatalf("credential was not redacted: %+v", got)
+	}
+	found := false
+	deadline := time.After(time.Second)
+	for !found {
+		select {
+		case event := <-events:
+			if strings.Contains(event.Message, secret) {
+				t.Fatal("OAuth secret leaked in event")
+			}
+			found = event.Kind == executor.EventOutputDelta && strings.Contains(event.Message, "[REDACTED]")
+		case <-deadline:
+			t.Fatal("missing redacted agent message")
+		}
+	}
+	for _, path := range []string{req.Dirs.InstanceConfigDir, req.Dirs.SessionDataDir, req.Dirs.StepArtifactDir} {
+		checkMode(t, path, os.ModeDir|0o700)
+	}
+	copyPath := filepath.Join(req.Dirs.SessionDataDir, "auth.json")
+	checkMode(t, copyPath, 0o600)
+	checkMode(t, filepath.Join(req.Dirs.SessionDataDir, "models_cache.json"), 0o600)
+	writeFixture(t, copyPath, `{"tokens":{"access_token":"refreshed-fixture"}}`)
+	req.StepID = "step-2"
+	req.Dirs.StepArtifactDir += "-next"
+	if _, err := ex.Execute(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(copyPath); !strings.Contains(string(data), "refreshed-fixture") {
+		t.Fatal("an existing isolated credential was overwritten")
+	}
+	refreshed := New(Config{BinaryPath: ex.config.BinaryPath, PreflightEnabled: new(false), AuthSource: original, RefreshAuth: true})
+	req.StepID = "step-explicit-refresh"
+	req.Dirs.StepArtifactDir += "-refresh"
+	if _, err := refreshed.Execute(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(copyPath); string(data) != string(wantOriginal) {
+		t.Fatal("explicit refresh did not copy the designated credential")
+	}
+	if data, err := os.ReadFile(original); err != nil || string(data) != string(wantOriginal) {
+		t.Fatal("desktop credentials changed")
+	}
+	entries, err := os.ReadDir(desktop)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("unexpected changes to desktop Codex home: %v (%v)", entries, err)
+	}
+
+	req = testRequest(t)
+	if err := os.Mkdir(req.Dirs.SessionDataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original, filepath.Join(req.Dirs.SessionDataDir, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	failure, err := ex.Execute(t.Context(), req)
+	if err == nil || failure.FailureKind != executor.FailureEnvError || failure.Observed.Artifacts.StdoutLog != "" {
+		t.Fatalf("symlink auth was accepted: %+v (%v)", failure, err)
+	}
+}
+
+func TestResumeWithCodexCreatedModelsCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	binary := fakeBinary(t, "")
+	fakeScript, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cacheContent = `{"models":[]}`
+	writeFixture(t, binary, `#!/bin/sh
+set -e
+cache="$CODEX_HOME/models_cache.json"
+if [ ! -e "$cache" ]; then
+    printf '%s' '`+cacheContent+`' > "$cache"
+    chmod 0644 "$cache"
+fi
+`+strings.TrimPrefix(string(fakeScript), "#!/bin/sh\n"))
+
+	ex := New(Config{BinaryPath: binary, PreflightEnabled: new(false)})
+	req := testRequest(t)
+	first, err := ex.Execute(t.Context(), req)
+	if err != nil || !first.OK {
+		t.Fatalf("first turn failed: %+v (%v)", first, err)
+	}
+	cachePath := filepath.Join(req.Dirs.SessionDataDir, "models_cache.json")
+	checkMode(t, cachePath, 0o644)
+
+	req.StepID = "step-2"
+	req.Dirs.StepArtifactDir = filepath.Join(filepath.Dir(req.Dirs.StepArtifactDir), "step-2")
+	req.Session = first.Observed.Session
+	req.Session.Action = executor.SessionActionContinue
+	resumed, err := ex.Execute(t.Context(), req)
+	if err != nil || !resumed.OK || resumed.Observed.Session != req.Session {
+		t.Fatalf("resume with a Codex-created cache failed: %+v (%v)", resumed, err)
+	}
+	if data, err := os.ReadFile(cachePath); err != nil || string(data) != cacheContent {
+		t.Fatalf("isolated cache content = %q (%v), want %q", data, err, cacheContent)
+	}
+}
+
+func TestRejectUnsafeIsolatedFiles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	target := filepath.Join(t.TempDir(), "target.json")
+	writeFixture(t, target, `{}`)
+	symlink := func(path string) error { return os.Symlink(target, path) }
+	hardLink := func(path string) error { return os.Link(target, path) }
+	directory := func(path string) error { return os.Mkdir(path, 0o700) }
+	permissive := func(path string) error {
+		if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+			return err
+		}
+		return os.Chmod(path, 0o644)
+	}
+	ex := New(Config{BinaryPath: fakeBinary(t, ""), PreflightEnabled: new(false)})
+	for _, tc := range []struct {
+		name, file string
+		create     func(string) error
+	}{
+		{"cache symlink", "models_cache.json", symlink},
+		{"cache hard link", "models_cache.json", hardLink},
+		{"cache directory", "models_cache.json", directory},
+		{"auth hard link", "auth.json", hardLink},
+		{"auth mode 0644", "auth.json", permissive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := testRequest(t)
+			if err := os.Mkdir(req.Dirs.SessionDataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(req.Dirs.SessionDataDir, tc.file)
+			if err := tc.create(path); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ex.Execute(t.Context(), req)
+			if err == nil || !strings.Contains(err.Error(), path) ||
+				got.FailureKind != executor.FailureEnvError || got.Observed.Artifacts.StdoutLog != "" {
+				t.Fatalf("unsafe file was accepted: %+v (%v)", got, err)
+			}
+		})
+	}
+}
+
+func TestMandatoryFlagsAndProjectDocs(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		req := testRequest(t)
+		writeFixture(t, filepath.Join(req.Workspace, "AGENTS.md"), "Use this project's instructions.")
+		project := makeDirectory(t, req.Workspace, ".codex")
+		writeFixture(t, filepath.Join(project, "config.toml"), "sandbox_mode = 'danger-full-access'\n[sandbox_workspace_write]\nnetwork_access = true")
+		rules := makeDirectory(t, project, "rules")
+		writeFixture(t, filepath.Join(rules, "override.rules"), "prefix_rule(pattern=[\"anything\"], decision=\"allow\")")
+		scenario := ""
+		cfg := Config{PreflightEnabled: new(false), CopyModelsCache: new(false)}
+		if disabled {
+			scenario = "no_docs"
+			cfg.AllowProjectDocs = new(false)
+			req.Policy.Model, req.Policy.Effort = "fixture-model", "high"
+		}
+		cfg.BinaryPath = fakeBinary(t, scenario)
+		got, err := New(cfg).Execute(t.Context(), req)
+		if err != nil || !got.Observed.SecurityBoundary.NetworkIsolated {
+			t.Fatalf("project docs disabled=%v: %+v (%v)", disabled, got, err)
+		}
+	}
+	req := testRequest(t)
+	req.Policy.SandboxMode = "danger-full-access"
+	got, err := New(Config{}).Execute(t.Context(), req)
+	if err == nil || got.Outcome != executor.OutcomePolicyUnsupported {
+		t.Fatalf("dangerous policy accepted: %+v (%v)", got, err)
+	}
+	for _, path := range []string{req.Dirs.InstanceConfigDir, req.Dirs.SessionDataDir, req.Dirs.StepArtifactDir} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("policy rejection touched %s", path)
+		}
+	}
+}
+
+func TestTurnCompletionAndTransport(t *testing.T) {
+	for _, scenario := range []string{"linger", "late_output", "transport", "stderr_transport", "turn_failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			req := testRequest(t)
+			ex := New(Config{BinaryPath: fakeBinary(t, scenario), PreflightEnabled: new(false),
+				CopyModelsCache: new(false), PostTurnGrace: 25 * time.Millisecond, MaxConsecutiveTransportErrors: 2})
+			got, err := ex.Execute(t.Context(), req)
+			if got.Observed.Canceled || got.Observed.TimedOut {
+				t.Fatalf("internal termination was misclassified: %+v (%v)", got, err)
+			}
+			switch scenario {
+			case "linger", "late_output":
+				if err != nil || !got.OK || got.Observed.Usage.InputTokens != 10 {
+					t.Fatalf("completed turn lost: %+v (%v)", got, err)
+				}
+			case "turn_failed":
+				if err == nil || got.FailureKind != executor.FailureExecutionError || !strings.Contains(err.Error(), "[REDACTED]") {
+					t.Fatalf("failed turn: %+v (%v)", got, err)
+				}
+			default:
+				if err == nil || got.FailureKind != executor.FailureEnvError || got.Observed.EffectiveProgressCount != 0 {
+					t.Fatalf("transport failure: %+v (%v)", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestContinueFailsClosed(t *testing.T) {
+	for _, scenario := range []string{"no_session", "mismatch", "missing_thread", "missing_output", "malformed", "fail"} {
+		t.Run(scenario, func(t *testing.T) {
+			req := testRequest(t)
+			req.Session = executor.SessionRef{Action: executor.SessionActionContinue, SessionID: "previous-thread"}
+			if err := os.Mkdir(req.Dirs.SessionDataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "no_session" {
+				writeFixture(t, filepath.Join(req.Dirs.SessionDataDir, "previous-thread.prompt"), "prior prompt")
+			}
+			ex := New(Config{BinaryPath: fakeBinary(t, scenario), PreflightEnabled: new(false), CopyModelsCache: new(false)})
+			got, err := ex.Execute(t.Context(), req)
+			if err == nil || got.Outcome != executor.OutcomeFailed ||
+				(got.FailureKind != executor.FailureProtocolError && got.FailureKind != executor.FailureExecutionError) {
+				t.Fatalf("unexpected resume result: %+v (%v)", got, err)
+			}
+			if _, err := os.Stat(filepath.Join(req.Dirs.SessionDataDir, "test-codex-thread.prompt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("resume failure launched a fresh session")
+			}
+		})
+	}
+}
+
+func TestPreflightProxyAndDirectTLS(t *testing.T) {
+	certificate, roots := preflightCertificate(t)
+	t.Setenv("HTTPS_PROXY", "http://unselected.invalid:8080")
+	for _, tc := range []struct {
+		name, noProxy, target, dialed string
+		tunnel                        bool
+	}{
+		{"connect", "internal.invalid", "upstream.invalid", "proxy.invalid:8080", true},
+		{"no_proxy", ".internal.invalid:443", "service.internal.invalid", "service.internal.invalid:443", false},
+		{"direct", "", "upstream.invalid", "upstream.invalid:443", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := "https://" + tc.target + "/path-that-must-not-be-requested"
+			req := testRequest(t)
+			req.Policy.Env["OPENAI_BASE_URL"] = target
+			dials := 0
+			done := make(chan error, 2)
+			cfg := Config{BinaryPath: fakeBinary(t, "proxy"), CopyModelsCache: new(false), preflightRootCAs: roots,
+				PreflightDialer: func(_ context.Context, network, address string) (net.Conn, error) {
+					dials++
+					if network != "tcp" || address != tc.dialed {
+						t.Errorf("dialed %s %s, want tcp %s", network, address, tc.dialed)
+					}
+					client, server := net.Pipe()
+					go func() {
+						defer server.Close()
+						_ = server.SetDeadline(time.Now().Add(time.Second))
+						if tc.tunnel {
+							req, err := http.ReadRequest(bufio.NewReader(server))
+							if err != nil {
+								done <- err
+								return
+							}
+							if req.Method != http.MethodConnect || req.Host != tc.target+":443" {
+								done <- fmt.Errorf("unexpected proxy request %s %s", req.Method, req.Host)
+								return
+							}
+							if _, err := fmt.Fprint(server, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+								done <- err
+								return
+							}
+						}
+						secured := tls.Server(server, &tls.Config{Certificates: []tls.Certificate{certificate}})
+						done <- secured.Handshake()
+					}()
+					return client, nil
+				}}
+			if tc.name != "direct" {
+				cfg.Proxy = ProxyConfig{HTTPSProxy: "http://proxy.invalid:8080", NOProxy: tc.noProxy}
+			}
+			ex := New(cfg)
+			if err := ex.Preflight(t.Context(), executor.PreflightRequest{Workspace: req.Workspace, Policy: req.Policy}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "connect" {
+				if got, err := ex.Execute(t.Context(), req); err != nil || !got.OK {
+					t.Fatalf("child proxy parity: %+v (%v)", got, err)
+				}
+			}
+			wantDials := 1
+			if tc.name == "connect" {
+				wantDials = 2
+			}
+			if dials != wantDials {
+				t.Fatalf("dials = %d, want %d", dials, wantDials)
+			}
+			for range dials {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func preflightCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	public, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Unix(0, 0), NotAfter: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
+		DNSNames: []string{"upstream.invalid", "service.internal.invalid"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, roots
+}
+
+func TestPreflightTimeoutAndCredentials(t *testing.T) {
+	req := testRequest(t)
+	dials := 0
+	cfg := Config{BinaryPath: fakeBinary(t, ""), PreflightTimeout: 30 * time.Millisecond,
+		PreflightTargetURL: "https://upstream.invalid", Proxy: ProxyConfig{ALLProxy: "http://proxy.invalid"},
+		PreflightDialer: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			dials++
+			left, right := net.Pipe()
+			context.AfterFunc(ctx, func() { right.Close() })
+			return left, nil
+		}}
+	preflight := executor.PreflightRequest{Workspace: req.Workspace, Policy: req.Policy}
+	err := New(cfg).Preflight(t.Context(), preflight)
+	var failure *executor.ExecutionError
+	if !errors.As(err, &failure) || failure.Kind != executor.FailureEnvError || !strings.Contains(err.Error(), "deadline exceeded") || dials != 1 {
+		t.Fatalf("timeout preflight: %v, dials=%d", err, dials)
+	}
+	cfg.Proxy.HTTPSProxy = "http://username:proxy-fixture-secret@proxy.invalid"
+	err = New(cfg).Preflight(t.Context(), preflight)
+	if !errors.As(err, &failure) || failure.Kind != executor.FailureEnvError ||
+		!strings.Contains(err.Error(), "credentials") || strings.Contains(err.Error(), "proxy-fixture-secret") || dials != 1 {
+		t.Fatalf("credential rejection: %v, dials=%d", err, dials)
+	}
+	cfg.Proxy = ProxyConfig{}
+	cfg.PreflightEnabled = new(false)
+	if err := New(cfg).Preflight(t.Context(), preflight); err != nil || dials != 1 {
+		t.Fatalf("disabled preflight: %v, dials=%d", err, dials)
+	}
+}

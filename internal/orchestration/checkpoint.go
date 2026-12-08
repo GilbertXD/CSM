@@ -12,7 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-const GraphVersion = "csm-p3-v1"
+const GraphVersion = "csm-p4-v1"
 
 var errExternalAbort = errors.New("external agent aborted the run")
 
@@ -51,20 +51,21 @@ func (store checkpointStore) Get(ctx context.Context, id string) ([]byte, bool, 
 // ResumeCount is the number of segments previously resumed. State is used as
 // a fallback until Eino restores the authoritative LocalState.
 type ResumeRequest struct {
-	RunID       string
-	RoleModes   workflow.RoleModes
-	Limits      workflow.RunLimits
-	Pending     workflow.PendingInterrupt
-	Payload     workflow.ResumePayload
-	State       workflow.State
-	Trace       workflow.ExecutionTrace
-	ResumeCount int
+	RunID             string
+	RoleModes         workflow.RoleModes
+	ExecutorSelection workflow.ExecutorSelection
+	Limits            workflow.RunLimits
+	Pending           workflow.PendingInterrupt
+	Payload           workflow.ResumePayload
+	State             workflow.State
+	Trace             workflow.ExecutionTrace
+	ResumeCount       int
 }
 
 func (engine *Engine) Resume(ctx context.Context, req ResumeRequest, components workflow.Components, diagnostic func(workflow.TraceEvent)) workflow.RunResult {
 	modes := req.RoleModes.WithDefaults()
 	run := &runData{
-		id: req.RunID, modes: modes, components: components,
+		id: req.RunID, modes: modes, components: components, builderExecutor: req.ExecutorSelection.Builder,
 		state: req.State.Clone(), resumeCount: req.ResumeCount, interruptID: req.Pending.InterruptID,
 	}
 	if err := engine.validateResume(req, components); err != nil {

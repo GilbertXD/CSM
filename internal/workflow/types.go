@@ -1,5 +1,7 @@
 package workflow
 
+import "github.com/GilbertXD/CSM/internal/executor"
+
 // ExecutionMode describes why the builder was invoked.
 type ExecutionMode string
 
@@ -70,6 +72,13 @@ type SelfReportedSummary struct {
 	ErrorDetail  string   `json:"error_detail,omitempty"`
 }
 
+type TokenUsage struct {
+	InputTokens       int64 `json:"input_tokens"`
+	CachedInputTokens int64 `json:"cached_input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
+	TotalTokens       int64 `json:"total_tokens"`
+}
+
 type ObservedSummary struct {
 	StepID                 string           `json:"step_id"`
 	ExitCode               int              `json:"exit_code"`
@@ -84,6 +93,7 @@ type ObservedSummary struct {
 	StderrLog              string           `json:"stderr_log,omitempty"`
 	OutputFile             string           `json:"output_file,omitempty"`
 	SecurityBoundary       SecurityBoundary `json:"security_boundary"`
+	Usage                  TokenUsage       `json:"usage,omitzero"`
 	Session                *SessionRef      `json:"session,omitempty"`
 }
 
@@ -165,12 +175,25 @@ type ExecutorSelection struct {
 
 // BuilderPolicy contains only policy settings suitable for persisted metadata.
 type BuilderPolicy struct {
+	Model                   string        `json:"model,omitempty"`
+	Effort                  string        `json:"effort,omitempty"`
 	RequireNativeSandbox    bool          `json:"require_native_sandbox"`
 	RequireNetworkIsolation bool          `json:"require_network_isolation"`
 	NetworkAccess           bool          `json:"network_access"`
 	ApprovalMode            string        `json:"approval_mode,omitempty"`
 	IdleTimeoutMs           int64         `json:"idle_timeout_ms,omitempty"`
 	SessionAction           SessionAction `json:"session_action,omitempty"`
+}
+
+// ExecutorRuntimeConfig contains runtime settings safe to persist in run.json.
+type ExecutorRuntimeConfig struct {
+	InstanceName       string               `json:"instance_name,omitempty"`
+	BinaryPath         string               `json:"binary_path,omitempty"`
+	AuthSource         string               `json:"auth_source,omitempty"`
+	Proxy              executor.ProxyConfig `json:"proxy,omitzero"`
+	PreflightEnabled   bool                 `json:"preflight_enabled"`
+	PreflightTimeoutMs int64                `json:"preflight_timeout_ms"`
+	AllowProjectDocs   bool                 `json:"allow_project_docs"`
 }
 
 type RoleModes struct {
@@ -198,9 +221,14 @@ func (modes RoleModes) WithDefaults() RoleModes {
 }
 
 func (modes RoleModes) AnySimulated() bool {
+	return modes.AnySimulatedWithBuilder(false)
+}
+
+func (modes RoleModes) AnySimulatedWithBuilder(simulatedBuilder bool) bool {
 	modes = modes.WithDefaults()
 	return modes.Planner == RoleModeMock || modes.Builder == RoleModeMock ||
-		modes.Verifier == RoleModeMock || modes.Reviewer == RoleModeMock
+		modes.Verifier == RoleModeMock || modes.Reviewer == RoleModeMock ||
+		(modes.Builder == RoleModeExecutor && simulatedBuilder)
 }
 
 func (modes RoleModes) ExecutorMode() string {
@@ -214,6 +242,14 @@ func (modes RoleModes) ExecutorMode() string {
 }
 
 func (modes RoleModes) SimulationDisclaimer() string {
+	return modes.SimulationDisclaimerForBuilder(false)
+}
+
+func (modes RoleModes) SimulationDisclaimerForBuilder(realBuilder bool) string {
+	modes = modes.WithDefaults()
+	if modes.Builder == RoleModeExecutor && realBuilder && modes.Verifier == RoleModeMock {
+		return "The Builder executor performs real code execution. The Mock Verifier provides simulated verification."
+	}
 	if modes.Builder == RoleModeExecutor {
 		return "This run includes simulated agent work or verification."
 	}
@@ -264,14 +300,15 @@ func DefaultRunLimits() RunLimits {
 }
 
 type RunRequest struct {
-	RunID             string            `json:"run_id"`
-	TaskID            string            `json:"task_id"`
-	Requirement       string            `json:"requirement"`
-	Limits            RunLimits         `json:"limits"`
-	RoleModes         RoleModes         `json:"role_modes"`
-	ExecutorSelection ExecutorSelection `json:"executor_selection,omitzero"`
-	Workspace         string            `json:"workspace,omitempty"`
-	BuilderPolicy     BuilderPolicy     `json:"builder_policy,omitzero"`
+	RunID                 string                `json:"run_id"`
+	TaskID                string                `json:"task_id"`
+	Requirement           string                `json:"requirement"`
+	Limits                RunLimits             `json:"limits"`
+	RoleModes             RoleModes             `json:"role_modes"`
+	ExecutorSelection     ExecutorSelection     `json:"executor_selection,omitzero"`
+	Workspace             string                `json:"workspace,omitempty"`
+	BuilderPolicy         BuilderPolicy         `json:"builder_policy,omitzero"`
+	BuilderExecutorConfig ExecutorRuntimeConfig `json:"builder_executor_config,omitzero"`
 }
 
 const SimulatedRunDisclaimer = "This run simulates code development with mock agents."

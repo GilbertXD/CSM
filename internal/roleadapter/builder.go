@@ -30,8 +30,9 @@ var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
 
 func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
 	redactor := executor.NewRedactor(a.Policy.Env)
+	var diagnostics *workflow.FailureDiagnostics
 	fail := func(code string, err error) (workflow.BuilderOutput, error) {
-		return workflow.BuilderOutput{}, &builderError{code: code, message: redactor.String(err.Error()), cause: err}
+		return workflow.BuilderOutput{}, &builderError{code: code, message: redactor.String(err.Error()), cause: err, diagnostics: diagnostics}
 	}
 	if a.Executor == nil || a.AllocateStep == nil {
 		return fail("env_error", errors.New("builder executor and step allocator are required"))
@@ -46,6 +47,9 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		return fail("policy_unsupported", errors.New("builder session belongs to another executor"))
 	}
 	if err := executor.ValidateSessionRequest(caps, session); err != nil {
+		if caps.SessionResume && session.Action == executor.SessionActionContinue && strings.TrimSpace(session.SessionID) == "" {
+			return fail("protocol_error", errors.New("no Builder session is available to continue"))
+		}
 		return fail(errorCode(err, "policy_unsupported"), err)
 	}
 	if err := a.Executor.Preflight(ctx, executor.PreflightRequest{Workspace: a.Workspace, Policy: a.Policy}); err != nil {
@@ -65,6 +69,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	dirs := executor.ExecutionDirs{
 		InstanceConfigDir: step.InstanceConfigDir, SessionDataDir: step.SessionDataDir, StepArtifactDir: step.StepArtifactDir,
 	}
+	diagnostics = &workflow.FailureDiagnostics{StepID: step.StepID, ExitCode: -1, ArtifactDir: step.StepArtifactDir}
 	if err := validateAllocation(a.Workspace, step, dirs); err != nil {
 		return fail(errorCode(err, "env_error"), err)
 	}
@@ -73,6 +78,11 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in),
 		Dirs: dirs, Policy: a.Policy, Session: session,
 	})
+	observed := result.Observed
+	diagnostics.ExitCode = observed.ExitCode
+	diagnostics.StderrTail = redactor.String(observed.StderrTail)
+	diagnostics.StdoutLog, diagnostics.StderrLog, diagnostics.OutputFile = observed.Artifacts.StdoutLog, observed.Artifacts.StderrLog, observed.Artifacts.OutputFile
+	diagnostics.Usage, diagnostics.Session = workflow.TokenUsage(observed.Usage), a.observedSession(observed.Session)
 	if err != nil || !result.OK {
 		code := string(result.FailureKind)
 		if code == "" || result.FailureKind == executor.FailureNone {
@@ -91,7 +101,6 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		return fail("protocol_error", errors.New("inconsistent successful builder executor result"))
 	}
 
-	observed := result.Observed
 	summary := &workflow.ObservedSummary{
 		StepID: step.StepID, ExitCode: observed.ExitCode, DurationMs: observed.DurationMs,
 		EffectiveProgressCount: observed.EffectiveProgressCount, LogEventCount: observed.LogEventCount,
@@ -99,13 +108,9 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		ArtifactDir: step.StepArtifactDir, StdoutLog: observed.Artifacts.StdoutLog,
 		StderrLog: observed.Artifacts.StderrLog, OutputFile: observed.Artifacts.OutputFile,
 		SecurityBoundary: workflow.SecurityBoundary(observed.SecurityBoundary),
+		Usage:            diagnostics.Usage, Session: diagnostics.Session,
 	}
-	if ref := observed.Session; ref.SessionID != "" {
-		summary.Session = &workflow.SessionRef{
-			Executor: a.Executor.Name(), SessionID: ref.SessionID, Action: workflow.SessionAction(ref.Action),
-			RecoveryKind: ref.RecoveryKind, RecoveryKey: ref.RecoveryKey,
-		}
-	}
+
 	out := workflow.BuilderOutput{
 		PlanVersion: in.Plan.Version, ExecutionMode: in.ExecutionMode, Feedback: in.Feedback,
 		Summary: "Builder executor completed.", Executor: a.Executor.Name(), Simulated: result.Simulated,
@@ -122,6 +127,16 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		}
 	}
 	return out.Clone(), nil
+}
+
+func (a *BuilderExecutorAdapter) observedSession(ref executor.SessionRef) *workflow.SessionRef {
+	if ref.SessionID == "" {
+		return nil
+	}
+	return &workflow.SessionRef{
+		Executor: a.Executor.Name(), SessionID: ref.SessionID, Action: workflow.SessionAction(ref.Action),
+		RecoveryKind: ref.RecoveryKind, RecoveryKey: ref.RecoveryKey,
+	}
 }
 
 func (a *BuilderExecutorAdapter) session(previous workflow.SessionRef) executor.SessionRef {
@@ -179,13 +194,15 @@ func builderPrompt(in workflow.BuilderInput) string {
 }
 
 type builderError struct {
-	code    string
-	message string
-	cause   error
+	code        string
+	message     string
+	cause       error
+	diagnostics *workflow.FailureDiagnostics
 }
 
-func (e *builderError) Error() string     { return e.message }
-func (e *builderError) ErrorCode() string { return e.code }
+func (e *builderError) Error() string                                    { return e.message }
+func (e *builderError) ErrorCode() string                                { return e.code }
+func (e *builderError) FailureDiagnostics() *workflow.FailureDiagnostics { return e.diagnostics }
 func (e *builderError) Unwrap() error {
 	switch e.code {
 	case "timed_out", "idle_timeout":

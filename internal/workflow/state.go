@@ -26,10 +26,28 @@ type CodedError interface {
 	ErrorCode() string
 }
 
+type DiagnosticError interface {
+	error
+	FailureDiagnostics() *FailureDiagnostics
+}
+
+type FailureDiagnostics struct {
+	StepID      string      `json:"step_id"`
+	ExitCode    int         `json:"exit_code"`
+	StderrTail  string      `json:"stderr_tail,omitempty"`
+	ArtifactDir string      `json:"artifact_dir"`
+	StdoutLog   string      `json:"stdout_log,omitempty"`
+	StderrLog   string      `json:"stderr_log,omitempty"`
+	OutputFile  string      `json:"output_file,omitempty"`
+	Usage       TokenUsage  `json:"usage,omitzero"`
+	Session     *SessionRef `json:"session,omitempty"`
+}
+
 type ErrorInfo struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Node    string `json:"node"`
+	Code        string              `json:"code"`
+	Message     string              `json:"message"`
+	Node        string              `json:"node"`
+	Diagnostics *FailureDiagnostics `json:"diagnostics,omitempty"`
 }
 
 type Quotas struct {
@@ -79,6 +97,12 @@ func (s State) Clone() State {
 	cloned.VerifyResult = clonePointer(s.VerifyResult)
 	cloned.ReviewResult = clonePointer(s.ReviewResult)
 	cloned.Error = clonePointer(s.Error)
+	if cloned.Error != nil {
+		cloned.Error.Diagnostics = clonePointer(s.Error.Diagnostics)
+		if cloned.Error.Diagnostics != nil {
+			cloned.Error.Diagnostics.Session = clonePointer(s.Error.Diagnostics.Session)
+		}
+	}
 	return cloned
 }
 

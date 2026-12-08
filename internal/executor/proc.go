@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -25,9 +26,15 @@ const (
 // effective progress. A nil classifier treats stdout as ordinary logs.
 type ProcessRequest struct {
 	ExecuteRequest
-	Path         string
-	Args         []string
+	Path string
+	Args []string
+	// BaseEnv replaces the inherited environment when non-nil. Policy.Env
+	// is applied on top of either base.
+	BaseEnv      []string
 	ClassifyLine func(line string) (Event, bool)
+	// ClassifyStderrLine emits optional stderr events. Stderr never counts as
+	// effective progress. It may be classified concurrently with stdout.
+	ClassifyStderrLine func(line string) Event
 }
 
 // RunProcess manages subprocess I/O and lifetime. Executors must validate
@@ -45,7 +52,15 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 
 	cmd := exec.Command(req.Path, req.Args...)
 	cmd.Dir = req.Workspace
-	cmd.Env = cmd.Environ()
+	cmd.Env = req.BaseEnv
+	if cmd.Env == nil {
+		cmd.Env = cmd.Environ()
+	}
+	cmd.Env = slices.DeleteFunc(slices.Clone(cmd.Env), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		_, overridden := req.Policy.Env[name]
+		return overridden
+	})
 	for name, value := range req.Policy.Env {
 		cmd.Env = append(cmd.Env, name+"="+value)
 	}
@@ -121,7 +136,20 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 		})
 	}()
 	stderrDone := make(chan stderrCapture, 1)
-	go func() { stderrDone <- collectStderr(stderr.read, stderrLog, req.Policy.MaxStderrBytes) }()
+	go func() {
+		var onLine func(string)
+		if req.ClassifyStderrLine != nil {
+			onLine = func(line string) {
+				event := req.ClassifyStderrLine(line)
+				event.EffectiveProgress = false
+				if event.Timestamp.IsZero() {
+					event.Timestamp = time.Now()
+				}
+				emit(event)
+			}
+		}
+		stderrDone <- collectStderr(stderr.read, stderrLog, req.Policy.MaxStderrBytes, onLine)
+	}()
 
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
@@ -364,11 +392,12 @@ type stderrCapture struct {
 	failure         *ExecutionError
 }
 
-func collectStderr(pipe io.Reader, log io.Writer, limit int) (result stderrCapture) {
+func collectStderr(pipe io.Reader, log io.Writer, limit int, onLine func(string)) (result stderrCapture) {
 	if limit == 0 {
 		limit = defaultMaxStderrBytes
 	}
 	var partialLine bool
+	var line []byte
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := pipe.Read(buf)
@@ -378,6 +407,17 @@ func collectStderr(pipe io.Reader, log io.Writer, limit int) (result stderrCaptu
 			result.logCount += int64(bytes.Count(chunk, []byte("\n")))
 			partialLine = chunk[n-1] != '\n'
 			result.tail = appendTail(result.tail, chunk, limit)
+			if onLine != nil {
+				for pending := chunk; len(pending) > 0; {
+					part, rest, newline := bytes.Cut(pending, []byte("\n"))
+					line = append(line, part[:min(len(part), limit-len(line))]...)
+					if newline {
+						onLine(string(line))
+						line = line[:0]
+					}
+					pending = rest
+				}
+			}
 			if _, writeErr := log.Write(chunk); writeErr != nil {
 				err = writeErr
 			}
@@ -390,6 +430,9 @@ func collectStderr(pipe io.Reader, log io.Writer, limit int) (result stderrCaptu
 		}
 	}
 	if partialLine {
+		if onLine != nil {
+			onLine(string(line))
+		}
 		result.logCount++
 	}
 	return result

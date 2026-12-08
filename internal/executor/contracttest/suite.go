@@ -100,10 +100,12 @@ func Run(t *testing.T, cfg SuiteConfig) {
 		got, err := executeScenario(t, cfg, ExecutionError)
 		requireFailure(t, got, err, "", executor.FailureEnvError, executor.FailureExecutionError)
 	})
-	t.Run("paused_limit", func(t *testing.T) {
-		got, err := executeScenario(t, cfg, PausedLimit)
-		requireFailure(t, got, err, executor.OutcomePausedLimit, executor.FailurePausedLimit)
-	})
+	if caps.PausedLimit {
+		t.Run("paused_limit", func(t *testing.T) {
+			got, err := executeScenario(t, cfg, PausedLimit)
+			requireFailure(t, got, err, executor.OutcomePausedLimit, executor.FailurePausedLimit)
+		})
+	}
 	t.Run("total_timeout", func(t *testing.T) {
 		ex := newExecutor(t, cfg, Grandchild)
 		req := newRequest(t)

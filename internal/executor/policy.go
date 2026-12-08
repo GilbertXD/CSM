@@ -4,10 +4,29 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+type Policy struct {
+	RequireNativeSandbox    bool
+	RequireNetworkIsolation bool
+	NetworkAccess           bool
+	SandboxMode             string
+	ApprovalMode            string
+	// Model and Effort are optional settings interpreted by the executor.
+	Model              string
+	Effort             string
+	Timeout            time.Duration
+	IdleTimeout        time.Duration
+	MaxStderrBytes     int
+	MaxStdoutLineBytes int
+	Env                map[string]string `json:"-"`
+}
 
 func ValidatePolicy(caps Capabilities, policy Policy) error {
 	switch {
@@ -178,4 +197,51 @@ func containsPath(dir, path string) bool {
 		}
 		path = parent
 	}
+}
+
+type ProxyConfig struct {
+	HTTPProxy  string `json:"http_proxy,omitempty"`
+	HTTPSProxy string `json:"https_proxy,omitempty"`
+	ALLProxy   string `json:"all_proxy,omitempty"`
+	NOProxy    string `json:"no_proxy,omitempty"`
+}
+
+func (p ProxyConfig) Validate() error {
+	for _, setting := range []struct{ name, value string }{
+		{"HTTP_PROXY", p.HTTPProxy}, {"HTTPS_PROXY", p.HTTPSProxy}, {"ALL_PROXY", p.ALLProxy},
+	} {
+		name, value := setting.name, setting.value
+		if value == "" {
+			continue
+		}
+		u, err := url.Parse(value)
+		if err != nil || u.User != nil {
+			return fmt.Errorf("%s must be a valid proxy URL without embedded credentials", name)
+		}
+		switch u.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return fmt.Errorf("%s uses an unsupported proxy scheme", name)
+		}
+		if u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return fmt.Errorf("%s must contain only a proxy scheme, host, and optional port", name)
+		}
+	}
+	if strings.ContainsAny(p.NOProxy, "@/?#") {
+		// CIDR entries use a slash. Reject URL syntax while accepting CIDRs.
+		for entry := range strings.SplitSeq(p.NOProxy, ",") {
+			entry = strings.TrimSpace(entry)
+			if strings.Contains(entry, "/") {
+				if _, _, err := net.ParseCIDR(entry); err != nil {
+					return errors.New("NO_PROXY contains an invalid CIDR or URL")
+				}
+			} else if strings.ContainsAny(entry, "@?#") {
+				return errors.New("NO_PROXY contains URL or credential syntax")
+			}
+		}
+	}
+	if strings.ContainsAny(p.NOProxy, "\x00\r\n") {
+		return errors.New("NO_PROXY must be a comma-separated list")
+	}
+	return nil
 }

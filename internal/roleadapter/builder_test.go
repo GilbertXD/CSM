@@ -73,7 +73,7 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 			if want := (executor.SessionRef{Executor: "stub", Action: executor.SessionActionNew}); req.Session != want {
 				t.Fatalf("default session for %s = %+v, want %+v", modes[index], req.Session, want)
 			}
-			if req.Workspace != workspace || req.Policy.Env["API_TOKEN"] != secret ||
+			if req.Workspace != workspace || req.Policy.Env["API_TOKEN"] != secret || req.Policy.Model != "test-model" || req.Policy.Effort != "high" ||
 				!strings.Contains(req.Prompt, string(modes[index])) || !strings.Contains(req.Prompt, "test feedback") ||
 				!strings.Contains(req.Prompt, "plan step") || !strings.Contains(req.Prompt, "test requirement") ||
 				strings.Contains(req.Prompt, secret) {
@@ -86,13 +86,14 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 				Observed: executor.ObservedExecution{
 					StepID: req.StepID, ExitCode: 0, SecurityBoundary: executor.SecurityBoundary{WorkspacePath: workspace},
 					Session: executor.SessionRef{Executor: "stub", SessionID: "session", Action: req.Session.Action},
+					Usage:   executor.Usage{InputTokens: 12, CachedInputTokens: 3, OutputTokens: 4, TotalTokens: 16},
 				},
 			}, nil
 		},
 	}
 	adapter := BuilderExecutorAdapter{
 		Executor: ex, Workspace: workspace, AllocateStep: allocate,
-		Policy: executor.Policy{Env: map[string]string{"API_TOKEN": secret}},
+		Policy: executor.Policy{Model: "test-model", Effort: "high", Env: map[string]string{"API_TOKEN": secret}},
 	}
 	in := workflow.BuilderInput{
 		TaskID: "task", Requirement: "test requirement", Feedback: "test feedback",
@@ -105,7 +106,7 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 			out.Reported == nil || !out.Reported.Unverified || out.Reported.FilesChanged[0] != "tested.go" ||
 			out.Reported.CommandsRun[0] != "[REDACTED]" || out.Observed == nil || out.Observed.Session == nil ||
 			out.Observed.Session.SessionID != "session" || out.Observed.ArtifactDir != previousDirs.StepArtifactDir ||
-			out.Observed.SecurityBoundary.WorkspacePath != workspace {
+			out.Observed.SecurityBoundary.WorkspacePath != workspace || out.Observed.Usage != (workflow.TokenUsage{InputTokens: 12, CachedInputTokens: 3, OutputTokens: 4, TotalTokens: 16}) {
 			t.Fatalf("incorrect mapped builder result: %+v, %v", out, err)
 		}
 		in.Session = *out.Observed.Session
@@ -203,7 +204,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 
 func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	t.Helper()
-	store, err := storage.New(t.TempDir(), "csm-p3-v1")
+	store, err := storage.New(t.TempDir(), "csm-p4-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,5 +222,34 @@ func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	}
 	return workspace, store, func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {
 		return store.AllocateStepForSession("run", name, mode, action)
+	}
+}
+
+func TestBuilderFailureDiagnostics(t *testing.T) {
+	workspace, _, allocate := newAdapterStore(t)
+	const secret = "adapter-diagnostic-secret"
+	adapter := BuilderExecutorAdapter{
+		Workspace: workspace, AllocateStep: allocate, Policy: executor.Policy{Env: map[string]string{"API_TOKEN": secret}},
+		Executor: stubExecutor{execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+			return executor.ExecuteResult{
+				Outcome: executor.OutcomeFailed, FailureKind: executor.FailureExecutionError,
+				Observed: executor.ObservedExecution{
+					ExitCode: 43, StderrTail: "credential " + secret, Usage: executor.Usage{TotalTokens: 19},
+					Session:   executor.SessionRef{SessionID: "failed-thread", Action: executor.SessionActionNew},
+					Artifacts: executor.Artifacts{StderrLog: filepath.Join(req.Dirs.StepArtifactDir, "stderr.log")},
+				},
+			}, &executor.ExecutionError{Outcome: executor.OutcomeFailed, Kind: executor.FailureExecutionError, Message: "error " + secret}
+		}},
+	}
+	output, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+	var failure workflow.DiagnosticError
+	if output != (workflow.BuilderOutput{}) || !errors.As(err, &failure) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("unexpected Builder failure: %+v (%v)", output, err)
+	}
+	diag := failure.FailureDiagnostics()
+	if diag == nil || diag.StepID != "step-001-stub" || diag.ExitCode != 43 || diag.StderrTail != "credential [REDACTED]" ||
+		diag.StderrLog != filepath.Join(diag.ArtifactDir, "stderr.log") || diag.Usage.TotalTokens != 19 ||
+		diag.Session == nil || diag.Session.SessionID != "failed-thread" {
+		t.Fatalf("missing diagnostic data: %+v", diag)
 	}
 }

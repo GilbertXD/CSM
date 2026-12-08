@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 2
+	StorageSchemaVersion = 3
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -31,38 +31,39 @@ var ErrRunExists = errors.New("run already exists")
 func (*ErrRunLocked) ErrorCode() string { return "lock_conflict" }
 
 type RunMetadata struct {
-	StorageSchemaVersion int                        `json:"storage_schema_version"`
-	GraphVersion         string                     `json:"graph_version"`
-	RunID                string                     `json:"run_id"`
-	TaskID               string                     `json:"task_id"`
-	Requirement          string                     `json:"requirement"`
-	Status               workflow.Status            `json:"status"`
-	Limits               workflow.RunLimits         `json:"limits"`
-	RoleModes            workflow.RoleModes         `json:"role_modes"`
-	ExecutorSelection    workflow.ExecutorSelection `json:"executor_selection,omitzero"`
-	Workspace            string                     `json:"workspace,omitempty"`
-	BuilderPolicy        workflow.BuilderPolicy     `json:"builder_policy,omitzero"`
-	FakeScenario         string                     `json:"fake_scenario,omitempty"`
-	NextStepSeq          int                        `json:"next_step_seq,omitempty"`
-	BuilderSession       *workflow.SessionRef       `json:"builder_session,omitempty"`
-	LastStepID           string                     `json:"last_step_id,omitempty"`
-	ExecutorMode         string                     `json:"executor_mode"`
-	Simulated            bool                       `json:"simulated"`
-	Disclaimer           string                     `json:"disclaimer"`
-	MockConfig           mockagent.Config           `json:"mock_config"`
-	MockCursors          mockagent.Cursors          `json:"mock_cursors"`
-	CompletedSteps       int                        `json:"completed_steps"`
-	ResumeCount          int                        `json:"resume_count"`
-	PendingInterrupt     *workflow.PendingInterrupt `json:"pending_interrupt"`
-	StateSnapshot        workflow.State             `json:"state_snapshot"`
-	Error                *workflow.ErrorInfo        `json:"error"`
-	CheckpointSHA256     string                     `json:"checkpoint_sha256"`
-	TraceSHA256          string                     `json:"trace_sha256"`
-	TraceEventCount      int                        `json:"trace_event_count"`
-	TraceLastSequence    int                        `json:"trace_last_sequence"`
-	StartedAt            time.Time                  `json:"started_at"`
-	FinishedAt           time.Time                  `json:"finished_at"`
-	UpdatedAt            time.Time                  `json:"updated_at"`
+	StorageSchemaVersion  int                            `json:"storage_schema_version"`
+	GraphVersion          string                         `json:"graph_version"`
+	RunID                 string                         `json:"run_id"`
+	TaskID                string                         `json:"task_id"`
+	Requirement           string                         `json:"requirement"`
+	Status                workflow.Status                `json:"status"`
+	Limits                workflow.RunLimits             `json:"limits"`
+	RoleModes             workflow.RoleModes             `json:"role_modes"`
+	ExecutorSelection     workflow.ExecutorSelection     `json:"executor_selection,omitzero"`
+	Workspace             string                         `json:"workspace,omitempty"`
+	BuilderPolicy         workflow.BuilderPolicy         `json:"builder_policy,omitzero"`
+	BuilderExecutorConfig workflow.ExecutorRuntimeConfig `json:"builder_executor_config,omitzero"`
+	FakeScenario          string                         `json:"fake_scenario,omitempty"`
+	NextStepSeq           int                            `json:"next_step_seq,omitempty"`
+	BuilderSession        *workflow.SessionRef           `json:"builder_session,omitempty"`
+	LastStepID            string                         `json:"last_step_id,omitempty"`
+	ExecutorMode          string                         `json:"executor_mode"`
+	Simulated             bool                           `json:"simulated"`
+	Disclaimer            string                         `json:"disclaimer"`
+	MockConfig            mockagent.Config               `json:"mock_config"`
+	MockCursors           mockagent.Cursors              `json:"mock_cursors"`
+	CompletedSteps        int                            `json:"completed_steps"`
+	ResumeCount           int                            `json:"resume_count"`
+	PendingInterrupt      *workflow.PendingInterrupt     `json:"pending_interrupt"`
+	StateSnapshot         workflow.State                 `json:"state_snapshot"`
+	Error                 *workflow.ErrorInfo            `json:"error"`
+	CheckpointSHA256      string                         `json:"checkpoint_sha256"`
+	TraceSHA256           string                         `json:"trace_sha256"`
+	TraceEventCount       int                            `json:"trace_event_count"`
+	TraceLastSequence     int                            `json:"trace_last_sequence"`
+	StartedAt             time.Time                      `json:"started_at"`
+	FinishedAt            time.Time                      `json:"finished_at"`
+	UpdatedAt             time.Time                      `json:"updated_at"`
 }
 
 type RunSnapshot struct {
@@ -120,6 +121,9 @@ func (s *Store) LockRun(runID string) (*RunLock, error) {
 // Commit publishes a snapshot while the caller holds the run lock. The
 // checkpoint, when present, has already been written by BlobStore.Set.
 func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
+	if err := run.BuilderExecutorConfig.Validate(); err != nil {
+		return err
+	}
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	dir, err := s.existingRunPath(run.RunID)
@@ -348,7 +352,11 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 
 	artifactRoot := filepath.Join(dir, "artifacts")
 	executorRoot := filepath.Join(dir, "executors")
-	instance := filepath.Join(executorRoot, executorName)
+	instanceName := run.BuilderExecutorConfig.InstanceName
+	if instanceName == "" {
+		instanceName = executorName
+	}
+	instance := filepath.Join(executorRoot, instanceName)
 	stepID := fmt.Sprintf("step-%03d-%s", run.NextStepSeq, executorName)
 	allocation := StepAllocation{
 		StepSeq: run.NextStepSeq, StepID: stepID,
@@ -493,6 +501,10 @@ func loadMetadata(dir, runID, graphVersion string) (RunMetadata, error) {
 	if graphVersion == "" || run.GraphVersion != graphVersion {
 		return RunMetadata{}, fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
+	switch run.GraphVersion {
+	case "csm-p2-v1", "csm-p3-v1":
+		return RunMetadata{}, fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
+	}
 	if run.RunID != runID {
 		return RunMetadata{}, fmt.Errorf("run.json run ID %q does not match %q", run.RunID, runID)
 	}
@@ -503,6 +515,9 @@ func loadMetadata(dir, runID, graphVersion string) (RunMetadata, error) {
 		workflow.StatusReplanBudgetExhausted:
 	default:
 		return RunMetadata{}, fmt.Errorf("unsupported persisted run status %q", run.Status)
+	}
+	if err := run.BuilderExecutorConfig.Validate(); err != nil {
+		return RunMetadata{}, fmt.Errorf("invalid persisted builder executor configuration: %w", err)
 	}
 	if run.ResumeCount < 0 {
 		return RunMetadata{}, errors.New("run.json resume count must be non-negative")

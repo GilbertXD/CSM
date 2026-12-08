@@ -878,6 +878,33 @@ type testCodedError struct {
 func (e testCodedError) ErrorCode() string { return e.code }
 func (e testCodedError) Unwrap() error     { return e.error }
 
+func TestBuilderExecutorDisclaimer(t *testing.T) {
+	const realDisclaimer = "The Builder executor performs real code execution. The Mock Verifier provides simulated verification."
+	const simulatedDisclaimer = "This run includes simulated agent work or verification."
+	for _, tc := range []struct {
+		name       string
+		executor   string
+		output     *workflow.BuilderOutput
+		disclaimer string
+	}{
+		{"unselected", "", nil, simulatedDisclaimer},
+		{"fake selection", "fake", nil, simulatedDisclaimer},
+		{"real selection", "stub", nil, realDisclaimer},
+		{"simulated output", "stub", &workflow.BuilderOutput{Simulated: true}, simulatedDisclaimer},
+		{"real output", "fake", &workflow.BuilderOutput{Executor: "stub"}, realDisclaimer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runData{
+				modes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, builderExecutor: tc.executor,
+				state: workflow.State{BuildResult: tc.output}, trace: &traceCollector{},
+			}
+			if got := run.result(nil).Disclaimer; got != tc.disclaimer {
+				t.Fatalf("disclaimer = %q, want %q", got, tc.disclaimer)
+			}
+		})
+	}
+}
+
 func TestBuilderErrorCodesInResultAndTrace(t *testing.T) {
 	engine := makeEngine(t)
 	for _, tc := range []struct {
@@ -951,7 +978,7 @@ func TestBuilderSessionAndObservationsRoundTripCheckpoint(t *testing.T) {
 			Executor: "stub",
 			Reported: &workflow.SelfReportedSummary{Unverified: true, Summary: "simulated build", FilesChanged: []string{"example.go"}},
 			Observed: &workflow.ObservedSummary{
-				StepID: fmt.Sprintf("step-%03d", calls), ArtifactDir: fmt.Sprintf("artifact-%03d", calls),
+				StepID: fmt.Sprintf("step-%03d", calls), Usage: workflow.TokenUsage{InputTokens: 8, CachedInputTokens: 2, OutputTokens: 3, TotalTokens: 11}, ArtifactDir: fmt.Sprintf("artifact-%03d", calls),
 				SecurityBoundary: workflow.SecurityBoundary{WorkspacePath: req.Workspace, Notes: []string{"simulated"}},
 				Session:          &workflow.SessionRef{Executor: "stub", SessionID: sessionID, Action: action},
 			},
@@ -970,11 +997,68 @@ func TestBuilderSessionAndObservationsRoundTripCheckpoint(t *testing.T) {
 		!reflect.DeepEqual(done.State.BuildResult, next.State.BuildResult) ||
 		done.State.BuildResult.Reported.FilesChanged[0] != "example.go" ||
 		done.State.BuildResult.Observed.SecurityBoundary.Notes[0] != "simulated" ||
-		done.State.BuildResult.Observed.StepID != "step-002" {
+		done.State.BuildResult.Observed.StepID != "step-002" || done.State.BuildResult.Observed.Usage.TotalTokens != 11 {
 		t.Fatalf("executor metadata did not round-trip: calls=%d result=%+v", calls, done)
 	}
 	snapshot, err := run.store.LoadStatus(req.RunID)
 	if err != nil || !reflect.DeepEqual(snapshot.Metadata.BuilderSession, done.State.BuilderSession) {
 		t.Fatalf("session not saved to run metadata: %+v, %v", snapshot.Metadata, err)
+	}
+}
+
+func TestFailureDiagnosticsRoundTripEinoCheckpoint(t *testing.T) {
+	store, err := storage.New(t.TempDir(), GraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.CreateRun("diag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	want := workflow.State{
+		BuildResult: &workflow.BuilderOutput{Observed: &workflow.ObservedSummary{Usage: workflow.TokenUsage{
+			InputTokens: 13, CachedInputTokens: 5, OutputTokens: 4, TotalTokens: 17,
+		}}},
+		Error: &workflow.ErrorInfo{Code: "execution_error", Node: builderNode, Diagnostics: &workflow.FailureDiagnostics{
+			StepID: "step-002-codex", ExitCode: 44, StderrTail: "redacted diagnostic",
+			ArtifactDir: "artifact", StderrLog: "artifact/stderr.log", Usage: workflow.TokenUsage{TotalTokens: 3},
+			Session: &workflow.SessionRef{Executor: "codex", SessionID: "interrupted-thread"},
+		}},
+	}
+	build := func(initial workflow.State) compose.Runnable[graphSignal, workflow.State] {
+		t.Helper()
+		graph := compose.NewGraph[graphSignal, workflow.State](compose.WithGenLocalState(func(context.Context) *workflow.State {
+			return new(initial.Clone())
+		}))
+		if err := graph.AddLambdaNode("checkpoint", compose.InvokableLambda(func(ctx context.Context, _ graphSignal) (workflow.State, error) {
+			var out workflow.State
+			err := compose.ProcessState(ctx, func(_ context.Context, state *workflow.State) error {
+				out = state.Clone()
+				return nil
+			})
+			return out, err
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.AddEdge(compose.START, "checkpoint"); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.AddEdge("checkpoint", compose.END); err != nil {
+			t.Fatal(err)
+		}
+		runnable, err := graph.Compile(t.Context(), compose.WithCheckPointStore(store.BlobStore()), compose.WithInterruptBeforeNodes([]string{"checkpoint"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runnable
+	}
+	_, err = build(want).Invoke(t.Context(), graphSignal{}, compose.WithWriteToCheckPointID("diag"))
+	if _, interrupted := compose.ExtractInterruptInfo(err); !interrupted {
+		t.Fatalf("graph did not checkpoint: %v", err)
+	}
+	got, err := build(workflow.State{}).Invoke(t.Context(), graphSignal{}, compose.WithCheckPointID("diag"))
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Eino lost usage or diagnostics: %+v (%v)", got, err)
 	}
 }
