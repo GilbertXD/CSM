@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/contracttest"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 func TestExecutorContract(t *testing.T) {
@@ -577,5 +580,224 @@ func TestUsageEvents(t *testing.T) {
 				t.Fatalf("usage = %+v, want %+v", stream.usage, tc.want)
 			}
 		})
+	}
+}
+
+func TestManagedSkillsIsolation(t *testing.T) {
+	host := t.TempDir()
+	t.Setenv("HOME", host)
+	for _, hostRoot := range []string{".codex", ".agents"} {
+		hostSkills := makeDirectory(t, makeDirectory(t, host, hostRoot), "skills")
+		writeFixture(t, filepath.Join(makeDirectory(t, hostSkills, "host-only"), "SKILL.md"), "host skill")
+	}
+
+	req := testRequest(t)
+	home := req.Dirs.SessionDataDir
+	skills := makeDirectory(t, makeDirectory(t, filepath.Dir(home), filepath.Base(home)), "skills")
+	system := makeDirectory(t, skills, ".system")
+	writeFixture(t, filepath.Join(system, "built-in"), "system skill")
+	stale := makeDirectory(t, skills, "stale")
+	writeFixture(t, filepath.Join(stale, "SKILL.md"), "stale skill")
+	snapshot := t.TempDir()
+	paths := map[string]string{
+		"managed/SKILL.md":          "---\nname: managed\ndescription: Fixture skill.\n---\nManaged",
+		"managed/notes/details.txt": "managed supporting file",
+	}
+	req.Resources = executor.ManagedResources{SkillsDir: snapshot, SkillDigests: writeSkillFiles(t, snapshot, paths)}
+
+	binary := fakeBinary(t, "success")
+	wrapper := filepath.Join(t.TempDir(), "verify-skills")
+	script := `#!/bin/sh
+set -eu
+test "$HOME" = "$CODEX_HOME"
+test -f "$CODEX_HOME/skills/managed/SKILL.md"
+test -f "$CODEX_HOME/skills/managed/notes/details.txt"
+test ! -e "$CODEX_HOME/skills/stale"
+test ! -e "$CODEX_HOME/skills/host-only"
+test ! -e "$HOME/.codex/skills/host-only"
+test ! -e "$HOME/.agents/skills/host-only"
+test -f "$CODEX_HOME/skills/.system/built-in"
+exec ` + "'" + strings.ReplaceAll(binary, "'", "'\\''") + "'" + ` "$@"
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := New(Config{BinaryPath: wrapper, PreflightEnabled: new(false)}).Execute(t.Context(), req)
+	if err != nil || !got.OK || got.Observed.ExitCode != 0 {
+		t.Fatalf("managed skills did not reach subprocess: %+v (%v)", got, err)
+	}
+
+	checkMode(t, filepath.Join(skills, "managed"), os.ModeDir|0o700)
+	checkMode(t, filepath.Join(skills, "managed", "notes"), os.ModeDir|0o700)
+	for name, want := range paths {
+		file := filepath.Join(skills, name)
+		checkMode(t, file, 0o600)
+		if data, err := os.ReadFile(file); err != nil || string(data) != want {
+			t.Fatalf("isolated skill file %q = %q (%v)", name, data, err)
+		}
+	}
+
+	req.StepID = "step-2"
+	req.Dirs.StepArtifactDir += "-next"
+	req.Resources = executor.ManagedResources{}
+	if _, err := New(Config{BinaryPath: binary, PreflightEnabled: new(false)}).Execute(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(skills)
+	if err != nil || len(entries) != 1 || entries[0].Name() != ".system" {
+		t.Fatalf("stale skill content was retained: %v (%v)", entries, err)
+	}
+}
+
+func writeSkillFiles(t *testing.T, root string, paths map[string]string) map[string]string {
+	t.Helper()
+	digests := make(map[string]string, len(paths))
+	for name, contents := range paths {
+		filename := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, filename, contents)
+		digests[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
+	}
+	return digests
+}
+
+func TestRejectHostAgentSkillsAsSessionHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	agents := makeDirectory(t, home, ".agents")
+	skills := makeDirectory(t, agents, "skills")
+	hostSkill := filepath.Join(makeDirectory(t, skills, "host-only"), "SKILL.md")
+	writeFixture(t, hostSkill, "host skill")
+
+	req := testRequest(t)
+	req.Dirs.SessionDataDir = agents
+	res, err := New(Config{BinaryPath: fakeBinary(t, "success"), PreflightEnabled: new(false)}).Execute(t.Context(), req)
+	if err == nil || res.FailureKind != executor.FailureEnvError || res.Observed.ExitCode != -1 {
+		t.Fatalf("host agent directory accepted as a session home: %+v (%v)", res, err)
+	}
+	if got, err := os.ReadFile(hostSkill); err != nil || string(got) != "host skill" {
+		t.Fatalf("host skill was changed: %q (%v)", got, err)
+	}
+}
+
+func TestRejectUnsafeManagedSkills(t *testing.T) {
+	const name = "example/SKILL.md"
+	for _, tc := range []struct {
+		name          string
+		breakSnapshot func(*testing.T, *executor.ManagedResources)
+		want          string
+	}{
+		{"missing", func(t *testing.T, r *executor.ManagedResources) {
+			if err := os.Remove(filepath.Join(r.SkillsDir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}, "missing"},
+		{"extra", func(t *testing.T, r *executor.ManagedResources) {
+			writeFixture(t, filepath.Join(r.SkillsDir, "example", "extra"), "extra content")
+		}, "unexpected"},
+		{"tampered", func(t *testing.T, r *executor.ManagedResources) {
+			writeFixture(t, filepath.Join(r.SkillsDir, name), "different content")
+		}, "digest mismatch"},
+		{"symlink", func(t *testing.T, r *executor.ManagedResources) {
+			original := filepath.Join(r.SkillsDir, name)
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.Rename(original, target); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, original); err != nil {
+				t.Fatal(err)
+			}
+		}, "without symlinks or hard links"},
+		{"hardlink", func(t *testing.T, r *executor.ManagedResources) {
+			if err := os.Link(filepath.Join(r.SkillsDir, name), filepath.Join(filepath.Dir(r.SkillsDir), "other-link")); err != nil {
+				t.Fatal(err)
+			}
+		}, "without symlinks or hard links"},
+		{"directory symlink", func(t *testing.T, r *executor.ManagedResources) {
+			link := filepath.Join(t.TempDir(), "snapshot-link")
+			if err := os.Symlink(r.SkillsDir, link); err != nil {
+				t.Fatal(err)
+			}
+			r.SkillsDir = link
+		}, "without symlinks"},
+		{"traversal", func(t *testing.T, r *executor.ManagedResources) {
+			r.SkillDigests["../SKILL.md"] = r.SkillDigests[name]
+		}, "invalid"},
+		{"system override", func(t *testing.T, r *executor.ManagedResources) {
+			r.SkillDigests[".system/SKILL.md"] = r.SkillDigests[name]
+		}, "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := makeDirectory(t, t.TempDir(), "snapshot")
+			req := testRequest(t)
+			req.Resources = executor.ManagedResources{SkillsDir: root, SkillDigests: writeSkillFiles(t, root, map[string]string{name: "managed"})}
+			tc.breakSnapshot(t, &req.Resources)
+			res, err := New(Config{BinaryPath: fakeBinary(t, "success"), PreflightEnabled: new(false)}).Execute(t.Context(), req)
+			if err == nil || res.FailureKind != executor.FailureEnvError || res.Observed.ExitCode != -1 ||
+				res.Observed.Artifacts.StdoutLog != "" || !strings.Contains(res.FailureMessage, tc.want) {
+				t.Fatalf("corrupt managed skill snapshot was accepted or misreported: %+v (%v)", res, err)
+			}
+		})
+	}
+}
+
+func TestRejectManagedMCPBeforeStarting(t *testing.T) {
+	req := executor.ExecuteRequest{Resources: executor.ManagedResources{MCPEnabled: true, MCPServerNames: []string{"example"}}}
+	res, err := New(Config{BinaryPath: "never-executed"}).Execute(t.Context(), req)
+	var failure *executor.ExecutionError
+	if !errors.As(err, &failure) || failure.Kind != executor.FailurePolicyUnsupported ||
+		res.Outcome != executor.OutcomePolicyUnsupported || res.Observed.ExitCode != -1 ||
+		!strings.Contains(res.FailureMessage, "Codex MCP runtime execution is not implemented") {
+		t.Fatalf("unsupported MCP request was accepted: %+v (%v)", res, err)
+	}
+}
+
+func TestRegistryConfigAndOfflineInspection(t *testing.T) {
+	reg := Registration()
+	for _, raw := range []string{
+		`{"api_key":"secret"}`,
+		`{"proxy":{"https_proxy":"http://user:secret@proxy.invalid"}}`,
+		`{"proxy":{"password":"secret"}}`,
+		`{"preflight_timeout_ms":0}`,
+		`{"preflight_timeout_ms":9223372036854775807}`,
+		`{"instance_name":"../unsafe"}`,
+		`{"auth_source":"https://user:secret@auth.invalid"}`,
+	} {
+		_, err := reg.ValidateConfig(json.RawMessage(raw))
+		if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("unsafe configuration accepted or exposed a secret in error: %v", err)
+		}
+	}
+	binary := fakeBinary(t, "success")
+	const token = "fixture-secret-api-key"
+	auth := registry.AuthSelector{EnvVar: "CSM_CODEX_INSTANCE_TEST_KEY"}
+	t.Setenv(auth.EnvVar, token)
+	raw, err := reg.ApplyFlagOverrides(reg.DefaultConfig(), map[string]any{
+		"codex-bin": binary, "codex-http-proxy": "http://proxy.invalid", "codex-preflight": false,
+		"codex-preflight-timeout": 350 * time.Millisecond, "codex-disable-project-docs": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := reg.InspectLocal(raw, auth)
+	if !local.Binary.Available || local.Binary.ResolvedPath != binary || !local.AuthPrerequisites.EnvAPIKeySet ||
+		local.AuthPrerequisites.LiveAuthVerified || strings.Contains(string(local.EffectiveConfig), token) {
+		t.Fatalf("unexpected local inspection: %+v", local)
+	}
+	ex, err := reg.Build(raw, registry.BuildOptions{InstanceName: "test-instance", Auth: auth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ex.(*Executor).config
+	if cfg.InstanceName != "test-instance" || cfg.Proxy.HTTPProxy != "http://proxy.invalid" ||
+		cfg.AuthEnvVar != auth.EnvVar || cfg.PreflightTimeout != 350*time.Millisecond ||
+		enabled(cfg.PreflightEnabled) || enabled(cfg.AllowProjectDocs) {
+		t.Fatalf("configuration flags not applied: %+v", cfg)
+	}
+	report := reg.Check(t.Context(), registry.CheckRequest{Config: raw, Auth: auth, Workspace: t.TempDir()})
+	if !report.OK || report.LiveAuthVerified || len(report.Checks) != 6 || !report.Checks[5].Skipped {
+		t.Fatalf("unexpected offline readiness report: %+v", report)
 	}
 }

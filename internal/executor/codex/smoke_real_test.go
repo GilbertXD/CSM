@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 func TestRealCodexCLI(t *testing.T) {
@@ -139,4 +140,79 @@ func hostCodexSnapshot(t *testing.T, dir string) map[string]hostFileSnapshot {
 		snapshot[path] = entry
 	}
 	return snapshot
+}
+
+func TestRealCodexMultiInstanceSkillsAndConfig(t *testing.T) {
+	host, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostCodex := filepath.Join(host, ".codex")
+	before := hostCodexSnapshot(t, hostCodex)
+	t.Cleanup(func() {
+		if after := hostCodexSnapshot(t, hostCodex); !reflect.DeepEqual(after, before) {
+			t.Error("host Codex directory changed during isolated CLI execution")
+		}
+	})
+
+	for _, tc := range []struct {
+		instance, skill, sentinel, effort, modelVar string
+	}{
+		{"smoke-alpha", "skill-alpha", "csm-skill-alpha-81d9", "low", "CSM_CODEX_SMOKE_MODEL_ALPHA"},
+		{"smoke-beta", "skill-beta", "csm-skill-beta-49a2", "medium", "CSM_CODEX_SMOKE_MODEL_BETA"},
+	} {
+		t.Run(tc.instance, func(t *testing.T) {
+			req := testRequest(t)
+			model := os.Getenv(tc.modelVar)
+			if model == "" {
+				model = os.Getenv("CSM_CODEX_SMOKE_MODEL")
+			}
+			req.Policy = executor.Policy{Model: model, Effort: tc.effort, Timeout: 2 * time.Minute, IdleTimeout: time.Minute}
+			if output, err := exec.CommandContext(t.Context(), "git", "init", "-q", req.Workspace).CombinedOutput(); err != nil {
+				t.Fatalf("initialize smoke workspace: %v (%s)", err, output)
+			}
+
+			snapshot := t.TempDir()
+			content := "---\nname: " + tc.skill + "\ndescription: Runs the CSM isolated skill smoke test.\n---\n\n" +
+				"Write the single line `" + tc.sentinel + "` to csm-smoke.txt in the workspace and include that exact value in the final summary.\n"
+			req.Resources = executor.ManagedResources{
+				SkillsDir: snapshot, SkillDigests: writeSkillFiles(t, snapshot, map[string]string{tc.skill + "/SKILL.md": content}),
+			}
+			req.Prompt = "Invoke the $" + tc.skill + " skill and follow its file-writing instructions. " +
+				"Also write csm-visible-skills.txt with the names of all user-installed skills made available to you by Codex, " +
+				"with one skill name per line and no bullets. Exclude bundled system skills. Report completion using the supplied output schema."
+			reg := Registration()
+			raw, err := reg.ApplyFlagOverrides(reg.DefaultConfig(), map[string]any{
+				"codex-bin": os.Getenv("CSM_CODEX_SMOKE_BIN"), "codex-disable-project-docs": true,
+				"codex-http-proxy": os.Getenv("CSM_CODEX_SMOKE_HTTP_PROXY"), "codex-https-proxy": os.Getenv("CSM_CODEX_SMOKE_HTTPS_PROXY"),
+				"codex-all-proxy": os.Getenv("CSM_CODEX_SMOKE_ALL_PROXY"), "codex-no-proxy": os.Getenv("CSM_CODEX_SMOKE_NO_PROXY"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ex, err := reg.Build(raw, registry.BuildOptions{InstanceName: tc.instance})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := ex.Execute(t.Context(), req)
+			if err != nil || !res.OK || res.Observed.ExitCode != 0 || res.Reported == nil ||
+				!strings.Contains(res.Reported.Summary, tc.sentinel) {
+				t.Fatalf("real Codex managed skill failed: %v (%+v)", err, res)
+			}
+			checkSmokeMutation(t, req.Workspace, tc.sentinel)
+			visible, err := os.ReadFile(filepath.Join(req.Workspace, "csm-visible-skills.txt"))
+			if err != nil || strings.TrimSpace(string(visible)) != tc.skill {
+				t.Fatalf("visible user-installed skills = %q (%v), want only %q", visible, err, tc.skill)
+			}
+			entries, err := os.ReadDir(filepath.Join(req.Dirs.SessionDataDir, "skills"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if !strings.HasPrefix(entry.Name(), ".") && entry.Name() != tc.skill {
+					t.Errorf("unexpected skill under isolated CODEX_HOME: %s", entry.Name())
+				}
+			}
+		})
+	}
 }

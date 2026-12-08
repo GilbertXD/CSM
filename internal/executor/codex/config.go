@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -15,11 +16,14 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 const Name = "codex"
 
 const desktopBinary = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+
+const defaultPreflightTimeout = 15 * time.Second
 
 type ProxyConfig = executor.ProxyConfig
 
@@ -45,6 +49,93 @@ type Config struct {
 
 func enabled(setting *bool) bool { return setting == nil || *setting }
 
+// configDocument is the non-secret, persistable subset of Config. Optional
+// fields preserve the distinction between an override and an inherited value.
+type configDocument struct {
+	InstanceName       string        `json:"instance_name,omitempty"`
+	BinaryPath         *string       `json:"binary_path,omitempty"`
+	AuthSource         *string       `json:"auth_source,omitempty"` // Legacy auth source path.
+	Proxy              proxyDocument `json:"proxy,omitzero"`
+	PreflightEnabled   *bool         `json:"preflight_enabled,omitempty"`
+	PreflightTimeoutMs *int64        `json:"preflight_timeout_ms,omitempty"`
+	AllowProjectDocs   *bool         `json:"allow_project_docs,omitempty"`
+}
+
+type proxyDocument struct {
+	HTTPProxy  *string `json:"http_proxy,omitempty"`
+	HTTPSProxy *string `json:"https_proxy,omitempty"`
+	ALLProxy   *string `json:"all_proxy,omitempty"`
+	NOProxy    *string `json:"no_proxy,omitempty"`
+}
+
+func configString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func (doc proxyDocument) runtime() ProxyConfig {
+	return ProxyConfig{
+		HTTPProxy: configString(doc.HTTPProxy), HTTPSProxy: configString(doc.HTTPSProxy),
+		ALLProxy: configString(doc.ALLProxy), NOProxy: configString(doc.NOProxy),
+	}
+}
+
+type proxyConfigError struct{ error }
+
+func (doc configDocument) validate() error {
+	if doc.InstanceName != "" && !registry.ValidName(doc.InstanceName) {
+		return errors.New("invalid Codex executor instance name")
+	}
+	if doc.PreflightTimeoutMs != nil && (*doc.PreflightTimeoutMs <= 0 || *doc.PreflightTimeoutMs > math.MaxInt64/int64(time.Millisecond)) {
+		return errors.New("Codex preflight timeout must be positive and representable as a duration")
+	}
+	if err := (registry.AuthSelector{AuthSource: configString(doc.AuthSource)}).Validate(); err != nil {
+		return err
+	}
+	if path := configString(doc.BinaryPath); strings.ContainsAny(path, "\x00\r\n") || strings.Contains(path, "://") {
+		return errors.New("Codex binary must be a local file path")
+	}
+	if err := doc.Proxy.runtime().Validate(); err != nil {
+		return proxyConfigError{err}
+	}
+	return nil
+}
+
+func (doc configDocument) withDefaults() configDocument {
+	if doc.InstanceName == "" {
+		doc.InstanceName = Name
+	}
+	if doc.PreflightEnabled == nil {
+		doc.PreflightEnabled = new(true)
+	}
+	if doc.PreflightTimeoutMs == nil {
+		doc.PreflightTimeoutMs = new(defaultPreflightTimeout.Milliseconds())
+	}
+	if doc.AllowProjectDocs == nil {
+		doc.AllowProjectDocs = new(true)
+	}
+	return doc
+}
+
+func (doc configDocument) runtime(opts registry.BuildOptions) (Config, error) {
+	doc = doc.withDefaults()
+	if opts.InstanceName != "" {
+		doc.InstanceName = opts.InstanceName
+	}
+	authSource := opts.Auth.AuthSource
+	if authSource == "" {
+		authSource = configString(doc.AuthSource)
+	}
+	cfg := Config{
+		BinaryPath: configString(doc.BinaryPath), InstanceName: doc.InstanceName, AuthSource: authSource, AuthEnvVar: opts.Auth.EnvVar,
+		Proxy: doc.Proxy.runtime(), PreflightEnabled: doc.PreflightEnabled,
+		PreflightTimeout: time.Duration(*doc.PreflightTimeoutMs) * time.Millisecond, AllowProjectDocs: doc.AllowProjectDocs,
+	}
+	return cfg, cfg.validate()
+}
+
 func (cfg Config) validate() error {
 	if err := cfg.Proxy.Validate(); err != nil {
 		return err
@@ -55,10 +146,7 @@ func (cfg Config) validate() error {
 	if cfg.InstanceName != "" && !sessionIDPattern.MatchString(cfg.InstanceName) {
 		return errors.New("invalid Codex executor instance name")
 	}
-	if strings.ContainsAny(cfg.AuthEnvVar, "=\x00") {
-		return errors.New("invalid Codex authentication environment variable name")
-	}
-	return nil
+	return (registry.AuthSelector{EnvVar: cfg.AuthEnvVar, AuthSource: cfg.AuthSource}).Validate()
 }
 
 // ResolveBinary resolves an executable Codex CLI to an absolute path.
@@ -94,6 +182,13 @@ type runtimeEnv struct {
 	apiKeyAuth bool
 }
 
+func (cfg Config) authEnvVar() string {
+	if cfg.AuthEnvVar != "" {
+		return cfg.AuthEnvVar
+	}
+	return "OPENAI_API_KEY"
+}
+
 func (cfg Config) resolveEnv(policy executor.Policy) runtimeEnv {
 	env := runtimeEnv{base: make(map[string]string)}
 	for _, key := range []string{"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR", "OPENAI_BASE_URL"} {
@@ -105,10 +200,7 @@ func (cfg Config) resolveEnv(policy executor.Policy) runtimeEnv {
 		}
 	}
 
-	authVar := cfg.AuthEnvVar
-	if authVar == "" {
-		authVar = "OPENAI_API_KEY"
-	}
+	authVar := cfg.authEnvVar()
 	key := os.Getenv(authVar)
 	if value, ok := policy.Env[authVar]; ok {
 		key = value

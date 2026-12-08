@@ -23,6 +23,7 @@ func (*Executor) Name() string { return Name }
 func (*Executor) Capabilities() executor.Capabilities {
 	return executor.Capabilities{
 		NativeSandbox: true, NetworkIsolation: true, OutputSchema: true, SessionResume: true, StreamingEvents: true,
+		ManagedSkills: true,
 	}
 }
 
@@ -76,6 +77,10 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 		result.Observed.TimedOut = clean.Kind == executor.FailureTimeout
 		result.Observed.IdleTimedOut = clean.Kind == executor.FailureIdleTimeout
 		return result, &clean
+	}
+	if req.Resources.MCPEnabled {
+		return fail(&executor.ExecutionError{Outcome: executor.OutcomePolicyUnsupported, Kind: executor.FailurePolicyUnsupported,
+			Message: "Codex MCP runtime execution is not implemented yet"})
 	}
 	if err := validatePolicy(req.Policy, ex.Capabilities()); err != nil {
 		return fail(err)

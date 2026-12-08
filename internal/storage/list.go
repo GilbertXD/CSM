@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -32,6 +33,7 @@ type RunListItem struct {
 	GraphVersion         string                 `json:"graph_version"`
 	RoleModes            workflow.RoleModes     `json:"role_modes"`
 	BuilderExecutor      string                 `json:"builder_executor"`
+	BuilderInstance      string                 `json:"builder_instance"`
 	PendingInterruptKind workflow.InterruptKind `json:"pending_interrupt_kind"`
 	UpdatedAt            time.Time              `json:"updated_at"`
 	StartedAt            time.Time              `json:"started_at"`
@@ -82,7 +84,8 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 	item := RunListItem{
 		RunID: runID, ActiveLock: active, Status: run.Status, StorageSchemaVersion: run.StorageSchemaVersion,
 		GraphVersion: run.GraphVersion, RoleModes: run.RoleModes, BuilderExecutor: run.ExecutorSelection.Builder,
-		UpdatedAt: run.UpdatedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt,
+		BuilderInstance: run.ExecutorSelection.BuilderInstance,
+		UpdatedAt:       run.UpdatedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt,
 	}
 	if errors.Is(metadataErr, os.ErrNotExist) && errors.Is(lockErr, os.ErrNotExist) {
 		return item, false
@@ -103,6 +106,36 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 		item.Readable = item.Error == ""
 	}
 	return item, true
+}
+
+// HasActiveLockedRunForInstance reports a live lock referencing an instance.
+// Instance removal holds the exclusive instance store lock while calling it.
+func (s *Store) HasActiveLockedRunForInstance(instanceName string) (string, bool) {
+	if !registry.ValidName(instanceName) {
+		return "", false
+	}
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		runID := entry.Name()
+		dir, err := s.existingRunPath(runID)
+		if err != nil {
+			continue
+		}
+		run, err := readMetadata(dir)
+		if err != nil || run.RunID != runID || run.ExecutorSelection.BuilderInstance != instanceName {
+			continue
+		}
+		if active, _ := probeRunLock(dir, runID); active {
+			return runID, true
+		}
+	}
+	return "", false
 }
 
 func statusReadError(dir string, run RunMetadata, runID string, lockErr error) string {

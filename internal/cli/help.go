@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
 
+	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/storage"
 )
@@ -44,11 +44,11 @@ func helpRequested(flags *flag.FlagSet, args []string) bool {
 	return false
 }
 
-func runHelp(flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
+func (app application) runHelp(root *CommandSpec, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return commandError(stdout, stderr, "invalid_arguments", err.Error())
 	}
-	cmd := &rootCommand
+	cmd := root
 	path := flags.Args()
 	for i, name := range path {
 		cmd = cmd.child(name)
@@ -56,15 +56,15 @@ func runHelp(flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
 			return unknownCommand(stdout, stderr, path[:i+1])
 		}
 	}
-	return showHelp(cmd, flagValue[bool](flags, "json"), stdout, stderr)
+	return app.showHelp(cmd, flagValue[bool](flags, "json"), stdout, stderr)
 }
 
-func showHelp(cmd *CommandSpec, asJSON bool, stdout, stderr io.Writer) int {
+func (app application) showHelp(cmd *CommandSpec, asJSON bool, stdout, stderr io.Writer) int {
 	if asJSON {
 		doc := struct {
 			CommandSpec
 			ConfigSchema map[string]string `json:"config_schema"`
-		}{describeCommand(cmd), configSchema()}
+		}{describeCommand(cmd), app.configSchema()}
 		if !writeJSON(stdout, stderr, doc) {
 			return 1
 		}
@@ -160,9 +160,9 @@ func commandError(stdout, stderr io.Writer, code, message string) int {
 	return 1
 }
 
-const skillProtocolVersion = "p4.5"
+const skillProtocolVersion = "p5"
 
-func versionInfo() any {
+func (app application) versionInfo() any {
 	version, commit, goVersion := "(devel)", "unknown", runtime.Version()
 	if build, ok := debug.ReadBuildInfo(); ok {
 		if build.Main.Version != "" {
@@ -186,6 +186,10 @@ func versionInfo() any {
 	if err != nil {
 		configPath = filepath.Join("~", ".csm", "config.json")
 	}
+	instancesDir, err := instance.DefaultDir()
+	if err != nil {
+		instancesDir = filepath.Join("~", ".csm", "instances")
+	}
 	return struct {
 		Name                 string   `json:"name"`
 		Version              string   `json:"version"`
@@ -196,38 +200,23 @@ func versionInfo() any {
 		SkillProtocolVersion string   `json:"skill_protocol_version"`
 		DefaultStateDir      string   `json:"default_state_dir"`
 		DefaultConfigPath    string   `json:"default_config_path"`
+		DefaultInstancesDir  string   `json:"default_instances_dir"`
 		Executors            []string `json:"executors"`
 	}{
 		Name: "CSM", Version: version, Commit: commit, GoVersion: goVersion,
 		StorageSchemaVersion: storage.StorageSchemaVersion, GraphVersion: orchestration.GraphVersion,
 		SkillProtocolVersion: skillProtocolVersion, DefaultStateDir: stateDir, DefaultConfigPath: configPath,
-		Executors: registeredExecutorNames(),
+		DefaultInstancesDir: instancesDir, Executors: app.registry.Names(),
 	}
 }
 
-// Use the same field names as the runtime JSON decoder, including nested keys.
-func configSchema() map[string]string {
-	schema := make(map[string]string)
-	describeConfigFields(schema, reflect.TypeFor[runtimeConfig](), "")
+func (app application) configSchema() map[string]string {
+	schema := map[string]string{"builder_model": "string", "builder_effort": "string"}
+	for _, reg := range app.registry.List() {
+		schema[reg.Name] = "object"
+		for key, description := range reg.ConfigSchema {
+			schema[reg.Name+"."+key] = description
+		}
+	}
 	return schema
-}
-
-func describeConfigFields(schema map[string]string, config reflect.Type, prefix string) {
-	for i := 0; i < config.NumField(); i++ {
-		field := config.Field(i)
-		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-		if !field.IsExported() || name == "-" {
-			continue
-		}
-		if name == "" {
-			name = field.Name
-		}
-		key := prefix + name
-		if field.Type.Kind() == reflect.Struct {
-			schema[key] = "object"
-			describeConfigFields(schema, field.Type, key+".")
-			continue
-		}
-		schema[key] = field.Type.Kind().String()
-	}
 }

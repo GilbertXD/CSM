@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/GilbertXD/CSM/internal/executor/fake"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -64,32 +64,25 @@ var (
 	timeoutFlag              = flagSpec("timeout", time.Duration(0), false, "command timeout (zero disables the overall deadline)")
 	runIDFlag                = flagSpec("run-id", "", true, "existing run identifier")
 	builderSessionActionFlag = flagSpec("builder-session-action", string(workflow.SessionActionNew), false, "executor session action (new or continue)")
-	codexReadinessFlags      = []FlagSpec{
-		flagSpec("codex-bin", "", false, "Codex CLI executable"),
-		flagSpec("codex-auth-source", "", false, "source path for the private auth.json copy"),
-		flagSpec("codex-http-proxy", "", false, "Codex HTTP proxy URL"),
-		flagSpec("codex-https-proxy", "", false, "Codex HTTPS proxy URL"),
-		flagSpec("codex-all-proxy", "", false, "Codex fallback proxy URL"),
-		flagSpec("codex-no-proxy", "", false, "Codex proxy bypass list"),
-		flagSpec("codex-preflight", true, false, "enable Codex upstream connectivity preflight"),
-		flagSpec("codex-preflight-timeout", defaultPreflightTimeout, false, "Codex preflight timeout"),
-	}
-	runtimeFlags = slices.Concat([]FlagSpec{
-		configFlag,
+	instancesDirFlag         = flagSpec("instances-dir", "", false, "instance directory (defaults to ~/.csm/instances)")
+	preflightFlag            = flagSpec("preflight", true, false, "override upstream connectivity preflight")
+	builderPolicyFlags       = []FlagSpec{
 		flagSpec("builder-model", "", false, "Builder model override"),
 		flagSpec("builder-effort", "", false, "Builder reasoning effort override"),
-		flagSpec("codex-disable-project-docs", false, false, "disable Codex project AGENTS.md loading"),
-	}, codexReadinessFlags)
-	fakeScenarioFlag = flagSpec("fake-executor-scenario", fake.ScenarioHappyPath, false, "scripted scenario for the Fake Executor")
-	builderFlags     = []FlagSpec{
-		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor, inferred as executor if --builder-executor is set)"),
-		flagSpec("builder-executor", "", false, "executor implementation (fake or codex, required in executor mode)"),
-		workspaceFlag,
 		flagSpec("builder-idle-timeout", time.Duration(0), false, "executor timeout without effective progress"),
 		flagSpec("require-native-sandbox", false, false, "require the executor to enforce a native sandbox"),
 		flagSpec("require-network-isolation", false, false, "require the executor to isolate the network"),
+		flagSpec("builder-sandbox-mode", "", false, "requested executor sandbox mode"),
 		flagSpec("builder-approval-mode", "", false, "requested executor approval mode"),
+		flagSpec("builder-network-access", false, false, "request network access for executor tools"),
+		builderSessionActionFlag,
 	}
+	builderFlags = slices.Concat([]FlagSpec{
+		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
+		flagSpec("builder-executor", "", false, "registered Builder executor type"),
+		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
+		workspaceFlag, instancesDirFlag, configFlag,
+	}, builderPolicyFlags)
 	statusFlags = []FlagSpec{stateDirFlag, runIDFlag}
 
 	basicExitCodes    = []ExitCodeSpec{{0, "Success"}, {1, "Invalid arguments or command failed"}}
@@ -103,9 +96,9 @@ var (
 	}
 )
 
-func runFlags() []FlagSpec {
+func runFlags(adapterFlags []FlagSpec) []FlagSpec {
 	limits := workflow.DefaultRunLimits()
-	return slices.Concat([]FlagSpec{
+	base := slices.Concat([]FlagSpec{
 		flagSpec("task", "", true, "task requirement"),
 		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
 		flagSpec("run-id", "", false, "new run identifier (generated if omitted)"),
@@ -113,7 +106,6 @@ func runFlags() []FlagSpec {
 		flagSpec("planner-mode", string(workflow.RoleModeMock), false, "Planner mode (mock or external)"),
 		flagSpec("reviewer-mode", string(workflow.RoleModeMock), false, "Reviewer mode (mock or external)"),
 	}, builderFlags, []FlagSpec{
-		fakeScenarioFlag,
 		flagSpec("max-rework", 0, false, "set both rework limits unless individually overridden"),
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),
@@ -122,121 +114,201 @@ func runFlags() []FlagSpec {
 		timeoutFlag,
 		flagSpec("mock-scenario", "happy_path", false, "named mock scenario"),
 		flagSpec("mock-config", "", false, "mock configuration JSON or file path"),
-	}, runtimeFlags)
+	})
+	return mergeFlagSpecs(base, adapterFlags)
 }
 
-var rootCommand = CommandSpec{
-	Name: "csm", Summary: "Orchestrate software development with mock or external roles and Builder executors.",
-	Usage: "csm [command] [options]", ExitCodes: basicExitCodes,
-	Examples: []string{"csm help --json", "csm version", "csm runs list"},
-	Subcommands: []CommandSpec{
-		{
-			Name: "ping", Summary: "Return a JSON connectivity response. This is the default when no command is given.",
-			Usage: "csm ping", ExitCodes: basicExitCodes, Examples: []string{"csm ping"},
-		},
-		{
-			Name: "version", Summary: "Report build information, protocol versions, default paths, and registered executors.",
-			Usage: "csm version", ExitCodes: basicExitCodes, Examples: []string{"csm version"},
-		},
-		{
-			Name: "help", Summary: "Describe the CLI or a specific command.",
-			Usage: "csm help [--json] [command [subcommand]]", ExitCodes: basicExitCodes,
-			Flags:    []FlagSpec{flagSpec("json", false, false, "emit deterministic JSON instead of text")},
-			Examples: []string{"csm help", "csm help --json", "csm help --json executors inspect"},
-		},
-		{
-			Name: "run", Summary: "Start a new workflow run.",
-			Usage: "csm run --task <requirement> [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
-			Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-executor codex --workspace "$PWD"`},
-		},
-		{
-			Name: "resume", Summary: "Resume a paused workflow with one Planner response, Reviewer response, or abort request.",
-			Usage: "csm resume --run-id <id> --interrupt-id <id> [options]", ExitCodes: workflowExitCodes,
-			Flags: []FlagSpec{
-				runIDFlag,
-				flagSpec("interrupt-id", "", true, "pending interrupt identifier"),
-				stateDirFlag,
-				timeoutFlag,
-				builderSessionActionFlag,
-				flagSpec("plan-json", "", false, "inline Planner output JSON"),
-				flagSpec("plan-file", "", false, "Planner output JSON file"),
-				flagSpec("review-json", "", false, "inline Reviewer output JSON"),
-				flagSpec("review-file", "", false, "Reviewer output JSON file"),
-				flagSpec("decision", "", false, "review decision (approve, revise, or replan)"),
-				flagSpec("summary", "", false, "review summary (with --decision)"),
-				flagSpec("feedback", "", false, "review feedback (with --decision)"),
-				flagSpec("abort", false, false, "abort the run"),
-				flagSpec("reason", "", false, "abort reason (with --abort)"),
+func flagsForExecutor(reg registry.Registration) []FlagSpec {
+	out := make([]FlagSpec, 0, len(reg.Flags))
+	for _, option := range reg.Flags {
+		out = append(out, flagSpec(option.Name, option.Default, false, option.Description))
+	}
+	return out
+}
+
+func mergeFlagSpecs(groups ...[]FlagSpec) []FlagSpec {
+	var out []FlagSpec
+	seen := map[string]bool{"help": true, "h": true}
+	for _, group := range groups {
+		for _, spec := range group {
+			if !seen[spec.Name] {
+				out = append(out, spec)
+				seen[spec.Name] = true
+			}
+		}
+	}
+	return out
+}
+
+func commandTree(reg *registry.Registry) CommandSpec {
+	var adapterFlags []FlagSpec
+	for _, registration := range reg.List() {
+		adapterFlags = append(adapterFlags, flagsForExecutor(registration)...)
+	}
+	return CommandSpec{
+		Name: "csm", Summary: "Orchestrate software development with mock or external roles and Builder executors.",
+		Usage: "csm [command] [options]", ExitCodes: basicExitCodes,
+		Examples: []string{"csm help --json", "csm version", "csm runs list"},
+		Subcommands: []CommandSpec{
+			{
+				Name: "ping", Summary: "Return a JSON connectivity response. This is the default when no command is given.",
+				Usage: "csm ping", ExitCodes: basicExitCodes, Examples: []string{"csm ping"},
 			},
-			Examples: []string{"csm resume --run-id example --interrupt-id <id> --plan-file plan.json", `csm resume --run-id example --interrupt-id <id> --decision approve --summary "Plan satisfied"`},
-		},
-		{
-			Name: "status", Summary: "Read a run's state, trace, interrupt, and executor token usage.",
-			Usage: "csm status --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
-			Aliases: []string{"runs inspect"}, Examples: []string{"csm status --run-id example"},
-		},
-		{
-			Name: "executors", Summary: "Discover registered Builder executors and check readiness.",
-			Usage: "csm executors <list|inspect|check> [options]", ExitCodes: basicExitCodes,
-			Examples: []string{"csm executors list"},
-			Subcommands: []CommandSpec{
-				{
-					Name: "list", Summary: "List registered executors and local binary availability.",
-					Usage: "csm executors list [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
-					Examples: []string{"csm executors list"},
-				},
-				{
-					Name: "inspect", Summary: "Report an executor's capabilities, configuration, and local prerequisites.",
-					Usage: "csm executors inspect <name> [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
-					Examples: []string{"csm executors inspect codex"},
-				},
-				{
-					Name: "check", Summary: "Check executor readiness, including upstream connectivity when enabled.",
-					Usage: "csm executors check <name> [options]", Flags: slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag}, codexReadinessFlags),
-					ExitCodes: []ExitCodeSpec{{0, "All active readiness checks passed"}, {1, "A readiness check failed or arguments were invalid"}},
-					Examples:  []string{"csm executors check codex --codex-preflight=false"},
-				},
+			{
+				Name: "version", Summary: "Report build information, protocol versions, default paths, and registered executors.",
+				Usage: "csm version", ExitCodes: basicExitCodes, Examples: []string{"csm version"},
 			},
-		},
-		{
-			Name: "config", Summary: "Read or validate CSM configuration.",
-			Usage: "csm config <show|validate> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm config show"},
-			Subcommands: []CommandSpec{
-				{
-					Name: "show", Summary: "Show effective non-sensitive configuration and its sources.",
-					Usage: "csm config show [options]", Flags: []FlagSpec{configFlag, stateDirFlag}, ExitCodes: basicExitCodes,
-					Examples: []string{"csm config show --config config.json"},
-				},
-				{
-					Name: "validate", Summary: "Validate the configuration file and report errors.",
-					Usage: "csm config validate [--config <file>]", Flags: []FlagSpec{configFlag},
-					ExitCodes: []ExitCodeSpec{{0, "Configuration is valid"}, {1, "Configuration or arguments were invalid"}},
-					Examples:  []string{"csm config validate --config config.json"},
-				},
+			{
+				Name: "help", Summary: "Describe the CLI or a specific command.",
+				Usage: "csm help [--json] [command [subcommand]]", ExitCodes: basicExitCodes,
+				Flags:    []FlagSpec{flagSpec("json", false, false, "emit deterministic JSON instead of text")},
+				Examples: []string{"csm help", "csm help --json", "csm help --json executors inspect"},
 			},
-		},
-		{
-			Name: "runs", Summary: "Discover and inspect saved runs.",
-			Usage: "csm runs <list|inspect> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
-			Subcommands: []CommandSpec{
-				{
-					Name: "list", Summary: "List saved runs, including entries with incompatible or unreadable state.",
-					Usage: "csm runs list [options]", ExitCodes: basicExitCodes,
-					Flags: []FlagSpec{
-						stateDirFlag,
-						flagSpec("status", "", false, "filter by workflow status"),
-						flagSpec("limit", 0, false, "maximum results (zero means unlimited)"),
+			{
+				Name: "run", Summary: "Start a new workflow run.",
+				Usage: "csm run --task <requirement> [options]", Flags: runFlags(adapterFlags), ExitCodes: workflowExitCodes,
+				Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
+			},
+			{
+				Name: "resume", Summary: "Resume a paused workflow with one Planner response, Reviewer response, or abort request.",
+				Usage: "csm resume --run-id <id> --interrupt-id <id> [options]", ExitCodes: workflowExitCodes,
+				Flags: []FlagSpec{
+					runIDFlag,
+					flagSpec("interrupt-id", "", true, "pending interrupt identifier"),
+					stateDirFlag,
+					timeoutFlag,
+					builderSessionActionFlag,
+					flagSpec("plan-json", "", false, "inline Planner output JSON"),
+					flagSpec("plan-file", "", false, "Planner output JSON file"),
+					flagSpec("review-json", "", false, "inline Reviewer output JSON"),
+					flagSpec("review-file", "", false, "Reviewer output JSON file"),
+					flagSpec("decision", "", false, "review decision (approve, revise, or replan)"),
+					flagSpec("summary", "", false, "review summary (with --decision)"),
+					flagSpec("feedback", "", false, "review feedback (with --decision)"),
+					flagSpec("abort", false, false, "abort the run"),
+					flagSpec("reason", "", false, "abort reason (with --abort)"),
+				},
+				Examples: []string{"csm resume --run-id example --interrupt-id <id> --plan-file plan.json", `csm resume --run-id example --interrupt-id <id> --decision approve --summary "Plan satisfied"`},
+			},
+			{
+				Name: "status", Summary: "Read a run's state, trace, interrupt, and executor token usage.",
+				Usage: "csm status --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+				Aliases: []string{"runs inspect"}, Examples: []string{"csm status --run-id example"},
+			},
+			{
+				Name: "executors", Summary: "Discover registered Builder executors and check readiness.",
+				Usage: "csm executors <list|inspect|check> [options]", ExitCodes: basicExitCodes,
+				Examples: []string{"csm executors list"},
+				Subcommands: []CommandSpec{
+					{
+						Name: "list", Summary: "List registered executors and local binary availability.",
+						Usage: "csm executors list [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm executors list"},
 					},
-					Examples: []string{"csm runs list --status interrupted --limit 10"},
+					{
+						Name: "inspect", Summary: "Report an executor's capabilities, configuration, and local prerequisites.",
+						Usage: "csm executors inspect <name> [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm executors inspect <name>"},
+					},
+					{
+						Name: "check", Summary: "Check executor readiness, including upstream connectivity when enabled.",
+						Usage: "csm executors check <name> [options]", Flags: mergeFlagSpecs([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag}, adapterFlags),
+						ExitCodes: []ExitCodeSpec{{0, "All active readiness checks passed"}, {1, "A readiness check failed or arguments were invalid"}},
+						Examples:  []string{"csm executors check <name> --preflight=false"},
+					},
 				},
-				{
-					Name: "inspect", Summary: "Read a run's state, trace, interrupt, and executor token usage.",
-					Usage: "csm runs inspect --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
-					AliasFor: "status", Examples: []string{"csm runs inspect --run-id example"},
+			},
+			{
+				Name: "instances", Summary: "Manage named Builder instances.",
+				Usage: "csm instances <list|create|inspect|check|remove> [options]", ExitCodes: basicExitCodes,
+				Examples: []string{"csm instances list"},
+				Subcommands: []CommandSpec{
+					{
+						Name: "list", Summary: "List instance definitions and per-entry validation errors.",
+						Usage: "csm instances list [--instances-dir <directory>]", Flags: []FlagSpec{instancesDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm instances list"},
+					},
+					{
+						Name: "create", Summary: "Create a private instance definition.",
+						Usage: "csm instances create --name <name> --executor <type> [options]", ExitCodes: basicExitCodes,
+						Flags: mergeFlagSpecs([]FlagSpec{
+							instancesDirFlag,
+							flagSpec("name", "", true, "new instance name"),
+							flagSpec("executor", "", true, "registered Builder executor type"),
+							flagSpec("description", "", false, "instance description"),
+							flagSpec("executor-config", "", false, "executor configuration JSON object or file"),
+							flagSpec("auth-env-var", "", false, "environment variable name for credentials"),
+							flagSpec("auth-source", "", false, "local file reference for credentials"),
+							flagSpec("skills-enabled", false, false, "enable instance-managed skills"),
+							flagSpec("skills-dir", "", false, "directory of skills to copy into the instance"),
+							flagSpec("mcp-enabled", false, false, "request managed MCP execution if supported"),
+							flagSpec("mcp-file", "", false, "MCP declaration file to copy into the instance"),
+						}, builderPolicyFlags, adapterFlags),
+						Examples: []string{"csm instances create --name dev --executor <type>"},
+					},
+					{
+						Name: "inspect", Summary: "Read an instance's configuration, resources, and local prerequisites.",
+						Usage: "csm instances inspect <name> [options]", Flags: []FlagSpec{instancesDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm instances inspect dev"},
+					},
+					{
+						Name: "check", Summary: "Check an instance's executor, resource policy, and readiness.",
+						Usage: "csm instances check <name> [options]", ExitCodes: basicExitCodes,
+						Flags:    mergeFlagSpecs([]FlagSpec{instancesDirFlag, configFlag, workspaceFlag, timeoutFlag, preflightFlag}, adapterFlags),
+						Examples: []string{"csm instances check dev --preflight=false"},
+					},
+					{
+						Name: "remove", Summary: "Remove an instance after checking for active runs.",
+						Usage: "csm instances remove <name> [options]", Flags: []FlagSpec{instancesDirFlag, stateDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm instances remove dev"},
+					},
+				},
+			},
+			{
+				Name: "config", Summary: "Initialize, read, or validate CSM configuration.",
+				Usage: "csm config <init|show|validate> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm config show"},
+				Subcommands: []CommandSpec{
+					{
+						Name: "init", Summary: "Create a private configuration template.",
+						Usage: "csm config init [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm config init"},
+					},
+					{
+						Name: "show", Summary: "Show effective non-sensitive configuration and its sources.",
+						Usage: "csm config show [options]", Flags: []FlagSpec{configFlag, stateDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm config show --config config.json"},
+					},
+					{
+						Name: "validate", Summary: "Validate the configuration file and report errors.",
+						Usage: "csm config validate [--config <file>]", Flags: []FlagSpec{configFlag},
+						ExitCodes: []ExitCodeSpec{{0, "Configuration is valid"}, {1, "Configuration or arguments were invalid"}},
+						Examples:  []string{"csm config validate --config config.json"},
+					},
+				},
+			},
+			{
+				Name: "runs", Summary: "Discover and inspect saved runs.",
+				Usage: "csm runs <list|inspect> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
+				Subcommands: []CommandSpec{
+					{
+						Name: "list", Summary: "List saved runs, including entries with incompatible or unreadable state.",
+						Usage: "csm runs list [options]", ExitCodes: basicExitCodes,
+						Flags: []FlagSpec{
+							stateDirFlag,
+							flagSpec("status", "", false, "filter by workflow status"),
+							flagSpec("limit", 0, false, "maximum results (zero means unlimited)"),
+						},
+						Examples: []string{"csm runs list --status interrupted --limit 10"},
+					},
+					{
+						Name: "inspect", Summary: "Read a run's state, trace, interrupt, and executor token usage.",
+						Usage: "csm runs inspect --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+						AliasFor: "status", Examples: []string{"csm runs inspect --run-id example"},
+					},
 				},
 			},
 		},
-	},
+	}
 }
 
 func (cmd *CommandSpec) child(name string) *CommandSpec {

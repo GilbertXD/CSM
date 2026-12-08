@@ -28,14 +28,35 @@ type Policy struct {
 	Env                map[string]string `json:"-"`
 }
 
-func ValidatePolicy(caps Capabilities, policy Policy) error {
+func ValidatePolicy(caps Capabilities, policy Policy, resources ...ManagedResources) error {
 	switch {
 	case policy.RequireNativeSandbox && !caps.NativeSandbox:
 		return unsupportedPolicy("executor does not support a native sandbox")
 	case policy.RequireNetworkIsolation && !caps.NetworkIsolation:
 		return unsupportedPolicy("executor does not support network isolation")
 	}
+	for _, resource := range resources {
+		if resource.MCPEnabled && !caps.ManagedMCP {
+			return unsupportedPolicy("executor does not support managed MCP runtime execution")
+		}
+		if (resource.SkillsDir != "" || len(resource.SkillDigests) != 0) && !caps.ManagedSkills {
+			return unsupportedPolicy("executor does not support managed skills")
+		}
+	}
 	return validateRuntimeLimits(policy)
+}
+
+// ValidateSecurityDefaults applies the adapter's fixed sandbox boundaries.
+func ValidateSecurityDefaults(defaults SecurityBoundary, policy Policy) error {
+	switch {
+	case defaults.SandboxMode != "" && policy.SandboxMode != "" && policy.SandboxMode != defaults.SandboxMode:
+		return unsupportedPolicy(fmt.Sprintf("executor requires sandbox mode %s", defaults.SandboxMode))
+	case defaults.NetworkIsolated && policy.NetworkAccess:
+		return unsupportedPolicy("executor requires tool network isolation")
+	case defaults.ApprovalMode != "" && policy.ApprovalMode != "" && policy.ApprovalMode != defaults.ApprovalMode:
+		return unsupportedPolicy(fmt.Sprintf("executor requires approval mode %s", defaults.ApprovalMode))
+	}
+	return nil
 }
 
 func validateRuntimeLimits(policy Policy) error {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/contracttest"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 func TestFakeWorker(t *testing.T) {
@@ -260,5 +261,38 @@ func TestFakeExecutorRedactsInheritedCredential(t *testing.T) {
 		if strings.Contains(message, secret) || !strings.Contains(message, "[REDACTED]") {
 			t.Fatal("inherited credential was not redacted")
 		}
+	}
+}
+
+func TestFakeRejectsManagedResourcesBeforeStarting(t *testing.T) {
+	ex := New(Config{Binary: "never-executed"})
+	for _, resources := range []executor.ManagedResources{
+		{MCPEnabled: true},
+		{SkillsDir: "/snapshot/skills"},
+		{SkillDigests: map[string]string{"example/SKILL.md": "digest"}},
+	} {
+		res, err := ex.Execute(t.Context(), executor.ExecuteRequest{Resources: resources})
+		var failure *executor.ExecutionError
+		if !errors.As(err, &failure) || failure.Kind != executor.FailurePolicyUnsupported ||
+			res.Outcome != executor.OutcomePolicyUnsupported || res.Observed.ExitCode != -1 {
+			t.Fatalf("unsupported resources were accepted: %+v (%v)", res, err)
+		}
+	}
+}
+
+func TestFakeRegistryScenario(t *testing.T) {
+	reg := Registration()
+	for _, raw := range []string{`{"scenario":"unknown"}`, `{"scenario":4}`, `{"api_key":"secret"}`} {
+		if _, err := reg.ValidateConfig([]byte(raw)); err == nil {
+			t.Fatalf("accepted invalid configuration %s", raw)
+		}
+	}
+	got, err := reg.ApplyFlagOverrides(reg.DefaultConfig(), map[string]any{scenarioFlag: ScenarioSlow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex, err := reg.Build(got, registry.BuildOptions{})
+	if err != nil || ex.(*Executor).config.Scenario != ScenarioSlow {
+		t.Fatalf("scenario override failed: %s, %v", got, err)
 	}
 }

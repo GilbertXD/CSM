@@ -92,15 +92,22 @@ func (f *Executor) Capabilities() executor.Capabilities {
 }
 
 func (f *Executor) Preflight(ctx context.Context, req executor.PreflightRequest) error {
-	_, err := f.preflight(ctx, req)
+	_, err := f.preflight(ctx, req, executor.ManagedResources{})
 	if err == nil {
 		return nil
 	}
 	return redactFailure(err, runtimeRedactor(req.Policy.Env))
 }
 
-func (f *Executor) preflight(ctx context.Context, req executor.PreflightRequest) (string, error) {
-	if err := executor.ValidatePolicy(f.Capabilities(), req.Policy); err != nil {
+func (f *Executor) validatePolicy(policy executor.Policy, resources executor.ManagedResources) error {
+	if err := executor.ValidatePolicy(f.Capabilities(), policy, resources); err != nil {
+		return err
+	}
+	return executor.ValidateSecurityDefaults(securityDefaults(), policy)
+}
+
+func (f *Executor) preflight(ctx context.Context, req executor.PreflightRequest, resources executor.ManagedResources) (string, error) {
+	if err := f.validatePolicy(req.Policy, resources); err != nil {
 		return "", err
 	}
 	if err := executor.ValidateWorkspace(req.Workspace); err != nil {
@@ -158,7 +165,7 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 		return result, typed
 	}
 
-	binary, err := f.preflight(ctx, executor.PreflightRequest{Workspace: req.Workspace, Policy: req.Policy})
+	binary, err := f.preflight(ctx, executor.PreflightRequest{Workspace: req.Workspace, Policy: req.Policy}, req.Resources)
 	if err != nil {
 		return fail(err)
 	}

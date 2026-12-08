@@ -1,6 +1,11 @@
 package workflow
 
-import "github.com/GilbertXD/CSM/internal/executor"
+import (
+	"encoding/json"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
+)
 
 // ExecutionMode describes why the builder was invoked.
 type ExecutionMode string
@@ -195,13 +200,15 @@ const (
 )
 
 type ExecutorSelection struct {
-	Builder string `json:"builder,omitempty"`
+	Builder         string `json:"builder,omitempty"`
+	BuilderInstance string `json:"builder_instance,omitempty"`
 }
 
 // BuilderPolicy contains only policy settings suitable for persisted metadata.
 type BuilderPolicy struct {
 	Model                   string        `json:"model,omitempty"`
 	Effort                  string        `json:"effort,omitempty"`
+	SandboxMode             string        `json:"sandbox_mode,omitempty"`
 	RequireNativeSandbox    bool          `json:"require_native_sandbox"`
 	RequireNetworkIsolation bool          `json:"require_network_isolation"`
 	NetworkAccess           bool          `json:"network_access"`
@@ -210,15 +217,16 @@ type BuilderPolicy struct {
 	SessionAction           SessionAction `json:"session_action,omitempty"`
 }
 
-// ExecutorRuntimeConfig contains runtime settings safe to persist in run.json.
-type ExecutorRuntimeConfig struct {
-	InstanceName       string               `json:"instance_name,omitempty"`
-	BinaryPath         string               `json:"binary_path,omitempty"`
-	AuthSource         string               `json:"auth_source,omitempty"`
-	Proxy              executor.ProxyConfig `json:"proxy,omitzero"`
-	PreflightEnabled   bool                 `json:"preflight_enabled"`
-	PreflightTimeoutMs int64                `json:"preflight_timeout_ms"`
-	AllowProjectDocs   bool                 `json:"allow_project_docs"`
+// AuthSelector identifies credential sources without carrying credential data.
+type AuthSelector = registry.AuthSelector
+
+// ResourceSnapshot pins the managed resources copied into the run directory.
+type ResourceSnapshot struct {
+	SkillsDir      string            `json:"skills_dir,omitempty"`
+	SkillDigests   map[string]string `json:"skill_digests,omitempty"`
+	MCPEnabled     bool              `json:"mcp_enabled"`
+	MCPServerNames []string          `json:"mcp_server_names,omitempty"`
+	MCPDigest      string            `json:"mcp_digest,omitempty"`
 }
 
 type RoleModes struct {
@@ -325,15 +333,18 @@ func DefaultRunLimits() RunLimits {
 }
 
 type RunRequest struct {
-	RunID                 string                `json:"run_id"`
-	TaskID                string                `json:"task_id"`
-	Requirement           string                `json:"requirement"`
-	Limits                RunLimits             `json:"limits"`
-	RoleModes             RoleModes             `json:"role_modes"`
-	ExecutorSelection     ExecutorSelection     `json:"executor_selection,omitzero"`
-	Workspace             string                `json:"workspace,omitempty"`
-	BuilderPolicy         BuilderPolicy         `json:"builder_policy,omitzero"`
-	BuilderExecutorConfig ExecutorRuntimeConfig `json:"builder_executor_config,omitzero"`
+	RunID             string            `json:"run_id"`
+	TaskID            string            `json:"task_id"`
+	Requirement       string            `json:"requirement"`
+	Limits            RunLimits         `json:"limits"`
+	RoleModes         RoleModes         `json:"role_modes"`
+	ExecutorSelection ExecutorSelection `json:"executor_selection,omitzero"`
+	Workspace         string            `json:"workspace,omitempty"`
+	BuilderPolicy     BuilderPolicy     `json:"builder_policy,omitzero"`
+	// BuilderConfig is an adapter-validated, non-sensitive JSON object.
+	BuilderConfig    json.RawMessage  `json:"builder_config,omitempty"`
+	BuilderAuth      AuthSelector     `json:"builder_auth,omitzero"`
+	BuilderResources ResourceSnapshot `json:"builder_resources,omitzero"`
 }
 
 const SimulatedRunDisclaimer = "This run simulates code development with mock agents."

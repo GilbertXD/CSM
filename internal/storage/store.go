@@ -15,12 +15,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/mockagent"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 const (
-	StorageSchemaVersion = 3
+	StorageSchemaVersion = 4
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -31,39 +33,41 @@ var ErrRunExists = errors.New("run already exists")
 func (*ErrRunLocked) ErrorCode() string { return "lock_conflict" }
 
 type RunMetadata struct {
-	StorageSchemaVersion  int                            `json:"storage_schema_version"`
-	GraphVersion          string                         `json:"graph_version"`
-	RunID                 string                         `json:"run_id"`
-	TaskID                string                         `json:"task_id"`
-	Requirement           string                         `json:"requirement"`
-	Status                workflow.Status                `json:"status"`
-	Limits                workflow.RunLimits             `json:"limits"`
-	RoleModes             workflow.RoleModes             `json:"role_modes"`
-	ExecutorSelection     workflow.ExecutorSelection     `json:"executor_selection,omitzero"`
-	Workspace             string                         `json:"workspace,omitempty"`
-	BuilderPolicy         workflow.BuilderPolicy         `json:"builder_policy,omitzero"`
-	BuilderExecutorConfig workflow.ExecutorRuntimeConfig `json:"builder_executor_config,omitzero"`
-	FakeScenario          string                         `json:"fake_scenario,omitempty"`
-	NextStepSeq           int                            `json:"next_step_seq,omitempty"`
-	BuilderSession        *workflow.SessionRef           `json:"builder_session,omitempty"`
-	LastStepID            string                         `json:"last_step_id,omitempty"`
-	ExecutorMode          string                         `json:"executor_mode"`
-	Simulated             bool                           `json:"simulated"`
-	Disclaimer            string                         `json:"disclaimer"`
-	MockConfig            mockagent.Config               `json:"mock_config"`
-	MockCursors           mockagent.Cursors              `json:"mock_cursors"`
-	CompletedSteps        int                            `json:"completed_steps"`
-	ResumeCount           int                            `json:"resume_count"`
-	PendingInterrupt      *workflow.PendingInterrupt     `json:"pending_interrupt"`
-	StateSnapshot         workflow.State                 `json:"state_snapshot"`
-	Error                 *workflow.ErrorInfo            `json:"error"`
-	CheckpointSHA256      string                         `json:"checkpoint_sha256"`
-	TraceSHA256           string                         `json:"trace_sha256"`
-	TraceEventCount       int                            `json:"trace_event_count"`
-	TraceLastSequence     int                            `json:"trace_last_sequence"`
-	StartedAt             time.Time                      `json:"started_at"`
-	FinishedAt            time.Time                      `json:"finished_at"`
-	UpdatedAt             time.Time                      `json:"updated_at"`
+	StorageSchemaVersion  int                        `json:"storage_schema_version"`
+	GraphVersion          string                     `json:"graph_version"`
+	RunID                 string                     `json:"run_id"`
+	TaskID                string                     `json:"task_id"`
+	Requirement           string                     `json:"requirement"`
+	Status                workflow.Status            `json:"status"`
+	Limits                workflow.RunLimits         `json:"limits"`
+	RoleModes             workflow.RoleModes         `json:"role_modes"`
+	ExecutorSelection     workflow.ExecutorSelection `json:"executor_selection,omitzero"`
+	Workspace             string                     `json:"workspace,omitempty"`
+	BuilderPolicy         workflow.BuilderPolicy     `json:"builder_policy,omitzero"`
+	BuilderConfig         json.RawMessage            `json:"builder_config,omitempty"`
+	BuilderAuth           workflow.AuthSelector      `json:"builder_auth,omitzero"`
+	BuilderResources      workflow.ResourceSnapshot  `json:"builder_resources,omitzero"`
+	BuilderSnapshotSHA256 string                     `json:"builder_snapshot_sha256,omitempty"`
+	NextStepSeq           int                        `json:"next_step_seq,omitempty"`
+	BuilderSession        *workflow.SessionRef       `json:"builder_session,omitempty"`
+	LastStepID            string                     `json:"last_step_id,omitempty"`
+	ExecutorMode          string                     `json:"executor_mode"`
+	Simulated             bool                       `json:"simulated"`
+	Disclaimer            string                     `json:"disclaimer"`
+	MockConfig            mockagent.Config           `json:"mock_config"`
+	MockCursors           mockagent.Cursors          `json:"mock_cursors"`
+	CompletedSteps        int                        `json:"completed_steps"`
+	ResumeCount           int                        `json:"resume_count"`
+	PendingInterrupt      *workflow.PendingInterrupt `json:"pending_interrupt"`
+	StateSnapshot         workflow.State             `json:"state_snapshot"`
+	Error                 *workflow.ErrorInfo        `json:"error"`
+	CheckpointSHA256      string                     `json:"checkpoint_sha256"`
+	TraceSHA256           string                     `json:"trace_sha256"`
+	TraceEventCount       int                        `json:"trace_event_count"`
+	TraceLastSequence     int                        `json:"trace_last_sequence"`
+	StartedAt             time.Time                  `json:"started_at"`
+	FinishedAt            time.Time                  `json:"finished_at"`
+	UpdatedAt             time.Time                  `json:"updated_at"`
 }
 
 type RunSnapshot struct {
@@ -121,9 +125,11 @@ func (s *Store) LockRun(runID string) (*RunLock, error) {
 // Commit publishes a snapshot while the caller holds the run lock. The
 // checkpoint, when present, has already been written by BlobStore.Set.
 func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
-	if err := run.BuilderExecutorConfig.Validate(); err != nil {
+	fingerprint, err := builderSnapshotDigest(run)
+	if err != nil {
 		return err
 	}
+	run.BuilderSnapshotSHA256 = fingerprint
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	dir, err := s.existingRunPath(run.RunID)
@@ -135,11 +141,17 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 	previous, err := loadMetadata(dir, run.RunID, s.graphVersion)
 	switch {
 	case err == nil:
+		if previous.BuilderSnapshotSHA256 != run.BuilderSnapshotSHA256 {
+			return errors.New("committed builder snapshot cannot be changed")
+		}
 		run.NextStepSeq, run.LastStepID = previous.NextStepSeq, previous.LastStepID
 		if run.BuilderSession == nil {
 			run.BuilderSession = previous.BuilderSession
 		}
 	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if err := verifyRunResources(dir, run); err != nil {
 		return err
 	}
 	if run.StateSnapshot.BuilderSession != nil ||
@@ -229,6 +241,9 @@ func (s *Store) LoadStatus(runID string) (RunSnapshot, error) {
 
 func validateStatusSnapshot(dir string, snapshot RunSnapshot) error {
 	run := snapshot.Metadata
+	if err := verifyRunResources(dir, run); err != nil {
+		return err
+	}
 	if run.Status == workflow.StatusInterrupted {
 		if err := validatePause(run, snapshot.Trace.Events); err != nil {
 			return err
@@ -253,7 +268,7 @@ func probeRunLock(dir, runID string) (bool, error) {
 	}
 }
 
-// ValidateForResume checks the trace, metadata, and checkpoint before any
+// ValidateForResume checks the trace, metadata, checkpoint, and resources before any
 // mutation. The caller holds the run lock through validation and resume.
 func (s *Store) ValidateForResume(runID, expectedGraphVersion string) (RunSnapshot, error) {
 	dir, err := s.existingRunPath(runID)
@@ -268,6 +283,9 @@ func (s *Store) ValidateForResume(runID, expectedGraphVersion string) (RunSnapsh
 		return RunSnapshot{}, err
 	}
 	if err := verifyCheckpoint(dir, snapshot.Metadata); err != nil {
+		return RunSnapshot{}, err
+	}
+	if err := verifyRunResources(dir, snapshot.Metadata); err != nil {
 		return RunSnapshot{}, err
 	}
 	return snapshot, nil
@@ -314,6 +332,60 @@ type stepIntent struct {
 	CreatedAt     time.Time              `json:"created_at"`
 }
 
+// PrepareInstanceSnapshotDir prepares the destination for run-local resources.
+// The caller holds the run lock.
+func (s *Store) PrepareInstanceSnapshotDir(runID, instanceName string) (string, error) {
+	if !registry.ValidName(instanceName) {
+		return "", errors.New("invalid executor instance directory name")
+	}
+	runDir, err := s.existingRunPath(runID)
+	if err != nil {
+		return "", err
+	}
+	configDir := executorConfigDir(runDir, instanceName)
+	if err := ensureExecutorConfigDir(configDir); err != nil {
+		return "", err
+	}
+	for dir := filepath.Dir(configDir); ; dir = filepath.Dir(dir) {
+		if err := syncDirectory(dir); err != nil {
+			return "", err
+		}
+		if dir == runDir {
+			break
+		}
+	}
+	return configDir, nil
+}
+
+func executorConfigDir(runDir, instanceName string) string {
+	return filepath.Join(runDir, "executors", instanceName, "config")
+}
+
+func ensureExecutorConfigDir(configDir string) error {
+	instanceDir := filepath.Dir(configDir)
+	for _, dir := range []string{filepath.Dir(instanceDir), instanceDir, configDir} {
+		if err := ensurePrivateDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyRunResources(runDir string, run RunMetadata) error {
+	name := run.ExecutorSelection.BuilderInstance
+	if name == "" {
+		return nil
+	}
+	configDir := executorConfigDir(runDir, name)
+	instanceDir := filepath.Dir(configDir)
+	for _, dir := range []string{filepath.Dir(instanceDir), instanceDir} {
+		if err := checkPrivateDir(dir); err != nil {
+			return fmt.Errorf("inspect instance snapshot: %w", err)
+		}
+	}
+	return instance.VerifySnapshot(configDir, instance.ResourceSnapshot(run.BuilderResources))
+}
+
 // AllocateStep reserves a step under the caller's held run lock.
 func (s *Store) AllocateStep(runID, executorName string, mode workflow.ExecutionMode) (StepAllocation, error) {
 	return s.AllocateStepForSession(runID, executorName, mode, "")
@@ -324,7 +396,7 @@ func (s *Store) AllocateStep(runID, executorName string, mode workflow.Execution
 func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow.ExecutionMode, action workflow.SessionAction) (StepAllocation, error) {
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
-	if err := workflow.ValidateRunID(executorName); err != nil {
+	if !registry.ValidName(executorName) {
 		return StepAllocation{}, errors.New("executor name must be a safe directory name")
 	}
 	dir, err := s.existingRunPath(runID)
@@ -356,22 +428,28 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 	if run.NextStepSeq < 1 || run.NextStepSeq == math.MaxInt {
 		return StepAllocation{}, errors.New("step sequence is out of range")
 	}
+	if err := verifyRunResources(dir, run); err != nil {
+		return StepAllocation{}, err
+	}
 
 	artifactRoot := filepath.Join(dir, "artifacts")
-	executorRoot := filepath.Join(dir, "executors")
-	instanceName := run.BuilderExecutorConfig.InstanceName
+	instanceName := run.ExecutorSelection.BuilderInstance
 	if instanceName == "" {
 		instanceName = executorName
 	}
-	instance := filepath.Join(executorRoot, instanceName)
+	configDir := executorConfigDir(dir, instanceName)
+	instanceDir := filepath.Dir(configDir)
 	stepID := fmt.Sprintf("step-%03d-%s", run.NextStepSeq, executorName)
 	allocation := StepAllocation{
 		StepSeq: run.NextStepSeq, StepID: stepID,
 		StepArtifactDir:   filepath.Join(artifactRoot, stepID),
-		InstanceConfigDir: filepath.Join(instance, "config"),
-		SessionDataDir:    filepath.Join(instance, "sessions"),
+		InstanceConfigDir: configDir,
+		SessionDataDir:    filepath.Join(instanceDir, "sessions"),
 	}
-	for _, path := range []string{artifactRoot, executorRoot, instance, allocation.InstanceConfigDir, allocation.SessionDataDir} {
+	if err := ensureExecutorConfigDir(configDir); err != nil {
+		return StepAllocation{}, err
+	}
+	for _, path := range []string{artifactRoot, allocation.SessionDataDir} {
 		if err := ensurePrivateDir(path); err != nil {
 			return StepAllocation{}, err
 		}
@@ -390,7 +468,7 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 	if err := writeAtomic(allocation.StepArtifactDir, "intent.json", append(intent, '\n')); err != nil {
 		return StepAllocation{}, fmt.Errorf("persist step intent: %w", err)
 	}
-	for _, path := range []string{artifactRoot, instance, executorRoot} {
+	for _, path := range []string{artifactRoot, instanceDir, filepath.Dir(instanceDir)} {
 		if err := syncDirectory(path); err != nil {
 			return StepAllocation{}, fmt.Errorf("sync executor directories: %w", err)
 		}
@@ -530,7 +608,7 @@ func validateMetadataVersion(run RunMetadata, graphVersion string) error {
 		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
 	switch run.GraphVersion {
-	case "csm-p2-v1", "csm-p3-v1":
+	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1":
 		return fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
 	}
 	return nil
@@ -548,13 +626,60 @@ func validateMetadata(run RunMetadata, runID string) error {
 	default:
 		return fmt.Errorf("unsupported persisted run status %q", run.Status)
 	}
-	if err := run.BuilderExecutorConfig.Validate(); err != nil {
-		return fmt.Errorf("invalid persisted builder executor configuration: %w", err)
+	fingerprint, err := builderSnapshotDigest(run)
+	if err != nil {
+		return fmt.Errorf("invalid persisted builder snapshot: %w", err)
+	}
+	if fingerprint != run.BuilderSnapshotSHA256 {
+		return errors.New("builder snapshot SHA-256 mismatch")
 	}
 	if run.ResumeCount < 0 {
 		return errors.New("run.json resume count must be non-negative")
 	}
 	return nil
+}
+
+func builderSnapshotDigest(run RunMetadata) (string, error) {
+	if run.RoleModes.Builder != workflow.RoleModeExecutor {
+		if run.ExecutorSelection != (workflow.ExecutorSelection{}) || len(run.BuilderConfig) != 0 ||
+			run.BuilderAuth != (workflow.AuthSelector{}) || !run.BuilderResources.IsZero() {
+			return "", errors.New("builder snapshot requires executor mode")
+		}
+		return "", nil
+	}
+	if err := run.ExecutorSelection.Validate(); err != nil {
+		return "", err
+	}
+	if run.ExecutorSelection.Builder == "" {
+		return "", errors.New("builder executor selection is required")
+	}
+	if err := run.BuilderPolicy.Validate(); err != nil {
+		return "", err
+	}
+	if err := workflow.ValidateBuilderConfig(run.BuilderConfig); err != nil {
+		return "", err
+	}
+	if err := run.BuilderAuth.Validate(); err != nil {
+		return "", err
+	}
+	if err := run.BuilderResources.Validate(); err != nil {
+		return "", err
+	}
+	if run.ExecutorSelection.BuilderInstance == "" && !run.BuilderResources.IsZero() {
+		return "", errors.New("builder resources require an instance selection")
+	}
+	data, err := json.Marshal(struct {
+		Selection workflow.ExecutorSelection
+		Workspace string
+		Policy    workflow.BuilderPolicy
+		Config    json.RawMessage
+		Auth      workflow.AuthSelector
+		Resources workflow.ResourceSnapshot
+	}{run.ExecutorSelection, run.Workspace, run.BuilderPolicy, run.BuilderConfig, run.BuilderAuth, run.BuilderResources})
+	if err != nil {
+		return "", err
+	}
+	return digest(data), nil
 }
 
 func loadSnapshot(dir, runID, graphVersion string) (RunSnapshot, error) {

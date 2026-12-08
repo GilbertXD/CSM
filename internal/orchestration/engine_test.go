@@ -694,6 +694,7 @@ func (run *checkpointRun) resume(t *testing.T, payload workflow.ResumePayload, c
 	req := ResumeRequest{
 		RunID: meta.RunID, RoleModes: meta.RoleModes, Limits: meta.Limits, ResumeCount: meta.ResumeCount,
 		Trace: prior.Trace, State: meta.StateSnapshot, Pending: *meta.PendingInterrupt, Payload: payload,
+		ExecutorSelection: meta.ExecutorSelection,
 	}
 	if customize != nil {
 		customize(&req)
@@ -750,6 +751,7 @@ func (run *checkpointRun) save(t *testing.T, result workflow.RunResult, cursors 
 		RoleModes: result.RoleModes, Limits: run.req.Limits, ResumeCount: result.ResumeCount,
 		MockConfig: run.config, MockCursors: cursors, PendingInterrupt: result.Interrupt,
 		ExecutorSelection: run.req.ExecutorSelection, Workspace: run.req.Workspace, BuilderPolicy: run.req.BuilderPolicy,
+		BuilderConfig: run.req.BuilderConfig, BuilderAuth: run.req.BuilderAuth, BuilderResources: run.req.BuilderResources,
 		StateSnapshot: result.State, Error: result.Error,
 	}
 	if err := run.store.Commit(meta, result.Trace); err != nil {
@@ -878,6 +880,10 @@ type testCodedError struct {
 func (e testCodedError) ErrorCode() string { return e.code }
 func (e testCodedError) Unwrap() error     { return e.error }
 
+type simulatedFixtureBuilder struct{ workflow.Builder }
+
+func (simulatedFixtureBuilder) IsSimulated() bool { return true }
+
 func TestBuilderExecutorDisclaimer(t *testing.T) {
 	const realDisclaimer = "The Builder executor performs real code execution. The Mock Verifier provides simulated verification."
 	const simulatedDisclaimer = "This run includes simulated agent work or verification."
@@ -888,15 +894,18 @@ func TestBuilderExecutorDisclaimer(t *testing.T) {
 		disclaimer string
 	}{
 		{"unselected", "", nil, simulatedDisclaimer},
-		{"fake selection", "fake", nil, simulatedDisclaimer},
+		{"simulated selection", "scripted", nil, simulatedDisclaimer},
 		{"real selection", "stub", nil, realDisclaimer},
 		{"simulated output", "stub", &workflow.BuilderOutput{Simulated: true}, simulatedDisclaimer},
-		{"real output", "fake", &workflow.BuilderOutput{Executor: "stub"}, realDisclaimer},
+		{"real output", "scripted", &workflow.BuilderOutput{Executor: "stub"}, realDisclaimer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := runData{
 				modes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, builderExecutor: tc.executor,
 				state: workflow.State{BuildResult: tc.output}, trace: &traceCollector{},
+			}
+			if tc.executor == "scripted" {
+				run.components.Builder = simulatedFixtureBuilder{}
 			}
 			if got := run.result(nil).Disclaimer; got != tc.disclaimer {
 				t.Fatalf("disclaimer = %q, want %q", got, tc.disclaimer)
@@ -962,6 +971,8 @@ func TestBuilderSessionAndObservationsRoundTripCheckpoint(t *testing.T) {
 	req.RoleModes.Builder = workflow.RoleModeExecutor
 	req.ExecutorSelection.Builder = "stub"
 	req.Workspace = t.TempDir()
+	req.BuilderConfig = json.RawMessage(`{"mode":"offline"}`)
+	req.BuilderAuth.EnvVar = "CSM_TEST_TOKEN"
 	const sessionID = "session-from-checkpoint"
 	var calls int
 	builder := executorBuilderFunc(func(_ context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
@@ -1001,7 +1012,8 @@ func TestBuilderSessionAndObservationsRoundTripCheckpoint(t *testing.T) {
 		t.Fatalf("executor metadata did not round-trip: calls=%d result=%+v", calls, done)
 	}
 	snapshot, err := run.store.LoadStatus(req.RunID)
-	if err != nil || !reflect.DeepEqual(snapshot.Metadata.BuilderSession, done.State.BuilderSession) {
+	if err != nil || !reflect.DeepEqual(snapshot.Metadata.BuilderSession, done.State.BuilderSession) ||
+		snapshot.Metadata.BuilderAuth != req.BuilderAuth || snapshot.Metadata.BuilderSnapshotSHA256 == "" {
 		t.Fatalf("session not saved to run metadata: %+v, %v", snapshot.Metadata, err)
 	}
 }
@@ -1021,9 +1033,9 @@ func TestFailureDiagnosticsRoundTripEinoCheckpoint(t *testing.T) {
 			InputTokens: 13, CachedInputTokens: 5, OutputTokens: 4, TotalTokens: 17,
 		}}},
 		Error: &workflow.ErrorInfo{Code: "execution_error", Node: builderNode, Diagnostics: &workflow.FailureDiagnostics{
-			StepID: "step-002-codex", ExitCode: 44, StderrTail: "redacted diagnostic",
+			StepID: "step-002-stub", ExitCode: 44, StderrTail: "redacted diagnostic",
 			ArtifactDir: "artifact", StderrLog: "artifact/stderr.log", Usage: workflow.TokenUsage{TotalTokens: 3},
-			Session: &workflow.SessionRef{Executor: "codex", SessionID: "interrupted-thread"},
+			Session: &workflow.SessionRef{Executor: "stub", SessionID: "interrupted-thread"},
 		}},
 	}
 	build := func(initial workflow.State) compose.Runnable[graphSignal, workflow.State] {

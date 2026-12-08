@@ -1,6 +1,19 @@
 package workflow
 
-import "slices"
+import (
+	"maps"
+	"slices"
+)
+
+func (r ResourceSnapshot) Clone() ResourceSnapshot {
+	r.SkillDigests = maps.Clone(r.SkillDigests)
+	r.MCPServerNames = slices.Clone(r.MCPServerNames)
+	return r
+}
+
+func (r ResourceSnapshot) IsZero() bool {
+	return r.SkillsDir == "" && len(r.SkillDigests) == 0 && !r.MCPEnabled && len(r.MCPServerNames) == 0 && r.MCPDigest == ""
+}
 
 type Status string
 

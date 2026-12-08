@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -152,7 +153,7 @@ func loadStepIntent(dir, runID string) (stepIntent, error) {
 		return stepIntent{}, fmt.Errorf("parse step intent: %w", err)
 	}
 	if intent.RunID != runID || !validStepID(intent.StepID) || intent.StepSeq < 1 ||
-		workflow.ValidateRunID(intent.Executor) != nil || !validExecutionMode(intent.ExecutionMode) {
+		!registry.ValidName(intent.Executor) || !validExecutionMode(intent.ExecutionMode) {
 		return stepIntent{}, errors.New("invalid step intent")
 	}
 	return intent, nil

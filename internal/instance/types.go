@@ -1,0 +1,179 @@
+// Package instance manages persistent executor definitions and the resources
+// pinned to a run.
+package instance
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
+)
+
+const SchemaVersion = 1
+
+var ErrInstanceExists = errors.New("instance already exists")
+
+type ErrInstanceInUse struct {
+	Name  string
+	RunID string
+}
+
+func (err *ErrInstanceInUse) Error() string {
+	return fmt.Sprintf("instance %q is in use by locked run %q", err.Name, err.RunID)
+}
+
+func DefaultDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".csm", "instances"), nil
+}
+
+type Definition struct {
+	SchemaVersion  int                   `json:"schema_version"`
+	Name           string                `json:"name"`
+	Executor       string                `json:"executor"`
+	Description    string                `json:"description,omitempty"`
+	Roles          []string              `json:"roles"`
+	Policy         Policy                `json:"policy"`
+	Auth           registry.AuthSelector `json:"auth"`
+	ExecutorConfig json.RawMessage       `json:"executor_config"`
+	Resources      Resources             `json:"resources"`
+}
+
+type Policy struct {
+	Model                   string                 `json:"model,omitempty"`
+	Effort                  string                 `json:"effort,omitempty"`
+	SandboxMode             string                 `json:"sandbox_mode,omitempty"`
+	RequireNativeSandbox    bool                   `json:"require_native_sandbox"`
+	RequireNetworkIsolation bool                   `json:"require_network_isolation"`
+	NetworkAccess           bool                   `json:"network_access"`
+	ApprovalMode            string                 `json:"approval_mode,omitempty"`
+	IdleTimeoutMs           int64                  `json:"idle_timeout_ms,omitempty"`
+	SessionAction           executor.SessionAction `json:"session_action,omitempty"`
+}
+
+func (p Policy) ExecutionPolicy() executor.Policy {
+	return executor.Policy{
+		Model: p.Model, Effort: p.Effort, SandboxMode: p.SandboxMode, RequireNativeSandbox: p.RequireNativeSandbox,
+		RequireNetworkIsolation: p.RequireNetworkIsolation, NetworkAccess: p.NetworkAccess,
+		ApprovalMode: p.ApprovalMode, IdleTimeout: time.Duration(p.IdleTimeoutMs) * time.Millisecond,
+	}
+}
+
+type Resources struct {
+	SkillsEnabled bool `json:"skills_enabled"`
+	MCPEnabled    bool `json:"mcp_enabled"`
+}
+
+type Skill struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Files       []string `json:"files"`
+}
+
+type MCPInfo struct {
+	Declared    bool     `json:"declared"`
+	ServerNames []string `json:"server_names"`
+}
+
+type Inspection struct {
+	Definition
+	Binary              registry.BinaryInfo        `json:"binary"`
+	AuthPrerequisites   registry.AuthPrerequisites `json:"auth_prerequisites"`
+	EffectiveConfig     json.RawMessage            `json:"effective_config"`
+	LiveAuthVerified    bool                       `json:"live_auth_verified"`
+	Skills              []Skill                    `json:"skills"`
+	MCP                 MCPInfo                    `json:"mcp"`
+	MCPRuntimeSupported bool                       `json:"mcp_runtime_supported"`
+	PolicyError         string                     `json:"policy_error,omitempty"`
+}
+
+type ListItem struct {
+	Name        string   `json:"name"`
+	Executor    string   `json:"executor,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Roles       []string `json:"roles,omitempty"`
+	Valid       bool     `json:"valid"`
+	Error       string   `json:"error,omitempty"`
+}
+
+type CreateOptions struct {
+	SkillsDir string
+	MCPFile   string
+}
+
+type ActiveRunLookup func(instanceName string) (runID string, active bool)
+
+type ResourceSnapshot struct {
+	SkillsDir      string            `json:"skills_dir,omitempty"`
+	SkillDigests   map[string]string `json:"skill_digests,omitempty"`
+	MCPEnabled     bool              `json:"mcp_enabled"`
+	MCPServerNames []string          `json:"mcp_server_names,omitempty"`
+	MCPDigest      string            `json:"mcp_digest,omitempty"`
+}
+
+func (def Definition) validatePolicy(reg registry.Registration) error {
+	policy := def.Policy
+	if policy.IdleTimeoutMs < 0 || policy.IdleTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
+		return errors.New("instance idle timeout is out of range")
+	}
+	resources := executor.ManagedResources{MCPEnabled: def.Resources.MCPEnabled}
+	if def.Resources.SkillsEnabled {
+		resources.SkillsDir = skillsDirectory
+	}
+	if err := reg.ValidatePolicy(policy.ExecutionPolicy(), resources); err != nil {
+		return err
+	}
+	switch policy.SessionAction {
+	case "", executor.SessionActionNew:
+	case executor.SessionActionContinue:
+		if !reg.Capabilities.SessionResume {
+			return errors.New("executor does not support session continuation")
+		}
+	case executor.SessionActionRecoverTurn:
+		if !reg.Capabilities.InterruptedTurnRecovery {
+			return errors.New("executor does not support interrupted-turn recovery")
+		}
+	default:
+		return errors.New("unsupported instance session action")
+	}
+	return nil
+}
+
+func (s *Store) validateDefinition(def *Definition, expectedName string) (registry.Registration, error) {
+	if def.SchemaVersion != SchemaVersion {
+		return registry.Registration{}, errors.New("unsupported instance schema version")
+	}
+	if !registry.ValidName(def.Name) || def.Name != expectedName {
+		return registry.Registration{}, errors.New("instance name must match its directory")
+	}
+	reg, ok := s.registry.Lookup(def.Executor)
+	if !ok {
+		return registry.Registration{}, errors.New("unknown instance executor")
+	}
+	if !slices.Equal(def.Roles, []string{"builder"}) || !slices.Contains(reg.Roles, "builder") {
+		return registry.Registration{}, errors.New("instance requires an executor with the builder role")
+	}
+	if err := def.Auth.Validate(); err != nil {
+		return registry.Registration{}, err
+	}
+	raw, err := reg.ValidateConfig(def.ExecutorConfig)
+	if err != nil {
+		return registry.Registration{}, fmt.Errorf("invalid %s executor configuration: %w", reg.Name, err)
+	}
+	var object map[string]json.RawMessage
+	if err := registry.DecodeConfig(raw, &object); err != nil {
+		return registry.Registration{}, errors.New("validated executor configuration must be an object")
+	}
+	def.ExecutorConfig = raw
+	return reg, nil
+}

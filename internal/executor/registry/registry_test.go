@@ -1,0 +1,131 @@
+package registry
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+)
+
+func registration(name string) Registration {
+	return Registration{
+		Name: name, Roles: []string{"builder"},
+		SecurityDefaults:    executor.SecurityBoundary{Notes: []string{"sandbox settings"}},
+		ConfigSchema:        map[string]string{"example": "original"},
+		UnsupportedPolicies: []string{"MCP"},
+		Flags:               []FlagOption{{Name: "example-timeout", Default: time.Second}},
+		DefaultConfig:       func() json.RawMessage { return json.RawMessage(`{}`) },
+		ValidateConfig:      func(raw json.RawMessage) (json.RawMessage, error) { return raw, nil },
+		ApplyFlagOverrides:  func(raw json.RawMessage, _ map[string]any) (json.RawMessage, error) { return raw, nil },
+		InspectLocal:        func(json.RawMessage, AuthSelector) LocalInspection { return LocalInspection{} },
+		Check:               func(context.Context, CheckRequest) ReadinessReport { return ReadinessReport{} },
+		Build:               func(json.RawMessage, BuildOptions) (executor.Executor, error) { return nil, nil },
+	}
+}
+
+func TestRegistry(t *testing.T) {
+	var reg Registry
+	alpha := registration("alpha")
+	if err := reg.Register(registration("zeta")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(alpha); err != nil {
+		t.Fatal(err)
+	}
+	if names := reg.Names(); !reflect.DeepEqual(names, []string{"alpha", "zeta"}) {
+		t.Fatalf("unexpected registry names %v", names)
+	}
+	if items := reg.List(); len(items) != 2 || items[0].Name != "alpha" || items[1].Name != "zeta" {
+		t.Fatalf("unexpected registry listing: %+v", items)
+	}
+	alpha.ConfigSchema["example"] = "mutated"
+	saved, ok := reg.Lookup("alpha")
+	if !ok || saved.ConfigSchema["example"] != "original" {
+		t.Fatal("registry retained mutable caller metadata")
+	}
+	saved.Roles[0] = "reviewer"
+	saved.SecurityDefaults.Notes[0] = "changed"
+	saved.UnsupportedPolicies[0] = "changed"
+	saved.Flags[0].Default = false
+	saved.ConfigSchema["example"] = "changed"
+	listed := reg.List()[0]
+	if listed.Roles[0] != "builder" || listed.SecurityDefaults.Notes[0] != "sandbox settings" ||
+		listed.UnsupportedPolicies[0] != "MCP" || listed.Flags[0].Default != time.Second ||
+		listed.ConfigSchema["example"] != "original" {
+		t.Fatal("registry exposed mutable metadata")
+	}
+	if _, ok := reg.Lookup("missing"); ok {
+		t.Fatal("unknown name resolved")
+	}
+	if err := reg.Register(alpha); err == nil {
+		t.Fatal("duplicate name registered")
+	}
+}
+
+func TestRejectInvalidRegistration(t *testing.T) {
+	for _, name := range []string{"", "../unsafe", ".system", "a/b", "a b", "a\x00b", strings.Repeat("x", 129)} {
+		if err := New().Register(registration(name)); err == nil {
+			t.Errorf("unsafe name accepted %q", name)
+		}
+	}
+	for _, omit := range []func(*Registration){
+		func(r *Registration) { r.DefaultConfig = nil },
+		func(r *Registration) { r.ValidateConfig = nil },
+		func(r *Registration) { r.ApplyFlagOverrides = nil },
+		func(r *Registration) { r.InspectLocal = nil },
+		func(r *Registration) { r.Check = nil },
+		func(r *Registration) { r.Build = nil },
+	} {
+		def := registration("example")
+		omit(&def)
+		if err := New().Register(def); err == nil {
+			t.Fatal("registration with a nil hook accepted")
+		}
+	}
+}
+
+func TestDecodeConfig(t *testing.T) {
+	type config struct {
+		Value string `json:"value"`
+	}
+	var cfg config
+	if err := DecodeConfig(json.RawMessage(`{"value":"valid"}`), &cfg); err != nil || cfg.Value != "valid" {
+		t.Fatalf("valid configuration rejected: %+v, %v", cfg, err)
+	}
+	for _, input := range []string{"", "null", "[]", `{} {}`, `{"Value":"secret"}`, `{"value":"secret","value":"duplicate"}`} {
+		if err := DecodeConfig(json.RawMessage(input), &cfg); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("invalid input accepted or leaked: %q (%v)", input, err)
+		}
+	}
+}
+
+func TestPolicyEnforcesResourceCapabilitiesAndSecurityDefaults(t *testing.T) {
+	reg := Registration{
+		Capabilities:     executor.Capabilities{NativeSandbox: true, NetworkIsolation: true, ManagedSkills: true},
+		SecurityDefaults: executor.SecurityBoundary{SandboxMode: "workspace-write", NetworkIsolated: true, ApprovalMode: "never"},
+	}
+	skills := executor.ManagedResources{SkillsDir: "/snapshot/skills"}
+	if err := reg.ValidatePolicy(executor.Policy{}, skills); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []struct {
+		policy    executor.Policy
+		resources executor.ManagedResources
+	}{
+		{policy: executor.Policy{SandboxMode: "full-access"}},
+		{policy: executor.Policy{NetworkAccess: true}},
+		{policy: executor.Policy{ApprovalMode: "on-failure"}},
+		{resources: executor.ManagedResources{MCPEnabled: true}},
+	} {
+		err := reg.ValidatePolicy(input.policy, input.resources)
+		var failure *executor.ExecutionError
+		if !errors.As(err, &failure) || failure.Kind != executor.FailurePolicyUnsupported {
+			t.Fatalf("expected policy rejection, got %v", err)
+		}
+	}
+}

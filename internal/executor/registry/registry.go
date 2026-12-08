@@ -1,0 +1,236 @@
+// Package registry wires executor metadata and adapter hooks without depending
+// on the workflow or its command-line interface.
+package registry
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+)
+
+type FlagOption struct {
+	Name        string
+	Default     any // string, bool, or time.Duration
+	Description string
+}
+
+type AuthSelector struct {
+	EnvVar     string `json:"env_var,omitempty"`
+	AuthSource string `json:"auth_source,omitempty"`
+}
+
+var envVarPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func (a AuthSelector) Validate() error {
+	if a.EnvVar != "" && !envVarPattern.MatchString(a.EnvVar) {
+		return errors.New("invalid authentication environment variable name")
+	}
+	if strings.ContainsAny(a.AuthSource, "\x00\r\n") || strings.Contains(a.AuthSource, "://") {
+		return errors.New("authentication source must be a local file path")
+	}
+	return nil
+}
+
+type BuildOptions struct {
+	InstanceName string
+	Auth         AuthSelector
+}
+
+// RunConfig holds adapter settings to pin before writing a new run.
+type RunConfig struct {
+	Config json.RawMessage
+	BuildOptions
+	DefaultIdleTimeout time.Duration
+}
+
+type CheckRequest struct {
+	Config      json.RawMessage
+	ConfigError error
+	Auth        AuthSelector
+	Workspace   string
+	Timeout     time.Duration
+	Policy      executor.Policy
+	Resources   executor.ManagedResources
+	Preflight   *bool // Overrides the upstream connectivity check when set.
+}
+
+type BinaryInfo struct {
+	Available    bool   `json:"available"`
+	ResolvedPath string `json:"resolved_path"`
+	Source       string `json:"source"`
+}
+
+type AuthPrerequisites struct {
+	EnvAPIKeySet          bool   `json:"env_api_key_set"`
+	AuthFilePath          string `json:"auth_file_path"`
+	AuthFilePresent       bool   `json:"auth_file_present"`
+	LocalPrerequisitesMet bool   `json:"local_prerequisites_met"`
+	LiveAuthVerified      bool   `json:"live_auth_verified"`
+	Note                  string `json:"note"`
+}
+
+type LocalInspection struct {
+	Binary            BinaryInfo        `json:"binary"`
+	AuthPrerequisites AuthPrerequisites `json:"auth_prerequisites"`
+	EffectiveConfig   json.RawMessage   `json:"effective_config"`
+}
+
+type ReadinessCheck struct {
+	Name    string `json:"name"`
+	OK      bool   `json:"ok"`
+	Skipped bool   `json:"skipped"`
+	Message string `json:"message"`
+	Hint    string `json:"hint"`
+}
+
+type ReadinessReport struct {
+	OK               bool             `json:"ok"`
+	Executor         string           `json:"executor"`
+	LiveAuthVerified bool             `json:"live_auth_verified"`
+	Checks           []ReadinessCheck `json:"checks"`
+}
+
+func (r *ReadinessReport) Validate(name string, err error, message, hint string) {
+	check := ReadinessCheck{Name: name, OK: err == nil, Message: message}
+	if err != nil {
+		check.Message, check.Hint = err.Error(), hint
+		r.OK = false
+	}
+	r.Checks = append(r.Checks, check)
+}
+
+func (r *ReadinessReport) AddSkipped(name, reason string) {
+	r.Checks = append(r.Checks, ReadinessCheck{Name: name, OK: true, Skipped: true, Message: reason})
+}
+
+type Registration struct {
+	Name                string
+	Simulated           bool
+	Summary             string
+	Roles               []string
+	Capabilities        executor.Capabilities
+	SecurityDefaults    executor.SecurityBoundary
+	ConfigSchema        map[string]string
+	UnsupportedPolicies []string
+	Flags               []FlagOption
+
+	DefaultConfig      func() json.RawMessage
+	ValidateConfig     func(json.RawMessage) (json.RawMessage, error)
+	ApplyFlagOverrides func(base json.RawMessage, flagValues map[string]any) (json.RawMessage, error)
+	InspectLocal       func(json.RawMessage, AuthSelector) LocalInspection
+	Check              func(context.Context, CheckRequest) ReadinessReport
+	Build              func(json.RawMessage, BuildOptions) (executor.Executor, error)
+	// PrepareRun optionally resolves local runtime references for a new run.
+	// Resume uses the pinned values directly through Build.
+	PrepareRun func(RunConfig, map[string]any) (RunConfig, error)
+	RunWorker  func([]string, io.Reader, io.Writer, io.Writer) (int, bool)
+}
+
+func (reg Registration) ValidatePolicy(policy executor.Policy, resources executor.ManagedResources) error {
+	if err := executor.ValidatePolicy(reg.Capabilities, policy, resources); err != nil {
+		return err
+	}
+	return executor.ValidateSecurityDefaults(reg.SecurityDefaults, policy)
+}
+
+// Registry is populated during setup and can then be shared for lookups. Its
+// zero value is ready to use.
+type Registry struct {
+	entries map[string]Registration
+}
+
+func New() *Registry { return new(Registry) }
+
+var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+func ValidName(name string) bool { return namePattern.MatchString(name) }
+
+func (r *Registry) Register(reg Registration) error {
+	if !ValidName(reg.Name) {
+		return errors.New("invalid executor name")
+	}
+	if _, duplicate := r.entries[reg.Name]; duplicate {
+		return fmt.Errorf("executor %q is already registered", reg.Name)
+	}
+	if reg.DefaultConfig == nil || reg.ValidateConfig == nil || reg.ApplyFlagOverrides == nil ||
+		reg.InspectLocal == nil || reg.Check == nil || reg.Build == nil {
+		return fmt.Errorf("executor %q has an incomplete set of hooks", reg.Name)
+	}
+	flags := make(map[string]bool, len(reg.Flags))
+	for _, option := range reg.Flags {
+		if !ValidName(option.Name) || flags[option.Name] {
+			return fmt.Errorf("executor %q has an invalid or duplicate flag name", reg.Name)
+		}
+		switch option.Default.(type) {
+		case string, bool, time.Duration:
+		default:
+			return fmt.Errorf("executor %q has an unsupported default type for flag %q", reg.Name, option.Name)
+		}
+		flags[option.Name] = true
+	}
+	if r.entries == nil {
+		r.entries = make(map[string]Registration)
+	}
+	r.entries[reg.Name] = cloneRegistration(reg)
+	return nil
+}
+
+func (r *Registry) Lookup(name string) (Registration, bool) {
+	reg, ok := r.entries[name]
+	return cloneRegistration(reg), ok
+}
+
+func (r *Registry) Names() []string {
+	return slices.Sorted(maps.Keys(r.entries))
+}
+
+func (r *Registry) List() []Registration {
+	names := r.Names()
+	entries := make([]Registration, 0, len(names))
+	for _, name := range names {
+		reg, _ := r.Lookup(name)
+		entries = append(entries, reg)
+	}
+	return entries
+}
+
+func (r *Registry) RunWorker(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, bool) {
+	for _, reg := range r.List() {
+		if reg.RunWorker != nil {
+			if code, handled := reg.RunWorker(args, stdin, stdout, stderr); handled {
+				return code, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func cloneRegistration(reg Registration) Registration {
+	reg.Roles = slices.Clone(reg.Roles)
+	reg.SecurityDefaults.Notes = slices.Clone(reg.SecurityDefaults.Notes)
+	reg.ConfigSchema = maps.Clone(reg.ConfigSchema)
+	reg.UnsupportedPolicies = slices.Clone(reg.UnsupportedPolicies)
+	reg.Flags = slices.Clone(reg.Flags)
+	return reg
+}
+
+// DecodeConfig parses a single JSON object with exact field names and rejects
+// duplicate or unknown fields. Errors omit the untrusted input.
+func DecodeConfig(raw json.RawMessage, out any) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' || jsonv2.Unmarshal(raw, out, jsonv2.RejectUnknownMembers(true)) != nil {
+		return errors.New("invalid executor configuration JSON or unknown field")
+	}
+	return nil
+}

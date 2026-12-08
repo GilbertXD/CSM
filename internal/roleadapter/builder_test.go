@@ -214,7 +214,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 
 func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	t.Helper()
-	store, err := storage.New(t.TempDir(), "csm-p4-v1")
+	store, err := storage.New(t.TempDir(), "csm-p5-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	t.Cleanup(func() { lock.Close() })
 	workspace := t.TempDir()
 	if err := store.Commit(storage.RunMetadata{
-		RunID: "run", Status: workflow.StatusRunning, Workspace: workspace,
+		RunID: "run", Status: workflow.StatusRunning, Workspace: workspace, BuilderConfig: json.RawMessage(`{}`),
 		RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, ExecutorSelection: workflow.ExecutorSelection{Builder: "stub"},
 	}, workflow.ExecutionTrace{}); err != nil {
 		t.Fatal(err)
@@ -271,5 +271,48 @@ func TestBuilderFailureDiagnostics(t *testing.T) {
 		diag.StderrLog != filepath.Join(diag.ArtifactDir, "stderr.log") || diag.Usage != wantUsage || usageCalls != 1 ||
 		diag.Session == nil || diag.Session.SessionID != "failed-thread" {
 		t.Fatalf("missing diagnostic data: %+v", diag)
+	}
+}
+
+func TestBuilderExecutorAdapterPassesIsolatedResourceSnapshot(t *testing.T) {
+	workspace, _, allocate := newAdapterStore(t)
+	builder := BuilderExecutorAdapter{
+		Workspace: workspace, AllocateStep: allocate,
+		Policy: executor.Policy{SandboxMode: "workspace-write"},
+		Resources: workflow.ResourceSnapshot{
+			SkillsDir:    filepath.Join(t.TempDir(), "skills"),
+			SkillDigests: map[string]string{"fixture/SKILL.md": "digest"},
+			MCPEnabled:   true, MCPServerNames: []string{"local"},
+		},
+	}
+	called := false
+	builder.Executor = stubExecutor{
+		caps: executor.Capabilities{ManagedSkills: true, ManagedMCP: true},
+		execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+			called = true
+			if req.Policy.SandboxMode != "workspace-write" || req.Resources.SkillsDir != builder.Resources.SkillsDir ||
+				req.Resources.SkillDigests["fixture/SKILL.md"] != "digest" || !req.Resources.MCPEnabled ||
+				len(req.Resources.MCPServerNames) != 1 || req.Resources.MCPServerNames[0] != "local" {
+				t.Fatalf("builder resource request: %+v, policy %+v", req.Resources, req.Policy)
+			}
+			req.Resources.SkillDigests["fixture/SKILL.md"] = "changed"
+			req.Resources.MCPServerNames[0] = "changed"
+			return executor.ExecuteResult{OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone}, nil
+		},
+	}
+	if _, err := builder.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild}); err != nil ||
+		!called || builder.Resources.SkillDigests["fixture/SKILL.md"] != "digest" || builder.Resources.MCPServerNames[0] != "local" {
+		t.Fatalf("builder did not receive its own copy of the resource snapshot: called=%t, resources=%+v, error=%v", called, builder.Resources, err)
+	}
+
+	builder.Executor = stubExecutor{}
+	builder.AllocateStep = func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+		t.Fatal("unsupported resources caused an allocation")
+		return workflow.StepAllocation{}, nil
+	}
+	_, err := builder.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+	var failure workflow.CodedError
+	if !errors.As(err, &failure) || failure.ErrorCode() != "policy_unsupported" {
+		t.Fatalf("unsupported resource request was accepted: %v", err)
 	}
 }

@@ -1,16 +1,22 @@
 package codex
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 type runFiles struct {
@@ -42,6 +48,10 @@ func (cfg Config) prepare(req executor.ExecuteRequest, env *runtimeEnv) (runFile
 	desktop := ""
 	if homeErr == nil {
 		desktop = filepath.Join(home, ".codex")
+		agents := filepath.Join(home, ".agents")
+		if directoryWithin(dirs.SessionDataDir, agents) || directoryWithin(agents, dirs.SessionDataDir) {
+			return files, redactor, errors.New("Codex session directory must be isolated from the host home and agent skills")
+		}
 		for _, dir := range []string{dirs.InstanceConfigDir, dirs.SessionDataDir, dirs.StepArtifactDir} {
 			if directoryWithin(desktop, dir) {
 				return files, redactor, errors.New("Codex execution directories must be outside the host .codex directory")
@@ -52,6 +62,9 @@ func (cfg Config) prepare(req executor.ExecuteRequest, env *runtimeEnv) (runFile
 		if err := privateDirectory(dir); err != nil {
 			return files, redactor, err
 		}
+	}
+	if err := prepareSkills(dirs.SessionDataDir, req.Resources); err != nil {
+		return files, redactor, fmt.Errorf("prepare isolated Codex skills: %w", err)
 	}
 
 	authDest := filepath.Join(dirs.SessionDataDir, "auth.json")
@@ -116,6 +129,177 @@ func (cfg Config) prepare(req executor.ExecuteRequest, env *runtimeEnv) (runFile
 	}
 	env.base["CODEX_HOME"], env.base["HOME"], env.base["TMPDIR"] = dirs.SessionDataDir, dirs.SessionDataDir, files.tmp
 	return files, redactor, nil
+}
+
+func prepareSkills(sessionDir string, resources executor.ManagedResources) error {
+	var staged string
+	if resources.SkillsDir != "" {
+		if directoryWithin(sessionDir, resources.SkillsDir) || directoryWithin(resources.SkillsDir, sessionDir) {
+			return errors.New("managed skills snapshot must be separate from the Codex session")
+		}
+		var err error
+		staged, err = os.MkdirTemp(sessionDir, ".csm-skills-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(staged)
+		if err := stageVerifiedSkills(staged, resources); err != nil {
+			return err
+		}
+	} else if len(resources.SkillDigests) != 0 {
+		return errors.New("managed skills snapshot directory is required")
+	}
+
+	dir := filepath.Join(sessionDir, "skills")
+	if err := privateDirectory(dir); err != nil {
+		return err
+	}
+	skills, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer skills.Close()
+	system, err := skills.Lstat(".system")
+	if err == nil && !system.IsDir() {
+		return errors.New("Codex .system skills must be a directory")
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	entries, err := fs.ReadDir(skills.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".") {
+			if err := skills.RemoveAll(entry.Name()); err != nil {
+				return err
+			}
+		}
+	}
+	if staged == "" {
+		return nil
+	}
+	entries, err = os.ReadDir(staged)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.Rename(filepath.Join(staged, entry.Name()), filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stageVerifiedSkills(staged string, resources executor.ManagedResources) error {
+	for name := range resources.SkillDigests {
+		if !safeSkillPath(name) || !strings.Contains(name, "/") {
+			return fmt.Errorf("invalid managed skill snapshot file path %q", name)
+		}
+	}
+	info, err := os.Lstat(resources.SkillsDir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("managed skills snapshot must be a directory without symlinks")
+	}
+	source, err := os.OpenRoot(resources.SkillsDir)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	opened, err := source.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		return errors.New("managed skills snapshot directory changed during verification")
+	}
+
+	remaining := maps.Clone(resources.SkillDigests)
+	err = fs.WalkDir(source.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || name == "." {
+			return err
+		}
+		if !safeSkillPath(name) {
+			return fmt.Errorf("invalid managed skill snapshot path %q", name)
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		digest, ok := remaining[name]
+		if !ok {
+			return fmt.Errorf("unexpected managed skill snapshot file %q", name)
+		}
+		if err := copyVerifiedSkillFile(source, staged, name, digest, entry); err != nil {
+			return fmt.Errorf("managed skill snapshot file %q: %w", name, err)
+		}
+		delete(remaining, name)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(remaining) != 0 {
+		return errors.New("managed skills snapshot is missing one or more declared files")
+	}
+	return nil
+}
+
+func safeSkillPath(name string) bool {
+	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00\r\n") {
+		return false
+	}
+	skill, _, _ := strings.Cut(name, "/")
+	if !registry.ValidName(skill) {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if strings.HasPrefix(part, ".") {
+			return false
+		}
+	}
+	return true
+}
+
+func copyVerifiedSkillFile(source *os.Root, staged, name, digest string, entry fs.DirEntry) error {
+	info, err := entry.Info()
+	if err != nil {
+		return err
+	}
+	if !singleLinkRegular(info) {
+		return errors.New("must be a regular file without symlinks or hard links")
+	}
+	input, err := source.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	opened, err := input.Stat()
+	if err != nil || !singleLinkRegular(opened) || !os.SameFile(info, opened) {
+		return errors.New("file changed during verification")
+	}
+
+	if err := os.MkdirAll(filepath.Join(staged, path.Dir(name)), 0o700); err != nil {
+		return err
+	}
+	output, err := os.OpenFile(filepath.Join(staged, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(output, hash), input)
+	if err := errors.Join(copyErr, output.Close()); err != nil {
+		return err
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != digest {
+		return errors.New("SHA-256 digest mismatch")
+	}
+	return nil
+}
+
+func singleLinkRegular(info fs.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return info.Mode().IsRegular() && ok && stat.Nlink == 1
 }
 
 func newPrivateFile(path string, data []byte) error {
@@ -195,8 +379,7 @@ func privateFileExists(path string, requirePrivateMode bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 {
+	if !singleLinkRegular(info) {
 		return false, fmt.Errorf("%s must be a regular file without symlinks or hard links", path)
 	}
 	if requirePrivateMode && info.Mode() != 0o600 {

@@ -271,7 +271,10 @@ func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResul
 		result.Simulated = true
 	}
 	if result.Simulated {
-		realBuilder := run.builderExecutor != "" && run.builderExecutor != "fake"
+		realBuilder := run.builderExecutor != ""
+		if builder, ok := run.components.Builder.(interface{ IsSimulated() bool }); ok {
+			realBuilder = !builder.IsSimulated()
+		}
 		if state.BuildResult != nil {
 			realBuilder = !state.BuildResult.Simulated
 		}

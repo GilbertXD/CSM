@@ -1,13 +1,21 @@
 package workflow
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -55,6 +63,9 @@ func (req RunRequest) Validate() error {
 	if err := req.RoleModes.Validate(); err != nil {
 		return err
 	}
+	if err := req.ExecutorSelection.Validate(); err != nil {
+		return err
+	}
 	if req.RoleModes.Builder == RoleModeExecutor {
 		if strings.TrimSpace(req.ExecutorSelection.Builder) == "" {
 			return errors.New("builder executor selection is required in executor mode")
@@ -69,31 +80,101 @@ func (req RunRequest) Validate() error {
 		if !info.IsDir() {
 			return errors.New("workspace must be a directory")
 		}
-		if req.BuilderPolicy.IdleTimeoutMs < 0 || req.BuilderPolicy.IdleTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
-			return errors.New("builder idle timeout is out of range")
-		}
-		switch req.BuilderPolicy.SessionAction {
-		case "", SessionActionNew, SessionActionContinue, SessionActionRecoverTurn:
-		default:
-			return errors.New("unsupported builder session action")
+		if err := req.BuilderPolicy.Validate(); err != nil {
+			return err
 		}
 	}
-	if err := req.BuilderExecutorConfig.Validate(); err != nil {
+	if len(req.BuilderConfig) != 0 {
+		if err := ValidateBuilderConfig(req.BuilderConfig); err != nil {
+			return err
+		}
+	}
+	if err := req.BuilderAuth.Validate(); err != nil {
 		return err
+	}
+	if err := req.BuilderResources.Validate(); err != nil {
+		return err
+	}
+	if req.ExecutorSelection.BuilderInstance == "" && !req.BuilderResources.IsZero() {
+		return errors.New("builder resources require an instance selection")
 	}
 	return req.Limits.Validate()
 }
 
-func (cfg ExecutorRuntimeConfig) Validate() error {
-	if cfg.InstanceName != "" {
-		if err := ValidateRunID(cfg.InstanceName); err != nil {
-			return errors.New("invalid builder executor instance name")
+func (s ExecutorSelection) Validate() error {
+	if s.Builder != "" && !registry.ValidName(s.Builder) {
+		return errors.New("invalid builder executor name")
+	}
+	if s.BuilderInstance != "" && (s.Builder == "" || !registry.ValidName(s.BuilderInstance)) {
+		return errors.New("invalid builder instance selection")
+	}
+	return nil
+}
+
+func (p BuilderPolicy) Validate() error {
+	if p.IdleTimeoutMs < 0 || p.IdleTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
+		return errors.New("builder idle timeout is out of range")
+	}
+	switch p.SessionAction {
+	case "", SessionActionNew, SessionActionContinue, SessionActionRecoverTurn:
+		return nil
+	default:
+		return errors.New("unsupported builder session action")
+	}
+}
+
+// ValidateBuilderConfig checks the storage envelope. The registered adapter
+// validates the meaning and sensitivity of its fields before use.
+func ValidateBuilderConfig(raw json.RawMessage) error {
+	var config map[string]json.RawMessage
+	if err := registry.DecodeConfig(raw, &config); err != nil {
+		return errors.New("builder configuration must be a valid JSON object")
+	}
+	return nil
+}
+
+func (r ResourceSnapshot) Validate() error {
+	if r.SkillsDir == "" {
+		if len(r.SkillDigests) != 0 {
+			return errors.New("skill digests require a run-local skills directory")
+		}
+	} else if !filepath.IsAbs(r.SkillsDir) || filepath.Clean(r.SkillsDir) != r.SkillsDir || strings.ContainsRune(r.SkillsDir, 0) {
+		return errors.New("skill snapshot directory must be an absolute, clean path")
+	}
+	for name, digest := range r.SkillDigests {
+		if !fs.ValidPath(name) || !strings.Contains(name, "/") || strings.ContainsAny(name, "\\\x00\r\n") || !validSHA256(digest) {
+			return errors.New("invalid skill snapshot path or SHA-256 digest")
+		}
+		for part := range strings.SplitSeq(name, "/") {
+			if strings.HasPrefix(part, ".") {
+				return errors.New("skill snapshot paths cannot contain hidden names")
+			}
 		}
 	}
-	if cfg.PreflightTimeoutMs < 0 || cfg.PreflightTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
-		return errors.New("builder executor preflight timeout is out of range")
+	if r.MCPDigest == "" {
+		if r.MCPEnabled || len(r.MCPServerNames) != 0 {
+			return errors.New("managed MCP snapshot requires a declaration digest")
+		}
+	} else if !validSHA256(r.MCPDigest) {
+		return errors.New("invalid MCP snapshot SHA-256 digest")
 	}
-	return cfg.Proxy.Validate()
+	if !slices.IsSorted(r.MCPServerNames) {
+		return errors.New("MCP snapshot server names must be sorted")
+	}
+	for index, name := range r.MCPServerNames {
+		if !registry.ValidName(name) || (index > 0 && r.MCPServerNames[index-1] == name) {
+			return errors.New("invalid or duplicate MCP snapshot server name")
+		}
+	}
+	return nil
+}
+
+func validSHA256(digest string) bool {
+	if len(digest) != 2*sha256.Size || digest != strings.ToLower(digest) {
+		return false
+	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
 }
 
 func (limits RunLimits) Validate() error {

@@ -16,13 +16,15 @@ type Executor interface {
 }
 
 type Capabilities struct {
-	NativeSandbox           bool
-	NetworkIsolation        bool
-	OutputSchema            bool
-	SessionResume           bool
-	InterruptedTurnRecovery bool
-	StreamingEvents         bool
-	PausedLimit             bool // Reports an execution paused by a usage limit.
+	NativeSandbox           bool `json:"native_sandbox"`
+	NetworkIsolation        bool `json:"network_isolation"`
+	OutputSchema            bool `json:"output_schema"`
+	SessionResume           bool `json:"session_resume"`
+	InterruptedTurnRecovery bool `json:"interrupted_turn_recovery"`
+	StreamingEvents         bool `json:"streaming_events"`
+	PausedLimit             bool `json:"paused_limit"` // Reports an execution paused by a usage limit.
+	ManagedSkills           bool `json:"managed_skills"`
+	ManagedMCP              bool `json:"managed_mcp"`
 }
 
 type SecurityBoundary struct {
@@ -82,6 +84,15 @@ type PreflightRequest struct {
 	Policy    Policy
 }
 
+// ManagedResources describes the resources pinned to a run. SkillDigests
+// maps slash-separated paths under SkillsDir to their hex SHA-256 digests.
+type ManagedResources struct {
+	SkillsDir      string
+	SkillDigests   map[string]string
+	MCPEnabled     bool
+	MCPServerNames []string
+}
+
 type ExecuteRequest struct {
 	StepID    string
 	Workspace string
@@ -89,6 +100,7 @@ type ExecuteRequest struct {
 	Dirs      ExecutionDirs
 	Policy    Policy
 	Session   SessionRef
+	Resources ManagedResources
 	// OnEvent receives best-effort notifications. Callbacks may outlive
 	// Execute, so access to shared state must be synchronized by the caller.
 	OnEvent func(Event) `json:"-"`

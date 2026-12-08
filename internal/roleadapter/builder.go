@@ -22,12 +22,17 @@ type BuilderExecutorAdapter struct {
 	Executor      executor.Executor
 	Workspace     string
 	Policy        executor.Policy
+	Resources     workflow.ResourceSnapshot
+	Simulated     bool
 	SessionAction workflow.SessionAction
 	AllocateStep  StepAllocator
 	OnStepUsage   func(stepID, executorName string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage)
 }
 
 var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
+
+// IsSimulated describes the selected executor before the first Builder step.
+func (a *BuilderExecutorAdapter) IsSimulated() bool { return a.Simulated }
 
 func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
 	redactor := executor.NewRedactor(a.Policy.Env)
@@ -40,7 +45,12 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	}
 
 	caps := a.Executor.Capabilities()
-	if err := executor.ValidatePolicy(caps, a.Policy); err != nil {
+	resources := a.Resources.Clone()
+	managed := executor.ManagedResources{
+		SkillsDir: resources.SkillsDir, SkillDigests: resources.SkillDigests,
+		MCPEnabled: resources.MCPEnabled, MCPServerNames: resources.MCPServerNames,
+	}
+	if err := executor.ValidatePolicy(caps, a.Policy, managed); err != nil {
 		return fail(errorCode(err, "env_error"), err)
 	}
 	session := a.session(in.Session)
@@ -83,7 +93,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 
 	result, err := a.Executor.Execute(ctx, executor.ExecuteRequest{
 		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in),
-		Dirs: dirs, Policy: a.Policy, Session: session,
+		Dirs: dirs, Policy: a.Policy, Session: session, Resources: managed,
 	})
 	observed := result.Observed
 	diagnostics.ExitCode = observed.ExitCode

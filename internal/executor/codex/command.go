@@ -12,19 +12,22 @@ import (
 )
 
 const sandbox = "workspace-write"
+const approval = "never"
+
+func securityDefaults() executor.SecurityBoundary {
+	return executor.SecurityBoundary{
+		NativeSandboxEnforced: true, SandboxMode: sandbox, NetworkIsolated: true, ApprovalMode: approval,
+		Notes: []string{"Tool calls have network isolation. Codex CLI needs upstream model connectivity and may need OAuth refresh connectivity."},
+	}
+}
 
 var sessionIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
 
-func validatePolicy(policy executor.Policy, caps executor.Capabilities) error {
-	if err := executor.ValidatePolicy(caps, policy); err != nil {
+func validatePolicy(policy executor.Policy, caps executor.Capabilities, resources ...executor.ManagedResources) error {
+	if err := executor.ValidatePolicy(caps, policy, resources...); err != nil {
 		return err
 	}
-	if (policy.SandboxMode != "" && policy.SandboxMode != sandbox) ||
-		policy.NetworkAccess || (policy.ApprovalMode != "" && policy.ApprovalMode != "never") {
-		return &executor.ExecutionError{Outcome: executor.OutcomePolicyUnsupported, Kind: executor.FailurePolicyUnsupported,
-			Message: "Codex requires workspace-write, tool network isolation, and approval mode never"}
-	}
-	return nil
+	return executor.ValidateSecurityDefaults(securityDefaults(), policy)
 }
 
 func (cfg Config) writableDirs(workspace string) ([]string, error) {
@@ -66,9 +69,9 @@ func (cfg Config) args(req executor.ExecuteRequest, files runFiles, writableDirs
 		args = append(args, "resume")
 	}
 	args = append(args,
-		"-c", `sandbox_mode="workspace-write"`,
+		"-c", `sandbox_mode="`+sandbox+`"`,
 		"-c", "sandbox_workspace_write.network_access=false",
-		"-c", `approval_policy="never"`,
+		"-c", `approval_policy="`+approval+`"`,
 		"-c", "notify=[]",
 		"-c", "features.memories=false",
 		"-c", "features.chronicle=false",
@@ -111,6 +114,7 @@ func (cfg Config) boundary(workspace string) executor.SecurityBoundary {
 	} else {
 		notes = append(notes, "Project AGENTS.md loading is disabled.")
 	}
-	return executor.SecurityBoundary{NativeSandboxEnforced: true, SandboxMode: sandbox, NetworkIsolated: true,
-		ApprovalMode: "never", WorkspacePath: workspace, Notes: notes}
+	boundary := securityDefaults()
+	boundary.WorkspacePath, boundary.Notes = workspace, notes
+	return boundary
 }

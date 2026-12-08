@@ -1,22 +1,32 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"time"
+	"slices"
 
-	"github.com/GilbertXD/CSM/internal/executor/codex"
-	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 type runtimeConfig struct {
-	BuilderModel  string                         `json:"builder_model"`
-	BuilderEffort string                         `json:"builder_effort"`
-	Codex         workflow.ExecutorRuntimeConfig `json:"codex"`
+	BuilderModel  string
+	BuilderEffort string
+	Executors     map[string]json.RawMessage
+}
+
+func (cfg runtimeConfig) MarshalJSON() ([]byte, error) {
+	fields := make(map[string]any, len(cfg.Executors)+2)
+	for name, raw := range cfg.Executors {
+		fields[name] = raw
+	}
+	fields["builder_model"], fields["builder_effort"] = cfg.BuilderModel, cfg.BuilderEffort
+	return json.Marshal(fields)
 }
 
 type configLocation struct {
@@ -24,8 +34,6 @@ type configLocation struct {
 	ConfigSource string `json:"config_source"`
 	ConfigFound  bool   `json:"config_found"`
 }
-
-const defaultPreflightTimeout = 15 * time.Second
 
 func defaultCSMPath(name string) (string, error) {
 	home, err := os.UserHomeDir()
@@ -56,16 +64,12 @@ func resolveStateDir(flags *flag.FlagSet) (path, source string, err error) {
 	return path, source, err
 }
 
-func loadRuntimeConfig(flags *flag.FlagSet) (runtimeConfig, configLocation, error) {
-	cfg := runtimeConfig{Codex: workflow.ExecutorRuntimeConfig{
-		InstanceName: codex.Name, PreflightEnabled: true,
-		PreflightTimeoutMs: defaultPreflightTimeout.Milliseconds(), AllowProjectDocs: true,
-	}}
+func locateConfig(flags *flag.FlagSet) (configLocation, error) {
 	location := configLocation{ConfigPath: flagValue[string](flags, "config"), ConfigSource: "flag"}
 	switch {
 	case flagWasSet(flags, "config"):
 		if location.ConfigPath == "" {
-			return cfg, location, errors.New("--config must name a file")
+			return location, errors.New("--config must name a file")
 		}
 	case os.Getenv("CSM_CONFIG") != "":
 		location.ConfigSource, location.ConfigPath = "env", os.Getenv("CSM_CONFIG")
@@ -73,43 +77,67 @@ func loadRuntimeConfig(flags *flag.FlagSet) (runtimeConfig, configLocation, erro
 		location.ConfigSource = "default"
 		location.ConfigPath, _ = defaultCSMPath("config.json")
 	}
-	if err := readRuntimeConfig(&cfg, &location); err != nil {
-		return cfg, location, err
-	}
-	if err := applyRuntimeOverrides(&cfg, flags); err != nil {
-		return cfg, location, err
-	}
-	return cfg, location, nil
+	return location, nil
 }
 
-func readRuntimeConfig(cfg *runtimeConfig, location *configLocation) error {
-	if location.ConfigPath == "" {
-		return nil
+func (app application) loadRuntimeConfig(flags *flag.FlagSet) (runtimeConfig, configLocation, error) {
+	cfg := runtimeConfig{Executors: make(map[string]json.RawMessage)}
+	location, err := locateConfig(flags)
+	if err != nil || location.ConfigPath == "" {
+		return cfg, location, err
 	}
 	info, err := os.Stat(location.ConfigPath)
 	if errors.Is(err, os.ErrNotExist) && location.ConfigSource == "default" {
-		return nil
+		return cfg, location, nil
 	}
 	if err != nil {
-		return configReadError(err)
+		return cfg, location, configReadError(err)
 	}
 	location.ConfigFound = true
 	if !info.Mode().IsRegular() {
-		return errors.New("CSM configuration must be a regular JSON file")
+		return cfg, location, errors.New("CSM configuration must be a regular JSON file")
 	}
 	data, err := os.ReadFile(location.ConfigPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && location.ConfigSource == "default" {
 			location.ConfigFound = false
-			return nil
+			return cfg, location, nil
 		}
-		return configReadError(err)
+		return cfg, location, configReadError(err)
 	}
-	if decodeObject(data, cfg) != nil {
+	err = app.decodeRuntimeConfig(data, &cfg)
+	return cfg, location, err
+}
+
+func (app application) decodeRuntimeConfig(data []byte, cfg *runtimeConfig) error {
+	var fields map[string]json.RawMessage
+	if err := registry.DecodeConfig(data, &fields); err != nil {
 		return errors.New("invalid CSM configuration JSON or unknown field")
 	}
-	if err := cfg.Codex.Validate(); err != nil {
-		return fmt.Errorf("invalid CSM configuration: %w", err)
+	for _, option := range []struct {
+		name   string
+		target *string
+	}{{"builder_model", &cfg.BuilderModel}, {"builder_effort", &cfg.BuilderEffort}} {
+		if field, ok := fields[option.name]; ok {
+			field = bytes.TrimSpace(field)
+			if len(field) == 0 || field[0] != '"' || json.Unmarshal(field, option.target) != nil {
+				return fmt.Errorf("%s must be a string", option.name)
+			}
+			delete(fields, option.name)
+		}
+	}
+	for _, reg := range app.registry.List() {
+		if raw, ok := fields[reg.Name]; ok {
+			normalized, err := reg.ValidateConfig(raw)
+			if err != nil {
+				return fmt.Errorf("invalid %s configuration: %w", reg.Name, err)
+			}
+			cfg.Executors[reg.Name] = normalized
+			delete(fields, reg.Name)
+		}
+	}
+	if len(fields) != 0 {
+		return errors.New("invalid CSM configuration JSON or unknown field")
 	}
 	return nil
 }
@@ -122,60 +150,102 @@ func configReadError(err error) error {
 	return fmt.Errorf("read CSM configuration: %w", err)
 }
 
-func applyRuntimeOverrides(cfg *runtimeConfig, flags *flag.FlagSet) error {
-	for _, override := range []struct {
-		name   string
-		target *string
-	}{
-		{"builder-model", &cfg.BuilderModel}, {"builder-effort", &cfg.BuilderEffort},
-		{"codex-bin", &cfg.Codex.BinaryPath}, {"codex-auth-source", &cfg.Codex.AuthSource},
-		{"codex-http-proxy", &cfg.Codex.Proxy.HTTPProxy}, {"codex-https-proxy", &cfg.Codex.Proxy.HTTPSProxy},
-		{"codex-all-proxy", &cfg.Codex.Proxy.ALLProxy}, {"codex-no-proxy", &cfg.Codex.Proxy.NOProxy},
-	} {
-		if flagWasSet(flags, override.name) {
-			*override.target = flagValue[string](flags, override.name)
+// overlayConfig merges object fields recursively. Scalar values and arrays
+// supplied by the more specific layer replace the inherited value.
+func overlayConfig(base, overrides json.RawMessage) (json.RawMessage, error) {
+	if len(overrides) == 0 {
+		return base, nil
+	}
+	var dst, src map[string]json.RawMessage
+	if err := registry.DecodeConfig(base, &dst); err != nil {
+		return nil, err
+	}
+	if err := registry.DecodeConfig(overrides, &src); err != nil {
+		return nil, err
+	}
+	for key, value := range src {
+		previous := dst[key]
+		if bytes.HasPrefix(bytes.TrimSpace(previous), []byte("{")) && bytes.HasPrefix(bytes.TrimSpace(value), []byte("{")) {
+			merged, err := overlayConfig(previous, value)
+			if err != nil {
+				return nil, err
+			}
+			value = merged
 		}
+		dst[key] = value
 	}
-	if flagWasSet(flags, "codex-preflight") {
-		cfg.Codex.PreflightEnabled = flagValue[bool](flags, "codex-preflight")
+	return json.Marshal(dst)
+}
+
+func executorFlagValues(reg registry.Registration, flags *flag.FlagSet) map[string]any {
+	values := make(map[string]any)
+	if flags != nil {
+		flags.Visit(func(f *flag.Flag) {
+			if slices.ContainsFunc(reg.Flags, func(option registry.FlagOption) bool { return option.Name == f.Name }) {
+				values[f.Name] = f.Value.(flag.Getter).Get()
+			}
+		})
 	}
-	if flagWasSet(flags, "codex-disable-project-docs") {
-		cfg.Codex.AllowProjectDocs = !flagValue[bool](flags, "codex-disable-project-docs")
+	return values
+}
+
+func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfig json.RawMessage, explicit map[string]any) (json.RawMessage, error) {
+	raw, err := overlayConfig(reg.DefaultConfig(), cfg.Executors[reg.Name])
+	if err == nil {
+		raw, err = overlayConfig(raw, instanceConfig)
 	}
-	if flagWasSet(flags, "codex-preflight-timeout") {
-		timeout := flagValue[time.Duration](flags, "codex-preflight-timeout")
-		if timeout <= 0 {
-			return errors.New("Codex preflight timeout must be positive")
-		}
-		cfg.Codex.PreflightTimeoutMs = max(1, timeout.Milliseconds())
+	if err == nil && len(explicit) != 0 {
+		raw, err = reg.ApplyFlagOverrides(raw, explicit)
 	}
-	if cfg.Codex.PreflightTimeoutMs == 0 {
-		cfg.Codex.PreflightTimeoutMs = defaultPreflightTimeout.Milliseconds()
+	if err != nil {
+		return nil, err
 	}
-	if cfg.Codex.InstanceName == "" {
-		cfg.Codex.InstanceName = codex.Name
-	}
-	if cfg.Codex.AuthSource != "" {
-		absolute, err := filepath.Abs(cfg.Codex.AuthSource)
+	return reg.ValidateConfig(raw)
+}
+
+func (app application) effectiveConfig(cfg runtimeConfig) (runtimeConfig, error) {
+	effective := runtimeConfig{BuilderModel: cfg.BuilderModel, BuilderEffort: cfg.BuilderEffort, Executors: make(map[string]json.RawMessage)}
+	for _, reg := range app.registry.List() {
+		raw, err := cfg.executorConfig(reg, nil, nil)
 		if err != nil {
-			return errors.New("cannot resolve Codex auth source")
+			return runtimeConfig{}, err
 		}
-		cfg.Codex.AuthSource = absolute
+		effective.Executors[reg.Name] = raw
 	}
-	return cfg.Codex.Validate()
+	return effective, nil
 }
 
-func resolveRuntimeConfig(flags *flag.FlagSet) (runtimeConfig, error) {
-	cfg, _, err := loadRuntimeConfig(flags)
-	return cfg, err
-}
-
-func runConfig(action string, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
+func (app application) runConfig(action string, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
 	parseErr := flags.Parse(args)
 	if parseErr != nil || flags.NArg() != 0 {
 		return commandError(stdout, stderr, "invalid_arguments", "invalid configuration command options. See csm config "+action+" --help.")
 	}
-	cfg, location, err := loadRuntimeConfig(flags)
+	if action == "init" {
+		location, err := locateConfig(flags)
+		if err == nil && location.ConfigPath == "" {
+			err = errors.New("cannot resolve the default configuration path")
+		}
+		if err == nil {
+			cfg, configErr := app.effectiveConfig(runtimeConfig{})
+			if configErr == nil {
+				err = initializeConfig(location.ConfigPath, cfg)
+			} else {
+				err = configErr
+			}
+		}
+		if err != nil {
+			return commandError(stdout, stderr, "config_init", err.Error())
+		}
+		location.ConfigFound = true
+		if !writeJSON(stdout, stderr, location) {
+			return 1
+		}
+		return 0
+	}
+	cfg, location, err := app.loadRuntimeConfig(flags)
+	if err == nil {
+		cfg, err = app.effectiveConfig(cfg)
+	}
 	if action == "validate" {
 		report := struct {
 			configLocation
@@ -207,4 +277,37 @@ func runConfig(action string, flags *flag.FlagSet, args []string, stdout, stderr
 		return 1
 	}
 	return 0
+}
+
+func initializeConfig(path string, cfg runtimeConfig) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".csm-config-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(append(data, '\n'))
+	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	// Link publishes an already complete file with no replacement.
+	if err := os.Link(file.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return errors.New("configuration file already exists")
+		}
+		return err
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.Sync()
 }

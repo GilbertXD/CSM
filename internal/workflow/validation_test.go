@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -152,21 +153,48 @@ func TestValidateResumePayload(t *testing.T) {
 	}
 }
 
-func TestExecutorRuntimeConfigValidation(t *testing.T) {
-	cfg := ExecutorRuntimeConfig{InstanceName: "codex-local", PreflightEnabled: true, PreflightTimeoutMs: 15000}
-	cfg.Proxy.HTTPSProxy = "http://proxy.invalid:8080"
-	cfg.Proxy.NOProxy = ".internal.invalid,192.0.2.0/24"
-	if err := cfg.Validate(); err != nil {
+func TestBuilderSnapshotValidation(t *testing.T) {
+	request := RunRequest{
+		Requirement: "develop the feature", Limits: DefaultRunLimits(),
+		RoleModes: RoleModes{Builder: RoleModeExecutor}, Workspace: t.TempDir(),
+		ExecutorSelection: ExecutorSelection{Builder: "test-executor", BuilderInstance: "dev"},
+		BuilderPolicy:     BuilderPolicy{SandboxMode: "workspace-write", SessionAction: SessionActionNew},
+		BuilderConfig:     json.RawMessage(`{"scenario":"standard"}`),
+		BuilderAuth:       AuthSelector{EnvVar: "TEST_AUTH_TOKEN", AuthSource: "/credentials/auth.json"},
+		BuilderResources: ResourceSnapshot{
+			SkillsDir:      filepath.Join(t.TempDir(), "skills"),
+			SkillDigests:   map[string]string{"review/SKILL.md": strings.Repeat("a", 64)},
+			MCPServerNames: []string{"local", "remote"}, MCPDigest: strings.Repeat("b", 64),
+		},
+	}
+	if err := request.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Proxy.HTTPSProxy = "http://user:secret-fixture@proxy.invalid"
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "credentials") || strings.Contains(err.Error(), "secret-fixture") {
-		t.Fatalf("credential rejection: %v", err)
-	}
-	cfg.Proxy.HTTPSProxy = ""
-	cfg.InstanceName = "../outside"
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("instance path traversal accepted")
+	for _, tc := range []struct {
+		name   string
+		change func(*RunRequest)
+	}{
+		{"unsafe executor", func(r *RunRequest) { r.ExecutorSelection.Builder = "../escape" }},
+		{"unsafe instance", func(r *RunRequest) { r.ExecutorSelection.BuilderInstance = ".system" }},
+		{"array config", func(r *RunRequest) { r.BuilderConfig = json.RawMessage(`[]`) }},
+		{"null config", func(r *RunRequest) { r.BuilderConfig = json.RawMessage(`null`) }},
+		{"duplicate fields", func(r *RunRequest) { r.BuilderConfig = json.RawMessage(`{"setting":1,"setting":2}`) }},
+		{"plaintext auth selector", func(r *RunRequest) { r.BuilderAuth.EnvVar = "TOKEN=secret" }},
+		{"NUL in auth selector", func(r *RunRequest) { r.BuilderAuth.EnvVar = "TOKEN\x00" }},
+		{"missing skill directory", func(r *RunRequest) { r.BuilderResources.SkillsDir = "" }},
+		{"invalid skill digest", func(r *RunRequest) { r.BuilderResources.SkillDigests["review/SKILL.md"] = "bad" }},
+		{"unsafe skill path", func(r *RunRequest) { r.BuilderResources.SkillDigests["../SKILL.md"] = strings.Repeat("a", 64) }},
+		{"unsorted MCP servers", func(r *RunRequest) { r.BuilderResources.MCPServerNames = []string{"remote", "local"} }},
+		{"missing MCP digest", func(r *RunRequest) { r.BuilderResources.MCPDigest = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := request
+			req.BuilderResources = req.BuilderResources.Clone()
+			tc.change(&req)
+			if err := req.Validate(); err == nil || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("invalid builder snapshot accepted or exposed a credential: %v", err)
+			}
+		})
 	}
 }
 

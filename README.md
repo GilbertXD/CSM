@@ -2,7 +2,7 @@
 
 CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier uses a mock agent.
 
-CSM P4.5 uses storage schema `3` and graph `csm-p4-v1`. Existing P4 runs with those versions remain readable, and interrupted runs remain eligible for resume. Start a new run when moving from schemas `1` or `2`.
+CSM P5 uses storage schema `4`, graph `csm-p5-v1`, and skill protocol `p5`. Runs from schemas `1` through `3` remain visible in `csm runs list` with `compatible: false`. Start a new run after upgrading from those schemas.
 
 ## Install or update
 
@@ -34,7 +34,7 @@ csm help --json
 csm executors inspect codex
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p4.5"` to the installed skill, and verify that help exposes `executors`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Install both the CLI and skill from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p5"` to the installed skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Install both the CLI and skill from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -47,7 +47,14 @@ csm
 │   ├── list
 │   ├── inspect <name>
 │   └── check <name>
+├── instances
+│   ├── list
+│   ├── create --name <name> --executor <type>
+│   ├── inspect <name>
+│   ├── check <name>
+│   └── remove <name>
 ├── config
+│   ├── init
 │   ├── show
 │   └── validate
 ├── runs
@@ -60,11 +67,12 @@ csm
 
 `csm` with no arguments and `csm ping` both print `{"status":"ok","name":"CSM"}` and exit 0. Use `csm --help`, `csm -h`, or help for a specific command such as `csm executors check --help`. Use `csm help --json` for the complete command and configuration contract or `csm help --json run` for a single command. Help describes flags, types, defaults, required values, examples, and exit codes.
 
-## Configure a Codex Builder
+## Configure executor defaults
 
-CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. A missing default file uses built-in defaults. For a new run, CLI overrides take precedence over file settings. Resume uses the settings persisted by the run.
+CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. A missing default file uses built-in defaults. The file supplies defaults for new runs. Start with `csm config init`, which creates a private template and refuses to replace an existing file. Executor registry entries define each section and its flags, including the legacy `codex` section and `--codex-*` overrides.
 
 ```sh
+csm config init
 csm config show
 csm config validate
 csm executors list
@@ -72,11 +80,33 @@ csm executors inspect codex
 csm executors check codex --workspace "$PWD" --codex-preflight=false
 ```
 
-Use `config show` to see the resolved paths, sources, and non-sensitive settings. Use `config validate --config <file>` to check JSON, supported fields, the Codex instance name, timeouts, and proxy URLs without embedded credentials. Discover config keys with `csm help --json`. See the [Codex runtime configuration example](docs/architecture.md#runtime-configuration).
+Use `config show` to see the resolved paths, sources, and non-sensitive settings. Use `config validate --config <file>` to check JSON, supported fields, executor settings, timeouts, and proxy URLs without embedded credentials. Discover config keys with `csm help --json`. See the [Codex runtime configuration example](docs/architecture.md#runtime-configuration).
 
 Codex resolves from a configured binary path, `PATH`, or the macOS desktop app when available. Supply `OPENAI_API_KEY` in the environment or let Codex use an isolated copy of `~/.codex/auth.json`. Set an alternate source file with `--codex-auth-source` or the `codex.auth_source` config key. Credential contents belong in the environment or auth file.
 
 `executors list`, `executors inspect`, and the config commands use local checks. `executors check` can also test upstream connectivity when preflight is enabled. `live_auth_verified: false` means live authentication, token validity, and quota remain unverified. Codex tools run with `workspace-write`, approval mode `never`, and tool network isolation. The Codex CLI itself connects to the model service.
+
+## Manage Builder instances
+
+Create named instances to use separate models, reasoning effort, proxies, auth sources, and skills with the same executor.
+
+```sh
+csm instances create --name dev --executor codex \
+  --builder-model "$CSM_DEV_MODEL" --builder-effort high \
+  --auth-env-var CSM_DEV_API_KEY --codex-https-proxy http://proxy.example:8080
+csm instances list
+csm instances inspect dev
+csm instances check dev --workspace "$PWD" --preflight=false
+csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"
+```
+
+Instances live under `~/.csm/instances/<name>/`. Pass `--instances-dir <directory>` to use a different root. Edit the instance's `config.json` to change its settings, then run `instances check`. Store only auth environment variable names or file references in the definition. `instances remove dev` checks the run directory selected by `--state-dir`, `CSM_STATE_DIR`, or the default and refuses to remove an instance referenced by an actively locked run.
+
+Use `--skills-dir <directory>` on create to import and enable skills, or enable `resources.skills_enabled` and install them under the instance's `skills/<skill-name>/` directory. Each skill needs a `SKILL.md` with YAML `name` and `description` frontmatter. Use regular files for supporting material. CSM copies and verifies skills from the run snapshot into the isolated Codex session home, so the Builder only receives the selected instance's managed skills and Codex's bundled skills there.
+
+Use `--mcp-file <file>` to attach a schema v1 `mcp.json` declaration. It supports `stdio` and `http` server descriptions and environment variable names in `env_vars`. Credential values and URLs with embedded credentials are rejected. The P5 built-in executors support validation and inspection of declarations. Enabling MCP on either built-in executor fails before execution.
+
+When starting a run, mandatory executor security policy takes precedence over explicit CLI settings, the instance definition, global config defaults, and executor defaults in that order. `--builder-instance` selects the executor and implies executor mode. CSM saves the effective configuration, auth references, and SHA-256 resource manifest before starting the graph. Resume reads those run-local snapshots even after the original instance changes or is removed. Integrity failures prevent resume.
 
 ## Start and resume a run
 
@@ -101,7 +131,7 @@ To use a Codex Builder with external `agy` roles, select the workspace and role 
 ```sh
 csm run --run-id health-check --task "Add a health check" \
   --planner-mode external --reviewer-mode external \
-  --builder-executor codex --workspace "$PWD"
+  --builder-instance dev --workspace "$PWD"
 csm runs inspect --run-id health-check
 ```
 
@@ -137,7 +167,7 @@ The run directory holds `run.json`, `trace.jsonl`, its lock, and any Eino checkp
 
 ## Output and exit codes
 
-Structured commands write a single JSON response to stdout. Workflow diagnostics go to stderr with `[CSM]` for Codex and `[MOCK]` for simulated work. The transitive Sonic dependency may emit a startup warning about its Go 1.27 JSON fallback.
+Structured commands write a single JSON response to stdout. Workflow diagnostics go to stderr with `[CSM]` for real executors and `[MOCK]` for simulated work. The transitive Sonic dependency may emit a startup warning about its Go 1.27 JSON fallback.
 
 | Exit | Meaning |
 | --- | --- |
