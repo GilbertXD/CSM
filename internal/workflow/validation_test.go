@@ -321,7 +321,7 @@ func TestCodeCheckpointManifestGitRefValidation(t *testing.T) {
 		valid  bool
 	}{
 		{"pinned ref", "refs/csm/run-1/checkpoints/cp-001", true},
-		{"legacy empty ref", "", true},
+		{"missing private ref", "", false},
 		{"wrong checkpoint id", "refs/csm/run-1/checkpoints/cp-002", false},
 		{"wrong run id", "refs/csm/other-run/checkpoints/cp-001", false},
 		{"branch ref", "refs/heads/csm/run-1", false},
@@ -337,5 +337,53 @@ func TestCodeCheckpointManifestGitRefValidation(t *testing.T) {
 				t.Fatalf("Validate(%q) = %v, want valid = %t", tc.gitRef, err, tc.valid)
 			}
 		})
+	}
+}
+
+func TestVerifierConfigurationAndPlan(t *testing.T) {
+	real := RoleModes{Planner: RoleModeExternal, Builder: RoleModeExecutor, Verifier: RoleModeCommand, Reviewer: RoleModeExternal}
+	if err := real.Validate(); err != nil || real.AnySimulated() || !real.AnySimulatedWithBuilder(true) ||
+		real.SimulationDisclaimerForBuilder(true) != "" {
+		t.Fatalf("real roles reported simulation: %+v, %v", real, err)
+	}
+	for _, modes := range []RoleModes{{Planner: RoleModeCommand}, {Builder: RoleModeCommand}, {Reviewer: RoleModeCommand}} {
+		if err := modes.Validate(); err == nil {
+			t.Fatalf("command mode accepted for another role: %+v", modes)
+		}
+	}
+	valid := VerifyCommandSpec{ID: "verify", Kind: "test", Argv: []string{"go", "test", "./..."}, Env: map[string]string{"CI": "true"}}
+	config := VerifierConfig{Commands: []VerifyCommandSpec{valid}, DefaultTimeoutMs: 120000, VerifyRepairSessionAction: SessionActionContinue}
+	if err := config.Validate(RoleModeCommand); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Validate(RoleModeMock); err == nil {
+		t.Fatal("mock verifier accepted command settings")
+	}
+	for _, invalid := range []VerifierConfig{
+		{DefaultTimeoutMs: -1}, {VerifyRepairSessionAction: SessionActionRecoverTurn}, {Commands: []VerifyCommandSpec{valid, valid}},
+		{Commands: []VerifyCommandSpec{{ID: "wrong-source", Kind: "custom", Argv: []string{"true"}, Source: "plan"}}},
+	} {
+		if err := invalid.Validate(RoleModeCommand); err == nil {
+			t.Fatalf("accepted invalid verifier config: %+v", invalid)
+		}
+	}
+	p := Plan{VerificationCommands: []VerifyCommandSpec{valid}}
+	if err := p.ValidateVerificationCommands(); err != nil {
+		t.Fatal(err)
+	}
+	copy := p.Clone()
+	copy.VerificationCommands[0].Argv[0] = "sh"
+	copy.VerificationCommands[0].Env["CI"] = "changed"
+	if p.VerificationCommands[0].Argv[0] != "go" || p.VerificationCommands[0].Env["CI"] != "true" {
+		t.Fatal("plan clone shared verification command data")
+	}
+	p.Summary, p.Steps = "p", []string{"step"}
+	p.VerificationCommands = append(p.VerificationCommands, valid)
+	pending := PendingInterrupt{InterruptID: "i", Kind: InterruptPlanRequired}
+	if err := ValidateResumePayload(pending, ResumePayload{InterruptID: "i", PlanOutput: &PlannerOutput{Plan: p}}); err == nil {
+		t.Fatal("external plan accepted duplicate verification command IDs")
+	}
+	if err := (VerificationReport{Passed: true}).Validate(); err == nil {
+		t.Fatal("reported passing status without evidence passed validation")
 	}
 }

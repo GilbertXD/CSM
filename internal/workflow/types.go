@@ -6,6 +6,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/verifier"
 )
 
 // ExecutionMode describes why the builder was invoked.
@@ -27,10 +28,11 @@ const (
 )
 
 type Plan struct {
-	Version            int      `json:"version"`
-	Summary            string   `json:"summary"`
-	Steps              []string `json:"steps"`
-	AcceptanceCriteria []string `json:"acceptance_criteria"`
+	VerificationCommands []VerifyCommandSpec `json:"verification_commands,omitempty"`
+	Version              int                 `json:"version"`
+	Summary              string              `json:"summary"`
+	Steps                []string            `json:"steps"`
+	AcceptanceCriteria   []string            `json:"acceptance_criteria"`
 }
 
 type PlannerInput struct {
@@ -161,19 +163,45 @@ type StepAllocation struct {
 	StepArtifactDir   string
 }
 
+type VerifyCommandSpec = verifier.CommandSpec
+type TestStats = verifier.TestStats
+type VerifyCommandResult = verifier.CommandResult
+type VerificationIntegrity = verifier.IntegrityReport
+type VerifierSecurityBoundary = verifier.SecurityBoundary
+type VerificationReport = verifier.Report
+
+type VerifierConfig struct {
+	Commands                  []VerifyCommandSpec `json:"commands,omitempty"`
+	DefaultTimeoutMs          int64               `json:"default_timeout_ms,omitempty"`
+	VerifyRepairSessionAction SessionAction       `json:"verify_repair_session_action,omitempty"`
+}
+
+type VerificationReportRef struct {
+	VerifyID         string `json:"verify_id"`
+	CheckpointID     string `json:"checkpoint_id"`
+	VerifiedCommit   string `json:"verified_commit"`
+	PlanVersion      int    `json:"plan_version"`
+	CommandSetSHA256 string `json:"command_set_sha256"`
+	ReportSHA256     string `json:"report_sha256"`
+}
+
 type VerifierInput struct {
-	TaskID      string
-	Requirement string
-	Plan        Plan
-	BuildResult BuilderOutput
+	CodeCheckpoint   *CodeCheckpoint
+	ChangedTestFiles []string
+	TaskID           string
+	Requirement      string
+	Plan             Plan
+	BuildResult      BuilderOutput
 }
 
 type VerifierOutput struct {
-	PlanVersion int    `json:"plan_version"`
-	Passed      bool   `json:"passed"`
-	Feedback    string `json:"feedback"`
-	Summary     string `json:"summary"`
-	Simulated   bool   `json:"simulated"`
+	Report       *VerificationReport `json:"report,omitempty"`
+	ReportSHA256 string              `json:"report_sha256,omitempty"`
+	PlanVersion  int                 `json:"plan_version"`
+	Passed       bool                `json:"passed"`
+	Feedback     string              `json:"feedback"`
+	Summary      string              `json:"summary"`
+	Simulated    bool                `json:"simulated"`
 }
 
 type ReviewerInput struct {
@@ -199,6 +227,7 @@ const (
 	RoleModeMock     RoleMode = "mock"
 	RoleModeExternal RoleMode = "external"
 	RoleModeExecutor RoleMode = "executor"
+	RoleModeCommand  RoleMode = "command"
 )
 
 type ExecutorSelection struct {
@@ -293,6 +322,9 @@ func (modes RoleModes) SimulationDisclaimer() string {
 
 func (modes RoleModes) SimulationDisclaimerForBuilder(realBuilder bool) string {
 	modes = modes.WithDefaults()
+	if realBuilder && !modes.AnySimulatedWithBuilder(false) {
+		return ""
+	}
 	if modes.Builder == RoleModeExecutor && realBuilder && modes.Verifier == RoleModeMock {
 		return "The Builder executor performs real code execution. The Mock Verifier provides simulated verification."
 	}
@@ -405,16 +437,20 @@ type CodeCheckpointManifest struct {
 }
 
 type DeliverySummary struct {
-	Branch               string   `json:"branch"`
-	FinalCommit          string   `json:"final_commit"`
-	WorktreeClean        bool     `json:"worktree_clean"`
-	DiffStat             DiffStat `json:"diff_stat"`
-	VerificationMode     RoleMode `json:"verification_mode"`
-	CodeVerified         bool     `json:"code_verified"`
-	VerificationNote     string   `json:"verification_note"`
-	MainRepoDirtyAtStart bool     `json:"main_repo_dirty_at_start"`
-	MainRepoDirtyCount   int      `json:"main_repo_dirty_count"`
-	Limitations          []string `json:"limitations"`
+	VerifiedCommit           string   `json:"verified_commit"`
+	VerificationReportID     string   `json:"verification_report_id,omitempty"`
+	VerificationReportSHA256 string   `json:"verification_report_sha256,omitempty"`
+	GitCommitBound           bool     `json:"git_commit_bound"`
+	Branch                   string   `json:"branch"`
+	FinalCommit              string   `json:"final_commit"`
+	WorktreeClean            bool     `json:"worktree_clean"`
+	DiffStat                 DiffStat `json:"diff_stat"`
+	VerificationMode         RoleMode `json:"verification_mode"`
+	CodeVerified             bool     `json:"code_verified"`
+	VerificationNote         string   `json:"verification_note"`
+	MainRepoDirtyAtStart     bool     `json:"main_repo_dirty_at_start"`
+	MainRepoDirtyCount       int      `json:"main_repo_dirty_count"`
+	Limitations              []string `json:"limitations"`
 }
 
 type RunLimits struct {
@@ -434,6 +470,7 @@ func DefaultRunLimits() RunLimits {
 }
 
 type RunRequest struct {
+	VerifierConfig    VerifierConfig    `json:"verifier_config,omitzero"`
 	RunID             string            `json:"run_id"`
 	TaskID            string            `json:"task_id"`
 	Requirement       string            `json:"requirement"`

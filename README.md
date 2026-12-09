@@ -1,8 +1,8 @@
 # CSM
 
-CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor or Daphnis CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier uses a mock agent.
+CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor or Daphnis CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier defaults to mock mode. Command mode runs trusted local commands without a model.
 
-CSM P7a uses `StorageSchemaVersion = 6`, `GraphVersion = "csm-p7a-v1"`, and `SkillProtocolVersion = "p7a"`. Runs from schemas `1` through `5` remain visible in `csm runs list` with `compatible: false`. Status and resume reject those runs. Start a new run after upgrading from those schemas.
+CSM P7b uses `StorageSchemaVersion = 7`, `GraphVersion = "csm-p7b-v1"`, and `SkillProtocolVersion = "p7b"`. Runs from schemas `1` through `6` remain visible in `csm runs list` with `compatible: false`. Status and resume reject those runs. Start a new run after upgrading from those schemas.
 
 ## Install or update
 
@@ -41,7 +41,7 @@ csm help --json
 csm executors inspect codex
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p7a"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p7b"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -67,6 +67,7 @@ csm
 ├── runs
 │   ├── list
 │   ├── inspect --run-id <id>
+│   ├── verification --run-id <id>
 │   ├── checkpoints --run-id <id>
 │   ├── diff --run-id <id> [--from <base|cp-XXX>] [--to <head|cp-XXX>]
 │   └── cleanup --run-id <id>
@@ -186,11 +187,30 @@ Use `revise` with `--feedback` to rework the current plan or `replan` to request
 
 Submitting a plan or choosing `revise` or `replan` requires the pinned CLI. A version, binary path, or digest mismatch, an incompatible version, or a failed probe rejects the resume before CSM updates the run or checkpoint. Approval and abort skip the executor probe. Managed worktree approval still requires a clean checkout at the expected commit. To discard an interrupted worktree run, abort it first via `resume --abort`, then run `csm runs cleanup`.
 
+## Verify with trusted commands
+
+```sh
+csm run --task "Add a health check" --builder-instance dev --workspace "$PWD" \
+  --verifier-mode command --verify-cmd 'go test -C service ./...' \
+  --verify-cmd 'go vet ./...' --verify-timeout 2m
+csm runs verification --run-id <id>
+```
+
+Use `--verify-spec` with a JSON object, array, or file for structured commands such as `{"id":"tests","kind":"test","argv":["go","test","./..."],"timeout_ms":120000,"allow_skip":false}`. Command kinds are `test`, `lint`, `build`, and `custom`. A spec can set a workspace-relative `workdir` and permitted `env` entries. CLI commands are locked for the entire run. A Planner can append commands with `verification_commands`. A repeated ID is rejected. Builder `commands_run` is a self-report and supplies no verification evidence.
+
+The Verifier executes argv directly and rejects shell entrypoints and shell metacharacters in `--verify-cmd`. Direct `go test` receives `-json` and `-count=1` when absent, after a leading `-C` or `--C` that must stay inside the workspace. The report records both original and effective argv. Verification runs all commands unless canceled or halted by an environment or integrity failure. Disallowed skips and zero completed Go tests fail even with exit 0. An individual package with `[no test files]` is allowed when the command executes tests in another package. Set `allow_skip: true` when that command may skip tests or execute zero tests. Anti-Skip observes reported outcomes and cannot establish that tests retained their coverage.
+
+Command failure, timeout, disallowed skip, or zero tests can trigger Verification Repair. Each repair starts a new Builder session by default. `--verify-repair-session-action continue` requires a saved session and executor resume capability. Review Repair defaults to a new session and honors an explicit Builder session override on the triggering `resume` only.
+
+Private reports are SHA-256 checked and bind the attempt to its plan version, command set, and, in worktree mode, to its checkpoint and commit. A detected verification mutation fails with `verification_worktree_mutated` and preserves the checkout and report without using a repair attempt. Pre/post checks cannot continuously observe immutability. Ignored files, temporary changes, external paths, and processes that escape their process group may go unobserved. Structured argv, private `HOME` and `TMPDIR`, and credential filtering provide process hygiene without OS sandboxing or network isolation. Tests can access host files and the network.
+
+Worktree delivery reloads the saved passing report and checks the plan, locked commands, checkpoint, and final commit. Direct mode runs the same commands and reports `git_commit_bound: false` and `verified_commit: ""`. Direct mode has no Git commit binding or final delivery gate. Use `status` or `runs inspect` for the verifier configuration and latest report reference, and `runs verification` for report history.
+
 ## Review, roll back, and clean up code
 
 During a worktree run, CSM owns commits, branch changes, resets, and worktree management. The Builder edits files. CSM checks the registered worktree, branch, `HEAD`, `.git` identity, and Git operation state before and after Builder execution. A Git history or checkout change fails with `git_state_violation`, even when the Builder restores the original branch or commit and the reflog shows the change.
 
-`checkpoint.bin`, `run.json`, and `trace.jsonl` track workflow progress. Git commits, private refs under `refs/csm/<run_id>/checkpoints/<cp-ID>`, and `checkpoints.json` track code. Every newly created checkpoint — including an empty-diff checkpoint pointing to its existing commit — is pinned atomically via a create-only private ref (`git update-ref <ref> <sha> ""`) so rolled-back and historical checkpoints remain reachable from Git GC even after reflog expiry, worktree cleanup, or manual deletion of `csm/<run_id>`. Publication proceeds in four steps: (1) create the Git commit if files changed, (2) create the private checkpoint ref without overwriting, (3) atomically write `checkpoints.json` with `git_ref`, and (4) atomically update `run.json` with the manifest digest and expected Git `HEAD`. Missing, repointed, or orphan checkpoint refs, a corrupted manifest, or a drifted checkout fail closed before resume marks the run as running without auto-repairing audit records. Pre-existing schema 6 checkpoints written before ref pinning omit `git_ref` and remain readable without forging refs; if an unpinned historical commit was already pruned by Git GC, `runs diff` fails closed with an unavailable-commit error.
+`checkpoint.bin`, `run.json`, and `trace.jsonl` track workflow progress. Git commits, private refs under `refs/csm/<run_id>/checkpoints/<cp-ID>`, and `checkpoints.json` track code. Every newly created checkpoint — including an empty-diff checkpoint pointing to its existing commit — is pinned atomically via a create-only private ref (`git update-ref <ref> <sha> ""`) so rolled-back and historical checkpoints remain reachable from Git GC even after reflog expiry, worktree cleanup, or manual deletion of `csm/<run_id>`. Publication proceeds in four steps: (1) create the Git commit if files changed, (2) create the private checkpoint ref without overwriting, (3) atomically write `checkpoints.json` with `git_ref`, and (4) atomically update `run.json` with the manifest digest and expected Git `HEAD`. Missing, repointed, or orphan checkpoint refs, a corrupted manifest, or a drifted checkout fail closed before resume marks the run as running without auto-repairing audit records.
 
 ```sh
 csm runs checkpoints --run-id health-check
@@ -201,7 +221,7 @@ csm resume --run-id health-check --interrupt-id "$reviewer_interrupt_id" \
 
 `runs checkpoints` shows checkpoint and rollback records. `runs diff` returns a patch and diff statistics. Its endpoints default to `base` and `head`, and either endpoint accepts a checkpoint ID. Use `--rollback-to base` or an active checkpoint ID with a replan decision. CSM resets the managed worktree before planning and marks superseded code checkpoints `rolled_back`. Plan history, quotas, workflow steps, and resume counts keep advancing.
 
-A completed worktree run reports `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and cumulative `delivery.diff_stat`. The Mock Verifier simulates verification, so P7a reports `verification_mode: "mock"` and `code_verified: false`. Review and test the reported commit independently when verification matters.
+A completed worktree run reports `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and cumulative `delivery.diff_stat`. The Mock Verifier reports `verification_mode: "mock"`, `code_verified: false`, and no verified commit. The Command Verifier requires `final_commit == verified_commit` before worktree delivery.
 
 `csm runs cleanup --run-id health-check` removes the managed checkout and records cleanup while preserving the delivery branch, private checkpoint refs (`refs/csm/<run_id>/checkpoints/*`), and run history. Cleanup requires acquiring the run lock, an allowed terminal status (`completed`, `aborted`, budget/step-exhausted, `failed`, `timed_out`, `canceled`, or `paused_limit`; note that `paused_limit` is terminal in P7a and will be re-evaluated if P7c makes usage-limit pauses resumable), intact code metadata, and a clean checkout at the recorded commit. Paused (`interrupted`) runs (even when unlocked) and `running` runs (including unlocked crash leftovers) are rejected; abort a paused run via `resume --abort` before running cleanup. CSM verifies that Git registers the path as its managed secondary worktree. Merging, pushing, branch deletion, and future historical ref pruning are separate manual operations.
 

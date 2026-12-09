@@ -191,8 +191,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 6 ||
-		version.GraphVersion != "csm-p7a-v1" || version.SkillProtocolVersion != "p7a" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 7 ||
+		version.GraphVersion != "csm-p7b-v1" || version.SkillProtocolVersion != "p7b" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -613,15 +613,15 @@ func TestCrossProcessP2(t *testing.T) {
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 7`, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-p7a-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 1`, "storage schema version 1 (expected 6)"},
-			{"P3 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 2`, "storage schema version 2 (expected 6)"},
-			{"P4 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 3`, "storage schema version 3 (expected 6)"},
-			{"P5 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 4`, "storage schema version 4 (expected 6)"},
-			{"P6.5 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 5`, "storage schema version 5 (expected 6)"},
-			{"P3 graph version", "run.json", `"graph_version": "csm-p7a-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p7a-v1")`},
-			{"P2 graph version", "run.json", `"graph_version": "csm-p7a-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p7a-v1")`},
+			{"storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 8`, "storage schema version"},
+			{"graph version", "run.json", `"graph_version": "csm-p7b-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 1`, "storage schema version 1 (expected 7)"},
+			{"P3 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 2`, "storage schema version 2 (expected 7)"},
+			{"P4 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 3`, "storage schema version 3 (expected 7)"},
+			{"P5 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 4`, "storage schema version 4 (expected 7)"},
+			{"P6.5 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 5`, "storage schema version 5 (expected 7)"},
+			{"P3 graph version", "run.json", `"graph_version": "csm-p7b-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p7b-v1")`},
+			{"P2 graph version", "run.json", `"graph_version": "csm-p7b-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p7b-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -870,10 +870,15 @@ func executeWorkflowWithPrefix(t *testing.T, binary, prefix string, args ...stri
 
 func assertProcessPause(t *testing.T, result workflow.RunResult, code int, kind workflow.InterruptKind, version, segment int) {
 	t.Helper()
+	assertProcessPauseSimulation(t, result, code, kind, version, segment, true)
+}
+
+func assertProcessPauseSimulation(t *testing.T, result workflow.RunResult, code int, kind workflow.InterruptKind, version, segment int, simulated bool) {
+	t.Helper()
 	if code != 10 || result.OK || result.Status != workflow.StatusInterrupted || result.Error != nil ||
 		result.State.Status != workflow.StatusInterrupted || result.State.Error != nil || !result.Trace.FinishedAt.IsZero() || len(result.Trace.Events) == 0 ||
 		result.Interrupt == nil || result.Interrupt.Kind != kind || result.Interrupt.PlanVersion != version ||
-		result.Interrupt.InterruptID == "" || result.ResumeCount != segment || !result.Simulated || result.ExecutorMode != "hybrid" {
+		result.Interrupt.InterruptID == "" || result.ResumeCount != segment || result.Simulated != simulated || result.ExecutorMode != "hybrid" {
 		t.Fatalf("expected pause for %q v%d, segment %d, got exit %d and %+v", kind, version, segment, code, result)
 	}
 	last := result.Trace.Events[len(result.Trace.Events)-1]
@@ -1138,7 +1143,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 6 || metadata.GraphVersion != "csm-p7a-v1" {
+			metadata.StorageSchemaVersion != 7 || metadata.GraphVersion != "csm-p7b-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1492,7 +1497,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 6 || meta.GraphVersion != "csm-p7a-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 7 || meta.GraphVersion != "csm-p7b-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Codex metadata or leaked credentials")
 			}
@@ -2218,7 +2223,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	t.Setenv("CSM_CONFIG", "")
 	root := t.TempDir()
 	t.Setenv("CSM_STATE_DIR", root)
-	store, err := storage.New(root, "csm-p7a-v1")
+	store, err := storage.New(root, "csm-p7b-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2274,7 +2279,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corrupt, "run.json"), []byte(`{"storage_schema_version":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for version := 1; version <= 5; version++ {
+	for version := 1; version <= 6; version++ {
 		id := fmt.Sprintf("legacy-%d", version)
 		path := filepath.Join(root, id)
 		if err := os.Mkdir(path, 0o700); err != nil {
@@ -2298,7 +2303,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	var list storage.RunListResult
 	readDiscovery(t, 0, &list, "runs", "list", "--state-dir", root)
-	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "corrupt", "uncommitted"}
+	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6", "corrupt", "uncommitted"}
 	if list.StateDir != root || list.Total != len(wantOrder) || len(list.Runs) != len(wantOrder) {
 		t.Fatalf("list: %+v", list)
 	}
@@ -2311,7 +2316,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 6 || item.GraphVersion != "csm-p7a-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 7 || item.GraphVersion != "csm-p7b-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -2327,7 +2332,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 			t.Errorf("trace error item %s: %+v", id, item)
 		}
 	}
-	for i, id := range []string{"legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5"} {
+	for i, id := range []string{"legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6"} {
 		item := items[id]
 		if item.Compatible || !item.Readable || item.StorageSchemaVersion != i+1 || !strings.Contains(item.Error, "incompatible") {
 			t.Errorf("legacy item %s: %+v", id, item)
@@ -2682,7 +2687,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runs, err := storage.New(state, "csm-p7a-v1")
+	runs, err := storage.New(state, "csm-p7b-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3290,7 +3295,7 @@ func testWorktreeBuilderGitViolation(t *testing.T, binary string) {
 				!slices.Equal(got.Trace.NodeSequence, []string{"planner", "builder"}) || got.State.CodeCheckpoint != nil {
 				t.Fatalf("Builder Git operation entered the checkpoint chain: %+v", got)
 			}
-			store, err := storage.New(run.stateDir, "csm-p7a-v1")
+			store, err := storage.New(run.stateDir, "csm-p7b-v1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3558,7 +3563,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 		aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort", "--reason=user abandoned")
 		assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
 
-		store, err := storage.New(run.stateDir, "csm-p7a-v1")
+		store, err := storage.New(run.stateDir, "csm-p7b-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3623,7 +3628,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			t.Fatalf("status failed: %+v", status)
 		}
 		spec := status.WorkspaceSpec
-		store, err := storage.New(run.stateDir, "csm-p7a-v1")
+		store, err := storage.New(run.stateDir, "csm-p7b-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3910,7 +3915,7 @@ fi
 		}
 	})
 
-	t.Run("legacy schema 6 run without git_ref stays readable and fails closed if GC pruned", func(t *testing.T) {
+	t.Run("legacy schema 6 run without git_ref stays listed and fails closed", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, `
 if [ ! -f "$0.step" ]; then
 	printf '1' > "$0.step"
@@ -3919,7 +3924,7 @@ else
 	printf 'legacy final\n' > final.txt
 fi
 `+successfulCodexVersionFixtureBuild)
-		repo, base := initWorktreeFixtureRepo(t)
+		repo, _ := initWorktreeFixtureRepo(t)
 		args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
 		plan1, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPause(t, plan1, code, workflow.InterruptPlanRequired, 1, 0)
@@ -3955,45 +3960,27 @@ fi
 			t.Fatal(err)
 		}
 		meta.CodeCheckpointsSHA256 = hex.EncodeToString(sum[:])
+		meta.StorageSchemaVersion, meta.GraphVersion = 6, "csm-p7a-v1"
 		metaData, err := json.MarshalIndent(meta, "", "  ")
 		if err != nil {
 			t.Fatal(err)
 		}
 		writeWorktreeFixtureFile(t, metaPath, string(metaData)+"\n")
 
-		// While the unpinned commit is still in reflogs, legacy inspection and diff continue to work without forging refs.
 		status, code := run.status(t)
-		if code != 0 || status.Status != workflow.StatusCompleted {
+		if code != 1 || status.Error == nil || !strings.Contains(status.Error.Message, "storage schema version 6") {
 			t.Fatalf("legacy schema 6 status exit %d: %+v", code, status)
 		}
-		var diff runDiffResult
-		runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id, "--from", "base", "--to", "cp-001")
-		if !strings.Contains(diff.Patch, "+legacy rolled back") {
-			t.Fatalf("legacy diff before GC = %+v", diff)
+		rejected, code := run.resume(t, rev2.Interrupt.InterruptID, "--decision=approve", "--summary=Approve")
+		assertRejected(t, rejected, code, "invalid_run_state")
+		var list storage.RunListResult
+		runProcessDiscovery(t, binary, 0, &list, "runs", "list")
+		if len(list.Runs) != 1 || list.Runs[0].Compatible || !list.Runs[0].Readable {
+			t.Fatalf("legacy schema 6 list = %+v", list)
 		}
 		if refs := worktreeFixtureGit(t, repo, "for-each-ref", "refs/csm/"+run.id+"/"); refs != "" {
 			t.Fatalf("inspection fabricated refs for legacy run: %s", refs)
 		}
-
-		// After reflog expiry + GC prunes the unpinned rolled-back commit, diff fails closed cleanly while metadata remains readable.
-		worktreeFixtureGit(t, repo, "reflog", "expire", "--expire-unreachable=now", "--all")
-		worktreeFixtureGit(t, repo, "gc", "--prune=now", "--quiet")
-		var loaded workflow.CodeCheckpointManifest
-		runProcessDiscovery(t, binary, 0, &loaded, "runs", "checkpoints", "--run-id", run.id)
-		if len(loaded.Checkpoints) != 2 || loaded.Checkpoints[0].GitRef != "" {
-			t.Fatalf("legacy manifest after GC = %+v", loaded)
-		}
-		var failure struct{ Error workflow.ErrorInfo }
-		runProcessDiscovery(t, binary, 1, &failure, "runs", "diff", "--run-id", run.id, "--from", "base", "--to", "cp-001")
-		if failure.Error.Code != "git_diff" || !strings.Contains(failure.Error.Message, "pruned by Git GC") {
-			t.Fatalf("expected clear GC-pruned diff error for legacy unpinned cp-001, got %+v", failure)
-		}
-		// Active delivered cp-002 is still reachable from refs/heads/csm/<run_id>.
-		runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id, "--from", "base", "--to", "cp-002")
-		if !strings.Contains(diff.Patch, "+legacy final") {
-			t.Fatalf("legacy active cp-002 diff after GC = %+v", diff)
-		}
-		_ = base
 	})
 }
 
@@ -4057,4 +4044,397 @@ func assertWorktreeFixtureAbsent(t *testing.T, path string) {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected absent path %s, got %v", path, err)
 	}
+}
+
+func TestCrossProcessP7bCommandVerification(t *testing.T) {
+	binary := buildCSM(t)
+	t.Run("first pass with locked spec and repeatable shorthand", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, "printf 'new code\n' > implementation.txt\n"+successfulCodexVersionFixtureBuild)
+		repo, _ := initWorktreeFixtureRepo(t)
+		specPath := filepath.Join(t.TempDir(), "verify.json")
+		writeWorktreeFixtureFile(t, specPath, `[{"id":"implemented","kind":"custom","argv":["test","-f","implementation.txt"]}]`)
+		args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external",
+			"--verifier-mode=command", "--verify-spec", specPath, "--verify-cmd=true", "--verify-cmd=true", "--verify-timeout=10s")
+		plan, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessPauseSimulation(t, plan, code, workflow.InterruptPlanRequired, 1, 0, false)
+		pause, code := run.resumeWorktree(t, plan, "--plan-json", `{"summary":"Plan","steps":["Implement"],"verification_commands":[{"id":"plan-extra","kind":"custom","argv":["true"]}]}`)
+		assertProcessPauseSimulation(t, pause, code, workflow.InterruptReviewRequired, 1, 1, false)
+		if pause.Simulated {
+			t.Fatal("real Builder, command Verifier and external roles reported simulation")
+		}
+		done, code := run.resumeWorktree(t, pause, "--decision=approve", "--summary=Approved")
+		assertVerifiedDelivery(t, done, code, "verify-001")
+		cp := done.State.CodeCheckpoint
+		if head := worktreeFixtureGit(t, repo, "rev-parse", cp.GitRef); head != done.Delivery.FinalCommit {
+			t.Fatalf("private checkpoint ref = %q", head)
+		}
+		t.Setenv("PATH", t.TempDir())
+		status, code := run.status(t)
+		if code != 0 || status.LastVerification == nil || len(status.VerifierConfig.Commands) != 3 {
+			t.Fatalf("subprocess-free status exit %d: %+v", code, status)
+		}
+		report := readVerificationReports(t, run, 1)[0]
+		if !report.Passed || len(report.Results) != 4 || report.Commands[0].Source != "cli" || report.Commands[3].Source != "plan" {
+			t.Fatalf("unexpected persisted command order: %+v", report)
+		}
+		assertExecutorFileMode(t, verificationFixtureReportPath(run, report.VerifyID), 0600)
+	})
+
+	for _, action := range []string{"new", "continue"} {
+		t.Run("fail then repair with "+action+" session and review revise", func(t *testing.T) {
+			run, fixture := newWorktreeFixtureRun(t, binary, `
+printf '%s\n' "$*" >> "$0.args"
+if [ -f implementation.txt ]; then
+    printf 'passes verification\n' >> implementation.txt
+else
+    printf 'first attempt\n' > implementation.txt
+fi
+`+successfulCodexVersionFixtureBuild)
+			repo, _ := initWorktreeFixtureRepo(t)
+			args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command",
+				"--verify-cmd=grep -q 'passes verification' implementation.txt")
+			if action == "continue" {
+				args = append(args, "--verify-repair-session-action=continue")
+			}
+			first, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+			assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 0)
+			if first.State.Quotas.VerifyReworkCount != 1 || first.State.CodeCheckpoint.Kind != workflow.CodeCheckpointPostVerifyRepair ||
+				!strings.Contains(first.State.BuildResult.Feedback, "cli-001: command_failed (exit 1)") {
+				t.Fatalf("repair did not receive deterministic command evidence: %+v", first.State)
+			}
+			second, code := run.resumeWorktree(t, first, "--decision=revise", "--summary=Revise", "--feedback=Add more coverage")
+			assertProcessPause(t, second, code, workflow.InterruptReviewRequired, 1, 1)
+			if second.State.CodeCheckpoint.CommitSHA == first.State.CodeCheckpoint.CommitSHA ||
+				second.State.CodeCheckpoint.Kind != workflow.CodeCheckpointPostReviewRepair {
+				t.Fatalf("review repair did not advance the checkpoint: %+v", second.State.CodeCheckpoint)
+			}
+			done, code := run.resumeWorktree(t, second, "--decision=approve", "--summary=Approved")
+			assertVerifiedDelivery(t, done, code, "verify-003")
+			reports := readVerificationReports(t, run, 3)
+			if reports[0].FailureKind != "command_failed" || !reports[1].Passed || !reports[2].Passed ||
+				reports[1].VerifiedCommit != first.State.CodeCheckpoint.CommitSHA || reports[2].VerifiedCommit != second.State.CodeCheckpoint.CommitSHA {
+				t.Fatalf("verification did not follow the checkpoint chain: %+v", reports)
+			}
+			launches := strings.Split(strings.TrimSpace(string(readExecutorFile(t, fixture+".args"))), "\n")
+			if len(launches) != 3 || strings.Contains(launches[0], "resume") ||
+				strings.Contains(launches[1], "resume") != (action == "continue") || strings.Contains(launches[2], "resume") {
+				t.Fatalf("unexpected build/repair sessions: %q", launches)
+			}
+		})
+	}
+
+	t.Run("verification rework budget exhausted", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, successfulCodexVersionFixtureBuild)
+		repo, _ := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command", "--verify-cmd=false", "--max-verify-reworks=1")
+		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessTerminal(t, done, code, 2, workflow.StatusVerifyReworkBudgetExhausted)
+		if done.State.Quotas.VerifyReworkCount != 1 || done.Error.Code != string(workflow.StatusVerifyReworkBudgetExhausted) {
+			t.Fatalf("unexpected budget outcome: %+v", done)
+		}
+		readVerificationReports(t, run, 2)
+	})
+
+	for _, scenario := range []struct {
+		name, goArgs, failure string
+		allowSkip             bool
+	}{
+		{"test skip rejected", "", "test_skipped", false},
+		{"test skip allowed", "", "", true},
+		{"zero tests rejected", "-run ^NoMatch$", "zero_tests_executed", false},
+		{"mixed packages pass", "-run ^TestWorks$", "", false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			run, fixture := newWorktreeFixtureRun(t, binary,
+				"printf '\\n// Builder updated the test file.\\n' >> checks/check_test.go\n"+successfulCodexVersionFixtureBuild)
+			repo := initCommandGoRepo(t)
+			argv := append([]string{"go", "test", "-C", "checks"}, strings.Fields(scenario.goArgs)...)
+			argv = append(argv, "./...")
+			spec, err := json.Marshal(workflow.VerifyCommandSpec{ID: "go-tests", Kind: "test", Argv: argv, AllowSkip: scenario.allowSkip})
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command", "--verify-spec", string(spec), "--max-verify-reworks=1")
+			done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+			attempts := 1
+			if scenario.failure != "" {
+				assertProcessTerminal(t, done, code, 2, workflow.StatusVerifyReworkBudgetExhausted)
+				if done.State.Quotas.VerifyReworkCount != 1 {
+					t.Fatal("test guard did not request repair")
+				}
+				attempts++
+			} else {
+				assertVerifiedDelivery(t, done, code, "verify-001")
+			}
+			report := readVerificationReports(t, run, attempts)[0]
+			result := report.Results[0]
+			if string(report.FailureKind) != scenario.failure || result.ExitCode != 0 ||
+				!slices.Equal(result.EffectiveArgv[:6], []string{"go", "test", "-C", "checks", "-json", "-count=1"}) ||
+				!slices.Equal(report.ChangedTestFiles, []string{"checks/check_test.go"}) ||
+				!slices.Equal(result.TestStats.PackagesNoTests, []string{"example.test/checks/empty"}) {
+				t.Fatalf("unexpected Go test guard evidence: %+v", report)
+			}
+		})
+	}
+
+	t.Run("tampered report blocks status listing resume and final delivery", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, successfulCodexVersionFixtureBuild)
+		repo, _ := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command", "--verify-cmd=true")
+		pause, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessPause(t, pause, code, workflow.InterruptReviewRequired, 1, 0)
+		path := verificationFixtureReportPath(run, "verify-001")
+		original := readExecutorFile(t, path)
+		writeWorktreeFixtureFile(t, path, string(original)+"\n")
+		before := run.files(t)
+		status, code := run.status(t)
+		if code != 1 || status.Error == nil || status.Error.Code != "verification_integrity_error" {
+			t.Fatalf("status accepted corrupted evidence: %+v", status)
+		}
+		var reportFailure struct{ Error workflow.ErrorInfo }
+		runProcessDiscovery(t, binary, 1, &reportFailure, "runs", "verification", "--run-id", run.id)
+		if reportFailure.Error.Code != "verification_integrity_error" {
+			t.Fatalf("report listing accepted corrupted evidence: %+v", reportFailure)
+		}
+		rejected, code := run.resume(t, pause.Interrupt.InterruptID, "--decision=approve", "--summary=Approve")
+		assertRejected(t, rejected, code, "verification_integrity_error")
+		run.checkFiles(t, before)
+
+		writeWorktreeFixtureFile(t, path, string(original))
+		manager := startP7bDelivery(t, run)
+		writeWorktreeFixtureFile(t, path, string(original)+"\n")
+		if _, err := manager.FinalizeDelivery(t.Context(), pause.State.Clone()); executorErrorCode(err, "") != "verification_integrity_error" {
+			t.Fatalf("final delivery accepted corrupted evidence: %v", err)
+		}
+	})
+
+	t.Run("worktree mutation stops verification and preserves the evidence", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, successfulCodexVersionFixtureBuild)
+		repo, _ := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command",
+			"--verify-cmd=touch mutated.txt", "--verify-cmd=touch later.txt")
+		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessTerminal(t, done, code, 1, workflow.StatusFailed)
+		if done.Error.Code != "verification_worktree_mutated" || done.State.Quotas.VerifyReworkCount != 0 || done.State.VerifyResult != nil {
+			t.Fatalf("mutation did not fail closed: %+v", done)
+		}
+		status, code := run.status(t)
+		if code != 0 || status.LastVerification == nil {
+			t.Fatalf("mutation state is unreadable: %+v", status)
+		}
+		root := status.WorkspaceSpec.WorktreePath
+		if _, err := os.Stat(filepath.Join(root, "mutated.txt")); err != nil {
+			t.Fatal("mutation evidence was cleaned:", err)
+		}
+		assertWorktreeFixtureAbsent(t, filepath.Join(root, "later.txt"))
+		report := readVerificationReports(t, run, 1)[0]
+		if report.Passed || !report.Integrity.WorktreeMutated || report.FailureKind != "worktree_mutated" || len(report.Results) != 1 {
+			t.Fatalf("unexpected mutation report: %+v", report)
+		}
+	})
+
+	t.Run("index mutation is preserved and fails closed", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, successfulCodexVersionFixtureBuild)
+		repo, _ := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command",
+			"--verify-cmd=git update-index --assume-unchanged source.txt")
+		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessTerminal(t, done, code, 1, workflow.StatusFailed)
+		if done.Error.Code != "verification_worktree_mutated" || done.State.Quotas.VerifyReworkCount != 0 {
+			t.Fatalf("index mutation did not fail closed: %+v", done)
+		}
+		status, code := run.status(t)
+		if code != 0 {
+			t.Fatalf("mutation status exit %d: %+v", code, status)
+		}
+		if got := worktreeFixtureGit(t, status.WorkspaceSpec.WorktreePath, "ls-files", "-v", "source.txt"); got != "h source.txt" {
+			t.Fatalf("verification state was reset: %q", got)
+		}
+		report := readVerificationReports(t, run, 1)[0]
+		if !report.Integrity.WorktreeMutated || report.Results[0].ExitCode != 0 {
+			t.Fatalf("index mutation evidence was lost: %+v", report)
+		}
+	})
+
+	t.Run("replan rollback preserves CLI commands and requires a new report", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, `
+if [ ! -f "$0.first" ]; then
+    touch "$0.first"
+    printf 'first plan\n' > first.txt
+else
+    test ! -e first.txt
+    printf 'second plan\n' > second.txt
+fi
+`+successfulCodexVersionFixtureBuild)
+		repo, _ := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command", "--verify-cmd=test -f source.txt",
+			"--planner-mode=external", "--reviewer-mode=external")
+		plan1, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessPauseSimulation(t, plan1, code, workflow.InterruptPlanRequired, 1, 0, false)
+		review1, code := run.resumeWorktree(t, plan1, "--plan-json", externalPlanJSON)
+		assertProcessPauseSimulation(t, review1, code, workflow.InterruptReviewRequired, 1, 1, false)
+		plan2, code := run.resumeWorktree(t, review1, "--decision=replan", "--summary=Replan", "--rollback-to=base")
+		assertProcessPauseSimulation(t, plan2, code, workflow.InterruptPlanRequired, 2, 2, false)
+		if plan2.State.VerifyResult != nil {
+			t.Fatal("replan exposed stale verification")
+		}
+		before := run.files(t)
+		rejected, code := run.resumeWorktree(t, plan2, "--plan-json",
+			`{"summary":"Shadow the locked command","steps":["Build"],"verification_commands":[{"id":"cli-001","kind":"custom","argv":["true"],"allow_skip":true}]}`)
+		assertRejected(t, rejected, code, "invalid_resume")
+		run.checkFiles(t, before)
+		review2, code := run.resumeWorktree(t, plan2, "--plan-json", externalPlanJSON)
+		assertProcessPauseSimulation(t, review2, code, workflow.InterruptReviewRequired, 2, 3, false)
+		done, code := run.resumeWorktree(t, review2, "--decision=approve", "--summary=Approved")
+		assertVerifiedDelivery(t, done, code, "verify-002")
+		reports := readVerificationReports(t, run, 2)
+		if reports[0].PlanVersion != 1 || reports[1].PlanVersion != 2 ||
+			reports[0].CommandSetSHA256 != reports[1].CommandSetSHA256 || reports[0].VerifiedCommit == reports[1].VerifiedCommit ||
+			!slices.Equal(reports[1].Results[0].Argv, []string{"test", "-f", "source.txt"}) {
+			t.Fatalf("locked replan evidence: %+v", reports)
+		}
+	})
+
+	t.Run("validly hashed evidence for another commit cannot deliver", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, "printf 'commit\n' > changed.txt\n"+successfulCodexVersionFixtureBuild)
+		repo, base := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command", "--verify-cmd=true")
+		pause, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessPause(t, pause, code, workflow.InterruptReviewRequired, 1, 0)
+		manager := startP7bDelivery(t, run)
+		state := pause.State.Clone()
+		state.VerifyResult.Report.VerifiedCommit = base
+		data, err := json.Marshal(state.VerifyResult.Report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeWorktreeFixtureFile(t, verificationFixtureReportPath(run, "verify-001"), string(data))
+		sum := sha256.Sum256(data)
+		state.VerifyResult.ReportSHA256 = hex.EncodeToString(sum[:])
+		metaPath := filepath.Join(run.stateDir, run.id, "run.json")
+		var meta storage.RunMetadata
+		if err := json.Unmarshal(readExecutorFile(t, metaPath), &meta); err != nil {
+			t.Fatal(err)
+		}
+		meta.LastVerification.VerifiedCommit = base
+		meta.LastVerification.ReportSHA256 = state.VerifyResult.ReportSHA256
+		meta.VerificationHistory[0] = *meta.LastVerification
+		data, err = json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeWorktreeFixtureFile(t, metaPath, string(data))
+		if _, err := manager.FinalizeDelivery(t.Context(), state); executorErrorCode(err, "") != "unverified_delivery" {
+			t.Fatalf("final gate accepted a different verified commit: %v", err)
+		}
+	})
+
+	t.Run("direct mode explicitly has no Git binding", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		result, code := run.run(t, "--workspace-mode=direct", "--workspace", t.TempDir(), "--verifier-mode=command", "--verify-cmd=true")
+		assertProcessTerminal(t, result, code, 0, workflow.StatusCompleted)
+		if result.Delivery == nil || result.Delivery.GitCommitBound || result.Delivery.VerifiedCommit != "" ||
+			!strings.Contains(result.Delivery.VerificationNote, "no Git commit binding or final delivery gate") {
+			t.Fatalf("direct mode delivery: %+v", result.Delivery)
+		}
+		report := readVerificationReports(t, run, 1)[0]
+		if report.GitCommitBound || report.VerifiedCommit != "" || !report.Passed {
+			t.Fatalf("direct mode report: %+v", report)
+		}
+	})
+
+	t.Run("command cancellation saves evidence without consuming quota", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		result, code := run.run(t, "--workspace-mode=direct", "--workspace", t.TempDir(), "--verifier-mode=command",
+			"--verify-cmd=sleep 60", "--verify-cmd=true", "--timeout=1s")
+		assertProcessTerminal(t, result, code, 130, workflow.StatusCanceled)
+		if result.Error.Code != "canceled" || result.State.Quotas.VerifyReworkCount != 0 {
+			t.Fatalf("unexpected cancellation: %+v", result)
+		}
+		report := readVerificationReports(t, run, 1)[0]
+		if report.FailureKind != "canceled" || len(report.Results) != 1 {
+			t.Fatalf("unexpected canceled attempt evidence: %+v", report)
+		}
+	})
+
+	t.Run("mock verifier never reports verified code", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, successfulCodexVersionFixtureBuild)
+		repo, _ := initWorktreeFixtureRepo(t)
+		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(run, repo, fixture)...)
+		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+		if done.Delivery == nil || done.Delivery.CodeVerified || done.Delivery.GitCommitBound ||
+			done.Delivery.VerifiedCommit != "" || !done.Simulated {
+			t.Fatalf("mock verifier delivery: %+v", done.Delivery)
+		}
+		readVerificationReports(t, run, 0)
+	})
+}
+
+func assertVerifiedDelivery(t *testing.T, result workflow.RunResult, code int, id string) {
+	t.Helper()
+	assertProcessTerminal(t, result, code, 0, workflow.StatusCompleted)
+	delivery := result.Delivery
+	if delivery == nil || delivery.VerificationMode != workflow.RoleModeCommand || !delivery.CodeVerified ||
+		!delivery.GitCommitBound || delivery.FinalCommit == "" || delivery.FinalCommit != delivery.VerifiedCommit ||
+		delivery.VerificationReportID != id || len(delivery.VerificationReportSHA256) != 64 {
+		t.Fatalf("invalid verified delivery: %+v", delivery)
+	}
+}
+
+func verificationFixtureReportPath(run processRun, id string) string {
+	return filepath.Join(run.stateDir, run.id, "artifacts", id, "report.json")
+}
+
+func readVerificationReports(t *testing.T, run processRun, count int) []workflow.VerificationReport {
+	t.Helper()
+	var result struct {
+		Reports          []workflow.VerificationReport   `json:"reports"`
+		LastVerification *workflow.VerificationReportRef `json:"last_verification"`
+	}
+	runProcessDiscovery(t, run.binary, 0, &result, "runs", "verification", "--run-id", run.id)
+	if len(result.Reports) != count || (result.LastVerification != nil) != (count > 0) {
+		t.Fatalf("unexpected reports: %+v", result)
+	}
+	return result.Reports
+}
+
+func initCommandGoRepo(t *testing.T) string {
+	t.Helper()
+	repo, _ := initWorktreeFixtureRepo(t)
+	checks := filepath.Join(repo, "checks")
+	if err := os.MkdirAll(filepath.Join(checks, "empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeWorktreeFixtureFile(t, filepath.Join(checks, "go.mod"), "module example.test/checks\n\ngo 1.27.2\n")
+	writeWorktreeFixtureFile(t, filepath.Join(checks, "check_test.go"), "package checks\nimport \"testing\"\nfunc TestWorks(t *testing.T) {}\nfunc TestSkipped(t *testing.T) { t."+"Skip(\"fixture\") }\n")
+	writeWorktreeFixtureFile(t, filepath.Join(checks, "empty", "empty.go"), "package empty\n")
+	worktreeFixtureGit(t, repo, "add", "-A")
+	worktreeFixtureGit(t, repo, "commit", "-qm", "Verification fixtures")
+	return repo
+}
+
+func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
+	t.Helper()
+	store, err := storage.New(run.stateDir, "csm-p7b-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.LockRun(run.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	snapshot, err := store.ValidateForResume(run.id, "csm-p7b-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := savedWorktreeSpec(store, snapshot.Metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkRunning(run.id); err != nil {
+		t.Fatal(err)
+	}
+	return &worktreeCodeManager{store: store, spec: spec, snapshot: snapshot.Metadata.WorkspaceSpec,
+		manifest: *snapshot.CodeCheckpoints, manifestSHA: snapshot.Metadata.CodeCheckpointsSHA256}
 }

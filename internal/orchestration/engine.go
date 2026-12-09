@@ -262,7 +262,7 @@ func (run *runData) finish() workflow.RunResult {
 func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResult {
 	state := run.state.Clone()
 	result := workflow.RunResult{
-		OK: state.Status == workflow.StatusCompleted, Simulated: run.components.Simulated,
+		OK: state.Status == workflow.StatusCompleted, Simulated: run.modes.AnySimulatedWithBuilder(false),
 		ExecutorMode: run.components.ExecutorMode, TaskID: state.TaskID, Status: state.Status,
 		RunID: run.id, RoleModes: run.modes, Interrupt: pending, ResumeCount: run.resumeCount,
 		State: state, Trace: run.trace.result(), Error: state.Error, Delivery: state.Delivery,
@@ -270,6 +270,9 @@ func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResul
 	if run.modes.ExecutorMode() != "mock" {
 		result.ExecutorMode = run.modes.ExecutorMode()
 		result.Simulated = result.Simulated || run.modes.AnySimulatedWithBuilder(state.BuildResult != nil && state.BuildResult.Simulated)
+	}
+	if builder, ok := run.components.Builder.(interface{ IsSimulated() bool }); ok && builder.IsSimulated() {
+		result.Simulated = true
 	}
 	if state.BuildResult != nil && state.BuildResult.Simulated {
 		result.Simulated = true
@@ -289,6 +292,7 @@ func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResul
 
 func plan(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, plannerNode, func(state *workflow.State) (string, error) {
+		state.VerifyResult = nil
 		input := workflow.PlannerInput{
 			TaskID: state.TaskID, Requirement: state.Requirement,
 			PlanVersion: state.PlanVersion + 1, Feedback: state.LastFeedback,
@@ -319,6 +323,9 @@ func plan(ctx context.Context, _ graphSignal) (graphSignal, error) {
 			}
 			output.Plan.Version = input.PlanVersion
 		}
+		if err := output.Plan.ValidateVerificationCommands(); err != nil {
+			return "", err
+		}
 		accepted := output.Plan.Clone()
 		state.Plan, state.PlanVersion = &accepted, accepted.Version
 		state.PlanHistory = append(state.PlanHistory, accepted.Clone())
@@ -329,6 +336,7 @@ func plan(ctx context.Context, _ graphSignal) (graphSignal, error) {
 
 func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, builderNode, func(state *workflow.State) (string, error) {
+		state.VerifyResult = nil
 		run := currentRun(ctx)
 		input := workflow.BuilderInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(),
@@ -391,8 +399,10 @@ func verify(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, verifierNode, func(state *workflow.State) (string, error) {
 		output, err := currentRun(ctx).components.Verifier.Verify(ctx, workflow.VerifierInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(), BuildResult: state.BuildResult.Clone(),
+			CodeCheckpoint: state.CodeCheckpoint.Clone(),
 		})
 		if err != nil {
+			state.VerifyResult = nil
 			return "", err
 		}
 		state.VerifyResult = &output
@@ -404,7 +414,7 @@ func review(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, reviewerNode, func(state *workflow.State) (string, error) {
 		input := workflow.ReviewerInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(),
-			BuildResult: state.BuildResult.Clone(), VerifyResult: *state.VerifyResult,
+			BuildResult: state.BuildResult.Clone(), VerifyResult: state.VerifyResult.Clone(),
 			CodeCheckpoint: state.CodeCheckpoint.Clone(),
 		}
 		run := currentRun(ctx)
@@ -449,14 +459,23 @@ func finalize(ctx context.Context, _ graphSignal) (workflow.State, error) {
 	var result workflow.State
 	_, err := updateState(ctx, finalizeNode, func(state *workflow.State) (string, error) {
 		if state.Status == workflow.StatusRunning {
-			state.Status = workflow.StatusCompleted
-		}
-		if manager := currentRun(ctx).components.CodeManager; manager != nil && state.Status == workflow.StatusCompleted {
-			delivery, err := manager.FinalizeDelivery(ctx, state.Clone())
-			if err != nil {
-				return "", err
+			run := currentRun(ctx)
+			if manager := run.components.CodeManager; manager != nil {
+				delivery, err := manager.FinalizeDelivery(ctx, state.Clone())
+				if err != nil {
+					return "", err
+				}
+				state.Delivery = delivery
+			} else if run.modes.Verifier == workflow.RoleModeCommand && state.VerifyResult.Report != nil {
+				report := state.VerifyResult.Report
+				state.Delivery = &workflow.DeliverySummary{
+					VerificationMode: workflow.RoleModeCommand, CodeVerified: report.Passed,
+					VerificationReportID: report.VerifyID, VerificationReportSHA256: state.VerifyResult.ReportSHA256,
+					VerificationNote: "Command verification passed in direct mode. Direct mode has no Git commit binding or final delivery gate.",
+					Limitations:      report.SecurityBoundary.Notes,
+				}
 			}
-			state.Delivery = delivery
+			state.Status = workflow.StatusCompleted
 		}
 		result = state.Clone()
 		return "Final workflow state recorded.", nil

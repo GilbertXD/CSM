@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/verifier"
 )
 
 var (
@@ -42,7 +43,7 @@ func (modes RoleModes) Validate() error {
 	}{
 		{"planner", modes.Planner, RoleModeExternal},
 		{"builder", modes.Builder, RoleModeExecutor},
-		{"verifier", modes.Verifier, ""},
+		{"verifier", modes.Verifier, RoleModeCommand},
 		{"reviewer", modes.Reviewer, RoleModeExternal},
 	} {
 		if role.mode != RoleModeMock && role.mode != role.alternate {
@@ -68,6 +69,12 @@ func (req RunRequest) Validate() error {
 	}
 	if err := req.RoleModes.Validate(); err != nil {
 		return err
+	}
+	if err := req.VerifierConfig.Validate(req.RoleModes.WithDefaults().Verifier); err != nil {
+		return err
+	}
+	if req.VerifierConfig.VerifyRepairSessionAction == SessionActionContinue && req.RoleModes.Builder != RoleModeExecutor {
+		return errors.New("verification repair session continuation requires an executor Builder")
 	}
 	if err := req.ExecutorSelection.Validate(); err != nil {
 		return err
@@ -170,7 +177,7 @@ func (m CodeCheckpointManifest) Validate(runID string) error {
 			len(cp.CommitSHA) != len(m.BaseCommit) || cp.EmptyDiff != (cp.CommitSHA == cp.ParentSHA) {
 			return fmt.Errorf("invalid code checkpoint at position %d", i+1)
 		}
-		if cp.GitRef != "" && cp.GitRef != CodeCheckpointRef(runID, cp.ID) {
+		if cp.GitRef != CodeCheckpointRef(runID, cp.ID) {
 			return fmt.Errorf("code checkpoint %s has invalid git ref %q", cp.ID, cp.GitRef)
 		}
 		if _, ok := knownCommits[cp.ParentSHA]; !ok {
@@ -339,6 +346,9 @@ func ValidateResumePayload(pending PendingInterrupt, payload ResumePayload) erro
 			return errors.New("pending planner interrupt requires only a plan output")
 		}
 		plan := payload.PlanOutput.Plan
+		if err := plan.ValidateVerificationCommands(); err != nil {
+			return err
+		}
 		if strings.TrimSpace(plan.Summary) == "" {
 			return errors.New("plan summary must contain non-whitespace text")
 		}
@@ -371,4 +381,31 @@ func validCodeCheckpointID(id string) bool {
 	digits, ok := strings.CutPrefix(id, "cp-")
 	seq, err := strconv.ParseUint(digits, 10, 64)
 	return ok && err == nil && seq > 0 && fmt.Sprintf("cp-%03d", seq) == id
+}
+
+func (c VerifierConfig) Validate(mode RoleMode) error {
+	if mode != RoleModeCommand && !c.IsZero() {
+		return errors.New("verification command settings require command mode")
+	}
+	switch c.VerifyRepairSessionAction {
+	case "", SessionActionNew, SessionActionContinue:
+	default:
+		return errors.New("verification repair session action must be new or continue")
+	}
+	if err := verifier.ValidateTimeoutMs(c.DefaultTimeoutMs); err != nil {
+		return err
+	}
+	if len(c.Commands) != 0 {
+		_, _, err := verifier.MergeCommands(c.Commands, nil)
+		return err
+	}
+	return nil
+}
+
+func (p Plan) ValidateVerificationCommands() error {
+	if len(p.VerificationCommands) == 0 {
+		return nil
+	}
+	_, _, err := verifier.MergeCommands(nil, p.VerificationCommands)
+	return err
 }

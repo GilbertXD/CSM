@@ -4,6 +4,7 @@ import (
 	"flag"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -41,6 +42,8 @@ func flagSpec(name string, value any, required bool, description string) FlagSpe
 	switch value.(type) {
 	case string:
 		kind = "string"
+	case []string:
+		kind = "slice"
 	case bool:
 		kind = "bool"
 	case int:
@@ -103,6 +106,11 @@ func runFlags(adapterFlags []FlagSpec) []FlagSpec {
 		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
 		flagSpec("run-id", "", false, "new run identifier (generated if omitted)"),
 		stateDirFlag,
+		flagSpec("verifier-mode", "mock", false, "verifier mode (mock or command)"),
+		flagSpec("verify-spec", "", false, "verification command JSON object, array, or file"),
+		flagSpec("verify-cmd", []string{}, false, "trusted command argv shorthand (repeatable)"),
+		flagSpec("verify-timeout", 2*time.Minute, false, "default timeout per verification command"),
+		flagSpec("verify-repair-session-action", "new", false, "verification repair Builder session action (new or continue)"),
 		flagSpec("planner-mode", string(workflow.RoleModeMock), false, "Planner mode (mock or external)"),
 		flagSpec("reviewer-mode", string(workflow.RoleModeMock), false, "Reviewer mode (mock or external)"),
 	}, builderFlags, []FlagSpec{
@@ -291,7 +299,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 			},
 			{
 				Name: "runs", Summary: "Discover saved runs and review or clean up code delivery.",
-				Usage: "csm runs <list|inspect|checkpoints|diff|cleanup> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
+				Usage: "csm runs <list|inspect|verification|checkpoints|diff|cleanup> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List saved runs, including entries with incompatible or unreadable state.",
@@ -307,6 +315,11 @@ func commandTree(reg *registry.Registry) CommandSpec {
 						Name: "inspect", Summary: "Read a run's state, trace, interrupt, token usage, and code delivery.",
 						Usage: "csm runs inspect --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
 						AliasFor: "status", Examples: []string{"csm runs inspect --run-id example"},
+					},
+					{
+						Name: "verification", Summary: "Read integrity-checked command verification reports.",
+						Usage: "csm runs verification --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+						Examples: []string{"csm runs verification --run-id example"},
 					},
 					{
 						Name: "checkpoints", Summary: "Read the code checkpoint and rollback history of a managed worktree.",
@@ -348,6 +361,8 @@ func (cmd *CommandSpec) newFlagSet() *flag.FlagSet {
 	for _, specs := range [][]FlagSpec{helpFlags, cmd.Flags} {
 		for _, spec := range specs {
 			switch value := spec.Default.(type) {
+			case []string:
+				flags.Var(new(repeatableStrings), spec.Name, spec.Description)
 			case string:
 				flags.String(spec.Name, value, spec.Description)
 			case bool:
@@ -364,4 +379,18 @@ func (cmd *CommandSpec) newFlagSet() *flag.FlagSet {
 
 func flagValue[T any](flags *flag.FlagSet, name string) T {
 	return flags.Lookup(name).Value.(flag.Getter).Get().(T)
+}
+
+type repeatableStrings []string
+
+func (s *repeatableStrings) String() string {
+	if s == nil {
+		return "[]"
+	}
+	return "[" + strings.Join(*s, ", ") + "]"
+}
+func (s *repeatableStrings) Get() any { return append([]string{}, (*s)...) }
+func (s *repeatableStrings) Set(value string) error {
+	*s = append(*s, value)
+	return nil
 }

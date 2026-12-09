@@ -1218,3 +1218,75 @@ func TestFailureDiagnosticsRoundTripEinoCheckpoint(t *testing.T) {
 		t.Fatalf("Eino lost usage or diagnostics: %+v (%v)", got, err)
 	}
 }
+
+type commandVerifierFixture func(context.Context, workflow.VerifierInput) (workflow.VerifierOutput, error)
+
+func (f commandVerifierFixture) Verify(ctx context.Context, input workflow.VerifierInput) (workflow.VerifierOutput, error) {
+	return f(ctx, input)
+}
+
+type verificationFailure string
+
+func (e verificationFailure) Error() string     { return string(e) }
+func (e verificationFailure) ErrorCode() string { return string(e) }
+
+func TestCommandVerifierNonRepairableErrorsRetainCodes(t *testing.T) {
+	for _, code := range []verificationFailure{
+		"verification_worktree_mutated", "verification_env_error", "verification_commands_missing", "verification_integrity_error", "canceled",
+	} {
+		t.Run(string(code), func(t *testing.T) {
+			req := request()
+			req.RoleModes.Verifier = workflow.RoleModeCommand
+			components := preset(t, "happy_path")
+			components.Verifier = commandVerifierFixture(func(context.Context, workflow.VerifierInput) (workflow.VerifierOutput, error) {
+				return workflow.VerifierOutput{Passed: true}, code
+			})
+			got := makeEngine(t).Run(t.Context(), req, components, nil)
+			wantStatus := workflow.StatusFailed
+			if code == "canceled" {
+				wantStatus = workflow.StatusCanceled
+			}
+			checkResult(t, got, wantStatus, "planner builder verifier")
+			if got.Error == nil || got.Error.Code != code.ErrorCode() || got.Error.Node != verifierNode ||
+				got.State.VerifyResult != nil || got.State.Quotas.VerifyReworkCount != 0 {
+				t.Fatalf("unexpected verification termination: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCommandVerifierRepairAndDeliveryGate(t *testing.T) {
+	req := request()
+	req.RoleModes.Verifier = workflow.RoleModeCommand
+	components := preset(t, "happy_path")
+	manager := &commandDeliveryFixture{}
+	components.CodeManager = manager
+	calls := 0
+	components.Verifier = commandVerifierFixture(func(_ context.Context, input workflow.VerifierInput) (workflow.VerifierOutput, error) {
+		calls++
+		if input.CodeCheckpoint == nil || input.CodeCheckpoint.ID != fmt.Sprintf("cp-%03d", calls) {
+			t.Fatalf("verification did not receive the current checkpoint: %+v", input.CodeCheckpoint)
+		}
+		if calls == 1 {
+			return workflow.VerifierOutput{Feedback: "observed command failure", Report: &workflow.VerificationReport{FailureKind: "command_failed"}}, nil
+		}
+		if input.BuildResult.ExecutionMode != workflow.ExecutionModeVerifyRework || input.BuildResult.Feedback != "observed command failure" {
+			t.Fatalf("unexpected repair build: %+v", input.BuildResult)
+		}
+		return workflow.VerifierOutput{PlanVersion: input.Plan.Version, Passed: true, Report: &workflow.VerificationReport{Passed: true}}, nil
+	})
+	got := makeEngine(t).Run(t.Context(), req, components, nil)
+	checkResult(t, got, workflow.StatusFailed, "planner builder verifier builder verifier reviewer finalize")
+	if calls != 2 || got.State.Quotas.VerifyReworkCount != 1 || got.Delivery != nil || got.Error == nil ||
+		got.Error.Code != "unverified_delivery" || got.Error.Node != finalizeNode || got.State.CodeCheckpoint == nil || got.State.CodeCheckpoint.ID != "cp-002" {
+		t.Fatalf("delivery gate did not fail closed: %+v", got)
+	}
+}
+
+type commandDeliveryFixture struct{ codeManagerSpy }
+
+func (f *commandDeliveryFixture) FinalizeDelivery(_ context.Context, state workflow.State) (*workflow.DeliverySummary, error) {
+	// A manager receives a clone of the graph state.
+	state.CodeCheckpoint.ID = "changed"
+	return nil, verificationFailure("unverified_delivery")
+}

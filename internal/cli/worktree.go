@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
 )
@@ -44,15 +45,17 @@ func (app application) resolveWorkspace(ctx context.Context, req *workflow.RunRe
 }
 
 type worktreeCodeManager struct {
-	store       *storage.Store
-	spec        workspace.WorktreeSpec
-	snapshot    workflow.WorkspaceSnapshot
-	manifest    workflow.CodeCheckpointManifest
-	manifestSHA string
-	beforeBuild workspace.GitStateSnapshot
+	store        *storage.Store
+	spec         workspace.WorktreeSpec
+	snapshot     workflow.WorkspaceSnapshot
+	manifest     workflow.CodeCheckpointManifest
+	manifestSHA  string
+	beforeBuild  workspace.GitStateSnapshot
+	beforeVerify workspace.VerificationSnapshot
 }
 
 var _ workflow.CodeManager = (*worktreeCodeManager)(nil)
+var _ workflow.VerificationWorktree = (*worktreeCodeManager)(nil)
 
 // createManagedWorktree is called under the run lock, before the first run.json
 // is published. The Builder receives its execution path from the snapshot.
@@ -122,16 +125,21 @@ func verifySavedWorktree(ctx context.Context, spec workspace.WorktreeSpec, meta 
 }
 
 func (m *worktreeCodeManager) checkPersistedState() error {
+	_, err := m.loadPersistedState()
+	return err
+}
+
+func (m *worktreeCodeManager) loadPersistedState() (storage.RunMetadata, error) {
 	saved, err := m.store.LoadStatus(m.spec.RunID)
 	if err != nil {
-		return err
+		return storage.RunMetadata{}, err
 	}
 	meta := saved.Metadata
 	if !saved.ActiveLock || meta.Status != workflow.StatusRunning || !meta.WorktreeCleanedAt.IsZero() ||
 		meta.WorkspaceSpec != m.snapshot || meta.CodeCheckpointsSHA256 != m.manifestSHA {
-		return errors.New("saved run no longer matches the locked code checkpoint state")
+		return storage.RunMetadata{}, errors.New("saved run no longer matches the locked code checkpoint state")
 	}
-	return nil
+	return meta, nil
 }
 
 func (m *worktreeCodeManager) BeforeBuild(ctx context.Context) error {
@@ -277,9 +285,61 @@ func (m *worktreeCodeManager) publish(next workflow.CodeCheckpointManifest, last
 	return nil
 }
 
-func (m *worktreeCodeManager) FinalizeDelivery(ctx context.Context, _ workflow.State) (*workflow.DeliverySummary, error) {
+type worktreeVerificationError struct {
+	code string
+	err  error
+}
+
+func (e *worktreeVerificationError) Error() string     { return e.err.Error() }
+func (e *worktreeVerificationError) ErrorCode() string { return e.code }
+func (e *worktreeVerificationError) Unwrap() error     { return e.err }
+
+func (m *worktreeCodeManager) BeforeVerify(ctx context.Context, checkpoint *workflow.CodeCheckpoint) error {
 	if err := m.checkPersistedState(); err != nil {
+		return err
+	}
+	active := m.manifest.LastActiveCheckpoint()
+	if active == nil || checkpoint == nil || active.ID != checkpoint.ID ||
+		active.CommitSHA != checkpoint.CommitSHA || checkpoint.CommitSHA != m.manifest.ActiveHead ||
+		active.PlanVersion != checkpoint.PlanVersion {
+		return errors.New("verification checkpoint does not match the active worktree HEAD")
+	}
+	if err := workspace.VerifyCheckpointRefs(ctx, m.spec, checkpointRefExpectations(m.manifest)); err != nil {
+		return err
+	}
+	before, err := workspace.CaptureVerificationState(ctx, m.spec, m.manifest.ActiveHead)
+	if err == nil {
+		m.beforeVerify = before
+	}
+	return err
+}
+
+func (m *worktreeCodeManager) AfterVerify(ctx context.Context) error {
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := m.beforeVerify.VerifyUnchanged(checkCtx, m.spec, m.manifest.ActiveHead); err != nil {
+		if checkCtx.Err() != nil {
+			return &worktreeVerificationError{code: "verification_integrity_error", err: errors.Join(err, checkCtx.Err())}
+		}
+		return &worktreeVerificationError{code: "verification_worktree_mutated", err: err}
+	}
+	if err := workspace.VerifyCheckpointRefs(checkCtx, m.spec, checkpointRefExpectations(m.manifest)); err != nil {
+		return &worktreeVerificationError{code: "verification_worktree_mutated", err: err}
+	}
+	return m.checkPersistedState()
+}
+
+func (m *worktreeCodeManager) FinalizeDelivery(ctx context.Context, state workflow.State) (*workflow.DeliverySummary, error) {
+	meta, err := m.loadPersistedState()
+	if err != nil {
 		return nil, err
+	}
+	var ref *workflow.VerificationReportRef
+	if meta.RoleModes.Verifier == workflow.RoleModeCommand {
+		ref = meta.LastVerification
+		if err := m.verifyDelivery(state, meta.VerifierConfig, ref); err != nil {
+			return nil, err
+		}
 	}
 	if err := workspace.VerifyExclusiveState(ctx, m.spec, m.manifest.ActiveHead, true); err != nil {
 		return nil, err
@@ -291,7 +351,7 @@ func (m *worktreeCodeManager) FinalizeDelivery(ctx context.Context, _ workflow.S
 	if err != nil {
 		return nil, err
 	}
-	return &workflow.DeliverySummary{
+	delivery := &workflow.DeliverySummary{
 		Branch: m.spec.Branch, FinalCommit: m.manifest.ActiveHead, WorktreeClean: true, DiffStat: workflow.DiffStat(stat),
 		VerificationMode: workflow.RoleModeMock, CodeVerified: false,
 		VerificationNote:     "The Mock Verifier simulates verification. Real code verification was not performed.",
@@ -302,5 +362,43 @@ func (m *worktreeCodeManager) FinalizeDelivery(ctx context.Context, _ workflow.S
 			"Code checkpoints store submodule commit references. Rollback and delivery do not restore or verify submodule contents.",
 			"Code rollback affects only the managed worktree. Files written outside it remain outside the checkpoint history.",
 		},
-	}, nil
+	}
+	if ref != nil {
+		delivery.VerificationMode = workflow.RoleModeCommand
+		delivery.CodeVerified, delivery.GitCommitBound = true, true
+		delivery.VerifiedCommit = ref.VerifiedCommit
+		delivery.VerificationReportID, delivery.VerificationReportSHA256 = ref.VerifyID, ref.ReportSHA256
+		delivery.VerificationNote = "Command verification passed on the delivered Git commit."
+		delivery.Limitations = append(delivery.Limitations, verifier.Limitations()...)
+	}
+	return delivery, nil
+}
+
+func (m *worktreeCodeManager) verifyDelivery(state workflow.State, config workflow.VerifierConfig, ref *workflow.VerificationReportRef) error {
+	unverified := func(message string) error {
+		return &worktreeVerificationError{code: "unverified_delivery", err: errors.New(message)}
+	}
+	if ref == nil || state.Plan == nil || state.VerifyResult == nil || state.VerifyResult.Report == nil {
+		return unverified("delivery requires persisted command verification for the active checkpoint")
+	}
+	report, err := m.store.LoadVerificationReport(m.spec.RunID, *ref)
+	if err != nil {
+		return &worktreeVerificationError{code: "verification_integrity_error", err: err}
+	}
+	if err := verifier.ValidateReportInvariants(report); err != nil {
+		return &worktreeVerificationError{code: "verification_integrity_error", err: err}
+	}
+	_, digest, err := verifier.MergeCommands(config.Commands, state.Plan.VerificationCommands)
+	checkpoint := m.manifest.LastActiveCheckpoint()
+	result := state.VerifyResult
+	if err != nil || checkpoint == nil || state.CodeCheckpoint == nil ||
+		!report.Passed || report.Simulated || report.Integrity.WorktreeMutated || !report.GitCommitBound ||
+		report.PlanVersion != state.PlanVersion || report.CommandSetSHA256 != digest ||
+		report.CheckpointID != checkpoint.ID || report.VerifiedCommit != m.manifest.ActiveHead ||
+		state.CodeCheckpoint.ID != checkpoint.ID || state.CodeCheckpoint.CommitSHA != m.manifest.ActiveHead ||
+		checkpoint.PlanVersion != state.PlanVersion || state.CodeCheckpoint.PlanVersion != state.PlanVersion ||
+		result.PlanVersion != state.PlanVersion || result.Simulated || !result.Passed || result.Report.VerifyID != ref.VerifyID || result.ReportSHA256 != ref.ReportSHA256 {
+		return unverified("persisted command verification does not match the plan and final Git commit")
+	}
+	return nil
 }

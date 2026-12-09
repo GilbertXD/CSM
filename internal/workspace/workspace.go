@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -694,4 +695,300 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return output, nil
+}
+
+// VerificationSnapshot captures the managed checkout and Git state observable
+// at verification boundaries. The shared repository may hold unrelated files.
+type VerificationSnapshot struct {
+	git     GitStateSnapshot
+	content [sha256.Size]byte
+	gitData [sha256.Size]byte
+}
+
+func CaptureVerificationState(ctx context.Context, spec WorktreeSpec, head string) (VerificationSnapshot, error) {
+	state, err := CaptureGitState(ctx, spec, head)
+	if err != nil {
+		return VerificationSnapshot{}, err
+	}
+	content, err := verificationContentDigest(ctx, spec.WorktreePath)
+	if err != nil {
+		return VerificationSnapshot{}, err
+	}
+	gitData, err := verificationGitDigest(ctx, spec)
+	return VerificationSnapshot{git: state, content: content, gitData: gitData}, err
+}
+
+func (before VerificationSnapshot) VerifyUnchanged(ctx context.Context, spec WorktreeSpec, head string) error {
+	if err := before.git.VerifyUnchanged(ctx, spec, head); err != nil {
+		return err
+	}
+	if err := VerifyExclusiveState(ctx, spec, head, true); err != nil {
+		return err
+	}
+	content, err := verificationContentDigest(ctx, spec.WorktreePath)
+	if err != nil {
+		return err
+	}
+	gitData, err := verificationGitDigest(ctx, spec)
+	if err != nil {
+		return err
+	}
+	if before.content != content || before.gitData != gitData {
+		return gitViolation("checkout content or Git state changed during verification")
+	}
+	return nil
+}
+
+func verificationContentDigest(ctx context.Context, root string) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	names, err := git(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	if err != nil {
+		return zero, err
+	}
+	return digestPaths(ctx, root, bytes.Split(names, []byte{0}))
+}
+
+func verificationGitDigest(ctx context.Context, spec WorktreeSpec) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	common, err := commonGitDir(ctx, spec.WorktreePath)
+	if err != nil {
+		return zero, err
+	}
+	worktree, err := digestPaths(ctx, spec.WorktreeGitDir, [][]byte{
+		[]byte("HEAD"), []byte("index"), []byte("config.worktree"), []byte("ORIG_HEAD"),
+		[]byte("FETCH_HEAD"), []byte("commondir"), []byte("gitdir"),
+	})
+	if err != nil {
+		return zero, err
+	}
+	config, err := digestPaths(ctx, common, [][]byte{[]byte("config"), []byte("info/exclude")})
+	if err != nil {
+		return zero, err
+	}
+	refs, err := git(ctx, spec.WorktreePath, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)")
+	if err != nil {
+		return zero, err
+	}
+	digest := sha256.New()
+	digest.Write(worktree[:])
+	digest.Write(config[:])
+	digest.Write(refs)
+	return [sha256.Size]byte(digest.Sum(nil)), nil
+}
+
+func digestPaths(ctx context.Context, root string, names [][]byte) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	digest := sha256.New()
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		if len(name) == 0 {
+			continue
+		}
+		path := filepath.Join(root, string(name))
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(digest, "%q missing\n", name)
+			continue
+		}
+		if err != nil {
+			return zero, err
+		}
+		fmt.Fprintf(digest, "%q %v\n", name, info.Mode())
+		switch {
+		case info.Mode().IsRegular():
+			file, err := os.Open(path)
+			if err != nil {
+				return zero, err
+			}
+			hash := sha256.New()
+			_, readErr := io.Copy(hash, file)
+			if err := errors.Join(readErr, file.Close()); err != nil {
+				return zero, err
+			}
+			digest.Write(hash.Sum(nil))
+		case info.Mode()&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return zero, err
+			}
+			fmt.Fprintf(digest, "%q\n", target)
+		}
+	}
+	return [sha256.Size]byte(digest.Sum(nil)), nil
+}
+
+// InspectionDigest records the checkout for subprocess-free inspection of a
+// paused or terminal run. It includes ignored files already in the checkout.
+func InspectionDigest(ctx context.Context, root string) (string, error) {
+	var names [][]byte
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel == ".git" {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// Empty directories have no Git worktree state.
+		if !entry.IsDir() {
+			names = append(names, []byte(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sum, err := digestPaths(ctx, root, names)
+	return fmt.Sprintf("%x", sum), err
+}
+
+// VerifySavedInspection checks local checkout evidence and loose/packed refs
+// without Git. Mutable operations still verify Git's authoritative live state.
+func VerifySavedInspection(ctx context.Context, spec WorktreeSpec, head, checkoutDigest, reftableDigest string, cleaned bool, expected []CheckpointRef) error {
+	if cleaned {
+		if _, err := os.Lstat(spec.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+			return gitViolation("the cleaned worktree path must be absent")
+		}
+	} else {
+		if !isCanonicalDir(spec.WorktreePath) || !isCanonicalDir(spec.WorktreeGitDir) {
+			return gitViolation("managed checkout or gitdir identity changed")
+		}
+		if !filePointsTo(filepath.Join(spec.WorktreePath, ".git"), "gitdir: ", spec.WorktreeGitDir) ||
+			!filePointsTo(filepath.Join(spec.WorktreeGitDir, "gitdir"), "", filepath.Join(spec.WorktreePath, ".git")) {
+			return gitViolation("managed worktree Git registration changed")
+		}
+		data, err := os.ReadFile(filepath.Join(spec.WorktreeGitDir, "HEAD"))
+		if err != nil || strings.TrimSpace(string(data)) != "ref: refs/heads/"+spec.Branch {
+			return gitViolation("managed checkout HEAD changed")
+		}
+		for _, state := range []string{"MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"} {
+			if err := requireAbsent(filepath.Join(spec.WorktreeGitDir, state)); err != nil {
+				return gitViolation("worktree has an in-progress or unreadable Git operation: %v", err)
+			}
+		}
+		digest, err := InspectionDigest(ctx, spec.WorktreePath)
+		if err != nil || digest != checkoutDigest {
+			return gitViolation("managed checkout differs from its saved inspection state")
+		}
+	}
+	common := filepath.Dir(filepath.Dir(spec.WorktreeGitDir))
+	if !cleaned && !filePointsTo(filepath.Join(spec.WorktreeGitDir, "commondir"), "", common) {
+		return gitViolation("managed worktree common gitdir changed")
+	}
+	reftable, err := inspectionReftableDigest(ctx, common)
+	if err != nil || reftable != reftableDigest {
+		return gitViolation("reftable changed since saved inspection")
+	}
+	if reftable != "" {
+		return nil
+	}
+	prefix := checkpointRefPrefix(spec.RunID)
+	refs, err := inspectionRefs(common, prefix, "refs/heads/"+spec.Branch)
+	if err != nil {
+		return gitViolation("inspect worktree refs: %v", err)
+	}
+	if !cleaned && refs["refs/heads/"+spec.Branch] != head {
+		return gitViolation("managed checkout branch differs from the expected HEAD")
+	}
+	delete(refs, "refs/heads/"+spec.Branch)
+	for _, cp := range expected {
+		if cp.Ref != "" && refs[cp.Ref] != cp.CommitSHA {
+			return gitViolation("private checkpoint ref %s changed", cp.Ref)
+		}
+		delete(refs, cp.Ref)
+	}
+	if len(refs) > 0 {
+		return gitViolation("found an unrecorded private checkpoint ref")
+	}
+	return nil
+}
+
+// InspectionReftableDigest fingerprints reftable storage for read-only audit.
+// Live Git checks validate refs before reftable-backed runs resume or deliver.
+func InspectionReftableDigest(ctx context.Context, worktreeGitDir string) (string, error) {
+	return inspectionReftableDigest(ctx, filepath.Dir(filepath.Dir(worktreeGitDir)))
+}
+
+func inspectionReftableDigest(ctx context.Context, common string) (string, error) {
+	dir := filepath.Join(common, "reftable")
+	if _, err := os.Stat(filepath.Join(dir, "tables.list")); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	return InspectionDigest(ctx, dir)
+}
+
+func filePointsTo(path, prefix, target string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	value, ok := strings.CutPrefix(strings.TrimSpace(string(data)), prefix)
+	if !filepath.IsAbs(value) {
+		value = filepath.Join(filepath.Dir(path), value)
+	}
+	return ok && filepath.Clean(value) == target
+}
+
+func inspectionRefs(common, prefix, branch string) (map[string]string, error) {
+	refs := make(map[string]string)
+	packed, err := os.ReadFile(filepath.Join(common, "packed-refs"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for line := range strings.SplitSeq(string(packed), "\n") {
+		value, name, ok := strings.Cut(line, " ")
+		if ok && (strings.HasPrefix(name, prefix) || name == branch) {
+			refs[name] = value
+		}
+	}
+	read := func(path, ref string) error {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("loose ref must be a regular file")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		refs[ref] = strings.TrimSpace(string(data))
+		return nil
+	}
+	if err := read(filepath.Join(common, branch), branch); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	root := filepath.Join(common, prefix)
+	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		ref, err := filepath.Rel(common, path)
+		if err != nil {
+			return err
+		}
+		return read(path, filepath.ToSlash(ref))
+	})
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return refs, nil
 }

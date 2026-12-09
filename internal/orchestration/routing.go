@@ -12,6 +12,13 @@ func afterVerify(ctx context.Context, signal graphSignal) (string, error) {
 		if state.VerifyResult.Passed {
 			return reviewerNode, "Verification passed."
 		}
+		if currentRun(ctx).modes.Verifier == workflow.RoleModeCommand &&
+			(state.VerifyResult.Report == nil || !state.VerifyResult.Report.Repairable()) {
+			const message = "Command verification did not return a repairable result."
+			state.Status = workflow.StatusFailed
+			state.Error = &workflow.ErrorInfo{Code: "verification_integrity_error", Node: signal.From, Message: message}
+			return finalizeNode, message
+		}
 		state.LastFeedback = state.VerifyResult.Feedback
 		if state.Quotas.VerifyReworkCount >= state.Quotas.MaxVerifyReworks {
 			return stopForBudget(state, signal.From, workflow.StatusVerifyReworkBudgetExhausted, "Verification rework budget exhausted.")

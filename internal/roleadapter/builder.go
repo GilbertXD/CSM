@@ -19,12 +19,14 @@ import (
 type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error)
 
 type BuilderExecutorAdapter struct {
-	Executor      executor.Executor
-	Workspace     string
-	Policy        executor.Policy
-	Resources     workflow.ResourceSnapshot
-	Simulated     bool
-	SessionAction workflow.SessionAction
+	Executor                  executor.Executor
+	Workspace                 string
+	Policy                    executor.Policy
+	Resources                 workflow.ResourceSnapshot
+	Simulated                 bool
+	SessionAction             workflow.SessionAction
+	ResumeSessionOverride     bool
+	VerifyRepairSessionAction workflow.SessionAction
 	// VerifyVersion checks the pinned binary before starting a step. The
 	// executable can still change between verification and execve.
 	VerifyVersion func(context.Context) error
@@ -56,7 +58,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	if err := executor.ValidatePolicy(caps, a.Policy, managed); err != nil {
 		return fail(errorCode(err, "env_error"), err)
 	}
-	session := a.session(in.Session)
+	session := a.session(in.Session, in.ExecutionMode)
 	if session.Executor != a.Executor.Name() {
 		return fail("policy_unsupported", errors.New("builder session belongs to another executor"))
 	}
@@ -171,8 +173,16 @@ func (a *BuilderExecutorAdapter) observedSession(ref executor.SessionRef) *workf
 	}
 }
 
-func (a *BuilderExecutorAdapter) session(previous workflow.SessionRef) executor.SessionRef {
+func (a *BuilderExecutorAdapter) session(previous workflow.SessionRef, mode workflow.ExecutionMode) executor.SessionRef {
 	action := a.SessionAction
+	switch mode {
+	case workflow.ExecutionModeVerifyRework:
+		action = a.VerifyRepairSessionAction
+	case workflow.ExecutionModeReviewRework:
+		if !a.ResumeSessionOverride {
+			action = workflow.SessionActionNew
+		}
+	}
 	if action == "" || action == workflow.SessionActionNew {
 		return executor.SessionRef{Executor: a.Executor.Name(), Action: executor.SessionActionNew}
 	}

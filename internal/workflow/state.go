@@ -186,7 +186,10 @@ func (s State) Clone() State {
 		cloned.BuildResult = &output
 	}
 	cloned.BuilderSession = clonePointer(s.BuilderSession)
-	cloned.VerifyResult = clonePointer(s.VerifyResult)
+	if s.VerifyResult != nil {
+		output := s.VerifyResult.Clone()
+		cloned.VerifyResult = &output
+	}
 	cloned.ReviewResult = clonePointer(s.ReviewResult)
 	cloned.CodeCheckpoint = s.CodeCheckpoint.Clone()
 	cloned.Delivery = clonePointer(s.Delivery)
@@ -222,6 +225,7 @@ func (o BuilderOutput) Clone() BuilderOutput {
 
 // Clone returns a plan with independent steps and acceptance criteria.
 func (p Plan) Clone() Plan {
+	p.VerificationCommands = cloneVerifyCommands(p.VerificationCommands)
 	p.Steps = slices.Clone(p.Steps)
 	p.AcceptanceCriteria = slices.Clone(p.AcceptanceCriteria)
 	return p
@@ -233,4 +237,29 @@ func clonePointer[T any](source *T) *T {
 	}
 	cloned := *source
 	return &cloned
+}
+
+func (o VerifierOutput) Clone() VerifierOutput {
+	if o.Report != nil {
+		report := o.Report.Clone()
+		o.Report = &report
+	}
+	return o
+}
+
+func (c VerifierConfig) Clone() VerifierConfig {
+	c.Commands = cloneVerifyCommands(c.Commands)
+	return c
+}
+
+func (c VerifierConfig) IsZero() bool {
+	return len(c.Commands) == 0 && c.DefaultTimeoutMs == 0 && c.VerifyRepairSessionAction == ""
+}
+
+func cloneVerifyCommands(commands []VerifyCommandSpec) []VerifyCommandSpec {
+	commands = slices.Clone(commands)
+	for i := range commands {
+		commands[i] = commands[i].Clone()
+	}
+	return commands
 }

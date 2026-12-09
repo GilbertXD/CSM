@@ -24,7 +24,9 @@ import (
 	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/workspace"
 )
 
 type application struct {
@@ -111,6 +113,8 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		result = app.resumeWorkflow(ctx, flags, remaining, stderr)
 	case "executors list", "executors inspect", "executors check":
 		return app.runExecutors(ctx, cmd.Name, flags, remaining, stdout, stderr)
+	case "runs verification":
+		return runVerificationReports(flags, remaining, stdout, stderr)
 	case "runs list":
 		return listRuns(flags, remaining, stdout, stderr)
 	case "runs checkpoints", "runs diff", "runs cleanup":
@@ -203,6 +207,12 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	req.RoleModes = workflow.DefaultRoleModes()
 	req.RoleModes.Planner, req.RoleModes.Reviewer = workflow.RoleMode(plannerMode), workflow.RoleMode(reviewerMode)
 	req.RoleModes.Builder = workflow.RoleMode(builderMode)
+	req.RoleModes.Verifier = workflow.RoleMode(flagValue[string](flags, "verifier-mode"))
+	var verifyErr error
+	req.VerifierConfig, verifyErr = readVerifierConfig(flags, req.RoleModes.Verifier)
+	if verifyErr != nil {
+		return app.cliFailure(req, "invalid_arguments", verifyErr, stderr)
+	}
 	if (builderExecutor != "" || builderInstance != "") && !flagWasSet(flags, "builder-mode") {
 		req.RoleModes.Builder = workflow.RoleModeExecutor
 	}
@@ -248,6 +258,11 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
 		req.ExecutorSelection = workflow.ExecutorSelection{Builder: builderExecutor, BuilderInstance: builderInstance}
 		req.Workspace = flagValue[string](flags, "workspace")
+	} else if req.RoleModes.Verifier == workflow.RoleModeCommand {
+		req.Workspace = flagValue[string](flags, "workspace")
+		if req.Workspace == "" {
+			req.Workspace = "."
+		}
 	}
 	runtimeCfg, _, err := app.loadRuntimeConfig(flags)
 	if err != nil {
@@ -271,7 +286,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err != nil {
 		return app.cliFailure(req, "invalid_request", err, stderr)
 	}
-	if ex != nil {
+	if ex != nil || req.RoleModes.Verifier == workflow.RoleModeCommand {
 		req.Workspace, err = filepath.Abs(req.Workspace)
 		if err != nil {
 			return app.cliFailure(req, "invalid_request", fmt.Errorf("resolve workspace: %w", err), stderr)
@@ -328,7 +343,8 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	meta := storage.RunMetadata{
 		RunID: req.RunID, TaskID: req.TaskID, Requirement: req.Requirement, Limits: req.Limits, RoleModes: req.RoleModes,
-		Status: workflow.StatusRunning, StateSnapshot: initialState(req, workflow.StatusRunning),
+		VerifierConfig: req.VerifierConfig.Clone(),
+		Status:         workflow.StatusRunning, StateSnapshot: initialState(req, workflow.StatusRunning),
 		ExecutorMode: req.RoleModes.ExecutorMode(), Simulated: req.RoleModes.AnySimulatedWithBuilder(!app.realBuilder(req)),
 		Disclaimer: req.RoleModes.SimulationDisclaimerForBuilder(app.realBuilder(req)), MockConfig: config,
 	}
@@ -347,11 +363,15 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		components.CodeManager = manager
 	}
 	meta.WorkspaceSpec = req.WorkspaceSpec
+	if req.RoleModes.Verifier == workflow.RoleModeCommand {
+		meta.Workspace = req.Workspace
+		components.Verifier = commandVerifier(req, store, components.CodeManager)
+	}
 	if ex != nil {
 		meta.ExecutorSelection, meta.Workspace, meta.BuilderPolicy = req.ExecutorSelection, req.Workspace, req.BuilderPolicy
 		meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources = req.BuilderConfig, req.BuilderAuth, req.BuilderResources
 		meta.BuilderCLIVersion = req.BuilderCLIVersion.Clone()
-		components.Builder = app.executorBuilder(req, ex, store, stderr)
+		components.Builder = app.executorBuilder(req, ex, store, stderr, false)
 	}
 	if err := store.Commit(meta, workflow.ExecutionTrace{StartedAt: time.Now()}); err != nil {
 		return app.cliFailure(req, "storage_error", err, stderr)
@@ -362,7 +382,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		}
 	}
 	result := engine.Run(ctx, req, components, app.diagnosticWriter(stderr, req))
-	if err := commitResult(store, meta, result, cursors()); err != nil {
+	if err := commitResult(ctx, store, meta, result, cursors()); err != nil {
 		return app.cliFailure(req, "storage_error", err, stderr)
 	}
 	return result
@@ -421,7 +441,7 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 	defer lock.Close()
 	snapshot, err := store.ValidateForResume(req.RunID, orchestration.GraphVersion)
 	if err != nil {
-		return failure("invalid_run_state", err)
+		return failure(executorErrorCode(err, "invalid_run_state"), err)
 	}
 	meta := snapshot.Metadata
 	req = workflow.RunRequest{
@@ -430,9 +450,16 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		BuilderConfig: meta.BuilderConfig, BuilderAuth: meta.BuilderAuth, BuilderResources: meta.BuilderResources,
 		BuilderCLIVersion: meta.BuilderCLIVersion.Clone(),
 		WorkspaceMode:     meta.WorkspaceSpec.Mode, WorkspaceSpec: meta.WorkspaceSpec,
+		VerifierConfig: meta.VerifierConfig.Clone(),
 	}
 	if err := workflow.ValidateResumePayload(*meta.PendingInterrupt, payload); err != nil {
 		return failure("invalid_resume", err)
+	}
+	if req.RoleModes.Verifier == workflow.RoleModeCommand && payload.PlanOutput != nil {
+		_, _, err := verifier.MergeCommands(req.VerifierConfig.Commands, payload.PlanOutput.Plan.VerificationCommands)
+		if err != nil && !errors.Is(err, verifier.ErrMissingCommands) {
+			return failure("invalid_resume", err)
+		}
 	}
 	ctx, cancel := executionContext(ctx, timeout)
 	defer cancel()
@@ -477,27 +504,30 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		return failure("invalid_mock_config", err)
 	}
 	components.CodeManager = codeManager
+	if req.RoleModes.Verifier == workflow.RoleModeCommand {
+		components.Verifier = commandVerifier(req, store, codeManager)
+	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
 		if flagWasSet(flags, "builder-session-action") {
 			req.BuilderPolicy.SessionAction = sessionAction
 		}
 		// Approve and abort use a non-executable adapter to preserve the
 		// executor's simulation metadata without constructing the executor.
-		components.Builder = app.executorBuilder(req, ex, store, stderr)
+		components.Builder = app.executorBuilder(req, ex, store, stderr, flagWasSet(flags, "builder-session-action"))
 	}
 	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
 	if err != nil {
 		return failure("engine_setup", err)
 	}
 	if err := store.MarkRunning(req.RunID); err != nil {
-		return failure("storage_error", err)
+		return failure(executorErrorCode(err, "storage_error"), err)
 	}
 
 	result := engine.Resume(ctx, orchestration.ResumeRequest{
 		RunID: req.RunID, RoleModes: req.RoleModes, ExecutorSelection: req.ExecutorSelection, Limits: req.Limits, Pending: *meta.PendingInterrupt,
 		Payload: payload, State: meta.StateSnapshot, Trace: snapshot.Trace, ResumeCount: meta.ResumeCount,
 	}, components, app.diagnosticWriter(stderr, req))
-	if err := commitResult(store, meta, result, cursors()); err != nil {
+	if err := commitResult(ctx, store, meta, result, cursors()); err != nil {
 		return failure("storage_error", err)
 	}
 	return result
@@ -593,6 +623,10 @@ func decodeObject(data []byte, out any) error {
 	if len(data) == 0 || data[0] != '{' {
 		return errors.New("expected a JSON object")
 	}
+	return decodeStrictJSON(data, out)
+}
+
+func decodeStrictJSON(data []byte, out any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(out); err != nil {
@@ -600,7 +634,7 @@ func decodeObject(data []byte, out any) error {
 	}
 	var trailing json.RawMessage
 	if err := decoder.Decode(&trailing); err != io.EOF {
-		return errors.New("expected a single JSON object")
+		return errors.New("expected a single JSON value")
 	}
 	return nil
 }
@@ -643,17 +677,30 @@ func validateResumeMetadata(req workflow.RunRequest, meta storage.RunMetadata) e
 	return nil
 }
 
-func commitResult(store *storage.Store, meta storage.RunMetadata, result workflow.RunResult, cursors mockagent.Cursors) error {
+func commitResult(ctx context.Context, store *storage.Store, meta storage.RunMetadata, result workflow.RunResult, cursors mockagent.Cursors) error {
+	if meta.WorkspaceSpec.Mode == workflow.WorkspaceModeWorktree && requiresWorktreeCheckForInspection(result.Status) {
+		sha, err := workspace.InspectionDigest(context.WithoutCancel(ctx), meta.WorkspaceSpec.WorktreePath)
+		if err != nil {
+			return err
+		}
+		meta.WorktreeInspectionSHA256 = sha
+		meta.WorktreeReftableSHA256, err = workspace.InspectionReftableDigest(context.WithoutCancel(ctx), meta.WorkspaceSpec.WorktreeGitDir)
+		if err != nil {
+			return err
+		}
+	}
 	meta.Status, meta.StateSnapshot, meta.Error = result.Status, result.State, result.Error
 	meta.ResumeCount, meta.PendingInterrupt, meta.MockCursors = result.ResumeCount, result.Interrupt, cursors
 	meta.ExecutorMode, meta.Simulated, meta.Disclaimer = result.ExecutorMode, result.Simulated, result.Disclaimer
 	return store.Commit(meta, result.Trace)
 }
 
-func (app application) executorBuilder(req workflow.RunRequest, ex executor.Executor, store *storage.Store, stderr io.Writer) workflow.Builder {
+func (app application) executorBuilder(req workflow.RunRequest, ex executor.Executor, store *storage.Store, stderr io.Writer, resumeOverride bool) workflow.Builder {
 	return &roleadapter.BuilderExecutorAdapter{
 		Executor: ex, Workspace: req.Workspace, SessionAction: req.BuilderPolicy.SessionAction, Resources: req.BuilderResources,
 		Policy: executionPolicy(req.BuilderPolicy), Simulated: !app.realBuilder(req),
+		VerifyRepairSessionAction: req.VerifierConfig.VerifyRepairSessionAction,
+		ResumeSessionOverride:     resumeOverride,
 		VerifyVersion: func(ctx context.Context) error {
 			return app.verifyBuilderVersion(ctx, req)
 		},
@@ -812,5 +859,87 @@ func logDiagnostic(stderr io.Writer, prefix string, event workflow.TraceEvent) {
 		} else {
 			fmt.Fprintf(stderr, "%s Run finished with %s (%d ms)\n", prefix, event.Status, event.DurationMs)
 		}
+	}
+}
+
+func readVerifierConfig(flags *flag.FlagSet, mode workflow.RoleMode) (workflow.VerifierConfig, error) {
+	var config workflow.VerifierConfig
+	switch mode {
+	case workflow.RoleModeMock:
+		for _, name := range []string{"verify-spec", "verify-cmd", "verify-timeout", "verify-repair-session-action"} {
+			if flagWasSet(flags, name) {
+				return config, fmt.Errorf("--%s requires --verifier-mode command", name)
+			}
+		}
+		return config, nil
+	case workflow.RoleModeCommand:
+	default:
+		return config, errors.New("verifier mode must be mock or command")
+	}
+
+	timeout := flagValue[time.Duration](flags, "verify-timeout")
+	action := workflow.SessionAction(flagValue[string](flags, "verify-repair-session-action"))
+	if timeout <= 0 {
+		return config, errors.New("--verify-timeout must be positive")
+	}
+	if action == "" {
+		return config, errors.New("--verify-repair-session-action must be new or continue")
+	}
+	config.DefaultTimeoutMs = max(1, timeout.Milliseconds())
+	config.VerifyRepairSessionAction = action
+	if flagWasSet(flags, "verify-spec") {
+		raw := strings.TrimSpace(flagValue[string](flags, "verify-spec"))
+		data := []byte(raw)
+		if !strings.HasPrefix(raw, "{") && !strings.HasPrefix(raw, "[") {
+			var err error
+			data, err = os.ReadFile(raw)
+			if err != nil {
+				return config, fmt.Errorf("read verification spec: %w", err)
+			}
+		}
+		data = bytes.TrimSpace(data)
+		if bytes.HasPrefix(data, []byte{'['}) {
+			if err := decodeStrictJSON(data, &config.Commands); err != nil {
+				return config, fmt.Errorf("decode verification spec: %w", err)
+			}
+		} else {
+			var command workflow.VerifyCommandSpec
+			if err := decodeObject(data, &command); err != nil {
+				return config, fmt.Errorf("decode verification spec: %w", err)
+			}
+			config.Commands = append(config.Commands, command)
+		}
+	}
+	for i, raw := range flagValue[[]string](flags, "verify-cmd") {
+		argv, err := verifier.ParseCommandString(raw)
+		if err != nil {
+			return config, err
+		}
+		kind := verifier.KindCustom
+		base := filepath.Base(argv[0])
+		if _, isGoTest := verifier.InstrumentGoTest(argv); isGoTest || base == "pytest" || base == "py.test" {
+			kind = verifier.KindTest
+		}
+		config.Commands = append(config.Commands, workflow.VerifyCommandSpec{
+			ID: fmt.Sprintf("cli-%03d", i+1), Kind: kind, Argv: argv, Source: verifier.SourceCLI,
+		})
+	}
+	if err := config.Validate(mode); err != nil {
+		return config, err
+	}
+	for i := range config.Commands {
+		config.Commands[i].Source = verifier.SourceCLI
+	}
+	return config, nil
+}
+
+func commandVerifier(req workflow.RunRequest, store *storage.Store, manager workflow.CodeManager) workflow.Verifier {
+	worktree, _ := manager.(workflow.VerificationWorktree)
+	return &roleadapter.VerifierCommandAdapter{
+		Config: req.VerifierConfig.Clone(), Workspace: req.Workspace, Worktree: worktree,
+		Allocate: func() (string, string, error) { return store.AllocateVerificationDir(req.RunID) },
+		Commit: func(report workflow.VerificationReport) (workflow.VerificationReportRef, error) {
+			return store.CommitVerificationReport(req.RunID, report)
+		},
 	}
 }

@@ -174,7 +174,7 @@ func TestBuilderExecutorAdapterExplicitSessionAction(t *testing.T) {
 				Executor: previous.Executor, SessionID: previous.SessionID, Action: executor.SessionAction(action),
 				RecoveryKind: previous.RecoveryKind, RecoveryKey: previous.RecoveryKey,
 			}
-			if got := adapter.session(previous); got != want {
+			if got := adapter.session(previous, workflow.ExecutionModeBuild); got != want {
 				t.Fatalf("session = %+v, want %+v", got, want)
 			}
 		})
@@ -254,7 +254,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 
 func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	t.Helper()
-	store, err := storage.New(t.TempDir(), "csm-p5-v1")
+	store, err := storage.New(t.TempDir(), "csm-p7b-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,5 +354,32 @@ func TestBuilderExecutorAdapterPassesIsolatedResourceSnapshot(t *testing.T) {
 	var failure workflow.CodedError
 	if !errors.As(err, &failure) || failure.ErrorCode() != "policy_unsupported" {
 		t.Fatalf("unsupported resource request was accepted: %v", err)
+	}
+}
+
+func TestVerificationRepairContinuationRequiresSavedSessionAndCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, session string
+		resume              bool
+	}{
+		{"unsupported", "policy_unsupported", "session", false},
+		{"missing", "protocol_error", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := BuilderExecutorAdapter{
+				Executor:                  stubExecutor{caps: executor.Capabilities{SessionResume: tc.resume}},
+				VerifyRepairSessionAction: workflow.SessionActionContinue,
+				AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+					t.Fatal("verification repair allocated a step without a valid continuation")
+					return workflow.StepAllocation{}, nil
+				},
+			}
+			_, err := a.Build(t.Context(), workflow.BuilderInput{
+				ExecutionMode: workflow.ExecutionModeVerifyRework, Session: workflow.SessionRef{Executor: "stub", SessionID: tc.session},
+			})
+			if errorCode(err, "") != tc.code {
+				t.Fatalf("continuation error = %v, code = %s", err, errorCode(err, ""))
+			}
+		})
 	}
 }

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 6
+	StorageSchemaVersion = 7
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -75,6 +75,14 @@ type RunMetadata struct {
 	StartedAt             time.Time                   `json:"started_at"`
 	FinishedAt            time.Time                   `json:"finished_at"`
 	UpdatedAt             time.Time                   `json:"updated_at"`
+
+	VerifierConfig      workflow.VerifierConfig          `json:"verifier_config,omitzero"`
+	NextVerifySeq       int                              `json:"next_verify_seq,omitempty"`
+	LastVerification    *workflow.VerificationReportRef  `json:"last_verification,omitempty"`
+	VerificationHistory []workflow.VerificationReportRef `json:"verification_history,omitempty"`
+
+	WorktreeInspectionSHA256 string `json:"worktree_inspection_sha256,omitempty"`
+	WorktreeReftableSHA256   string `json:"worktree_reftable_sha256,omitempty"`
 }
 
 type RunSnapshot struct {
@@ -153,6 +161,7 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 			return errors.New("committed builder snapshot cannot be changed")
 		}
 		run.NextStepSeq, run.LastStepID = previous.NextStepSeq, previous.LastStepID
+		run.NextVerifySeq, run.LastVerification, run.VerificationHistory = previous.NextVerifySeq, previous.LastVerification, previous.VerificationHistory
 		// Code updates are published while the graph is running. A workflow
 		// snapshot must preserve the latest independently committed Git state.
 		run.CodeCheckpointsSHA256 = previous.CodeCheckpointsSHA256
@@ -178,6 +187,12 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 	}
 	if run.RoleModes.Builder == workflow.RoleModeExecutor && run.NextStepSeq == 0 {
 		run.NextStepSeq = 1
+	}
+	if run.RoleModes.Verifier == workflow.RoleModeCommand && run.NextVerifySeq == 0 {
+		run.NextVerifySeq = 1
+	}
+	if err := validateVerificationMetadata(run); err != nil {
+		return verificationIntegrity(err)
 	}
 	var traceData bytes.Buffer
 	encoder := json.NewEncoder(&traceData)
@@ -259,6 +274,9 @@ func (s *Store) LoadStatus(runID string) (RunSnapshot, error) {
 
 func validateStatusSnapshot(dir string, snapshot *RunSnapshot) error {
 	run := snapshot.Metadata
+	if err := validateLastVerification(dir, run); err != nil {
+		return err
+	}
 	if err := verifyRunResources(dir, run); err != nil {
 		return err
 	}
@@ -302,6 +320,9 @@ func (s *Store) ValidateForResume(runID, expectedGraphVersion string) (RunSnapsh
 	if err != nil {
 		return RunSnapshot{}, err
 	}
+	if err := validateLastVerification(dir, snapshot.Metadata); err != nil {
+		return RunSnapshot{}, err
+	}
 	if err := validatePause(snapshot.Metadata, snapshot.Trace.Events); err != nil {
 		return RunSnapshot{}, err
 	}
@@ -329,6 +350,9 @@ func (s *Store) MarkRunning(runID string) error {
 	}
 	run, err := loadMetadata(dir, runID, s.graphVersion)
 	if err != nil {
+		return err
+	}
+	if err := validateLastVerification(dir, run); err != nil {
 		return err
 	}
 	if run.Status != workflow.StatusInterrupted {
@@ -643,7 +667,7 @@ func validateMetadataVersion(run RunMetadata, graphVersion string) error {
 		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
 	switch run.GraphVersion {
-	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1":
+	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1":
 		return fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
 	}
 	return nil
@@ -668,6 +692,9 @@ func validateMetadata(run RunMetadata, runID string) error {
 	if fingerprint != run.BuilderSnapshotSHA256 {
 		return errors.New("builder snapshot SHA-256 mismatch")
 	}
+	if err := validateVerificationMetadata(run); err != nil {
+		return verificationIntegrity(err)
+	}
 	if run.ResumeCount < 0 {
 		return errors.New("run.json resume count must be non-negative")
 	}
@@ -675,6 +702,12 @@ func validateMetadata(run RunMetadata, runID string) error {
 }
 
 func builderSnapshotDigest(run RunMetadata) (string, error) {
+	if err := run.RoleModes.Validate(); err != nil {
+		return "", err
+	}
+	if err := run.VerifierConfig.Validate(run.RoleModes.WithDefaults().Verifier); err != nil {
+		return "", err
+	}
 	if err := run.WorkspaceSpec.Validate(run.RunID); err != nil {
 		return "", err
 	}
@@ -684,10 +717,12 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 			run.WorkspaceSpec.Mode == workflow.WorkspaceModeWorktree {
 			return "", errors.New("builder snapshot requires executor mode")
 		}
-		if run.WorkspaceSpec == (workflow.WorkspaceSnapshot{}) {
-			return "", nil
-		}
-		data, err := json.Marshal(run.WorkspaceSpec)
+		data, err := json.Marshal(struct {
+			Workspace     string
+			WorkspaceSpec workflow.WorkspaceSnapshot
+			Verifier      workflow.RoleMode
+			Config        workflow.VerifierConfig
+		}{run.Workspace, run.WorkspaceSpec, run.RoleModes.WithDefaults().Verifier, run.VerifierConfig})
 		if err != nil {
 			return "", err
 		}
@@ -720,15 +755,18 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		return "", errors.New("builder resources require an instance selection")
 	}
 	data, err := json.Marshal(struct {
-		Selection     workflow.ExecutorSelection
-		Workspace     string
-		WorkspaceSpec workflow.WorkspaceSnapshot
-		Policy        workflow.BuilderPolicy
-		Config        json.RawMessage
-		Auth          workflow.AuthSelector
-		Resources     workflow.ResourceSnapshot
-		CLIVersion    workflow.CLIVersionSnapshot `json:",omitzero"`
+		Verifier       workflow.RoleMode
+		VerifierConfig workflow.VerifierConfig
+		Selection      workflow.ExecutorSelection
+		Workspace      string
+		WorkspaceSpec  workflow.WorkspaceSnapshot
+		Policy         workflow.BuilderPolicy
+		Config         json.RawMessage
+		Auth           workflow.AuthSelector
+		Resources      workflow.ResourceSnapshot
+		CLIVersion     workflow.CLIVersionSnapshot `json:",omitzero"`
 	}{
+		Verifier: run.RoleModes.WithDefaults().Verifier, VerifierConfig: run.VerifierConfig,
 		Selection: run.ExecutorSelection, Workspace: run.Workspace, WorkspaceSpec: run.WorkspaceSpec, Policy: run.BuilderPolicy,
 		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion,
 	})

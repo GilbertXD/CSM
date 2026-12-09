@@ -16,11 +16,12 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/mockagent"
+	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 const (
-	testGraphVersion = "csm-p7a-v1"
+	testGraphVersion = "csm-p7b-v1"
 	testRunID        = "Run_1"
 )
 
@@ -261,7 +262,7 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 6)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 7)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
@@ -269,14 +270,14 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 6)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 6)"},
-		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 6)"},
-		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 6)"},
-		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-p7a-v1")`},
-		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p7a-v1")`},
-		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p7a-v1")`},
-		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p7a-v1")`},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 7)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 7)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 7)"},
+		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 7)"},
+		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-p7b-v1")`},
+		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p7b-v1")`},
+		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p7b-v1")`},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p7b-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -352,7 +353,7 @@ func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
 }
 
 func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
-	for version := 1; version <= 5; version++ {
+	for version := 1; version <= 6; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			store, _ := createTestRun(t)
 			savePaused(t, store)
@@ -383,7 +384,7 @@ func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
 		t.Fatal(err)
 	}
 	paused, err := store.ValidateForResume(testRunID, testGraphVersion)
-	if err != nil || paused.Metadata.StorageSchemaVersion != 6 || paused.CodeCheckpoints == nil ||
+	if err != nil || paused.Metadata.StorageSchemaVersion != 7 || paused.CodeCheckpoints == nil ||
 		paused.CodeCheckpoints.LastActiveCheckpoint() != nil {
 		t.Fatalf("base code checkpoint snapshot = %+v, %v", paused, err)
 	}
@@ -399,7 +400,7 @@ func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
 	manifest.ActiveHead = head
 	manifest.Checkpoints = []workflow.CodeCheckpoint{{
 		ID: "cp-001", Status: workflow.CodeCheckpointActive, Kind: workflow.CodeCheckpointPostBuild,
-		ParentSHA: manifest.BaseCommit, CommitSHA: head, PlanVersion: 1,
+		ParentSHA: manifest.BaseCommit, CommitSHA: head, PlanVersion: 1, GitRef: workflow.CodeCheckpointRef(testRunID, "cp-001"),
 	}}
 	sum, err := store.CommitCodeCheckpoints(testRunID, manifest)
 	if err != nil {
@@ -1172,4 +1173,112 @@ func TestPrepareInstanceSnapshotDirRejectsSymlinkAncestors(t *testing.T) {
 	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
 		t.Fatalf("snapshot preparation changed the external directory: %v, %v", entries, err)
 	}
+}
+
+func TestVerificationReportAndConfigIntegrity(t *testing.T) {
+	store, _ := createTestRun(t)
+	paused, trace := pausedRun()
+	paused.RoleModes.Verifier = workflow.RoleModeCommand
+	paused.Workspace = t.TempDir()
+	paused.VerifierConfig = workflow.VerifierConfig{
+		Commands:         []workflow.VerifyCommandSpec{{ID: "locked", Kind: "custom", Argv: []string{"true"}, Source: "cli"}},
+		DefaultTimeoutMs: 10000, VerifyRepairSessionAction: workflow.SessionActionNew,
+	}
+	initial := paused
+	initial.Status, initial.PendingInterrupt = workflow.StatusRunning, nil
+	if err := store.Commit(initial, workflow.ExecutionTrace{StartedAt: trace.StartedAt}); err != nil {
+		t.Fatal(err)
+	}
+	id, dir, err := store.AllocateVerificationDir(testRunID)
+	if err != nil || id != "verify-001" {
+		t.Fatalf("allocate %q: %v", id, err)
+	}
+	commands, sha, err := verifier.MergeCommands(paused.VerifierConfig.Commands, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := (verifier.Runner{}).Run(t.Context(), verifier.Request{
+		VerifyID: id, Workspace: paused.Workspace, ArtifactDir: dir, PlanVersion: 1, Commands: commands, CommandSetSHA256: sha,
+	})
+	if err != nil || !report.Passed {
+		t.Fatalf("fixture verification %+v: %v", report, err)
+	}
+	ref, err := store.CommitVerificationReport(testRunID, report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitVerificationReport(testRunID, report); err == nil {
+		t.Fatal("verification report was overwritten")
+	}
+	if err := store.BlobStore().Set(t.Context(), testRunID, []byte("checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Commit(paused, trace); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.LoadStatus(testRunID)
+	if err != nil || snapshot.Metadata.StorageSchemaVersion != 7 || snapshot.Metadata.NextVerifySeq != 2 ||
+		snapshot.Metadata.LastVerification == nil || *snapshot.Metadata.LastVerification != ref {
+		t.Fatalf("verification state %+v: %v", snapshot.Metadata, err)
+	}
+	reports, err := store.ListVerificationReports(testRunID)
+	if err != nil || len(reports) != 1 || !reflect.DeepEqual(report, reports[0]) {
+		t.Fatalf("verification reports %+v: %v", reports, err)
+	}
+	meta := filepath.Join(store.root, testRunID, metadataFile)
+	originalMeta := readVerificationFixture(t, meta)
+	changeMetadata(func(run *RunMetadata) { run.VerifierConfig.Commands[0].AllowSkip = true })(t, store)
+	if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), "snapshot SHA-256") {
+		t.Fatalf("mock Builder command config tampering not detected: %v", err)
+	}
+	if err := os.WriteFile(meta, originalMeta, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, verificationReportFile)
+	original := readVerificationFixture(t, path)
+	if err := os.WriteFile(path, append(original, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertVerificationStorageFails(t, store)
+	fake := report.Clone()
+	fake.Results[0].ExitCode = 1
+	edited, err := json.Marshal(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, edited, 0600); err != nil {
+		t.Fatal(err)
+	}
+	changeMetadata(func(run *RunMetadata) {
+		run.LastVerification.ReportSHA256 = digest(edited)
+		run.VerificationHistory[0] = *run.LastVerification
+	})(t, store)
+	assertVerificationStorageFails(t, store)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	assertVerificationStorageFails(t, store)
+}
+
+func assertVerificationStorageFails(t *testing.T, store *Store) {
+	t.Helper()
+	_, statusErr := store.LoadStatus(testRunID)
+	_, resumeErr := store.ValidateForResume(testRunID, testGraphVersion)
+	_, reportsErr := store.ListVerificationReports(testRunID)
+	runningErr := store.MarkRunning(testRunID)
+	for i, err := range []error{statusErr, resumeErr, reportsErr, runningErr} {
+		var integrity *VerificationIntegrityError
+		if !errors.As(err, &integrity) {
+			t.Errorf("operation %d did not fail closed on report integrity: %v", i, err)
+		}
+	}
+}
+
+func readVerificationFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

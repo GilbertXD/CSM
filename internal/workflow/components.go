@@ -29,6 +29,12 @@ type CodeManager interface {
 	FinalizeDelivery(ctx context.Context, state State) (*DeliverySummary, error)
 }
 
+// VerificationWorktree checks the live checkout around command verification.
+type VerificationWorktree interface {
+	BeforeVerify(context.Context, *CodeCheckpoint) error
+	AfterVerify(context.Context) error
+}
+
 type Components struct {
 	Planner      Planner
 	Builder      Builder

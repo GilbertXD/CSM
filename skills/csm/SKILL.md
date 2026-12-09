@@ -7,7 +7,7 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 ## Verify the installed CLI
 
-Run `csm version` first. This skill expects `skill_protocol_version: "p7a"`, storage schema `6`, and graph `csm-p7a-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+Run `csm version` first. This skill expects `skill_protocol_version: "p7b"`, storage schema `7`, and graph `csm-p7b-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
 - Use `csm executors inspect codex` or `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
@@ -24,7 +24,7 @@ Managed skills live under the instance's `skills/<skill-name>/SKILL.md` and are 
 
 ## Start or find a run
 
-Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schemas 1 through 5 remain visible in `runs list` with `compatible: false`. Start a new run for the current protocol.
+Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schemas 1 through 6 remain visible in `runs list` with `compatible: false`. Start a new run for the current protocol.
 
 To start a real Codex Builder with `agy` as Planner and Reviewer, select the existing workspace and keep the resulting run ID.
 
@@ -41,6 +41,16 @@ Real executors default to `worktree` when `--workspace` is inside a Git reposito
 CSM creates `<run_dir>/worktree` on `csm/<run_id>` from the source repository's committed `HEAD`. Worktree mode requires Git and a committed base. CSM warns on stderr about source edits and records `main_repo_dirty_at_start` and `main_repo_dirty_count`. The new checkout contains the committed files. A Git worktree provides a separate checkout and shares Git data. It provides no OS sandbox, and executors with host access can still read and write source and host files.
 
 An executor run requires a verified CLI by default. If the user explicitly authorizes the detected `unknown` version for this run, pass `csm run --allow-unverified-cli`. CSM pins the authorization to the run's observed version, resolved path, and binary SHA-256. `incompatible` and `probe_failed` always block the run. Use `csm-maintain` to diagnose compatibility.
+
+## Select verification commands
+
+Use `--verifier-mode command` when the workflow should verify code with trusted local commands. Supply repeatable `--verify-cmd 'go test ./...'` flags or `--verify-spec checks.json` with a JSON command object or array. Each command has `id`, `kind`, and `argv`, with optional `workdir`, `timeout_ms`, `allow_skip`, and `env`. Set `--verify-timeout` for the default per-command timeout. Commands execute directly through argv. Shell entrypoints, shell operators in command shorthand, unsafe Go flags, and credential environment variables are rejected.
+
+An external Planner can add `verification_commands` to the plan. Use distinct IDs and keep the entire CLI-locked set on every replan. Never derive verification commands or evidence from Builder `commands_run`. Direct Go tests receive `-json` and `-count=1` after any leading workspace-contained `-C` or `--C`. The report includes the original and effective argv, test counts, and changed test files. A reported skip or zero overall Go tests triggers repair unless the command explicitly sets `allow_skip: true`. A package with no tests can coexist with packages that run tests. Anti-Skip observes reported behavior and cannot establish test coverage.
+
+Command verification uses private home and temp directories with credential-filtered environment variables. It provides no OS sandbox or network isolation. Tests can access host files and the network. Worktree checks observe two boundaries and may miss ignored, temporary, or external files, and descendants that escape the process group. For `verification_worktree_mutated`, preserve the dirty checkout and report. CSM fails the run without cleaning, resetting, or consuming Verify Repair quota.
+
+Command failure, command timeout, disallowed skip, and zero tests can trigger Verification Repair. Verification Repair starts a new Builder session by default. To request continuation, set `--verify-repair-session-action continue` when starting the run. This requires a saved session and Executor resume capability. Review Repair starts a new session unless explicitly overridden on the triggering `resume`.
 
 ## Respond to a pause
 
@@ -59,7 +69,9 @@ Every executor build starts a fresh session by default. For requested continuati
 
 Leave commits, branch changes, resets, and worktree management to CSM during the run. A Builder Git history or checkout change can fail the run with `git_state_violation`. For an integrity error, report the CLI error and preserve the saved run and Git state for diagnosis.
 
-Read `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and the cumulative `delivery.diff_stat` for a completed worktree run. P7a reports `verification_mode: "mock"` and `code_verified: false`. The Mock Verifier simulates validation, so independently confirm code behavior and any Builder self-report used in the review.
+Read `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and the cumulative `delivery.diff_stat` for a completed worktree run. The Mock Verifier reports `code_verified: false`. For Command Verifier delivery, confirm `code_verified: true`, `git_commit_bound: true`, and `final_commit == verified_commit`. The gate reloads the SHA-256-checked report and checks its plan, command set, checkpoint, and commit. Direct command verification reports `git_commit_bound: false` and an empty `verified_commit`. It has no Git delivery gate.
+
+Use `csm runs verification --run-id <id>` to read integrity-checked command reports. Read `verifier_config` and `last_verification` in `status` or `runs inspect`.
 
 - `csm runs checkpoints --run-id <id>` lists checkpoint and rollback records, including each checkpoint's private GC-protecting `git_ref` (`refs/csm/<run_id>/checkpoints/<cp-ID>`) when recorded.
 - `csm runs diff --run-id <id> --from base --to head` returns the patch and diff statistics. Either endpoint also accepts a checkpoint ID. Historical pinned checkpoints remain readable after rollback, worktree cleanup, and delivery branch deletion.
