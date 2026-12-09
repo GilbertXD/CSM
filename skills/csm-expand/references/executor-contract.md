@@ -1,6 +1,6 @@
 # CSM Executor contract
 
-In the checkout, read `internal/executor/{types.go,policy.go,proc.go,registry/registry.go}` and the two suites under `internal/executor/contracttest/`. Implement against those interfaces and their tests. The Executor and its fixtures must be independent of workflow and Eino.
+In the checkout, read `internal/executor/{types.go,policy.go,proc.go,registry/registry.go,registry/version.go}` and the two suites under `internal/executor/contracttest/`. Implement against those interfaces and their tests. The Executor and its fixtures must be independent of workflow and Eino.
 
 ## Executor and execution results
 
@@ -27,19 +27,27 @@ A completed result has `OK=true`, `OutcomeCompleted`, `FailureNone`, and a nil e
 
 ## Registration hooks
 
-Declare the name, roles, summary, capabilities, security defaults, config schema, and any flags. Flag defaults use `string`, `bool`, or `time.Duration` and have unique valid names.
+Declare the name, roles, summary, capabilities, security defaults, config schema, `VersionSupport`, and any flags. Flag defaults use `string`, `bool`, or `time.Duration` and have unique valid names.
 
 | Hook | Behavior |
 | --- | --- |
 | `DefaultConfig` and `ValidateConfig` | Supply and validate non-sensitive JSON objects. Use `registry.DecodeConfig` to reject malformed JSON, invalid object shapes, unknown members, and duplicate members. Return errors that omit untrusted values. |
 | `ApplyFlagOverrides` | Apply typed overrides keyed by the declared names without the `--` prefix. Keep the base bytes intact and preserve the config when the map is empty. Validate the result. |
-| `InspectLocal` | Report the binary source, effective config, and local auth prerequisites without contacting the upstream service or exposing credentials. |
-| `Check` | Honor `CheckRequest.Preflight`; return a named readiness report with individual checks. A non-nil `ConfigError` produces a failed `config` check. Both inspection and readiness leave `LiveAuthVerified` false. |
+| `InspectLocal` | Report the binary source, effective config, and local auth prerequisites with zero external process launches. Keep credentials out of the report. |
+| `ProbeVersion` | Resolve the same executable the adapter would launch, report its version and SHA-256, honor cancellation, and classify the result with `registry.EvaluateCompatibility`. |
+| `Check` | Honor `CheckRequest.Preflight` and return a named readiness report with individual checks. A non-nil `ConfigError` produces a failed `config` check. Probe the available binary's version and record it with `ReadinessReport.AddCLIVersion`. Only `verified` passes. Keep `LiveAuthVerified` false. |
 | `Build` | Validate the raw config and `BuildOptions.Auth` before returning an executor that agrees with registration metadata. Store credential references only. |
 | `PrepareRun` and `RunWorker` | Optional hooks for pinning local runtime references on a new run or dispatching a built-in worker. Resume builds from the pinned settings. |
+
+### Version support
+
+- Use `registry.ProbeBinaryVersion` with the adapter's fixed version arguments and a strict extractor for the CLI's version output. The shared probe hashes the resolved executable and uses private temporary directories, a minimal environment, bounded output, and a process-group deadline. Keep the report deterministic and secret-free.
+- A real adapter needs at least one valid entry in `VerifiedVersions`. Run a direct, isolated real smoke test against the exact resolved binary before declaring the first entry and registering the adapter. Record the path, SHA-256, version, and observed results. Keep evidence for separately resolved binaries and prerelease or build variants distinct.
+- Use `registry.ParseSemVer` and `registry.CompareSemVer` for SemVer 2.0.0 precedence. Numeric prerelease components compare numerically, and a prerelease precedes the corresponding release. Explicit verified and incompatible entries match the full parsed version, including build metadata. Declare `MinVersion` and `IncompatibleVersions` only when supported by evidence.
+- `EvaluateCompatibility` returns `probe_failed` for missing or invalid reports and failed commands, `incompatible` for a blocked version, `verified` for an evidence-backed match, and `unknown` for the remaining valid versions. Both readiness commands require `verified`. CSM authorizes an `unknown` version only through a new run's explicit opt-in, which is pinned to that run.
 
 ## Frozen test suites
 
 - `contracttest.Run` takes `SuiteConfig.New` and `Configure`. Use a controlled subprocess with the same capability profile across scenarios. Program the fixture for success, malformed output, execution failure, noisy idle output, a spawned grandchild, credential echo, and the applicable session and usage-limit scenarios. Supply both grandchild hooks and the directory-use check. Use `CredentialEnv` for synthetic secret tests. For continuation and recovery, return the SHA-256 digest of the persisted initial prompt in the summary so the suite can verify state reuse.
-- `contracttest.RunRegistration` takes `RegistrationSuiteConfig.Registration` and optional `ValidConfig`, `InvalidConfigs`, `ValidFlagOverrides`, `InvalidFlagOverrides`, `OfflineCheckRequest`, and `AuthSelector` fixtures. Supply representative accepted and rejected adapter inputs. Set `ForbiddenSubstrings` to synthetic values that rejection errors must omit. Use a complete offline readiness request and local auth references. The suite checks mandatory hooks and derives policy expectations from the declared capabilities and security defaults. Run it serially because it sets a synthetic credential in the test environment.
+- `contracttest.RunRegistration` takes `RegistrationSuiteConfig.Registration` and optional config, flag, auth, and version fixtures. Supply representative accepted and rejected inputs. Set `ForbiddenSubstrings` to synthetic values that rejection errors must omit. Provide a complete `OfflineCheckRequest` with a verified version and use `VersionFixtures` for `unknown`, `probe_failed`, and applicable `incompatible` cases. The suite validates version metadata, repeated and canceled probes, structured `cli_version` diagnostics, and fail-closed readiness. It also derives policy expectations from the declared capabilities and security defaults. Run it serially because it sets synthetic credentials in the test environment.
 - Keep both suites in default test runs. Use the tagged real smoke test to demonstrate CLI behavior, file mutation, and personal-directory isolation with controlled live execution.

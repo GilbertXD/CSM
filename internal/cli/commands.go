@@ -106,6 +106,7 @@ func runFlags(adapterFlags []FlagSpec) []FlagSpec {
 		flagSpec("planner-mode", string(workflow.RoleModeMock), false, "Planner mode (mock or external)"),
 		flagSpec("reviewer-mode", string(workflow.RoleModeMock), false, "Reviewer mode (mock or external)"),
 	}, builderFlags, []FlagSpec{
+		flagSpec("allow-unverified-cli", false, false, "authorize the resolved unknown Builder CLI version for this run"),
 		flagSpec("max-rework", 0, false, "set both rework limits unless individually overridden"),
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),

@@ -7,24 +7,24 @@ description: Operate CSM workflows through the CLI, inspect saved runs and execu
 
 ## Verify the installed CLI
 
-Run `csm version` first. This skill expects `skill_protocol_version: "p5"`, storage schema `4`, and graph `csm-p5-v1`. Confirm that help includes `instances` and `config init`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update both from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+Run `csm version` first. This skill expects `skill_protocol_version: "p6.5"`, storage schema `5`, and graph `csm-p5-v1`. Confirm that help includes `instances` and `config init`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
 - Use `csm executors inspect codex` or `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
 - Do not read CSM source or inspect binary strings to guess CLI options. Use the installed CLI's help and inspection responses.
 - Capture stdout, stderr, and exit status separately. Parse structured commands as JSON even when they exit nonzero. Use the error code and diagnostics when available.
 
-Discovery checks run locally. Use `csm executors check codex --workspace <directory> --codex-preflight=false` for local readiness. With preflight enabled, the same command can test upstream connectivity. `live_auth_verified: false` leaves authentication, token validity, and quota unverified. Supply credentials through the environment or the source auth file.
+Executor and instance inspection exposes static `version_support` without launching the CLI. Use `csm executors check <executor> --workspace <directory> --preflight=false` or `csm instances check <name> --preflight=false` for local readiness. These commands probe an available binary and report a structured `cli_version` check. Only `verified` passes. Inspect the reason and hint for `unknown`, `incompatible`, or `probe_failed`. With preflight enabled, a verified CLI can also be checked for upstream connectivity. `live_auth_verified: false` leaves authentication, token validity, and quota unverified. Supply credentials through the environment or the source auth file.
 
 ## Select a Builder instance
 
 Use `csm instances list` and `csm instances inspect <name>` to select an existing configuration. Use `csm instances check <name> --workspace <directory> --preflight=false` for offline readiness. For a new instance, use `csm instances create --name <name> --executor <type>` with the requested settings. Instance definitions default to `~/.csm/instances/<name>/`. Use `--instances-dir` when a different root is requested. Use `csm config init` to create a global defaults file when needed. It refuses to overwrite an existing file.
 
-Managed skills live under the instance's `skills/<skill-name>/SKILL.md` and are loaded from a run-local snapshot into the isolated Codex home. Store auth selectors as environment variable names or local file references. MCP declarations are schema-only in P5, and enabling MCP on a built-in executor fails closed. Read the declared server names and runtime support in `instances inspect`. Use `csm instances remove <name>` with the applicable state root when asked to remove an instance. CSM checks for actively locked runs.
+Managed skills live under the instance's `skills/<skill-name>/SKILL.md` and are loaded from a run-local snapshot into the isolated executor session home when supported. Store auth selectors as environment variable names or local file references. Read the declared MCP server names and runtime support in `instances inspect` before enabling managed MCP. Use `csm instances remove <name>` with the applicable state root when asked to remove an instance. CSM checks for actively locked runs.
 
 ## Start or find a run
 
-Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schema v1 through v3 runs remain visible in `runs list` as incompatible and require a new run.
+Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schema v1 through v4 runs remain visible in `runs list` as incompatible and require a new run.
 
 To start a real Codex Builder with `agy` as Planner and Reviewer, select the existing workspace and keep the resulting run ID.
 
@@ -36,12 +36,16 @@ csm run --task "Implement the requested change" --run-id feature-run \
 
 Replace `dev` with the selected instance name. Use only the external role modes the user requests. Omitted roles default to mock. Choose `--builder-executor fake` for simulated subprocess work, or use `csm run --task <requirement>` for a wholly mock workflow.
 
+An executor run requires a verified CLI by default. If the user explicitly authorizes the detected `unknown` version for this run, pass `csm run --allow-unverified-cli`. CSM pins the authorization to the run's observed version, resolved path, and binary SHA-256. `incompatible` and `probe_failed` always block the run. Use `csm-maintain` to diagnose compatibility.
+
 ## Respond to a pause
 
 1. Read `interrupt` in the latest JSON result or `runs inspect` response. Use `interrupt.interrupt_id` from that pause and keep the run ID separate.
 2. For `plan_required`, give `agy` the `planner_input`, including any previous plan and feedback. Produce a plan JSON object with a non-blank `summary`, at least one non-blank entry in `steps`, and any `acceptance_criteria`. Submit it with `csm resume --run-id <id> --interrupt-id <id> --plan-file plan.json`.
 3. For `review_required`, give `agy` the `reviewer_input` and independent workspace evidence. The Codex Builder does real work, the Mock Verifier simulates verification, and the Builder's `reported` claims need independent confirmation. Submit `--review-file review.json` with `decision`, `summary`, and optional `feedback`. You can also pass `--decision`, `--summary`, and `--feedback` to `resume`. Use `approve` to finish, `revise` to rework the current plan, or `replan` to request a new plan.
 4. Follow each new pause with its own interrupt ID. For a rejected response, re-read the pause before retrying. Use a dedicated `resume --abort` invocation with the run and interrupt IDs when asked to abort.
+
+Submitting a plan or choosing `revise` or `replan` requires the pinned CLI version and binary, including the recorded SHA-256. A version, path, or digest change, an incompatible version, or a failed probe blocks resume before CSM writes run state. A prior opt-in applies only to the exact pinned CLI. A valid `approve` at a review pause or an explicit `--abort` can finish even if the executable has been upgraded or removed.
 
 Every executor build starts a fresh session by default. For requested continuation, pass `--builder-session-action=continue` on the resume that triggers the next Builder step. It requires a saved session and an executor with session resume capability. For a failed attempt, inspect `error.diagnostics` for the exit code, redacted stderr, session, and private artifact paths.
 

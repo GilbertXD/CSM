@@ -309,6 +309,17 @@ func TestFakeRegistrationContract(t *testing.T) {
 	})
 }
 
+func TestFakeCLIVersionProbe(t *testing.T) {
+	reg := Registration()
+	config := reg.DefaultConfig()
+	report := reg.ProbeVersion(t.Context(), config)
+	binary := reg.InspectLocal(config, registry.AuthSelector{}).Binary
+	if !binary.Available || report.BinaryPath != binary.ResolvedPath || !report.ProbeOK ||
+		report.Status != registry.CompatibilityVerified || report.Raw != "csm-fake 1.0.0" || report.Normalized != "1.0.0" {
+		t.Fatalf("unexpected built-in CLI version report: %+v", report)
+	}
+}
+
 func TestFakeRegistryScenario(t *testing.T) {
 	reg := Registration()
 	for _, raw := range []string{`{"scenario":"unknown"}`, `{"scenario":4}`, `{"api_key":"secret"}`} {

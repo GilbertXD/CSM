@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 func TestValidateRunID(t *testing.T) {
@@ -160,7 +162,12 @@ func TestBuilderSnapshotValidation(t *testing.T) {
 		ExecutorSelection: ExecutorSelection{Builder: "test-executor", BuilderInstance: "dev"},
 		BuilderPolicy:     BuilderPolicy{SandboxMode: "workspace-write", SessionAction: SessionActionNew},
 		BuilderConfig:     json.RawMessage(`{"scenario":"standard"}`),
-		BuilderAuth:       AuthSelector{EnvVar: "TEST_AUTH_TOKEN", AuthSource: "/credentials/auth.json"},
+		BuilderCLIVersion: CLIVersionSnapshot{
+			BinaryPath: filepath.Join(t.TempDir(), "executor"), BinarySHA256: strings.Repeat("a", 64),
+			Raw: "executor 1.0.0", Normalized: "1.0.0", Status: registry.CompatibilityVerified,
+			VerifiedVersions: []string{"1.0.0"},
+		},
+		BuilderAuth: AuthSelector{EnvVar: "TEST_AUTH_TOKEN", AuthSource: "/credentials/auth.json"},
 		BuilderResources: ResourceSnapshot{
 			SkillsDir:      filepath.Join(t.TempDir(), "skills"),
 			SkillDigests:   map[string]string{"review/SKILL.md": strings.Repeat("a", 64)},
@@ -179,6 +186,15 @@ func TestBuilderSnapshotValidation(t *testing.T) {
 		{"array config", func(r *RunRequest) { r.BuilderConfig = json.RawMessage(`[]`) }},
 		{"null config", func(r *RunRequest) { r.BuilderConfig = json.RawMessage(`null`) }},
 		{"duplicate fields", func(r *RunRequest) { r.BuilderConfig = json.RawMessage(`{"setting":1,"setting":2}`) }},
+		{"snapshot outside executor mode", func(r *RunRequest) { r.RoleModes.Builder = RoleModeMock }},
+		{"invalid CLI fingerprint", func(r *RunRequest) { r.BuilderCLIVersion.BinarySHA256 = "abc" }},
+		{"relative CLI path", func(r *RunRequest) { r.BuilderCLIVersion.BinaryPath = "./executor" }},
+		{"empty raw CLI version", func(r *RunRequest) { r.BuilderCLIVersion.Raw = "" }},
+		{"empty normalized CLI version", func(r *RunRequest) { r.BuilderCLIVersion.Normalized = "" }},
+		{"incompatible CLI version", func(r *RunRequest) { r.BuilderCLIVersion.Status = registry.CompatibilityIncompatible }},
+		{"failed CLI version probe", func(r *RunRequest) { r.BuilderCLIVersion.Status = registry.CompatibilityProbeFailed }},
+		{"unauthorized unknown version", func(r *RunRequest) { r.BuilderCLIVersion.Status = registry.CompatibilityUnknown }},
+		{"authorization on verified version", func(r *RunRequest) { r.BuilderCLIVersion.UnverifiedAllowed = true }},
 		{"plaintext auth selector", func(r *RunRequest) { r.BuilderAuth.EnvVar = "TOKEN=secret" }},
 		{"NUL in auth selector", func(r *RunRequest) { r.BuilderAuth.EnvVar = "TOKEN\x00" }},
 		{"missing skill directory", func(r *RunRequest) { r.BuilderResources.SkillsDir = "" }},
@@ -195,6 +211,16 @@ func TestBuilderSnapshotValidation(t *testing.T) {
 				t.Fatalf("invalid builder snapshot accepted or exposed a credential: %v", err)
 			}
 		})
+	}
+	pin := request.BuilderCLIVersion.Clone()
+	pin.Normalized, pin.Raw, pin.Status, pin.UnverifiedAllowed = "1.1.0-rc.2", "executor 1.1.0-rc.2", registry.CompatibilityUnknown, true
+	pin.VerifiedVersions[0] = "1.0.1"
+	if pin.IsZero() || !(CLIVersionSnapshot{}).IsZero() || request.BuilderCLIVersion.VerifiedVersions[0] != "1.0.0" {
+		t.Fatal("version snapshot clone or zero check failed")
+	}
+	request.BuilderCLIVersion = pin
+	if err := request.Validate(); err != nil {
+		t.Fatalf("authorized unknown version rejected: %v", err)
 	}
 }
 

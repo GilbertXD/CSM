@@ -93,18 +93,20 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 	if run.PendingInterrupt != nil {
 		item.PendingInterruptKind = run.PendingInterrupt.Kind
 	}
-	versionErr := validateMetadataVersion(run, s.graphVersion)
-	item.Compatible = versionErr == nil
-	switch {
-	case metadataErr != nil:
+	if metadataErr != nil {
 		item.Error = metadataErr.Error()
-	case versionErr != nil:
+		return item, true
+	}
+	// Retain readable metadata from older schemas without loading their trace
+	// or validating them against the current snapshot format.
+	if versionErr := validateMetadataVersion(run, s.graphVersion); versionErr != nil {
 		item.Readable = true
 		item.Error = versionErr.Error()
-	default:
-		item.Error = statusReadError(dir, run, runID, lockErr)
-		item.Readable = item.Error == ""
+		return item, true
 	}
+	item.Compatible = true
+	item.Error = statusReadError(dir, run, runID, lockErr)
+	item.Readable = item.Error == ""
 	return item, true
 }
 

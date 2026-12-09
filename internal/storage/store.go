@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 4
+	StorageSchemaVersion = 5
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -33,41 +33,42 @@ var ErrRunExists = errors.New("run already exists")
 func (*ErrRunLocked) ErrorCode() string { return "lock_conflict" }
 
 type RunMetadata struct {
-	StorageSchemaVersion  int                        `json:"storage_schema_version"`
-	GraphVersion          string                     `json:"graph_version"`
-	RunID                 string                     `json:"run_id"`
-	TaskID                string                     `json:"task_id"`
-	Requirement           string                     `json:"requirement"`
-	Status                workflow.Status            `json:"status"`
-	Limits                workflow.RunLimits         `json:"limits"`
-	RoleModes             workflow.RoleModes         `json:"role_modes"`
-	ExecutorSelection     workflow.ExecutorSelection `json:"executor_selection,omitzero"`
-	Workspace             string                     `json:"workspace,omitempty"`
-	BuilderPolicy         workflow.BuilderPolicy     `json:"builder_policy,omitzero"`
-	BuilderConfig         json.RawMessage            `json:"builder_config,omitempty"`
-	BuilderAuth           workflow.AuthSelector      `json:"builder_auth,omitzero"`
-	BuilderResources      workflow.ResourceSnapshot  `json:"builder_resources,omitzero"`
-	BuilderSnapshotSHA256 string                     `json:"builder_snapshot_sha256,omitempty"`
-	NextStepSeq           int                        `json:"next_step_seq,omitempty"`
-	BuilderSession        *workflow.SessionRef       `json:"builder_session,omitempty"`
-	LastStepID            string                     `json:"last_step_id,omitempty"`
-	ExecutorMode          string                     `json:"executor_mode"`
-	Simulated             bool                       `json:"simulated"`
-	Disclaimer            string                     `json:"disclaimer"`
-	MockConfig            mockagent.Config           `json:"mock_config"`
-	MockCursors           mockagent.Cursors          `json:"mock_cursors"`
-	CompletedSteps        int                        `json:"completed_steps"`
-	ResumeCount           int                        `json:"resume_count"`
-	PendingInterrupt      *workflow.PendingInterrupt `json:"pending_interrupt"`
-	StateSnapshot         workflow.State             `json:"state_snapshot"`
-	Error                 *workflow.ErrorInfo        `json:"error"`
-	CheckpointSHA256      string                     `json:"checkpoint_sha256"`
-	TraceSHA256           string                     `json:"trace_sha256"`
-	TraceEventCount       int                        `json:"trace_event_count"`
-	TraceLastSequence     int                        `json:"trace_last_sequence"`
-	StartedAt             time.Time                  `json:"started_at"`
-	FinishedAt            time.Time                  `json:"finished_at"`
-	UpdatedAt             time.Time                  `json:"updated_at"`
+	StorageSchemaVersion  int                         `json:"storage_schema_version"`
+	GraphVersion          string                      `json:"graph_version"`
+	RunID                 string                      `json:"run_id"`
+	TaskID                string                      `json:"task_id"`
+	Requirement           string                      `json:"requirement"`
+	Status                workflow.Status             `json:"status"`
+	Limits                workflow.RunLimits          `json:"limits"`
+	RoleModes             workflow.RoleModes          `json:"role_modes"`
+	ExecutorSelection     workflow.ExecutorSelection  `json:"executor_selection,omitzero"`
+	Workspace             string                      `json:"workspace,omitempty"`
+	BuilderPolicy         workflow.BuilderPolicy      `json:"builder_policy,omitzero"`
+	BuilderConfig         json.RawMessage             `json:"builder_config,omitempty"`
+	BuilderCLIVersion     workflow.CLIVersionSnapshot `json:"builder_cli_version,omitzero"`
+	BuilderAuth           workflow.AuthSelector       `json:"builder_auth,omitzero"`
+	BuilderResources      workflow.ResourceSnapshot   `json:"builder_resources,omitzero"`
+	BuilderSnapshotSHA256 string                      `json:"builder_snapshot_sha256,omitempty"`
+	NextStepSeq           int                         `json:"next_step_seq,omitempty"`
+	BuilderSession        *workflow.SessionRef        `json:"builder_session,omitempty"`
+	LastStepID            string                      `json:"last_step_id,omitempty"`
+	ExecutorMode          string                      `json:"executor_mode"`
+	Simulated             bool                        `json:"simulated"`
+	Disclaimer            string                      `json:"disclaimer"`
+	MockConfig            mockagent.Config            `json:"mock_config"`
+	MockCursors           mockagent.Cursors           `json:"mock_cursors"`
+	CompletedSteps        int                         `json:"completed_steps"`
+	ResumeCount           int                         `json:"resume_count"`
+	PendingInterrupt      *workflow.PendingInterrupt  `json:"pending_interrupt"`
+	StateSnapshot         workflow.State              `json:"state_snapshot"`
+	Error                 *workflow.ErrorInfo         `json:"error"`
+	CheckpointSHA256      string                      `json:"checkpoint_sha256"`
+	TraceSHA256           string                      `json:"trace_sha256"`
+	TraceEventCount       int                         `json:"trace_event_count"`
+	TraceLastSequence     int                         `json:"trace_last_sequence"`
+	StartedAt             time.Time                   `json:"started_at"`
+	FinishedAt            time.Time                   `json:"finished_at"`
+	UpdatedAt             time.Time                   `json:"updated_at"`
 }
 
 type RunSnapshot struct {
@@ -641,7 +642,7 @@ func validateMetadata(run RunMetadata, runID string) error {
 
 func builderSnapshotDigest(run RunMetadata) (string, error) {
 	if run.RoleModes.Builder != workflow.RoleModeExecutor {
-		if run.ExecutorSelection != (workflow.ExecutorSelection{}) || len(run.BuilderConfig) != 0 ||
+		if run.ExecutorSelection != (workflow.ExecutorSelection{}) || len(run.BuilderConfig) != 0 || !run.BuilderCLIVersion.IsZero() ||
 			run.BuilderAuth != (workflow.AuthSelector{}) || !run.BuilderResources.IsZero() {
 			return "", errors.New("builder snapshot requires executor mode")
 		}
@@ -659,6 +660,11 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 	if err := workflow.ValidateBuilderConfig(run.BuilderConfig); err != nil {
 		return "", err
 	}
+	if !run.BuilderCLIVersion.IsZero() {
+		if err := run.BuilderCLIVersion.Validate(); err != nil {
+			return "", err
+		}
+	}
 	if err := run.BuilderAuth.Validate(); err != nil {
 		return "", err
 	}
@@ -669,13 +675,17 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		return "", errors.New("builder resources require an instance selection")
 	}
 	data, err := json.Marshal(struct {
-		Selection workflow.ExecutorSelection
-		Workspace string
-		Policy    workflow.BuilderPolicy
-		Config    json.RawMessage
-		Auth      workflow.AuthSelector
-		Resources workflow.ResourceSnapshot
-	}{run.ExecutorSelection, run.Workspace, run.BuilderPolicy, run.BuilderConfig, run.BuilderAuth, run.BuilderResources})
+		Selection  workflow.ExecutorSelection
+		Workspace  string
+		Policy     workflow.BuilderPolicy
+		Config     json.RawMessage
+		Auth       workflow.AuthSelector
+		Resources  workflow.ResourceSnapshot
+		CLIVersion workflow.CLIVersionSnapshot `json:",omitzero"`
+	}{
+		Selection: run.ExecutorSelection, Workspace: run.Workspace, Policy: run.BuilderPolicy,
+		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion,
+	})
 	if err != nil {
 		return "", err
 	}

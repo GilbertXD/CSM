@@ -2,7 +2,7 @@
 
 CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor or Daphnis CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier uses a mock agent.
 
-CSM P5 uses storage schema `4`, graph `csm-p5-v1`, and skill protocol `p5`. Runs from schemas `1` through `3` remain visible in `csm runs list` with `compatible: false`. Start a new run after upgrading from those schemas.
+CSM P6.5 uses `StorageSchemaVersion = 5`, `GraphVersion = "csm-p5-v1"`, and `SkillProtocolVersion = "p6.5"`. Runs from schemas `1` through `4` remain visible in `csm runs list` with `compatible: false`. Start a new run after upgrading from those schemas.
 
 ## Install or update
 
@@ -16,19 +16,23 @@ go build -buildvcs=true -o "$HOME/.local/bin/csm" ./cmd/csm
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Sync the Antigravity plugin manifest and both skills from the same checkout. Use `csm` to operate workflows and `csm-expand` to add and validate Executor adapters. The example uses `~/.gemini/config/plugins/csm` as the plugin directory. Use your configured Antigravity plugin directory if it differs.
+Sync the Antigravity plugin manifest and all three skills from the same checkout. Use `csm` to operate workflows, `csm-expand` to add and validate executor adapters, and `csm-maintain` to diagnose compatibility and make authorized repairs. The example uses `~/.gemini/config/plugins/csm` as the plugin directory. Use your configured Antigravity plugin directory if it differs.
 
 ```sh
 csm_plugin_dir="$HOME/.gemini/config/plugins/csm"
-mkdir -p "$csm_plugin_dir/skills/csm" "$csm_plugin_dir/skills/csm-expand/references"
+mkdir -p "$csm_plugin_dir/skills/csm" "$csm_plugin_dir/skills/csm-expand/references" \
+  "$csm_plugin_dir/skills/csm-maintain/references"
 install -m 0644 plugin.json "$csm_plugin_dir/plugin.json"
 install -m 0644 skills/csm/SKILL.md "$csm_plugin_dir/skills/csm/SKILL.md"
 install -m 0644 skills/csm-expand/SKILL.md "$csm_plugin_dir/skills/csm-expand/SKILL.md"
 install -m 0644 skills/csm-expand/references/executor-contract.md \
   "$csm_plugin_dir/skills/csm-expand/references/executor-contract.md"
+install -m 0644 skills/csm-maintain/SKILL.md "$csm_plugin_dir/skills/csm-maintain/SKILL.md"
+install -m 0644 skills/csm-maintain/references/compatibility-checklist.md \
+  "$csm_plugin_dir/skills/csm-maintain/references/compatibility-checklist.md"
 ```
 
-Use the same `PATH` in the shell or environment that launches Antigravity, then start a fresh `agy` session to load both skills. Run these checks in that environment after installation and after each update.
+Use the same `PATH` in the shell or environment that launches Antigravity, then start a fresh `agy` session to load the skills. Run these checks in that environment after installation and after each update.
 
 ```sh
 command -v csm
@@ -37,7 +41,7 @@ csm help --json
 csm executors inspect codex
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p5"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI and both skills from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p6.5"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -87,9 +91,26 @@ Use `config show` to see the resolved paths, sources, and non-sensitive settings
 
 Codex resolves from a configured binary path, `PATH`, or the macOS desktop app when available. Supply `OPENAI_API_KEY` in the environment or let Codex use an isolated copy of `~/.codex/auth.json`. Set an alternate source file with `--codex-auth-source` or the `codex.auth_source` config key. Credential contents belong in the environment or auth file.
 
-`executors list`, `executors inspect`, and the config commands use local checks. `executors check` can also test upstream connectivity when preflight is enabled. `live_auth_verified: false` means live authentication, token validity, and quota remain unverified. Codex tools run with `workspace-write`, approval mode `never`, and tool network isolation; the Codex CLI itself connects to the model service.
+The config commands use local checks. Readiness can also test upstream connectivity when preflight is enabled. `live_auth_verified: false` means live authentication, token validity, and quota remain unverified. Codex tools run with `workspace-write`, approval mode `never`, and tool network isolation. The Codex CLI itself connects to the model service.
 
 Daphnis resolves from a configured binary path (`--daphnis-bin`), `PATH`, or `~/.local/bin/daphnis`. Supply the active provider's API key via an environment variable (`DEEPSEEK_API_KEY`, `MIMO_API_KEY`, or `--auth-env-var`), or let CSM copy a provider-filtered `0600` subset of `~/.daphnis/.env` (or `--daphnis-auth-source`) into the isolated session home. Unrelated vendor keys are excluded from the copied `.env` and child environment. Daphnis does **not** provide an OS-level filesystem sandbox (`native_sandbox: false`, `sandbox_mode: "none"`) or OS tool network isolation (`network_isolation: false`, `approval_mode: "full"`), and fails closed if a run requires either. Built-in web search/fetch tools are disabled by default (`--no-web`). See [Daphnis CLI Executor](docs/architecture.md#daphnis-cli-executor) for its capability matrix and live-verification status.
+
+## Builder CLI compatibility
+
+`executors inspect` and `instances inspect` show the adapter's static `version_support`. The corresponding `check` commands run an isolated version probe on an available executable and attach a `cli_version` report with the resolved binary path, SHA-256, version, compatibility status, and diagnostic. `--preflight=false` keeps the version check active while disabling the upstream connectivity check. Executor and instance list and inspect commands, run list and inspect commands, `status`, `version`, and `help` launch zero external CLI processes.
+
+| Status | Meaning and behavior |
+| --- | --- |
+| `verified` | The exact version matches the adapter's verified list and passes its compatibility rules. Readiness and new runs accept it. |
+| `unknown` | The probe returned a valid SemVer without a verified match. Readiness rejects it. A new run accepts it only with explicit `--allow-unverified-cli` authorization. |
+| `incompatible` | The version matches an exclusion or falls below the supported minimum. Readiness and runs reject it. |
+| `probe_failed` | The executable or version command failed, timed out, or returned invalid output. Readiness and runs reject it. |
+
+CSM compares minimum versions by SemVer 2.0.0 precedence. For example, `1.2.3-alpha.2` precedes `1.2.3-alpha.17`, and both precede `1.2.3`. Verified entries match the full parsed version, including prerelease and build metadata. Use `csm-maintain` to assess a new version against the exact installed binary.
+
+CSM pins the version output, resolved path, binary SHA-256 for external CLIs, and any per-run authorization in `builder_cli_version`. `status` and `runs inspect` read the saved pin. The opt-in belongs to the individual run and the exact CLI it recorded. CSM rechecks that pin before any resume that can invoke the Builder and before each Builder step.
+
+The pre-launch check leaves a time-of-check to time-of-use (TOCTOU) window between the probe and `execve`. The binary or other execution inputs can change in that window. The version snapshot does not constitute an immutable execution environment snapshot.
 
 ## Manage Builder instances
 
@@ -155,6 +176,8 @@ csm resume --run-id health-check --interrupt-id "$reviewer_interrupt_id" \
 ```
 
 Use `revise` with `--feedback` to rework the current plan or `replan` to request a new version. Each resume takes one response source. Use `--plan-file`, `--review-json`, or `--review-file` for structured payloads. Use `--abort` with optional `--reason` to end a pause. An executor starts a new session for each build by default. Pass `--builder-session-action=continue` on a resume that triggers Builder work when you intend to reuse a saved session and the executor supports continuation.
+
+Submitting a plan or choosing `revise` or `replan` requires the pinned CLI. A version, binary path, or digest mismatch, an incompatible version, or a failed probe rejects the resume before CSM updates the run or checkpoint. A valid review `approve` or `--abort` completes without probing and tolerates a missing or upgraded executable.
 
 ## Find runs and read usage
 

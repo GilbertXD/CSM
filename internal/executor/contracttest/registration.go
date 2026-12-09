@@ -2,11 +2,16 @@ package contracttest
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -34,8 +39,12 @@ type RegistrationSuiteConfig struct {
 	InvalidConfigs       []InvalidConfigCase
 	ValidFlagOverrides   map[string]any
 	InvalidFlagOverrides []InvalidFlagCase
-	// OfflineCheckRequest must supply a complete request that cannot contact an upstream service.
+	// OfflineCheckRequest supplies a verified version fixture and a complete
+	// request that cannot contact an upstream service.
 	OfflineCheckRequest func(t *testing.T) registry.CheckRequest
+	// VersionFixtures optionally supplies offline readiness requests whose
+	// version probes yield unknown, incompatible, or probe_failed.
+	VersionFixtures map[registry.CompatibilityStatus]func(t *testing.T) registry.CheckRequest
 	// AuthSelector supplies local auth references for Build and InspectLocal.
 	// InspectLocal uses a synthetic credential in place of the selected environment variable.
 	AuthSelector func(t *testing.T) registry.AuthSelector
@@ -110,6 +119,12 @@ func RunRegistration(t *testing.T, cfg RegistrationSuiteConfig) {
 
 func testRegistrationMetadata(t *testing.T, reg registry.Registration) {
 	t.Helper()
+	if err := reg.VersionSupport.Validate(); err != nil {
+		t.Fatalf("invalid version support: %v", err)
+	}
+	if !reg.Simulated && len(reg.VersionSupport.VerifiedVersions) == 0 {
+		t.Fatal("external executors must declare a verified version")
+	}
 	r := registry.New()
 	// Register also checks the name, all required hooks, and flag names and types.
 	if err := r.Register(reg); err != nil {
@@ -325,12 +340,114 @@ func testRegistrationReadiness(t *testing.T, reg registry.Registration, cfg Regi
 		t.Error("readiness report omitted the failed configuration check")
 	})
 	t.Run("offline", func(t *testing.T) {
+		req := offline(t)
 		if cfg.OfflineCheckRequest != nil {
-			check(t, cfg.OfflineCheckRequest(t))
-		} else {
-			check(t, offline(t))
+			req = cfg.OfflineCheckRequest(t)
+		}
+		t.Run("version_probe", func(t *testing.T) {
+			testRegistrationVersionProbe(t, reg, req.Config, req.Auth, cfg.OfflineCheckRequest != nil)
+		})
+		report := check(t, req)
+		if cfg.OfflineCheckRequest != nil {
+			checkReadinessVersion(t, report, registry.CompatibilityVerified)
+		} else if report.CLIVersion != nil {
+			checkReadinessVersion(t, report, report.CLIVersion.Status)
 		}
 	})
+	for _, status := range []registry.CompatibilityStatus{
+		registry.CompatibilityUnknown, registry.CompatibilityIncompatible, registry.CompatibilityProbeFailed,
+	} {
+		if fixture := cfg.VersionFixtures[status]; fixture != nil {
+			t.Run(string(status), func(t *testing.T) {
+				report := check(t, fixture(t))
+				checkReadinessVersion(t, report, status)
+			})
+		}
+	}
+}
+
+func testRegistrationVersionProbe(t *testing.T, reg registry.Registration, raw json.RawMessage, auth registry.AuthSelector, expectVerified bool) {
+	t.Helper()
+	const secret = "csm-contract-version-probe-secret"
+	t.Setenv("CSM_CONTRACT_PROBE_SECRET", secret)
+	t.Setenv("HTTPS_PROXY", "http://"+secret+"@proxy.invalid")
+	if auth.EnvVar != "" {
+		t.Setenv(auth.EnvVar, secret)
+	}
+	probe := func(ctx context.Context) registry.CLIVersionReport {
+		input := bytes.Clone(raw)
+		report := reg.ProbeVersion(ctx, input)
+		if !bytes.Equal(input, raw) {
+			t.Error("ProbeVersion mutated its configuration")
+		}
+		data, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal("cannot encode CLI version report")
+		}
+		if bytes.Contains(data, []byte(secret)) {
+			t.Error("CLI version report exposed an environment secret")
+		}
+		return report
+	}
+	got := probe(t.Context())
+	if again := probe(t.Context()); !reflect.DeepEqual(got, again) {
+		t.Error("repeated version probes returned different reports")
+	}
+	if expectVerified && got.Status != registry.CompatibilityVerified {
+		t.Errorf("offline version probe status = %q, want verified", got.Status)
+	}
+	if !reflect.DeepEqual(got.VerifiedVersions, reg.VersionSupport.VerifiedVersions) {
+		t.Error("CLI version report disagrees with declared verified versions")
+	}
+	if got.ProbeOK {
+		if _, err := registry.ParseSemVer(got.Normalized); err != nil {
+			t.Error("successful probe did not return a normalized semantic version")
+		}
+		evaluated := registry.EvaluateCompatibility(reg.VersionSupport, got)
+		if !evaluated.ProbeOK || got.Status != evaluated.Status {
+			t.Error("CLI version probe disagrees with declared compatibility rules")
+		}
+		if !filepath.IsAbs(got.BinaryPath) || got.Raw == "" || len(got.Raw) > 256 || strings.ContainsFunc(got.Raw, unicode.IsControl) {
+			t.Error("successful probe must include a resolved executable path and bounded, sanitized raw output")
+		}
+		if !reg.Simulated || got.BinarySHA256 != "" {
+			if digest, err := hex.DecodeString(got.BinarySHA256); err != nil || len(digest) != sha256.Size {
+				t.Error("successful probe must include a valid binary SHA-256")
+			}
+		}
+	} else if got.Status != registry.CompatibilityProbeFailed || got.ProbeError == "" {
+		t.Error("unsuccessful probe must report probe_failed with a diagnostic")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceled := probe(ctx)
+	if canceled.ProbeOK || canceled.Status != registry.CompatibilityProbeFailed || canceled.ProbeError == "" {
+		t.Error("ProbeVersion did not fail on a canceled context")
+	}
+}
+
+func checkReadinessVersion(t *testing.T, report registry.ReadinessReport, status registry.CompatibilityStatus) {
+	t.Helper()
+	version := report.CLIVersion
+	if version == nil || version.Status != status || version.Reason == "" {
+		t.Fatalf("readiness must include a CLI version report with status %q and a reason", status)
+	}
+	verified := status == registry.CompatibilityVerified
+	if version.ProbeOK != (status != registry.CompatibilityProbeFailed) {
+		t.Error("CLI version probe outcome disagrees with compatibility status")
+	}
+	if !verified && report.OK {
+		t.Errorf("readiness passed for CLI version status %q", status)
+	}
+	for _, check := range report.Checks {
+		if check.Name == "cli_version" {
+			if check.OK != verified || check.Skipped || check.Message == "" || (!verified && check.Hint == "") {
+				t.Errorf("invalid cli_version readiness check for status %q", status)
+			}
+			return
+		}
+	}
+	t.Error("readiness omitted the cli_version check")
 }
 
 func testRegistrationPolicy(t *testing.T, reg registry.Registration) {

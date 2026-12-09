@@ -52,6 +52,7 @@ type statusResult struct {
 	Workspace         string                         `json:"workspace,omitempty"`
 	BuilderPolicy     *workflow.BuilderPolicy        `json:"builder_policy,omitempty"`
 	BuilderConfig     json.RawMessage                `json:"builder_config,omitempty"`
+	BuilderCLIVersion workflow.CLIVersionSnapshot    `json:"builder_cli_version,omitzero"`
 	BuilderAuth       workflow.AuthSelector          `json:"builder_auth,omitzero"`
 	BuilderResources  workflow.ResourceSnapshot      `json:"builder_resources,omitzero"`
 	NextStepSeq       int                            `json:"next_step_seq,omitempty"`
@@ -89,6 +90,7 @@ func statusWorkflow(flags *flag.FlagSet, args []string) statusResult {
 	if meta.RoleModes.Builder == workflow.RoleModeExecutor {
 		result.ExecutorSelection, result.Workspace, result.BuilderPolicy = meta.ExecutorSelection, meta.Workspace, &meta.BuilderPolicy
 		result.BuilderConfig, result.BuilderAuth, result.BuilderResources = meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources
+		result.BuilderCLIVersion = meta.BuilderCLIVersion.Clone()
 		result.NextStepSeq, result.LastStepID, result.BuilderSession = meta.NextStepSeq, meta.LastStepID, meta.BuilderSession
 		result.ExecutorMode, result.Simulated, result.Disclaimer = meta.ExecutorMode, meta.Simulated, meta.Disclaimer
 	}

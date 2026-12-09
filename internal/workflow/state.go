@@ -5,6 +5,16 @@ import (
 	"slices"
 )
 
+func (v CLIVersionSnapshot) Clone() CLIVersionSnapshot {
+	v.VerifiedVersions = slices.Clone(v.VerifiedVersions)
+	return v
+}
+
+func (v CLIVersionSnapshot) IsZero() bool {
+	return v.BinaryPath == "" && v.BinarySHA256 == "" && v.Raw == "" && v.Normalized == "" &&
+		v.Status == "" && len(v.VerifiedVersions) == 0 && !v.UnverifiedAllowed
+}
+
 func (r ResourceSnapshot) Clone() ResourceSnapshot {
 	r.SkillDigests = maps.Clone(r.SkillDigests)
 	r.MCPServerNames = slices.Clone(r.MCPServerNames)

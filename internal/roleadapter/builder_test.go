@@ -15,15 +15,55 @@ import (
 )
 
 type stubExecutor struct {
-	caps    executor.Capabilities
-	execute func(context.Context, executor.ExecuteRequest) (executor.ExecuteResult, error)
+	caps      executor.Capabilities
+	preflight func() error
+	execute   func(context.Context, executor.ExecuteRequest) (executor.ExecuteResult, error)
 }
 
-func (stubExecutor) Name() string                                               { return "stub" }
-func (s stubExecutor) Capabilities() executor.Capabilities                      { return s.caps }
-func (stubExecutor) Preflight(context.Context, executor.PreflightRequest) error { return nil }
+func (stubExecutor) Name() string                          { return "stub" }
+func (s stubExecutor) Capabilities() executor.Capabilities { return s.caps }
+func (s stubExecutor) Preflight(context.Context, executor.PreflightRequest) error {
+	if s.preflight != nil {
+		return s.preflight()
+	}
+	return nil
+}
 func (s stubExecutor) Execute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
 	return s.execute(ctx, req)
+}
+
+func TestBuilderRejectsVersionFailureBeforePreflightAndAllocation(t *testing.T) {
+	for _, code := range []string{"executor_version_changed", "executor_version_incompatible", "executor_version_probe_failed"} {
+		t.Run(code, func(t *testing.T) {
+			rejection := &builderError{code: code, message: "fixture version failure"}
+			calls := 0
+			adapter := BuilderExecutorAdapter{
+				Executor: stubExecutor{
+					preflight: func() error {
+						t.Fatal("Preflight called after version rejection")
+						return nil
+					},
+					execute: func(context.Context, executor.ExecuteRequest) (executor.ExecuteResult, error) {
+						t.Fatal("Execute called after version rejection")
+						return executor.ExecuteResult{}, nil
+					},
+				},
+				VerifyVersion: func(context.Context) error {
+					calls++
+					return rejection
+				},
+				AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+					t.Fatal("AllocateStep called after version rejection")
+					return workflow.StepAllocation{}, nil
+				},
+			}
+			out, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+			var failure workflow.CodedError
+			if calls != 1 || out != (workflow.BuilderOutput{}) || !errors.As(err, &failure) || failure.ErrorCode() != code {
+				t.Fatalf("Build after version rejection returned %+v, %v, with %d version checks", out, err, calls)
+			}
+		})
+	}
 }
 
 func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {

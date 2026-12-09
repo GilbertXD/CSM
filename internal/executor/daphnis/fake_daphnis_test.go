@@ -23,12 +23,35 @@ func fakeBinary(t *testing.T, scenario string) string {
 	}
 	path := filepath.Join(t.TempDir(), "fake-daphnis")
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
-	script := "export GORACE=atexit_sleep_ms=0\n"
-	if scenario == "noisy" {
-		script += "printf '%s\\n' '{\"type\":\"model.response_error\",\"data\":{\"error\":\"retrying\"}}' \n"
-		script += "printf '%s\\n' 'startup diagnostic' >&2\n"
+	versionLine, versionExit := "daphnis 0.2.0", 0
+	switch scenario {
+	case "version_unknown":
+		versionLine = "daphnis 0.3.0"
+	case "version_prerelease":
+		versionLine = "daphnis 0.3.0-rc.1"
+	case "version_unparseable":
+		versionLine = "daphnis development"
+	case "version_fails":
+		versionExit = 1
 	}
-	script += "exec " + quote(binary) + " -test.run=^TestFakeDaphnisProcess$ -- " + quote(scenario) + " \"$@\"\n"
+	script := fmt.Sprintf(`if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+    printf '%%s\n' %s
+    exit %d
+fi
+`, quote(versionLine), versionExit)
+	if scenario == "noisy" {
+		// Emit noise throughout the idle window without waiting for the
+		// race-instrumented helper to start.
+		script += `while :; do
+    printf '%s\n' 'noisy stderr diagnostic' 'retrying request' >&2
+    printf '%s\n' '{"type":"model.response_error","session_id":"noisy-session","turn_id":"turn-1","data":{"error":"transient error"}}'
+    /bin/sleep 0.012
+done
+`
+	} else {
+		script += "export GORACE=atexit_sleep_ms=0\n"
+		script += "exec " + quote(binary) + " -test.run=^TestFakeDaphnisProcess$ -- " + quote(scenario) + " \"$@\"\n"
+	}
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -128,14 +151,6 @@ func TestFakeDaphnisProcess(t *testing.T) {
 		}
 		os.Exit(0)
 	}
-	if scenario == "noisy" {
-		for {
-			emit("model.response_error", "noisy-session", "turn-1", map[string]any{"error": "transient error"})
-			fmt.Fprintln(os.Stderr, "noisy stderr diagnostic")
-			time.Sleep(12 * time.Millisecond)
-		}
-	}
-
 	secret := os.Getenv("DEEPSEEK_API_KEY")
 	if secret == "" {
 		secret = os.Getenv("CSM_CONTRACT_TEST_TOKEN")

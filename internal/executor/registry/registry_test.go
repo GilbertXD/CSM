@@ -19,6 +19,8 @@ func registration(name string) Registration {
 		ConfigSchema:        map[string]string{"example": "original"},
 		UnsupportedPolicies: []string{"MCP"},
 		Flags:               []FlagOption{{Name: "example-timeout", Default: time.Second}},
+		VersionSupport:      VersionSupport{VerifiedVersions: []string{"1.2.3"}, IncompatibleVersions: []string{"1.0.0"}},
+		ProbeVersion:        func(context.Context, json.RawMessage) CLIVersionReport { return CLIVersionReport{} },
 		DefaultConfig:       func() json.RawMessage { return json.RawMessage(`{}`) },
 		ValidateConfig:      func(raw json.RawMessage) (json.RawMessage, error) { return raw, nil },
 		ApplyFlagOverrides:  func(raw json.RawMessage, _ map[string]any) (json.RawMessage, error) { return raw, nil },
@@ -44,8 +46,9 @@ func TestRegistry(t *testing.T) {
 		t.Fatalf("unexpected registry listing: %+v", items)
 	}
 	alpha.ConfigSchema["example"] = "mutated"
+	alpha.VersionSupport.VerifiedVersions[0] = "8.0.0"
 	saved, ok := reg.Lookup("alpha")
-	if !ok || saved.ConfigSchema["example"] != "original" {
+	if !ok || saved.ConfigSchema["example"] != "original" || saved.VersionSupport.VerifiedVersions[0] != "1.2.3" {
 		t.Fatal("registry retained mutable caller metadata")
 	}
 	saved.Roles[0] = "reviewer"
@@ -53,10 +56,11 @@ func TestRegistry(t *testing.T) {
 	saved.UnsupportedPolicies[0] = "changed"
 	saved.Flags[0].Default = false
 	saved.ConfigSchema["example"] = "changed"
+	saved.VersionSupport.IncompatibleVersions[0] = "6.0.0"
 	listed := reg.List()[0]
 	if listed.Roles[0] != "builder" || listed.SecurityDefaults.Notes[0] != "sandbox settings" ||
 		listed.UnsupportedPolicies[0] != "MCP" || listed.Flags[0].Default != time.Second ||
-		listed.ConfigSchema["example"] != "original" {
+		listed.ConfigSchema["example"] != "original" || listed.VersionSupport.IncompatibleVersions[0] != "1.0.0" {
 		t.Fatal("registry exposed mutable metadata")
 	}
 	if _, ok := reg.Lookup("missing"); ok {
@@ -80,12 +84,38 @@ func TestRejectInvalidRegistration(t *testing.T) {
 		func(r *Registration) { r.InspectLocal = nil },
 		func(r *Registration) { r.Check = nil },
 		func(r *Registration) { r.Build = nil },
+		func(r *Registration) { r.ProbeVersion = nil },
 	} {
 		def := registration("example")
 		omit(&def)
 		if err := New().Register(def); err == nil {
 			t.Fatal("registration with a nil hook accepted")
 		}
+	}
+}
+
+func TestRegisterRequiresVersionSupport(t *testing.T) {
+	for _, support := range []VersionSupport{
+		{},
+		{VerifiedVersions: []string{"release"}},
+		{MinVersion: "1.0.0"},
+	} {
+		def := registration("example")
+		def.VersionSupport = support
+		if err := New().Register(def); err == nil {
+			t.Errorf("registered an external executor with invalid or missing verified versions: %+v", support)
+		}
+	}
+
+	simulated := registration("simulated")
+	simulated.Simulated = true
+	simulated.VersionSupport = VersionSupport{MinVersion: "1.0.0"}
+	if err := New().Register(simulated); err != nil {
+		t.Fatal(err)
+	}
+	simulated.VersionSupport.MinVersion = "invalid"
+	if err := New().Register(simulated); err == nil {
+		t.Error("registered a simulated executor with invalid version support")
 	}
 }
 

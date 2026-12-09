@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
@@ -89,6 +91,14 @@ func (req RunRequest) Validate() error {
 			return err
 		}
 	}
+	if !req.BuilderCLIVersion.IsZero() {
+		if req.RoleModes.Builder != RoleModeExecutor {
+			return errors.New("builder CLI version requires executor mode")
+		}
+		if err := req.BuilderCLIVersion.Validate(); err != nil {
+			return err
+		}
+	}
 	if err := req.BuilderAuth.Validate(); err != nil {
 		return err
 	}
@@ -121,6 +131,34 @@ func (p BuilderPolicy) Validate() error {
 	default:
 		return errors.New("unsupported builder session action")
 	}
+}
+
+func (v CLIVersionSnapshot) Validate() error {
+	switch v.Status {
+	case registry.CompatibilityVerified:
+		if v.UnverifiedAllowed {
+			return errors.New("unverified CLI authorization requires an unknown version")
+		}
+	case registry.CompatibilityUnknown:
+		if !v.UnverifiedAllowed {
+			return errors.New("unknown CLI version requires per-run authorization")
+		}
+	default:
+		return errors.New("invalid builder CLI version status")
+	}
+	if !filepath.IsAbs(v.BinaryPath) || filepath.Clean(v.BinaryPath) != v.BinaryPath || strings.ContainsAny(v.BinaryPath, "\x00\r\n") {
+		return errors.New("builder CLI binary path must be absolute and clean")
+	}
+	if v.BinarySHA256 != "" && !validSHA256(v.BinarySHA256) {
+		return errors.New("invalid builder CLI binary SHA-256")
+	}
+	if _, err := registry.ParseSemVer(v.Normalized); err != nil {
+		return errors.New("builder CLI version must be a valid semantic version")
+	}
+	if strings.TrimSpace(v.Raw) == "" || len(v.Raw) > 256 || !utf8.ValidString(v.Raw) || strings.ContainsFunc(v.Raw, unicode.IsControl) {
+		return errors.New("invalid raw builder CLI version")
+	}
+	return (registry.VersionSupport{VerifiedVersions: v.VerifiedVersions}).Validate()
 }
 
 // ValidateBuilderConfig checks the storage envelope. The registered adapter

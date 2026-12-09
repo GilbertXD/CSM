@@ -23,13 +23,35 @@ func fakeBinary(t *testing.T, scenario string) string {
 	}
 	path := filepath.Join(t.TempDir(), "fake-codex")
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
-	script := "export GORACE=atexit_sleep_ms=0\n"
-	if scenario == "noisy" {
-		// Supply startup noise before the race-instrumented test binary
-		// initializes. The contract's idle deadline starts at process launch.
-		script += "printf '%s\\n' 'Falling back from WebSockets' 'Reconnecting...' >&2\n"
+	versionLine, versionExit := "codex-cli 0.171.0", 0
+	switch scenario {
+	case "version_unknown":
+		versionLine = "codex 0.172.0"
+	case "version_prerelease":
+		versionLine = "codex-cli 0.174.0-alpha.17"
+	case "version_unparseable":
+		versionLine = "codex-cli development"
+	case "version_fails":
+		versionExit = 1
 	}
-	script += "exec " + quote(binary) + " -test.run=^TestFakeCodexProcess$ -- " + quote(scenario) + " \"$@\"\n"
+	script := fmt.Sprintf(`if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+    printf '%%s\n' %s
+    exit %d
+fi
+`, quote(versionLine), versionExit)
+	if scenario == "noisy" {
+		// Emit noise throughout the idle window without waiting for the
+		// race-instrumented helper to start.
+		script += `while :; do
+    printf '%s\n' 'Falling back from WebSockets; failed to refresh available models' 'Reconnecting...' >&2
+    printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5 (stream disconnected)"}'
+    /bin/sleep 0.012
+done
+`
+	} else {
+		script += "export GORACE=atexit_sleep_ms=0\n"
+		script += "exec " + quote(binary) + " -test.run=^TestFakeCodexProcess$ -- " + quote(scenario) + " \"$@\"\n"
+	}
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -98,13 +120,6 @@ func TestFakeCodexProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.Exit(0)
-	}
-	if scenario == "noisy" {
-		for {
-			emit("error", map[string]any{"message": "Reconnecting... 1/5 (stream disconnected)"})
-			fmt.Fprintln(os.Stderr, "Falling back from WebSockets; failed to refresh available models")
-			time.Sleep(12 * time.Millisecond)
-		}
 	}
 	if scenario == "transport" {
 		for range 5 {

@@ -5,7 +5,7 @@ description: Add a CSM Executor adapter for an installed coding-agent CLI, verif
 
 # Expand CSM with an Executor
 
-Use this skill from Antigravity (`agy`) and work directly in the CSM checkout without CodexDev.
+Work directly in the CSM checkout.
 
 ## Prerequisites and frozen contracts
 
@@ -19,6 +19,8 @@ Use this skill from Antigravity (`agy`) and work directly in the CSM checkout wi
 ## 1. Discover the CLI and record its capabilities
 
 Use `command -v`, `--version`, `--help`, subcommand help, and installed documentation to identify the exact binary, version, and invocation. Probe behavior in a disposable workspace with isolated config and session paths. Verify how the CLI receives prompts, emits structured results and streamed events, reports usage, continues sessions, handles interrupted turns and usage limits, resolves auth, and enforces file and network restrictions. Record safe commands and observed results. Reserve calls that use live credentials or model quota for authorized, bounded probes.
+
+Record the resolved binary path, SHA-256, raw version output, and normalized SemVer. Distinguish binaries discovered through different paths and installation sources. Use SemVer precedence for prerelease and minimum comparisons, and require smoke evidence for each exact version in `VerifiedVersions`, including its prerelease and build metadata.
 
 Record a matrix with the observed mechanism, evidence, and a boolean for every field below. Use `false` for unsupported or unverified behavior. Check isolation by observing enforcement in a controlled probe. A flag or help entry alone establishes only that the option exists.
 
@@ -34,25 +36,33 @@ Record a matrix with the observed mechanism, evidence, and a boolean for every f
 | `ManagedSkills` | Loading the verified CSM skills snapshot from isolated runtime storage |
 | `ManagedMCP` | Execution with the requested CSM-managed MCP configuration in isolation |
 
-## 2. Implement and register the adapter
+## 2. Implement the adapter
 
-Read the [executor contract reference](references/executor-contract.md) before writing the adapter. In the checkout, use `internal/executor/codex/` for a real adapter and `internal/executor/fake/` for a controlled subprocess fixture with usage-limit pauses and interrupted-turn recovery.
+Read the [executor contract reference](references/executor-contract.md) before writing the adapter. Use existing registrations and controlled subprocess fixtures in the checkout to understand the interface.
 
 Implement the interface and registration hooks in `internal/executor/<name>/`. Reuse `executor.RunProcess` with a non-nil, allowlisted `BaseEnv` and filter environment overrides before launch. Isolate config, sessions, and artifacts in separate directories. Use `0700` private directories and regular `0600` files, including private copies of any authorized credential file. Use copies in place of credential symlinks.
 
-Use strict `registry.DecodeConfig` and `executor.NewRedactor`. Keep agent claims in `Reported` and execution facts in `Observed`. Validate policy and session actions before launch. Return a typed failure if `SessionActionContinue` fails. Keep `LiveAuthVerified` false in local inspection and readiness. Register the adapter in `internal/executor/builtins/builtins.go`.
+Use strict `registry.DecodeConfig` and `executor.NewRedactor`. Keep agent claims in `Reported` and execution facts in `Observed`. Validate policy and session actions before launch. Return a typed failure if `SessionActionContinue` fails. Keep `LiveAuthVerified` false in local inspection and readiness.
 
-## 3. Pass offline verification
+Implement `VersionSupport` and `ProbeVersion`. Use the shared controlled version probe and compatibility evaluator. Include a structured `cli_version` readiness check that passes for `verified` and fails for `unknown`, `incompatible`, and `probe_failed`.
 
-Use a self-executing test binary as the CLI stub. Exercise both frozen suites, `contracttest.Run` and `contracttest.RunRegistration`, with positive and negative fixtures. Add adapter tests for isolation, file permissions, credential redaction, and failure to continue without a fresh-session fallback. The default tests must be deterministic, offline, and free of model calls and `t.Skip`.
+## 3. Verify and register
 
-Add `smoke_real_test.go` with `//go:build <name>smoke` and cases named with the `TestReal` prefix. Verify actual workspace edits and unchanged personal config, auth, and sessions. Set `executor_name` to the registry name before running these commands from the CSM root.
+Use a self-executing test binary as the CLI stub. Exercise `contracttest.Run` and add adapter tests for isolation, file permissions, credential redaction, and failure to continue without a fresh-session fallback. Keep the default tests deterministic and offline.
+
+Add `smoke_real_test.go` with `//go:build <name>smoke` and cases named with the `TestReal` prefix. Exercise the adapter directly in a temporary Git workspace before registering it. With authorization for credentials and model usage, verify actual workspace edits and compare the before and after file inventory, modes, and content digests of personal config, auth, and sessions. Keep those snapshots private. Set `executor_name` to the registry name before running the commands from the CSM root.
 
 ```sh
 adapter_package="./internal/executor/$executor_name"
 smoke_tag="${executor_name}smoke"
-go test -race -count=1 ./...
 go test -tags "$smoke_tag" -c -o /dev/null "$adapter_package"
+go test -v -count=1 -tags "$smoke_tag" -run '^TestReal' "$adapter_package"
+```
+
+Add the tested version to `VerifiedVersions` after the isolated smoke passes for that binary path and digest. Finish the mandatory `contracttest.RunRegistration` coverage using the extended version fixtures and register the adapter in `internal/executor/builtins/builtins.go`. The suite checks valid version support, deterministic and secret-free probes, cancellation, and fail-closed readiness. Supply offline `--version` behavior for a verified version and fixtures for unknown and failed probes. Cover incompatible versions when the adapter declares an exclusion or minimum. If the required smoke evidence is unavailable, report the blocker to registration.
+
+```sh
+go test -race -count=1 ./...
 go vet ./...
 ```
 
@@ -77,7 +87,7 @@ printf '{}\n' > "$scratch/config.json"
   --workspace "$scratch/repo" --preflight=false
 ```
 
-Compare discovery output with the capability matrix. Use the experimental binary's command help to supply the adapter settings needed for readiness. Read individual check results for missing binary or auth prerequisites.
+Compare discovery output with the capability matrix and require `cli_version.status: verified` for the tested executable. Use the experimental binary's command help to supply the adapter settings needed for readiness. Read individual check results for missing binary or auth prerequisites.
 
 Create the test Instance first in the isolated store below. Supply any required `--executor-config`, adapter flags, and auth selectors in the create command. Verify its selection, effective config, and readiness.
 
@@ -89,10 +99,9 @@ Create the test Instance first in the isolated store below. Supply any required 
   --config "$scratch/config.json" --workspace "$scratch/repo" --preflight=false
 ```
 
-Run the tagged real test and a bounded end-to-end run with authorized credentials and model usage. Compare the file inventory, modes, and content digests of the CLI's personal directories before and after the real calls. Keep those snapshots private. The tagged test should use its own temporary Git workspace.
+Run a bounded end-to-end workflow with authorized credentials and model usage. Check the CLI version and digest saved by `runs inspect` against the smoke evidence.
 
 ```sh
-go test -v -count=1 -tags "$smoke_tag" -run '^TestReal' "$adapter_package"
 "$csm_experimental" run --builder-instance "$instance_name" --instances-dir "$scratch/instances" \
   --config "$scratch/config.json" --state-dir "$scratch/runs" --workspace "$scratch/repo" \
   --timeout=2m --max-rework=0 --max-replans=0 \
@@ -105,4 +114,4 @@ After acceptance, create the requested Instance in its destination store with th
 
 ## 5. Report the outcome
 
-Report the branch and commit, changed files, all nine capability values with evidence and limitations, offline verification results, and real smoke observations or blockers. Include the experimental binary path and the created Instance name, store, executor, and readiness result. Identify any work that remains unverified and keep credentials out of the report.
+Report the branch and commit, changed files, all nine capability values with evidence and limitations, offline verification results, and real smoke observations or blockers. Include the tested version, resolved target binary path and SHA-256, the experimental binary path, and the created Instance name, store, executor, and readiness result. Identify any work that remains unverified and keep credentials out of the report.

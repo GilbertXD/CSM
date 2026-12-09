@@ -220,6 +220,17 @@ type BuilderPolicy struct {
 // AuthSelector identifies credential sources without carrying credential data.
 type AuthSelector = registry.AuthSelector
 
+// CLIVersionSnapshot pins the identity reported by the Builder's version probe.
+type CLIVersionSnapshot struct {
+	BinaryPath        string                       `json:"binary_path"`
+	BinarySHA256      string                       `json:"binary_sha256,omitempty"`
+	Raw               string                       `json:"raw"`
+	Normalized        string                       `json:"normalized"`
+	Status            registry.CompatibilityStatus `json:"status"`
+	VerifiedVersions  []string                     `json:"verified_versions"`
+	UnverifiedAllowed bool                         `json:"unverified_allowed"`
+}
+
 // ResourceSnapshot pins the managed resources copied into the run directory.
 type ResourceSnapshot struct {
 	SkillsDir      string            `json:"skills_dir,omitempty"`
@@ -342,9 +353,11 @@ type RunRequest struct {
 	Workspace         string            `json:"workspace,omitempty"`
 	BuilderPolicy     BuilderPolicy     `json:"builder_policy,omitzero"`
 	// BuilderConfig is an adapter-validated, non-sensitive JSON object.
-	BuilderConfig    json.RawMessage  `json:"builder_config,omitempty"`
-	BuilderAuth      AuthSelector     `json:"builder_auth,omitzero"`
-	BuilderResources ResourceSnapshot `json:"builder_resources,omitzero"`
+	BuilderConfig json.RawMessage `json:"builder_config,omitempty"`
+	// CLI executor runs pin a version. In-process builders may omit the snapshot.
+	BuilderCLIVersion CLIVersionSnapshot `json:"builder_cli_version,omitzero"`
+	BuilderAuth       AuthSelector       `json:"builder_auth,omitzero"`
+	BuilderResources  ResourceSnapshot   `json:"builder_resources,omitzero"`
 }
 
 const SimulatedRunDisclaimer = "This run simulates code development with mock agents."

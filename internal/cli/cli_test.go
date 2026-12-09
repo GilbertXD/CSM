@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -189,8 +190,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 4 ||
-		version.GraphVersion != "csm-p5-v1" || version.SkillProtocolVersion != "p5" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 5 ||
+		version.GraphVersion != "csm-p5-v1" || version.SkillProtocolVersion != "p6.5" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -611,11 +612,12 @@ func TestCrossProcessP2(t *testing.T) {
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 4`, `"storage_schema_version": 5`, "storage schema version"},
+			{"storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 6`, "storage schema version"},
 			{"graph version", "run.json", `"graph_version": "csm-p5-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", `"storage_schema_version": 4`, `"storage_schema_version": 1`, "storage schema version 1 (expected 4)"},
-			{"P3 storage schema", "run.json", `"storage_schema_version": 4`, `"storage_schema_version": 2`, "storage schema version 2 (expected 4)"},
-			{"P4 storage schema", "run.json", `"storage_schema_version": 4`, `"storage_schema_version": 3`, "storage schema version 3 (expected 4)"},
+			{"P2 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 1`, "storage schema version 1 (expected 5)"},
+			{"P3 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 2`, "storage schema version 2 (expected 5)"},
+			{"P4 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 3`, "storage schema version 3 (expected 5)"},
+			{"P5 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 4`, "storage schema version 4 (expected 5)"},
 			{"P3 graph version", "run.json", `"graph_version": "csm-p5-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p5-v1")`},
 			{"P2 graph version", "run.json", `"graph_version": "csm-p5-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p5-v1")`},
 		} {
@@ -1134,7 +1136,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 4 || metadata.GraphVersion != "csm-p5-v1" {
+			metadata.StorageSchemaVersion != 5 || metadata.GraphVersion != "csm-p5-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1488,7 +1490,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 4 || meta.GraphVersion != "csm-p5-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 5 || meta.GraphVersion != "csm-p5-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Codex metadata or leaked credentials")
 			}
@@ -1499,6 +1501,8 @@ func TestCrossProcessP4(t *testing.T) {
 	}
 }
 
+const fakeCodexVersionBranch = "if [ \"$1\" = --version ]; then printf '%s\\n' 'codex-cli 0.171.0'; exit 0; fi\n"
+
 func cliFakeCodex(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fake-codex")
@@ -1506,7 +1510,7 @@ func cliFakeCodex(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nexport GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") +
+	script := "#!/bin/sh\n" + fakeCodexVersionBranch + "export GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") +
 		"' -test.run=^TestCLIControlledCodexProcess$ -- csm-p4 \"$@\"\n"
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -1635,7 +1639,8 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	t.Setenv("OPENAI_BASE_URL", "https://secret:discovery-target-secret@example.invalid")
 	workspace := t.TempDir()
 	binary := filepath.Join(workspace, "codex")
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf launched > \"$0.launched\"\nexit 1\n"), 0o700); err != nil {
+	sentinel := []byte("#!/bin/sh\nprintf launched > \"$0.launched\"\nexit 1\n")
+	if err := os.WriteFile(binary, sentinel, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", workspace)
@@ -1692,6 +1697,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	auth := codexInfo.AuthPrerequisites
 	if codexInfo.Name != "codex" || codexInfo.Simulated || !codexInfo.Binary.Available ||
 		codexInfo.Binary.ResolvedPath != binary || codexInfo.Binary.Source != "config" ||
+		!slices.Equal(codexInfo.VersionSupport.VerifiedVersions, []string{"0.171.0"}) ||
 		!auth.LocalPrerequisitesMet || !auth.EnvAPIKeySet || !auth.AuthFilePresent || auth.AuthFilePath != authFile ||
 		auth.LiveAuthVerified || !strings.Contains(auth.Note, "token validity") ||
 		codexInfo.SecurityBoundaryDefaults.ApprovalMode != "never" ||
@@ -1722,8 +1728,41 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	if unknown.Error.Code != "unknown_executor" {
 		t.Fatalf("unknown executor: %+v", unknown)
 	}
+	instances := filepath.Join(t.TempDir(), "instances")
+	readDiscovery(t, 0, new(map[string]any), "instances", "create", "--name", "fixture", "--executor", "codex",
+		"--codex-bin", binary, "--instances-dir", instances)
+	var instanceInfo instanceInspection
+	readDiscovery(t, 0, &instanceInfo, "instances", "inspect", "fixture", "--instances-dir", instances)
+	if instanceInfo.Binary.ResolvedPath != binary || !reflect.DeepEqual(instanceInfo.VersionSupport, codexInfo.VersionSupport) {
+		t.Fatalf("instance inspect response: %+v", instanceInfo)
+	}
+	readDiscovery(t, 0, new(map[string]any), "instances", "list", "--instances-dir", instances)
+	readDiscovery(t, 0, new(map[string]any), "version")
+	readDiscovery(t, 0, new(map[string]any), "help", "--json")
 	if _, err := os.Stat(binary + ".launched"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("discovery launched the controlled binary or marker lookup failed: %v", err)
+	}
+
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"+fakeCodexVersionBranch+"exit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	paused, code := runWithVersionRegistry(t, reg, "run", "--run-id", "inspect-fixture", "--task", "Fixture",
+		"--planner-mode=external", "--builder-executor", "codex", "--codex-bin", binary, "--workspace", workspace)
+	assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
+	if err := os.WriteFile(binary, sentinel, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range [][]string{{"status"}, {"runs", "inspect"}} {
+		var status statusResult
+		readDiscovery(t, 0, &status, append(command, "--run-id", paused.RunID)...)
+		if status.BuilderCLIVersion.Normalized != "0.171.0" || status.BuilderCLIVersion.BinarySHA256 == "" {
+			t.Fatalf("missing version pin in %v: %+v", command, status.BuilderCLIVersion)
+		}
+	}
+	readDiscovery(t, 0, new(storage.RunListResult), "runs", "list")
+	if _, err := os.Stat(binary + ".launched"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("run discovery launched the controlled binary or marker lookup failed: %v", err)
 	}
 }
 
@@ -1734,7 +1773,7 @@ func TestCLIExecutorReadiness(t *testing.T) {
 	t.Setenv("OPENAI_BASE_URL", "https://secret:discovery-target-secret@example.invalid")
 	workspace := t.TempDir()
 	binary := filepath.Join(workspace, "codex-fixture")
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf launched > \"$0.launched\"\nexit 1\n"), 0o700); err != nil {
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"+fakeCodexVersionBranch+"printf launched > \"$0.launched\"\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	authFile := writeResponseFile(t, `{"OPENAI_API_KEY":"discovery-oauth-secret"}`)
@@ -1760,17 +1799,17 @@ func TestCLIExecutorReadiness(t *testing.T) {
 		{
 			name: "missing_binary_and_credentials", code: 1,
 			args:   []string{"codex", "--codex-bin", binary + ".missing", "--codex-preflight=false"},
-			failed: []string{"binary", "auth_prerequisites"}, skipped: []string{"preflight"},
+			failed: []string{"binary", "auth_prerequisites"}, skipped: []string{"cli_version", "preflight"},
 		},
 		{
 			name: "bad_config", code: 1,
 			args:   []string{"codex", "--config", writeResponseFile(t, `{"codex":{"key":"discovery-config-secret"}}`)},
-			failed: []string{"config"}, skipped: []string{"binary", "auth_prerequisites", "proxy", "preflight"},
+			failed: []string{"config"}, skipped: []string{"binary", "cli_version", "auth_prerequisites", "proxy", "preflight"},
 		},
 		{
 			name: "bad_proxy", code: 1,
 			args:   []string{"codex", "--codex-https-proxy", "https://secret:discovery-proxy-secret@proxy.invalid"},
-			failed: []string{"config", "proxy"}, skipped: []string{"binary", "auth_prerequisites", "preflight"},
+			failed: []string{"config", "proxy"}, skipped: []string{"binary", "cli_version", "auth_prerequisites", "preflight"},
 		},
 		{
 			name: "unusable_workspace", code: 1,
@@ -1789,13 +1828,20 @@ func TestCLIExecutorReadiness(t *testing.T) {
 			if report.OK != (tc.code == 0) || report.Executor != tc.args[0] || report.LiveAuthVerified {
 				t.Fatalf("readiness outcome: %+v", report)
 			}
-			names := []string{"config", "binary", "auth_prerequisites", "proxy"}
+			names := []string{"config", "binary", "cli_version", "auth_prerequisites", "proxy"}
 			if tc.workspace {
 				names = append(names, "workspace")
 			}
 			names = append(names, "preflight")
 			if len(report.Checks) != len(names) {
 				t.Fatalf("unexpected checks: %+v", report.Checks)
+			}
+			if slices.Contains(tc.skipped, "cli_version") {
+				if report.CLIVersion != nil {
+					t.Fatalf("version probed despite failed prerequisites: %+v", report.CLIVersion)
+				}
+			} else if report.CLIVersion == nil || report.CLIVersion.Status != registry.CompatibilityVerified {
+				t.Fatalf("expected a verified CLI version: %+v", report.CLIVersion)
 			}
 			for i, check := range report.Checks {
 				failed := slices.Contains(tc.failed, check.Name)
@@ -1811,7 +1857,258 @@ func TestCLIExecutorReadiness(t *testing.T) {
 		})
 	}
 	if _, err := os.Stat(binary + ".launched"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("readiness launched the controlled binary or marker lookup failed: %v", err)
+		t.Fatalf("readiness invoked the Builder instead of its version command: %v", err)
+	}
+}
+
+const successfulCodexVersionFixtureBuild = `
+/bin/cat >/dev/null
+while [ "$#" -ne 0 ]; do
+	if [ "$1" = "-o" ]; then
+		printf '%s\n' '{"status":"completed","summary":"offline compatibility fixture","files_changed":[],"commands_run":[],"risks_or_notes":[]}' > "$2"
+		break
+	fi
+	shift
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"version-fixture"}' '{"type":"turn.completed"}'
+`
+
+func writeVersionFixture(t *testing.T, path, output string, probeExit int, builder string) {
+	t.Helper()
+	script := fmt.Sprintf(`#!/bin/sh
+set -e
+if [ "${1:-}" = --version ]; then
+	printf 'probe\n' >> "$0.probes"
+	printf '%%s\n' '%s'
+	exit %d
+fi
+printf 'builder\n' >> "$0.builders"
+%s
+`, strings.ReplaceAll(output, "'", "'\\''"), probeExit, builder)
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newVersionFixtureRun(t *testing.T) processRun {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CSM_CONFIG", "")
+	t.Setenv("OPENAI_API_KEY", "version-probe-fixture")
+	t.Setenv("DEEPSEEK_API_KEY", "version-probe-fixture")
+	return newProcessRun(t, "")
+}
+
+func runWithVersionRegistry(t *testing.T, reg *registry.Registry, args ...string) (workflow.RunResult, int) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := RunWithRegistry(t.Context(), reg, args, &stdout, &stderr)
+	return decodeResult(t, &stdout), code
+}
+
+func codexRegistryWithIncompatibleVersion(t *testing.T) *registry.Registry {
+	t.Helper()
+	codex, _ := builtins.NewRegistry().Lookup("codex")
+	support := codex.VersionSupport
+	support.IncompatibleVersions = []string{"0.170.0"}
+	probe := codex.ProbeVersion
+	codex.VersionSupport = support
+	codex.ProbeVersion = func(ctx context.Context, raw json.RawMessage) registry.CLIVersionReport {
+		return registry.EvaluateCompatibility(support, probe(ctx, raw))
+	}
+	reg := registry.New()
+	if err := reg.Register(codex); err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+func TestCLIRunVersionGate(t *testing.T) {
+	for _, tc := range []struct {
+		name, adapter, output, wantError string
+		probeExit                        int
+		allow                            bool
+	}{
+		{"unknown release", "codex", "codex-cli 0.172.0", "executor_version_unverified", 0, false},
+		{"unknown prerelease", "codex", "codex-cli 0.174.0-alpha.17", "executor_version_unverified", 0, false},
+		{"explicit authorization", "codex", "codex-cli 0.174.0-alpha.17", "", 0, true},
+		{"verified with flag", "codex", "codex-cli 0.171.0", "", 0, true},
+		{"explicitly incompatible", "codex", "codex-cli 0.170.0", "executor_version_incompatible", 0, true},
+		{"failed command", "codex", "codex-cli 0.171.0", "executor_version_probe_failed", 1, true},
+		{"malformed version", "daphnis", "daphnis development", "executor_version_probe_failed", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newVersionFixtureRun(t)
+			path := filepath.Join(t.TempDir(), tc.adapter)
+			writeVersionFixture(t, path, tc.output, tc.probeExit, successfulCodexVersionFixtureBuild)
+			reg := builtins.NewRegistry()
+			if tc.wantError == "executor_version_incompatible" {
+				reg = codexRegistryWithIncompatibleVersion(t)
+			}
+			base := []string{"run", "--task", "Fixture", "--planner-mode=external", "--builder-executor", tc.adapter,
+				"--" + tc.adapter + "-bin", path, "--" + tc.adapter + "-preflight=false", "--workspace", t.TempDir()}
+			args := append(slices.Clone(base), "--run-id", run.id)
+			if tc.allow {
+				args = append(args, "--allow-unverified-cli")
+			}
+			result, code := runWithVersionRegistry(t, reg, args...)
+			if tc.wantError != "" {
+				assertRejectedRun(t, result, code, tc.wantError)
+				if _, err := os.Stat(filepath.Join(run.stateDir, run.id)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("rejected run reserved a run directory: %v", err)
+				}
+				if _, err := os.Stat(path + ".builders"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("rejected run invoked Builder: %v", err)
+				}
+				return
+			}
+			assertProcessPause(t, result, code, workflow.InterruptPlanRequired, 1, 0)
+			var status statusResult
+			readDiscovery(t, 0, &status, "status", "--run-id", run.id)
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pin := status.BuilderCLIVersion
+			wantVersion := strings.Fields(tc.output)[1]
+			unknown := wantVersion != "0.171.0"
+			wantStatus := registry.CompatibilityVerified
+			if unknown {
+				wantStatus = registry.CompatibilityUnknown
+			}
+			if pin.BinaryPath != resolved || pin.BinarySHA256 != fmt.Sprintf("%x", sha256.Sum256(readExecutorFile(t, path))) ||
+				pin.Raw != tc.output || pin.Normalized != wantVersion || pin.Status != wantStatus || pin.UnverifiedAllowed != unknown {
+				t.Fatalf("incorrect version pin: %+v", pin)
+			}
+			if unknown {
+				fresh, code := runWithVersionRegistry(t, reg, append(base, "--run-id", "fresh-run")...)
+				assertRejectedRun(t, fresh, code, "executor_version_unverified")
+				done, code := runWithVersionRegistry(t, reg, run.resumeArgs(result.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
+				assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+			}
+		})
+	}
+}
+
+func TestCLIBuilderResumeRejectsChangedVersionBeforeMarkRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name, decision, initialVersion, currentOutput, wantError string
+	}{
+		{"planner version changed with authorized unknown", "", "0.172.0", "codex-cli 0.173.0", "executor_version_changed"},
+		{"planner digest changed", "", "0.171.0", "codex-cli 0.171.0", "executor_version_changed"},
+		{"planner rejected incompatible", "", "0.171.0", "codex-cli 0.170.0", "executor_version_incompatible"},
+		{"planner rejected malformed probe", "", "0.171.0", "codex-cli development", "executor_version_probe_failed"},
+		{"revise rejects changed digest", "revise", "0.171.0", "codex-cli 0.171.0", "executor_version_changed"},
+		{"replan rejects changed version", "replan", "0.171.0", "codex-cli 0.172.0", "executor_version_changed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newVersionFixtureRun(t)
+			reg := codexRegistryWithIncompatibleVersion(t)
+			path := filepath.Join(t.TempDir(), "codex")
+			writeVersionFixture(t, path, "codex-cli "+tc.initialVersion, 0, successfulCodexVersionFixtureBuild)
+			args := []string{"run", "--task", "Fixture", "--run-id", run.id, "--builder-executor", "codex",
+				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir()}
+			kind, reply := workflow.InterruptPlanRequired, []string{"--plan-json", externalPlanJSON}
+			if tc.decision == "" {
+				args = append(args, "--planner-mode=external")
+			} else {
+				args = append(args, "--reviewer-mode=external")
+				kind, reply = workflow.InterruptReviewRequired, []string{"--decision", tc.decision, "--summary", "Review fixture", "--feedback", "Try again"}
+			}
+			if tc.initialVersion != "0.171.0" {
+				args = append(args, "--allow-unverified-cli")
+			}
+			paused, code := runWithVersionRegistry(t, reg, args...)
+			assertProcessPause(t, paused, code, kind, 1, 0)
+			before := run.files(t)
+			writeVersionFixture(t, path, tc.currentOutput, 0, "# Replacement with different bytes.\nexit 92")
+			if tc.initialVersion != "0.171.0" {
+				rejected, code := runWithVersionRegistry(t, reg, run.resumeArgs(paused.Interrupt.InterruptID, append(slices.Clone(reply), "--allow-unverified-cli")...)...)
+				assertRejected(t, rejected, code, "invalid_arguments")
+				run.checkFiles(t, before)
+			}
+			rejected, code := runWithVersionRegistry(t, reg, run.resumeArgs(paused.Interrupt.InterruptID, reply...)...)
+			assertRejected(t, rejected, code, tc.wantError)
+			run.checkFiles(t, before)
+			if tc.decision == "" {
+				if _, err := os.Stat(path + ".builders"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("rejected resume invoked Builder: %v", err)
+				}
+			} else if got := string(readExecutorFile(t, path+".builders")); got != "builder\n" {
+				t.Fatalf("rejected resume invoked Builder: %q", got)
+			}
+		})
+	}
+}
+
+func TestCLIApproveAndAbortResumeWithoutVersionProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		approve bool
+		remove  bool
+	}{
+		{"approve missing binary", true, true},
+		{"approve upgraded binary", true, false},
+		{"abort missing binary", false, true},
+		{"abort upgraded binary", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newVersionFixtureRun(t)
+			reg := builtins.NewRegistry()
+			path := filepath.Join(t.TempDir(), "codex")
+			writeVersionFixture(t, path, "codex-cli 0.171.0", 0, successfulCodexVersionFixtureBuild)
+			args := []string{"run", "--task", "Fixture", "--run-id", run.id, "--builder-executor", "codex",
+				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir()}
+			kind, reply, status, wantExit := workflow.InterruptPlanRequired, []string{"--abort"}, workflow.StatusAborted, 2
+			if tc.approve {
+				args = append(args, "--reviewer-mode=external")
+				kind, reply = workflow.InterruptReviewRequired, []string{"--decision=approve", "--summary=Approved"}
+				status, wantExit = workflow.StatusCompleted, 0
+			} else {
+				args = append(args, "--planner-mode=external")
+			}
+			paused, code := runWithVersionRegistry(t, reg, args...)
+			assertProcessPause(t, paused, code, kind, 1, 0)
+			probes := readExecutorFile(t, path+".probes")
+			if tc.remove {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeVersionFixture(t, path, "codex-cli 0.172.0", 0, "exit 92")
+			}
+			done, code := runWithVersionRegistry(t, reg, run.resumeArgs(paused.Interrupt.InterruptID, reply...)...)
+			assertProcessTerminal(t, done, code, wantExit, status)
+			if !bytes.Equal(readExecutorFile(t, path+".probes"), probes) || done.State.Quotas != paused.State.Quotas {
+				t.Fatalf("non-Builder resume probed the CLI or changed quotas: %+v", done.State.Quotas)
+			}
+		})
+	}
+}
+
+func TestCLIBuilderPreLaunchGuardRejectsMidRunDrift(t *testing.T) {
+	for _, replacement := range []string{"0.171.0", "0.172.0"} {
+		t.Run(replacement, func(t *testing.T) {
+			run := newVersionFixtureRun(t)
+			path := filepath.Join(t.TempDir(), "codex")
+			writeVersionFixture(t, path+".next", "codex-cli "+replacement, 0, "exit 92")
+			writeVersionFixture(t, path, "codex-cli 0.171.0", 0,
+				"/bin/mv \"$0.next\" \"$0\"\n"+successfulCodexVersionFixtureBuild)
+			result, code := runWithVersionRegistry(t, builtins.NewRegistry(), "run", "--task", "Fixture",
+				"--run-id", run.id, "--mock-scenario=verify_rework", "--builder-executor=codex",
+				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir())
+			assertProcessTerminal(t, result, code, 1, workflow.StatusFailed)
+			if result.Error == nil || result.Error.Code != "executor_version_changed" || result.Error.Node != "builder" {
+				t.Fatalf("unexpected pre-launch guard failure: %+v", result.Error)
+			}
+			var status statusResult
+			readDiscovery(t, 0, &status, "status", "--run-id", run.id)
+			if status.NextStepSeq != 2 || status.LastStepID != "step-001-codex" ||
+				string(readExecutorFile(t, path+".builders")) != "builder\n" ||
+				string(readExecutorFile(t, path+".probes")) != "probe\nprobe\nprobe\n" {
+				t.Fatalf("unexpected Builder launches, probes, or allocations after drift: %+v", status)
+			}
+		})
 	}
 }
 
@@ -1975,7 +2272,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corrupt, "run.json"), []byte(`{"storage_schema_version":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, version := range []int{1, 2, 3} {
+	for _, version := range []int{1, 2, 3, 4} {
 		id := fmt.Sprintf("legacy-%d", version)
 		path := filepath.Join(root, id)
 		if err := os.Mkdir(path, 0o700); err != nil {
@@ -1999,7 +2296,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	var list storage.RunListResult
 	readDiscovery(t, 0, &list, "runs", "list", "--state-dir", root)
-	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "corrupt", "uncommitted"}
+	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "corrupt", "uncommitted"}
 	if list.StateDir != root || list.Total != len(wantOrder) || len(list.Runs) != len(wantOrder) {
 		t.Fatalf("list: %+v", list)
 	}
@@ -2012,7 +2309,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 4 || item.GraphVersion != "csm-p5-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 5 || item.GraphVersion != "csm-p5-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -2028,7 +2325,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 			t.Errorf("trace error item %s: %+v", id, item)
 		}
 	}
-	for i, id := range []string{"legacy-1", "legacy-2", "legacy-3"} {
+	for i, id := range []string{"legacy-1", "legacy-2", "legacy-3", "legacy-4"} {
 		item := items[id]
 		if item.Compatible || !item.Readable || item.StorageSchemaVersion != i+1 || !strings.Contains(item.Error, "incompatible") {
 			t.Errorf("legacy item %s: %+v", id, item)
@@ -2148,12 +2445,21 @@ func dummyRegistration(t *testing.T) registry.Registration {
 		}
 		return json.Marshal(doc)
 	}
+	support := registry.VersionSupport{VerifiedVersions: []string{"1.0.0"}}
+	binaryPath := filepath.Join(t.TempDir(), "dummy")
+	probe := func(_ context.Context, _ json.RawMessage) registry.CLIVersionReport {
+		return registry.EvaluateCompatibility(support, registry.CLIVersionReport{
+			BinaryPath: binaryPath, Raw: "dummy 1.0.0", Normalized: "1.0.0", ProbeOK: true,
+		})
+	}
 	return registry.Registration{
 		Name: "dummy", Simulated: true, Summary: "Runs a test Builder.", Roles: []string{"builder"},
 		ConfigSchema:   map[string]string{"label": "fixture label"},
 		Flags:          []registry.FlagOption{{Name: "dummy-label", Default: "", Description: "Set a fixture label"}},
 		DefaultConfig:  func() json.RawMessage { return json.RawMessage(`{"label":"default"}`) },
 		ValidateConfig: validate,
+		VersionSupport: support,
+		ProbeVersion:   probe,
 		ApplyFlagOverrides: func(raw json.RawMessage, values map[string]any) (json.RawMessage, error) {
 			if value, ok := values["dummy-label"]; ok {
 				return json.Marshal(configuration{Label: value.(string)})
@@ -2167,9 +2473,12 @@ func dummyRegistration(t *testing.T) registry.Registration {
 				EffectiveConfig:   raw,
 			}
 		},
-		Check: func(_ context.Context, req registry.CheckRequest) registry.ReadinessReport {
+		Check: func(ctx context.Context, req registry.CheckRequest) registry.ReadinessReport {
 			report := registry.ReadinessReport{OK: true, Executor: "dummy"}
 			report.Validate("fixture", req.ConfigError, "Dummy is ready.", "Check fixture settings.")
+			if req.ConfigError == nil {
+				report.AddCLIVersion(probe(ctx, req.Config))
+			}
 			return report
 		},
 		Build: func(raw json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
@@ -2230,7 +2539,7 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 	}
 	var readiness registry.ReadinessReport
 	call(0, &readiness, "executors", "check", "dummy")
-	if !readiness.OK || len(readiness.Checks) != 1 || readiness.Checks[0].Name != "fixture" {
+	if !readiness.OK || len(readiness.Checks) != 2 || readiness.Checks[0].Name != "fixture" || readiness.CLIVersion == nil {
 		t.Fatalf("custom readiness hook was ignored: %+v", readiness)
 	}
 
@@ -2415,7 +2724,7 @@ func newManagedCodexFixture(t *testing.T, variant string) (binary, skills string
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nexport GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") +
+	script := "#!/bin/sh\n" + fakeCodexVersionBranch + "export GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") +
 		"' -test.run=^TestCLIManagedCodexProcess$ -- csm-p5 " + variant + " \"$@\"\n"
 	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
 		t.Fatal(err)

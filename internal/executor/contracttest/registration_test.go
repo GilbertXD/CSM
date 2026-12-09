@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -47,11 +48,24 @@ func TestRunRegistration(t *testing.T) {
 					Config: json.RawMessage(`{"label":"readiness"}`), Workspace: t.TempDir(), Preflight: new(false),
 				}
 			},
+			VersionFixtures: map[registry.CompatibilityStatus]func(*testing.T) registry.CheckRequest{
+				registry.CompatibilityUnknown:      readinessVersionFixture("unknown_version"),
+				registry.CompatibilityIncompatible: readinessVersionFixture("incompatible_version"),
+				registry.CompatibilityProbeFailed:  readinessVersionFixture("failed_probe"),
+			},
 			AuthSelector: func(t *testing.T) registry.AuthSelector {
 				return registry.AuthSelector{AuthSource: filepath.Join(t.TempDir(), "local-auth.json")}
 			},
 		})
 	})
+}
+
+func readinessVersionFixture(label string) func(*testing.T) registry.CheckRequest {
+	return func(t *testing.T) registry.CheckRequest {
+		return registry.CheckRequest{
+			Config: json.RawMessage(`{"label":"` + label + `"}`), Workspace: t.TempDir(), Preflight: new(false),
+		}
+	}
 }
 
 func registrationFixture(t *testing.T, name string, caps executor.Capabilities, defaults executor.SecurityBoundary) registry.Registration {
@@ -61,7 +75,7 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 	}
 	encode := func(doc config) (json.RawMessage, error) {
 		switch doc.Label {
-		case "", "provided", "overridden", "readiness":
+		case "", "provided", "overridden", "readiness", "unknown_version", "incompatible_version", "failed_probe":
 			return json.Marshal(doc)
 		default:
 			return nil, errors.New("invalid fixture label")
@@ -74,6 +88,32 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 		}
 		return encode(doc)
 	}
+	support := registry.VersionSupport{VerifiedVersions: []string{"1.0.0"}, IncompatibleVersions: []string{"0.9.0"}}
+	binaryPath := filepath.Join(t.TempDir(), "fixture-binary")
+	probe := func(ctx context.Context, raw json.RawMessage) registry.CLIVersionReport {
+		report := registry.CLIVersionReport{}
+		var doc config
+		switch {
+		case ctx.Err() != nil:
+			report.ProbeError = "Version probe canceled."
+		case registry.DecodeConfig(raw, &doc) != nil:
+			report.ProbeError = "Invalid version probe configuration."
+		case doc.Label == "failed_probe":
+			report.ProbeError = "Version command failed."
+		default:
+			version := "1.0.0"
+			switch doc.Label {
+			case "unknown_version":
+				version = "2.0.0-beta.1"
+			case "incompatible_version":
+				version = "0.9.0"
+			}
+			report.BinaryPath = binaryPath
+			report.BinarySHA256 = strings.Repeat("a", 64)
+			report.Raw, report.Normalized, report.ProbeOK = name+" "+version, version, true
+		}
+		return registry.EvaluateCompatibility(support, report)
+	}
 	return registry.Registration{
 		Name:             name,
 		Summary:          "Offline registration fixture",
@@ -81,6 +121,8 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 		Capabilities:     caps,
 		SecurityDefaults: defaults,
 		ConfigSchema:     map[string]string{"label": "string"},
+		VersionSupport:   support,
+		ProbeVersion:     probe,
 		DefaultConfig:    func() json.RawMessage { return json.RawMessage(`{}`) },
 		ValidateConfig:   validate,
 		ApplyFlagOverrides: func(raw json.RawMessage, values map[string]any) (json.RawMessage, error) {
@@ -120,7 +162,7 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 				},
 			}
 		},
-		Check: func(_ context.Context, req registry.CheckRequest) registry.ReadinessReport {
+		Check: func(ctx context.Context, req registry.CheckRequest) registry.ReadinessReport {
 			if req.Preflight == nil || *req.Preflight || req.Workspace == "" {
 				t.Error("fixture requires explicitly offline readiness and a workspace")
 			}
@@ -130,6 +172,9 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 				_, err = validate(req.Config)
 			}
 			report.Validate("config", err, "Configuration is valid.", "")
+			if err == nil {
+				report.AddCLIVersion(probe(ctx, req.Config))
+			}
 			return report
 		},
 	}

@@ -253,8 +253,10 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err := req.Validate(); err != nil {
 		return app.cliFailure(req, "invalid_request", err, stderr)
 	}
+	ctx, cancel := executionContext(ctx, timeout)
+	defer cancel()
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
-		if err := app.configureBuilder(&req, runtimeCfg, def, flags); err != nil {
+		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags); err != nil {
 			return app.cliFailure(req, executorErrorCode(err, "invalid_request"), err, stderr)
 		}
 	}
@@ -326,6 +328,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		}
 		meta.ExecutorSelection, meta.Workspace, meta.BuilderPolicy = req.ExecutorSelection, req.Workspace, req.BuilderPolicy
 		meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources = req.BuilderConfig, req.BuilderAuth, req.BuilderResources
+		meta.BuilderCLIVersion = req.BuilderCLIVersion.Clone()
 		components.Builder = app.executorBuilder(req, ex, store, stderr)
 	}
 	if err := store.Commit(meta, workflow.ExecutionTrace{StartedAt: time.Now()}); err != nil {
@@ -336,8 +339,6 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 			return app.cliFailure(req, "instance_close", err, stderr)
 		}
 	}
-	ctx, cancel := executionContext(ctx, timeout)
-	defer cancel()
 	result := engine.Run(ctx, req, components, app.diagnosticWriter(stderr, req))
 	if err := commitResult(store, meta, result, cursors()); err != nil {
 		return app.cliFailure(req, "storage_error", err, stderr)
@@ -404,6 +405,7 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		RunID: meta.RunID, TaskID: meta.TaskID, Requirement: meta.Requirement, RoleModes: meta.RoleModes, Limits: meta.Limits,
 		ExecutorSelection: meta.ExecutorSelection, Workspace: meta.Workspace, BuilderPolicy: meta.BuilderPolicy,
 		BuilderConfig: meta.BuilderConfig, BuilderAuth: meta.BuilderAuth, BuilderResources: meta.BuilderResources,
+		BuilderCLIVersion: meta.BuilderCLIVersion.Clone(),
 	}
 	if err := workflow.ValidateResumePayload(*meta.PendingInterrupt, payload); err != nil {
 		return failure("invalid_resume", err)
@@ -411,18 +413,30 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 	if err := validateResumeMetadata(req, meta); err != nil {
 		return failure("invalid_run_state", err)
 	}
-	ex, err := app.selectedBuilder(req)
-	if err != nil {
-		return failure("invalid_run_state", err)
+	ctx, cancel := executionContext(ctx, timeout)
+	defer cancel()
+	nonBuilder := payload.Abort || (meta.PendingInterrupt.Kind == workflow.InterruptReviewRequired &&
+		payload.ReviewOutput != nil && payload.ReviewOutput.Decision == workflow.ReviewDecisionApprove)
+	var ex executor.Executor
+	if req.RoleModes.Builder == workflow.RoleModeExecutor && !nonBuilder {
+		if err := app.verifyBuilderVersion(ctx, req); err != nil {
+			return failure(executorErrorCode(err, "executor_version_probe_failed"), err)
+		}
+		ex, err = app.selectedBuilder(req)
+		if err != nil {
+			return failure("invalid_run_state", err)
+		}
 	}
 	components, cursors, err := mockagent.NewComponentsWithCursors(meta.MockConfig, meta.MockCursors)
 	if err != nil {
 		return failure("invalid_mock_config", err)
 	}
-	if ex != nil {
+	if req.RoleModes.Builder == workflow.RoleModeExecutor {
 		if flagWasSet(flags, "builder-session-action") {
 			req.BuilderPolicy.SessionAction = sessionAction
 		}
+		// Approve and abort use a non-executable adapter to preserve the
+		// executor's simulation metadata without constructing the executor.
 		components.Builder = app.executorBuilder(req, ex, store, stderr)
 	}
 	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
@@ -433,8 +447,6 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		return failure("storage_error", err)
 	}
 
-	ctx, cancel := executionContext(ctx, timeout)
-	defer cancel()
 	result := engine.Resume(ctx, orchestration.ResumeRequest{
 		RunID: req.RunID, RoleModes: req.RoleModes, ExecutorSelection: req.ExecutorSelection, Limits: req.Limits, Pending: *meta.PendingInterrupt,
 		Payload: payload, State: meta.StateSnapshot, Trace: snapshot.Trace, ResumeCount: meta.ResumeCount,
@@ -558,6 +570,9 @@ func validateResumeMetadata(req workflow.RunRequest, meta storage.RunMetadata) e
 	if err := req.Validate(); err != nil {
 		return err
 	}
+	if req.RoleModes.Builder == workflow.RoleModeExecutor && req.BuilderCLIVersion.IsZero() {
+		return errors.New("executor run has no pinned Builder CLI version")
+	}
 	if meta.ResumeCount == math.MaxInt || !meta.FinishedAt.IsZero() {
 		return errors.New("invalid prior resume count or execution trace")
 	}
@@ -589,6 +604,9 @@ func (app application) executorBuilder(req workflow.RunRequest, ex executor.Exec
 	return &roleadapter.BuilderExecutorAdapter{
 		Executor: ex, Workspace: req.Workspace, SessionAction: req.BuilderPolicy.SessionAction, Resources: req.BuilderResources,
 		Policy: executionPolicy(req.BuilderPolicy), Simulated: !app.realBuilder(req),
+		VerifyVersion: func(ctx context.Context) error {
+			return app.verifyBuilderVersion(ctx, req)
+		},
 		AllocateStep: func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {
 			return store.AllocateStepForSession(req.RunID, name, mode, action)
 		},

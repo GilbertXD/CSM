@@ -25,6 +25,9 @@ type BuilderExecutorAdapter struct {
 	Resources     workflow.ResourceSnapshot
 	Simulated     bool
 	SessionAction workflow.SessionAction
+	// VerifyVersion checks the pinned binary before starting a step. The
+	// executable can still change between verification and execve.
+	VerifyVersion func(context.Context) error
 	AllocateStep  StepAllocator
 	OnStepUsage   func(stepID, executorName string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage)
 }
@@ -62,6 +65,11 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 			return fail("protocol_error", errors.New("no Builder session is available to continue"))
 		}
 		return fail(errorCode(err, "policy_unsupported"), err)
+	}
+	if a.VerifyVersion != nil {
+		if err := a.VerifyVersion(ctx); err != nil {
+			return fail(errorCode(err, "executor_version_probe_failed"), err)
+		}
 	}
 	if err := a.Executor.Preflight(ctx, executor.PreflightRequest{Workspace: a.Workspace, Policy: a.Policy}); err != nil {
 		return fail(errorCode(err, "env_error"), err)

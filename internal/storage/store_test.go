@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/mockagent"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
@@ -259,7 +260,7 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 4)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 5)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
@@ -267,8 +268,9 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 4)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 4)"},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 5)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 5)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 5)"},
 		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p5-v1")`},
 		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p5-v1")`},
 		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p5-v1")`},
@@ -799,6 +801,11 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 	run.ExecutorSelection = workflow.ExecutorSelection{Builder: executorName, BuilderInstance: instanceName}
 	run.BuilderPolicy = workflow.BuilderPolicy{Model: "offline", SandboxMode: "workspace-write"}
 	run.BuilderConfig = json.RawMessage(`{"setting":"original"}`)
+	run.BuilderCLIVersion = workflow.CLIVersionSnapshot{
+		BinaryPath: filepath.Join(t.TempDir(), "executor"), BinarySHA256: strings.Repeat("a", 64),
+		Raw: "executor 1.1.0", Normalized: "1.1.0", Status: registry.CompatibilityUnknown,
+		VerifiedVersions: []string{"1.0.0"}, UnverifiedAllowed: true,
+	}
 	run.BuilderAuth.EnvVar = "CSM_STORE_TEST_AUTH"
 	run.BuilderResources = workflow.ResourceSnapshot{
 		SkillsDir: skillsDir, SkillDigests: map[string]string{relativeSkill: digest(skill)},
@@ -812,6 +819,7 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 	snapshot, err := store.ValidateForResume(testRunID, testGraphVersion)
 	if err != nil || snapshot.Metadata.ExecutorSelection != run.ExecutorSelection ||
 		snapshot.Metadata.BuilderAuth != run.BuilderAuth || snapshot.Metadata.BuilderSnapshotSHA256 == "" ||
+		!reflect.DeepEqual(snapshot.Metadata.BuilderCLIVersion, run.BuilderCLIVersion) ||
 		!reflect.DeepEqual(snapshot.Metadata.BuilderResources, run.BuilderResources) {
 		t.Fatalf("snapshot did not round-trip: %+v, %v", snapshot.Metadata, err)
 	}
@@ -842,6 +850,20 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 		t.Fatalf("edited builder configuration accepted: %v", err)
 	}
 	replaceFile(metadataFile, before[metadataFile])(t, store)
+
+	for _, edit := range []func(*RunMetadata){
+		func(meta *RunMetadata) { meta.BuilderCLIVersion.BinarySHA256 = strings.Repeat("b", 64) },
+		func(meta *RunMetadata) { meta.BuilderCLIVersion = workflow.CLIVersionSnapshot{} },
+	} {
+		changeMetadata(edit)(t, store)
+		if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), "builder snapshot SHA-256") {
+			t.Fatalf("status accepted a modified CLI pin: %v", err)
+		}
+		if _, err := store.ValidateForResume(testRunID, testGraphVersion); err == nil || !strings.Contains(err.Error(), "builder snapshot SHA-256") {
+			t.Fatalf("resume accepted a modified CLI pin: %v", err)
+		}
+		replaceFile(metadataFile, before[metadataFile])(t, store)
+	}
 
 	if err := os.WriteFile(file, []byte(string(skill)+"edited"), 0o600); err != nil {
 		t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -74,6 +75,7 @@ func Registration() registry.Registration {
 		},
 		UnsupportedPolicies: []string{"sandbox modes other than workspace-write", "tool network access", "approval modes other than never", "interrupted-turn recovery", "managed MCP runtime execution"},
 		Flags:               flags,
+		VersionSupport:      versionSupport(),
 		DefaultConfig: func() json.RawMessage {
 			raw, _ := json.Marshal(configDocument{}.withDefaults())
 			return raw
@@ -82,6 +84,7 @@ func Registration() registry.Registration {
 		ApplyFlagOverrides: applyConfigFlags,
 		InspectLocal:       inspectLocal,
 		Check:              checkReadiness,
+		ProbeVersion:       probeVersion,
 		PrepareRun:         prepareRun,
 		Build: func(raw json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
 			doc, err := decodeConfig(raw)
@@ -95,6 +98,37 @@ func Registration() registry.Registration {
 			return New(cfg), nil
 		},
 	}
+}
+
+func versionSupport() registry.VersionSupport {
+	return registry.VersionSupport{VerifiedVersions: []string{"0.171.0"}}
+}
+
+func probeVersion(ctx context.Context, raw json.RawMessage) registry.CLIVersionReport {
+	doc, err := decodeConfig(raw)
+	if err != nil {
+		return registry.EvaluateCompatibility(versionSupport(), registry.CLIVersionReport{
+			ProbeError: "Invalid Codex configuration for the CLI version probe.",
+		})
+	}
+	binary, err := ResolveBinary(configString(doc.BinaryPath))
+	if err != nil {
+		return registry.EvaluateCompatibility(versionSupport(), registry.CLIVersionReport{ProbeError: err.Error()})
+	}
+	return probeResolvedVersion(ctx, binary)
+}
+
+func probeResolvedVersion(ctx context.Context, binary string) registry.CLIVersionReport {
+	report := registry.ProbeBinaryVersion(ctx, binary, []string{"--version"}, extractCodexVersion)
+	return registry.EvaluateCompatibility(versionSupport(), report)
+}
+
+func extractCodexVersion(output string) string {
+	fields := strings.Fields(output)
+	if len(fields) != 2 || (fields[0] != "codex-cli" && fields[0] != Name) {
+		return ""
+	}
+	return fields[1]
 }
 
 func prepareRun(config registry.RunConfig, flags map[string]any) (registry.RunConfig, error) {
@@ -231,6 +265,7 @@ func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.Rea
 	report.Validate("config", err, "CSM configuration is valid.", "Run csm config validate and check executor flag values.")
 	if err != nil {
 		report.AddSkipped("binary", "Resolve the configuration error first.")
+		report.AddSkipped("cli_version", "Resolve the configuration error first.")
 		report.AddSkipped("auth_prerequisites", "Resolve the configuration error first.")
 		var proxyErr proxyConfigError
 		if errors.As(err, &proxyErr) {
@@ -248,6 +283,11 @@ func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.Rea
 			authErr = errors.New("No local Codex credentials found. " + local.AuthPrerequisites.Note)
 		}
 		report.Validate("binary", binaryErr, "Executor binary is available.", "Install Codex CLI on PATH or set --codex-bin to an executable file.")
+		if binaryErr == nil {
+			report.AddCLIVersion(probeResolvedVersion(ctx, local.Binary.ResolvedPath))
+		} else {
+			report.AddSkipped("cli_version", "Resolve the binary availability check first.")
+		}
 		report.Validate("auth_prerequisites", authErr, local.AuthPrerequisites.Note, "Set the authentication environment variable or provide an auth.json file.")
 		report.Validate("proxy", nil, "Codex proxy configuration is valid.", "")
 		cfg.BinaryPath = local.Binary.ResolvedPath

@@ -661,6 +661,15 @@ func TestDaphnisRegistrationContract(t *testing.T) {
 	t.Setenv(auth.EnvVar, "fixture-registration-api-key")
 	t.Setenv("HOME", t.TempDir())
 
+	offlineFixture := func(scenario string) func(*testing.T) registry.CheckRequest {
+		return func(t *testing.T) registry.CheckRequest {
+			raw, err := json.Marshal(configDocument{BinaryPath: new(fakeBinary(t, scenario))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return registry.CheckRequest{Config: raw, Auth: auth, Workspace: t.TempDir(), Preflight: new(false)}
+		}
+	}
 	contracttest.RunRegistration(t, contracttest.RegistrationSuiteConfig{
 		Registration: func(*testing.T) registry.Registration { return Registration() },
 		ValidConfig:  json.RawMessage(`{"instance_name":"registration-fixture","provider":"deepseek","model":"deepseek-flash","thinking":"high","preflight_timeout_ms":500}`),
@@ -697,17 +706,45 @@ func TestDaphnisRegistrationContract(t *testing.T) {
 				ForbiddenSubstrings: []string{proxyUser, proxyPassword},
 			},
 		},
-		OfflineCheckRequest: func(t *testing.T) registry.CheckRequest {
-			raw, err := json.Marshal(configDocument{BinaryPath: new(fakeBinary(t, "success"))})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return registry.CheckRequest{
-				Config: raw, Auth: auth, Workspace: t.TempDir(), Preflight: new(false),
-			}
+		OfflineCheckRequest: offlineFixture("success"),
+		VersionFixtures: map[registry.CompatibilityStatus]func(*testing.T) registry.CheckRequest{
+			registry.CompatibilityUnknown:     offlineFixture("version_prerelease"),
+			registry.CompatibilityProbeFailed: offlineFixture("version_fails"),
 		},
 		AuthSelector: func(*testing.T) registry.AuthSelector { return auth },
 	})
+}
+
+func TestDaphnisCLIVersionProbe(t *testing.T) {
+	reg := Registration()
+	support := reg.VersionSupport
+	if len(support.VerifiedVersions) != 1 || support.VerifiedVersions[0] != "0.2.0" ||
+		support.MinVersion != "" || len(support.IncompatibleVersions) != 0 {
+		t.Fatalf("unexpected CLI version support: %+v", support)
+	}
+	for _, tc := range []struct {
+		scenario   string
+		normalized string
+		status     registry.CompatibilityStatus
+	}{
+		{"success", "0.2.0", registry.CompatibilityVerified},
+		{"version_unknown", "0.3.0", registry.CompatibilityUnknown},
+		{"version_prerelease", "0.3.0-rc.1", registry.CompatibilityUnknown},
+		{"version_unparseable", "", registry.CompatibilityProbeFailed},
+		{"version_fails", "", registry.CompatibilityProbeFailed},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			raw, err := reg.ApplyFlagOverrides(reg.DefaultConfig(), map[string]any{"daphnis-bin": fakeBinary(t, tc.scenario)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := reg.ProbeVersion(t.Context(), raw)
+			if report.Status != tc.status || report.Normalized != tc.normalized ||
+				report.ProbeOK != (tc.status != registry.CompatibilityProbeFailed) {
+				t.Fatalf("unexpected CLI version report: %+v", report)
+			}
+		})
+	}
 }
 
 func TestRegistryConfigAndOfflineInspection(t *testing.T) {
@@ -744,7 +781,8 @@ func TestRegistryConfigAndOfflineInspection(t *testing.T) {
 		t.Fatalf("configuration flags not applied: %+v", cfg)
 	}
 	report := reg.Check(t.Context(), registry.CheckRequest{Config: raw, Auth: auth, Workspace: t.TempDir()})
-	if !report.OK || report.LiveAuthVerified || len(report.Checks) != 6 || !report.Checks[5].Skipped {
+	if !report.OK || report.LiveAuthVerified || report.CLIVersion == nil || report.CLIVersion.Status != registry.CompatibilityVerified ||
+		len(report.Checks) != 7 || !report.Checks[6].Skipped {
 		t.Fatalf("unexpected offline readiness report: %+v", report)
 	}
 }

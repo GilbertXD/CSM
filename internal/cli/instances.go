@@ -16,6 +16,11 @@ import (
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
+type instanceInspection struct {
+	instance.Inspection
+	VersionSupport registry.VersionSupport `json:"version_support"`
+}
+
 func (app application) openInstanceStore(flags *flag.FlagSet) (*instance.Store, error) {
 	dir := flagValue[string](flags, "instances-dir")
 	if flagWasSet(flags, "instances-dir") && dir == "" {
@@ -76,7 +81,11 @@ func (app application) runInstances(ctx context.Context, action string, flags *f
 		if action == "check" {
 			return app.checkInstance(ctx, inspection, flags, stdout, stderr)
 		}
-		return reportJSON(stdout, stderr, inspection)
+		reg, ok := app.registry.Lookup(inspection.Executor)
+		if !ok {
+			return commandError(stdout, stderr, "unknown_executor", "instance executor is not registered")
+		}
+		return reportJSON(stdout, stderr, instanceInspection{Inspection: inspection, VersionSupport: reg.VersionSupport})
 	}
 }
 
@@ -225,14 +234,14 @@ func workflowPolicy(policy instance.Policy) workflow.BuilderPolicy {
 }
 
 func executorErrorCode(err error, fallback string) string {
-	var tagged *executor.ExecutionError
-	if errors.As(err, &tagged) {
+	var tagged workflow.CodedError
+	if errors.As(err, &tagged) && tagged.ErrorCode() != "" {
 		return tagged.ErrorCode()
 	}
 	return fallback
 }
 
-func (app application) configureBuilder(req *workflow.RunRequest, globals runtimeConfig, def instance.Definition, flags *flag.FlagSet) error {
+func (app application) configureBuilder(ctx context.Context, req *workflow.RunRequest, globals runtimeConfig, def instance.Definition, flags *flag.FlagSet) error {
 	reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
 	if err != nil {
 		return err
@@ -283,6 +292,9 @@ func (app application) configureBuilder(req *workflow.RunRequest, globals runtim
 	if reg.PrepareRun != nil {
 		pinned, err = reg.PrepareRun(pinned, explicit)
 		if err != nil {
+			if executorErrorCode(err, "") == string(executor.FailureBinaryNotFound) {
+				return executorVersionError{"executor_version_probe_failed", err.Error()}
+			}
 			return err
 		}
 	}
@@ -296,7 +308,12 @@ func (app application) configureBuilder(req *workflow.RunRequest, globals runtim
 	if err != nil {
 		return err
 	}
+	version, err := pinBuilderVersion(ctx, reg, pinned.Config, flagValue[bool](flags, "allow-unverified-cli"))
+	if err != nil {
+		return err
+	}
 	req.ExecutorSelection.BuilderInstance = pinned.InstanceName
 	req.BuilderConfig, req.BuilderAuth, req.BuilderPolicy = pinned.Config, pinned.Auth, workflowPolicy(policy)
+	req.BuilderCLIVersion = version
 	return nil
 }

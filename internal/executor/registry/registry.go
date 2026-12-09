@@ -95,10 +95,11 @@ type ReadinessCheck struct {
 }
 
 type ReadinessReport struct {
-	OK               bool             `json:"ok"`
-	Executor         string           `json:"executor"`
-	LiveAuthVerified bool             `json:"live_auth_verified"`
-	Checks           []ReadinessCheck `json:"checks"`
+	OK               bool              `json:"ok"`
+	Executor         string            `json:"executor"`
+	LiveAuthVerified bool              `json:"live_auth_verified"`
+	Checks           []ReadinessCheck  `json:"checks"`
+	CLIVersion       *CLIVersionReport `json:"cli_version,omitempty"`
 }
 
 func (r *ReadinessReport) Validate(name string, err error, message, hint string) {
@@ -114,6 +115,30 @@ func (r *ReadinessReport) AddSkipped(name, reason string) {
 	r.Checks = append(r.Checks, ReadinessCheck{Name: name, OK: true, Skipped: true, Message: reason})
 }
 
+// AddCLIVersion records the probe result and requires a verified version for
+// readiness checks.
+func (r *ReadinessReport) AddCLIVersion(report CLIVersionReport) {
+	r.CLIVersion = &report
+	if report.ProbeOK && report.Status == CompatibilityVerified {
+		r.Validate("cli_version", nil, report.Reason, "")
+		return
+	}
+	var hint string
+	switch report.Status {
+	case CompatibilityUnknown:
+		hint = "Use csm-maintain to assess compatibility, or explicitly authorize this version for one csm run with --allow-unverified-cli."
+	case CompatibilityIncompatible:
+		hint = "Select a verified CLI version or use csm-maintain to assess compatibility. Incompatible versions cannot be authorized per run."
+	default:
+		hint = "Check that the CLI executable can report its version, or use csm-maintain to diagnose the probe. Probe failures cannot be authorized per run."
+	}
+	reason := report.Reason
+	if reason == "" {
+		reason = "CLI version could not be verified."
+	}
+	r.Validate("cli_version", errors.New(reason), "", hint)
+}
+
 type Registration struct {
 	Name                string
 	Simulated           bool
@@ -124,12 +149,14 @@ type Registration struct {
 	ConfigSchema        map[string]string
 	UnsupportedPolicies []string
 	Flags               []FlagOption
+	VersionSupport      VersionSupport
 
 	DefaultConfig      func() json.RawMessage
 	ValidateConfig     func(json.RawMessage) (json.RawMessage, error)
 	ApplyFlagOverrides func(base json.RawMessage, flagValues map[string]any) (json.RawMessage, error)
 	InspectLocal       func(json.RawMessage, AuthSelector) LocalInspection
 	Check              func(context.Context, CheckRequest) ReadinessReport
+	ProbeVersion       func(context.Context, json.RawMessage) CLIVersionReport
 	Build              func(json.RawMessage, BuildOptions) (executor.Executor, error)
 	// PrepareRun optionally resolves local runtime references for a new run.
 	// Resume uses the pinned values directly through Build.
@@ -164,8 +191,18 @@ func (r *Registry) Register(reg Registration) error {
 		return fmt.Errorf("executor %q is already registered", reg.Name)
 	}
 	if reg.DefaultConfig == nil || reg.ValidateConfig == nil || reg.ApplyFlagOverrides == nil ||
-		reg.InspectLocal == nil || reg.Check == nil || reg.Build == nil {
+		reg.InspectLocal == nil || reg.Check == nil || reg.ProbeVersion == nil || reg.Build == nil {
 		return fmt.Errorf("executor %q has an incomplete set of hooks", reg.Name)
+	}
+	support := reg.VersionSupport
+	if err := support.Validate(); err != nil {
+		return fmt.Errorf("executor %q has invalid version support: %w", reg.Name, err)
+	}
+	if !reg.Simulated && len(support.VerifiedVersions) == 0 {
+		return fmt.Errorf("executor %q must declare at least one verified version", reg.Name)
+	}
+	if reg.Simulated && len(support.VerifiedVersions) == 0 && len(support.IncompatibleVersions) == 0 && support.MinVersion == "" {
+		return fmt.Errorf("executor %q must declare version support", reg.Name)
 	}
 	flags := make(map[string]bool, len(reg.Flags))
 	for _, option := range reg.Flags {
@@ -222,6 +259,8 @@ func cloneRegistration(reg Registration) Registration {
 	reg.ConfigSchema = maps.Clone(reg.ConfigSchema)
 	reg.UnsupportedPolicies = slices.Clone(reg.UnsupportedPolicies)
 	reg.Flags = slices.Clone(reg.Flags)
+	reg.VersionSupport.VerifiedVersions = slices.Clone(reg.VersionSupport.VerifiedVersions)
+	reg.VersionSupport.IncompatibleVersions = slices.Clone(reg.VersionSupport.IncompatibleVersions)
 	return reg
 }
 
