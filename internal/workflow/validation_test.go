@@ -155,6 +155,55 @@ func TestValidateResumePayload(t *testing.T) {
 	}
 }
 
+func TestValidateRollbackPayload(t *testing.T) {
+	for _, tc := range []struct {
+		target   string
+		kind     InterruptKind
+		decision ReviewDecision
+		abort    bool
+		valid    bool
+	}{
+		{"base", InterruptReviewRequired, ReviewDecisionReplan, false, true},
+		{"cp-001", InterruptReviewRequired, ReviewDecisionReplan, false, true},
+		{"cp-1000", InterruptReviewRequired, ReviewDecisionReplan, false, true},
+		{"cp-1", InterruptReviewRequired, ReviewDecisionReplan, false, false},
+		{"cp-000", InterruptReviewRequired, ReviewDecisionReplan, false, false},
+		{"cp-0001", InterruptReviewRequired, ReviewDecisionReplan, false, false},
+		{"HEAD", InterruptReviewRequired, ReviewDecisionReplan, false, false},
+		{"base", InterruptReviewRequired, ReviewDecisionApprove, false, false},
+		{"base", InterruptReviewRequired, ReviewDecisionRevise, false, false},
+		{"base", InterruptReviewRequired, "", true, false},
+		{"base", InterruptPlanRequired, ReviewDecisionReplan, false, false},
+	} {
+		pending := PendingInterrupt{InterruptID: "pending", Kind: tc.kind}
+		payload := ResumePayload{InterruptID: "pending", Abort: tc.abort, RollbackTo: tc.target}
+		if tc.decision != "" {
+			payload.ReviewOutput = &ReviewerOutput{Decision: tc.decision, Summary: "Review decision"}
+		}
+		if err := ValidateResumePayload(pending, payload); (err == nil) != tc.valid {
+			t.Errorf("ValidateResumePayload(%+v, %+v) = %v, want valid = %t", pending, payload, err, tc.valid)
+		}
+	}
+}
+
+func TestStateCloneCopiesCodeCheckpointAndDelivery(t *testing.T) {
+	state := State{
+		CodeCheckpoint: &CodeCheckpoint{ID: "cp-001", DiffStat: DiffStat{Files: []string{"first.go"}}},
+		Delivery: &DeliverySummary{
+			DiffStat: DiffStat{Files: []string{"second.go"}}, Limitations: []string{"Git worktree isolation"},
+		},
+	}
+	clone := state.Clone()
+	clone.CodeCheckpoint.ID = "cp-002"
+	clone.CodeCheckpoint.DiffStat.Files[0] = "changed.go"
+	clone.Delivery.DiffStat.Files[0] = "changed.go"
+	clone.Delivery.Limitations[0] = "changed"
+	if state.CodeCheckpoint.ID != "cp-001" || state.CodeCheckpoint.DiffStat.Files[0] != "first.go" ||
+		state.Delivery.DiffStat.Files[0] != "second.go" || state.Delivery.Limitations[0] != "Git worktree isolation" {
+		t.Fatalf("cloning aliased code checkpoint or delivery state: %+v", state)
+	}
+}
+
 func TestBuilderSnapshotValidation(t *testing.T) {
 	request := RunRequest{
 		Requirement: "develop the feature", Limits: DefaultRunLimits(),

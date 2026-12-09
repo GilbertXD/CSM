@@ -151,7 +151,7 @@ func statusReadError(dir string, run RunMetadata, runID string, lockErr error) s
 	if err != nil {
 		return err.Error()
 	}
-	if err := validateStatusSnapshot(dir, snapshot); err != nil {
+	if err := validateStatusSnapshot(dir, &snapshot); err != nil {
 		return err.Error()
 	}
 	if lockErr != nil {

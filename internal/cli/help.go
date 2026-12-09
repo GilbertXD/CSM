@@ -160,7 +160,7 @@ func commandError(stdout, stderr io.Writer, code, message string) int {
 	return 1
 }
 
-const skillProtocolVersion = "p6.5"
+const skillProtocolVersion = "p7a"
 
 func (app application) versionInfo() any {
 	version, commit, goVersion := "(devel)", "unknown", runtime.Version()

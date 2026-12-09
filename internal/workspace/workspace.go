@@ -1,0 +1,564 @@
+// Package workspace manages CSM's secondary Git worktrees and code commits.
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+type RepoInfo struct {
+	IsGitRepo            bool
+	RepoRoot             string
+	BaseBranch           string
+	BaseCommit           string
+	MainRepoDirtyAtStart bool
+	MainRepoDirtyCount   int
+}
+
+type WorktreeSpec struct {
+	RunID          string
+	RunDir         string
+	RepoRoot       string
+	WorktreePath   string
+	WorktreeGitDir string
+	Branch         string
+}
+
+type DiffStat struct {
+	FilesChanged int
+	Insertions   int
+	Deletions    int
+	Files        []string
+}
+
+type CommitResult struct {
+	CommitSHA string
+	ParentSHA string
+	EmptyDiff bool
+	DiffStat  DiffStat
+}
+
+type DiffResult struct {
+	Patch    string
+	DiffStat DiffStat
+}
+
+type GitStateViolationError struct {
+	Reason string
+}
+
+func (e *GitStateViolationError) Error() string   { return "git_state_violation: " + e.Reason }
+func (*GitStateViolationError) ErrorCode() string { return "git_state_violation" }
+
+var (
+	runIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	commitPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+)
+
+func InspectRepo(ctx context.Context, dir string) (RepoInfo, error) {
+	root, err := gitLine(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if gitExit(err, 128) && strings.Contains(err.Error(), "fatal: not a git repository") {
+			return RepoInfo{}, nil
+		}
+		return RepoInfo{}, err
+	}
+	root, err = canonicalDir(root)
+	if err != nil {
+		return RepoInfo{}, fmt.Errorf("resolve repository root: %w", err)
+	}
+	head, err := gitLine(ctx, root, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return RepoInfo{}, fmt.Errorf("repository requires a committed HEAD: %w", err)
+	}
+	branch, err := gitLine(ctx, root, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil && !gitExit(err, 1) {
+		return RepoInfo{}, err
+	}
+	status, err := gitStatus(ctx, root)
+	if err != nil {
+		return RepoInfo{}, err
+	}
+	count := 0
+	if len(status) != 0 {
+		records := bytes.Split(status[:len(status)-1], []byte{0})
+		for i := 0; i < len(records); i++ {
+			count++
+			// Porcelain v1 emits a second NUL-delimited path for a rename or copy.
+			if bytes.ContainsAny(records[i][:2], "RC") {
+				i++
+			}
+		}
+	}
+	return RepoInfo{
+		IsGitRepo: true, RepoRoot: root, BaseBranch: strings.TrimPrefix(branch, "refs/heads/"), BaseCommit: head,
+		MainRepoDirtyAtStart: count > 0, MainRepoDirtyCount: count,
+	}, nil
+}
+
+func CreateWorktree(ctx context.Context, repoRoot, runDir, runID, baseCommit string) (WorktreeSpec, error) {
+	if !runIDPattern.MatchString(runID) {
+		return WorktreeSpec{}, fmt.Errorf("invalid run ID %q", runID)
+	}
+	root, err := canonicalDir(repoRoot)
+	if err != nil {
+		return WorktreeSpec{}, fmt.Errorf("resolve repository root: %w", err)
+	}
+	dir, err := canonicalDir(runDir)
+	if err != nil {
+		return WorktreeSpec{}, fmt.Errorf("resolve run directory: %w", err)
+	}
+	spec := WorktreeSpec{
+		RunID: runID, RunDir: dir, RepoRoot: root,
+		WorktreePath: filepath.Join(dir, "worktree"), Branch: "csm/" + runID,
+	}
+	if err := requireAbsent(spec.WorktreePath); err != nil {
+		return WorktreeSpec{}, err
+	}
+	if err := requireCommit(ctx, root, baseCommit); err != nil {
+		return WorktreeSpec{}, fmt.Errorf("validate base commit: %w", err)
+	}
+	// Git checks that the branch is new with -b, including concurrent additions.
+	if _, err := git(ctx, root, "worktree", "add", "-b", spec.Branch, spec.WorktreePath, baseCommit); err != nil {
+		return WorktreeSpec{}, err
+	}
+	spec.WorktreeGitDir, err = worktreeGitDir(ctx, spec.WorktreePath)
+	if err != nil {
+		return WorktreeSpec{}, gitViolation("identify worktree .git: %v", err)
+	}
+	if err := VerifyExclusiveState(ctx, spec, baseCommit, true); err != nil {
+		return WorktreeSpec{}, err
+	}
+	return spec, nil
+}
+
+// VerifyExclusiveState checks the recorded identity of the worktree and its HEAD.
+func VerifyExclusiveState(ctx context.Context, spec WorktreeSpec, expectedHEAD string, requireClean bool) error {
+	if !commitPattern.MatchString(expectedHEAD) {
+		return gitViolation("invalid expected HEAD %q", expectedHEAD)
+	}
+	return verifyExclusiveState(ctx, spec, expectedHEAD, requireClean)
+}
+
+func verifyExclusiveState(ctx context.Context, spec WorktreeSpec, expectedHEAD string, requireClean bool) error {
+	if !runIDPattern.MatchString(spec.RunID) || spec.Branch != "csm/"+spec.RunID {
+		return gitViolation("invalid managed branch %q", spec.Branch)
+	}
+	if !filepath.IsAbs(spec.RunDir) || spec.WorktreePath != filepath.Join(spec.RunDir, "worktree") ||
+		!isCanonicalDir(spec.RunDir) || !isCanonicalDir(spec.WorktreePath) ||
+		!isCanonicalDir(spec.RepoRoot) || spec.WorktreePath == spec.RepoRoot {
+		return gitViolation("invalid managed worktree path %q", spec.WorktreePath)
+	}
+
+	registeredHEAD, err := registeredWorktreeHEAD(ctx, spec)
+	if err != nil {
+		return err
+	}
+	gitDir, err := worktreeGitDir(ctx, spec.WorktreePath)
+	if err != nil {
+		return gitViolation("identify worktree .git: %v", err)
+	}
+	if gitDir != spec.WorktreeGitDir {
+		return gitViolation("worktree gitdir is %q, expected %q", gitDir, spec.WorktreeGitDir)
+	}
+	repoCommonDir, err := commonGitDir(ctx, spec.RepoRoot)
+	if err != nil {
+		return gitViolation("identify repository common gitdir: %v", err)
+	}
+	worktreeCommonDir, err := commonGitDir(ctx, spec.WorktreePath)
+	if err != nil {
+		return gitViolation("identify worktree common gitdir: %v", err)
+	}
+	if worktreeCommonDir != repoCommonDir || filepath.Dir(gitDir) != filepath.Join(repoCommonDir, "worktrees") {
+		return gitViolation("worktree gitdir does not belong to repository %q", spec.RepoRoot)
+	}
+	topLevel, err := gitLine(ctx, spec.WorktreePath, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return gitViolation("resolve worktree root: %v", err)
+	}
+	topLevel, err = canonicalDir(topLevel)
+	if err != nil || topLevel != spec.WorktreePath {
+		return gitViolation("Git working directory does not match managed path %q", spec.WorktreePath)
+	}
+	for _, name := range []string{
+		"MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+		"rebase-merge", "rebase-apply", "sequencer",
+	} {
+		if err := requireAbsent(filepath.Join(gitDir, name)); err != nil {
+			return gitViolation("worktree has an in-progress or unreadable Git operation: %v", err)
+		}
+	}
+	branch, err := gitLine(ctx, spec.WorktreePath, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil || branch != "refs/heads/"+spec.Branch {
+		return gitViolation("worktree HEAD is not attached to %q", spec.Branch)
+	}
+	head, err := gitLine(ctx, spec.WorktreePath, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return gitViolation("resolve worktree HEAD: %v", err)
+	}
+	if head != registeredHEAD {
+		return gitViolation("worktree HEAD %s disagrees with Git registration %s", head, registeredHEAD)
+	}
+	if expectedHEAD != "" && head != expectedHEAD {
+		return gitViolation("worktree HEAD is %s, expected %s", head, expectedHEAD)
+	}
+	if requireClean {
+		status, err := gitStatus(ctx, spec.WorktreePath)
+		if err != nil {
+			return gitViolation("inspect worktree status: %v", err)
+		}
+		if len(status) != 0 {
+			return gitViolation("worktree %q is dirty", spec.WorktreePath)
+		}
+	}
+	return nil
+}
+
+// GitStateSnapshot also detects Git history operations that restore the original
+// HEAD or branch before the Builder exits.
+type GitStateSnapshot struct {
+	gitFile, gitDir os.FileInfo
+	gitFileDigest   [sha256.Size]byte
+	headLog         [sha256.Size]byte
+	branchLog       [sha256.Size]byte
+}
+
+func CaptureGitState(ctx context.Context, spec WorktreeSpec, expectedHEAD string) (GitStateSnapshot, error) {
+	return captureGitState(ctx, spec, expectedHEAD, true)
+}
+
+func (before GitStateSnapshot) VerifyUnchanged(ctx context.Context, spec WorktreeSpec, expectedHEAD string) error {
+	after, err := captureGitState(ctx, spec, expectedHEAD, false)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before.gitFile, after.gitFile) || !os.SameFile(before.gitDir, after.gitDir) ||
+		before.gitFileDigest != after.gitFileDigest || before.headLog != after.headLog || before.branchLog != after.branchLog {
+		return gitViolation("worktree Git identity or reflog changed during Builder execution")
+	}
+	return nil
+}
+
+func captureGitState(ctx context.Context, spec WorktreeSpec, expectedHEAD string, requireClean bool) (GitStateSnapshot, error) {
+	if err := VerifyExclusiveState(ctx, spec, expectedHEAD, requireClean); err != nil {
+		return GitStateSnapshot{}, err
+	}
+	gitPath := filepath.Join(spec.WorktreePath, ".git")
+	gitFile, err := os.Lstat(gitPath)
+	if err != nil {
+		return GitStateSnapshot{}, gitViolation("inspect worktree .git file: %v", err)
+	}
+	pointer, err := os.ReadFile(gitPath)
+	if err != nil {
+		return GitStateSnapshot{}, gitViolation("read worktree .git file: %v", err)
+	}
+	gitDir, err := os.Stat(spec.WorktreeGitDir)
+	if err != nil {
+		return GitStateSnapshot{}, gitViolation("inspect worktree gitdir: %v", err)
+	}
+	headLog, err := git(ctx, spec.WorktreePath, "reflog", "show", "--format=%H%x00%gs", "HEAD")
+	if err != nil {
+		return GitStateSnapshot{}, gitViolation("read worktree HEAD reflog: %v", err)
+	}
+	branchLog, err := git(ctx, spec.WorktreePath, "reflog", "show", "--format=%H%x00%gs", "refs/heads/"+spec.Branch)
+	if err != nil {
+		return GitStateSnapshot{}, gitViolation("read worktree branch reflog: %v", err)
+	}
+	return GitStateSnapshot{
+		gitFile: gitFile, gitDir: gitDir, gitFileDigest: sha256.Sum256(pointer),
+		headLog: sha256.Sum256(headLog), branchLog: sha256.Sum256(branchLog),
+	}, nil
+}
+
+func CommitCheckpoint(ctx context.Context, spec WorktreeSpec, expectedHEAD, message string) (CommitResult, error) {
+	if err := VerifyExclusiveState(ctx, spec, expectedHEAD, false); err != nil {
+		return CommitResult{}, err
+	}
+	status, err := gitStatus(ctx, spec.WorktreePath)
+	if err != nil {
+		return CommitResult{}, err
+	}
+	if len(status) == 0 {
+		return CommitResult{CommitSHA: expectedHEAD, ParentSHA: expectedHEAD, EmptyDiff: true}, nil
+	}
+	if _, err := git(ctx, spec.WorktreePath, "add", "-A", "--", "."); err != nil {
+		return CommitResult{}, err
+	}
+	if _, err := git(ctx, spec.WorktreePath, "commit", "--no-verify", "--no-gpg-sign", "-m", message); err != nil {
+		return CommitResult{}, err
+	}
+	head, err := gitLine(ctx, spec.WorktreePath, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return CommitResult{}, err
+	}
+	parent, err := gitLine(ctx, spec.WorktreePath, "show", "-s", "--format=%P", head, "--")
+	if err != nil {
+		return CommitResult{}, err
+	}
+	if parent != expectedHEAD {
+		return CommitResult{}, gitViolation("checkpoint parent is %q, expected %s", parent, expectedHEAD)
+	}
+	if err := VerifyExclusiveState(ctx, spec, head, true); err != nil {
+		return CommitResult{}, err
+	}
+	stat, err := DiffStatBetween(ctx, spec, expectedHEAD, head)
+	if err != nil {
+		return CommitResult{}, err
+	}
+	return CommitResult{CommitSHA: head, ParentSHA: parent, DiffStat: stat}, nil
+}
+
+func Rollback(ctx context.Context, spec WorktreeSpec, targetSHA, expectedCurrentHEAD string) error {
+	if err := VerifyExclusiveState(ctx, spec, expectedCurrentHEAD, false); err != nil {
+		return err
+	}
+	if err := requireCommit(ctx, spec.WorktreePath, targetSHA); err != nil {
+		return fmt.Errorf("validate rollback commit: %w", err)
+	}
+	if _, err := git(ctx, spec.WorktreePath, "reset", "--hard", "--no-recurse-submodules", targetSHA, "--"); err != nil {
+		return err
+	}
+	if _, err := git(ctx, spec.WorktreePath, "clean", "-fd", "--"); err != nil {
+		return err
+	}
+	return VerifyExclusiveState(ctx, spec, targetSHA, true)
+}
+
+func DiffStatBetween(ctx context.Context, spec WorktreeSpec, fromSHA, toSHA string) (DiffStat, error) {
+	data, err := gitDiff(ctx, spec, fromSHA, toSHA, "--numstat", "-z")
+	if err != nil {
+		return DiffStat{}, err
+	}
+	return parseNumstat(data)
+}
+
+func DiffBetween(ctx context.Context, spec WorktreeSpec, fromSHA, toSHA string) (DiffResult, error) {
+	patch, err := gitDiff(ctx, spec, fromSHA, toSHA, "--binary", "--src-prefix=a/", "--dst-prefix=b/")
+	if err != nil {
+		return DiffResult{}, err
+	}
+	stat, err := DiffStatBetween(ctx, spec, fromSHA, toSHA)
+	if err != nil {
+		return DiffResult{}, err
+	}
+	return DiffResult{Patch: string(patch), DiffStat: stat}, nil
+}
+
+func CleanupWorktree(ctx context.Context, spec WorktreeSpec) error {
+	if err := verifyExclusiveState(ctx, spec, "", true); err != nil {
+		return err
+	}
+	if _, err := git(ctx, spec.RepoRoot, "worktree", "remove", "--force", spec.WorktreePath); err != nil {
+		return err
+	}
+	return requireAbsent(spec.WorktreePath)
+}
+
+func canonicalDir(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	canonical, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", canonical)
+	}
+	return canonical, nil
+}
+
+func isCanonicalDir(path string) bool {
+	canonical, err := canonicalDir(path)
+	return err == nil && canonical == path
+}
+
+func worktreeGitDir(ctx context.Context, path string) (string, error) {
+	dotGit := filepath.Join(path, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q must be a regular file", dotGit)
+	}
+	dir, err := gitLine(ctx, path, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	return canonicalDir(dir)
+}
+
+func commonGitDir(ctx context.Context, path string) (string, error) {
+	dir, err := gitLine(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	return canonicalDir(dir)
+}
+
+func registeredWorktreeHEAD(ctx context.Context, spec WorktreeSpec) (string, error) {
+	output, err := git(ctx, spec.RepoRoot, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return "", gitViolation("list Git worktree registrations: %v", err)
+	}
+	// Porcelain lists the main worktree first and separates records with an
+	// empty field. -z preserves whitespace and newlines in paths.
+	records := strings.Split(string(output), "\x00\x00")
+	for _, record := range records[1:] {
+		fields := strings.Split(record, "\x00")
+		path, ok := strings.CutPrefix(fields[0], "worktree ")
+		if !ok || path != spec.WorktreePath {
+			continue
+		}
+		var head, branch string
+		for _, field := range fields[1:] {
+			key, value, _ := strings.Cut(field, " ")
+			switch key {
+			case "HEAD":
+				head = value
+			case "branch":
+				branch = value
+			}
+		}
+		if commitPattern.MatchString(head) && branch == "refs/heads/"+spec.Branch {
+			return head, nil
+		}
+		break
+	}
+	return "", gitViolation("%q is not a registered secondary worktree on %q", spec.WorktreePath, spec.Branch)
+}
+
+func requireAbsent(path string) error {
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return fmt.Errorf("%q already exists", path)
+}
+
+func requireCommit(ctx context.Context, path, sha string) error {
+	if !commitPattern.MatchString(sha) {
+		return fmt.Errorf("%q is not a full commit SHA", sha)
+	}
+	kind, err := gitLine(ctx, path, "cat-file", "-t", sha)
+	if err != nil {
+		return err
+	}
+	if kind != "commit" {
+		return fmt.Errorf("%s identifies a %s, expected a commit", sha, kind)
+	}
+	return nil
+}
+
+func gitStatus(ctx context.Context, path string) ([]byte, error) {
+	return git(ctx, path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+}
+
+func gitDiff(ctx context.Context, spec WorktreeSpec, fromSHA, toSHA string, options ...string) ([]byte, error) {
+	if !commitPattern.MatchString(fromSHA) || !commitPattern.MatchString(toSHA) {
+		return nil, errors.New("diff endpoints must be full commit SHAs")
+	}
+	args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--find-renames", "--ignore-submodules=none"}
+	args = append(args, options...)
+	args = append(args, fromSHA, toSHA, "--")
+	// The commit objects live in the shared repository after worktree cleanup.
+	return git(ctx, spec.RepoRoot, args...)
+}
+
+func parseNumstat(data []byte) (DiffStat, error) {
+	var stat DiffStat
+	for len(data) != 0 {
+		record, rest, ok := bytes.Cut(data, []byte{0})
+		parts := bytes.SplitN(record, []byte{'\t'}, 3)
+		if !ok || len(parts) != 3 {
+			return DiffStat{}, errors.New("invalid Git numstat record")
+		}
+		path := parts[2]
+		if len(path) == 0 {
+			// A rename has an empty path field followed by old and new paths.
+			_, rest, ok = bytes.Cut(rest, []byte{0})
+			if !ok {
+				return DiffStat{}, errors.New("invalid Git numstat rename source")
+			}
+			path, rest, ok = bytes.Cut(rest, []byte{0})
+			if !ok || len(path) == 0 {
+				return DiffStat{}, errors.New("invalid Git numstat rename destination")
+			}
+		}
+		if string(parts[0]) != "-" || string(parts[1]) != "-" {
+			added, addErr := strconv.Atoi(string(parts[0]))
+			deleted, deleteErr := strconv.Atoi(string(parts[1]))
+			if addErr != nil || deleteErr != nil || added < 0 || deleted < 0 {
+				return DiffStat{}, errors.New("invalid Git numstat line count")
+			}
+			stat.Insertions += added
+			stat.Deletions += deleted
+		}
+		stat.Files = append(stat.Files, string(path))
+		data = rest
+	}
+	stat.FilesChanged = len(stat.Files)
+	return stat, nil
+}
+
+func gitViolation(format string, args ...any) error {
+	return &GitStateViolationError{Reason: fmt.Sprintf(format, args...)}
+}
+
+func gitExit(err error, code int) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == code
+}
+
+func gitLine(ctx context.Context, dir string, args ...string) (string, error) {
+	data, err := git(ctx, dir, args...)
+	return strings.TrimSuffix(string(data), "\n"), err
+}
+
+func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	config := []string{
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.logAllRefUpdates=true",
+		"-c", "gc.auto=0",
+		"-c", "log.showSignature=false",
+		"-c", "maintenance.auto=false",
+	}
+	cmd := exec.CommandContext(ctx, "git", append(config, args...)...)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"), "LC_ALL=C",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1",
+		"GIT_AUTHOR_NAME=CSM Checkpoint", "GIT_AUTHOR_EMAIL=csm@local",
+		"GIT_COMMITTER_NAME=CSM Checkpoint", "GIT_COMMITTER_EMAIL=csm@local",
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	if err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return nil, fmt.Errorf("git %s: %w: %s", args[0], err, detail)
+		}
+		return nil, fmt.Errorf("git %s: %w", args[0], err)
+	}
+	return output, nil
+}

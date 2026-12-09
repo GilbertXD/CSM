@@ -148,6 +148,10 @@ func (engine *Engine) Run(ctx context.Context, req workflow.RunRequest, componen
 	if err := validateComponents(run.modes, components); err != nil {
 		return run.fail(workflow.StatusFailed, "invalid_components", err.Error(), "")
 	}
+	if (req.WorkspaceMode == workflow.WorkspaceModeWorktree || req.WorkspaceSpec.Mode == workflow.WorkspaceModeWorktree) &&
+		components.CodeManager == nil {
+		return run.fail(workflow.StatusFailed, "invalid_components", "worktree mode requires a code manager", "")
+	}
 	if err := ctx.Err(); err != nil {
 		return run.failInvocation(err)
 	}
@@ -261,7 +265,7 @@ func (run *runData) result(pending *workflow.PendingInterrupt) workflow.RunResul
 		OK: state.Status == workflow.StatusCompleted, Simulated: run.components.Simulated,
 		ExecutorMode: run.components.ExecutorMode, TaskID: state.TaskID, Status: state.Status,
 		RunID: run.id, RoleModes: run.modes, Interrupt: pending, ResumeCount: run.resumeCount,
-		State: state, Trace: run.trace.result(), Error: state.Error,
+		State: state, Trace: run.trace.result(), Error: state.Error, Delivery: state.Delivery,
 	}
 	if run.modes.ExecutorMode() != "mock" {
 		result.ExecutorMode = run.modes.ExecutorMode()
@@ -333,8 +337,22 @@ func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 		if state.BuilderSession != nil {
 			input.Session = *state.BuilderSession
 		}
+		manager := run.components.CodeManager
+		if manager != nil {
+			if err := manager.BeforeBuild(ctx); err != nil {
+				state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
+				return "", err
+			}
+		}
 		output, err := run.components.Builder.Build(ctx, input)
 		if err != nil {
+			// A failed Builder must still leave Git ownership intact. Its
+			// changes remain outside the code checkpoint chain.
+			if checker, ok := manager.(interface{ CheckFailedBuild(context.Context) error }); ok {
+				if stateErr := checker.CheckFailedBuild(ctx); stateErr != nil {
+					err = errors.Join(stateErr, err)
+				}
+			}
 			var diagnostic workflow.DiagnosticError
 			if errors.As(err, &diagnostic) {
 				_, code := executionFailure(err, "node_error")
@@ -344,6 +362,18 @@ func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 				state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
 			}
 			return "", err
+		}
+		if manager != nil {
+			var stepID string
+			if output.Observed != nil {
+				stepID = output.Observed.StepID
+			}
+			checkpoint, err := manager.AfterBuild(ctx, state.PlanVersion, state.ExecutionMode, stepID)
+			if err != nil {
+				state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
+				return "", err
+			}
+			state.CodeCheckpoint = checkpoint.Clone()
 		}
 		state.BuildResult = &output
 		if output.Observed != nil && output.Observed.Session != nil {
@@ -375,6 +405,7 @@ func review(ctx context.Context, _ graphSignal) (graphSignal, error) {
 		input := workflow.ReviewerInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(),
 			BuildResult: state.BuildResult.Clone(), VerifyResult: *state.VerifyResult,
+			CodeCheckpoint: state.CodeCheckpoint.Clone(),
 		}
 		run := currentRun(ctx)
 		var output workflow.ReviewerOutput
@@ -390,6 +421,13 @@ func review(ctx context.Context, _ graphSignal) (graphSignal, error) {
 			output = *payload.ReviewOutput
 			output.PlanVersion = saved.PlanVersion
 			output.Simulated = false
+			if payload.RollbackTo != "" && canReplan(state) {
+				checkpoint, err := run.components.CodeManager.Rollback(ctx, payload.RollbackTo, state.PlanVersion)
+				if err != nil {
+					return "", err
+				}
+				state.CodeCheckpoint = checkpoint.Clone()
+			}
 		} else {
 			var err error
 			output, err = run.components.Reviewer.Review(ctx, input)
@@ -412,6 +450,13 @@ func finalize(ctx context.Context, _ graphSignal) (workflow.State, error) {
 	_, err := updateState(ctx, finalizeNode, func(state *workflow.State) (string, error) {
 		if state.Status == workflow.StatusRunning {
 			state.Status = workflow.StatusCompleted
+		}
+		if manager := currentRun(ctx).components.CodeManager; manager != nil && state.Status == workflow.StatusCompleted {
+			delivery, err := manager.FinalizeDelivery(ctx, state.Clone())
+			if err != nil {
+				return "", err
+			}
+			state.Delivery = delivery
 		}
 		result = state.Clone()
 		return "Final workflow state recorded.", nil

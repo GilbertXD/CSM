@@ -100,7 +100,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	}
 	switch command {
 	case "status":
-		result := statusWorkflow(flags, remaining)
+		result := statusWorkflow(ctx, flags, remaining)
 		if !writeJSON(stdout, stderr, result) || result.Trace == nil {
 			return 1
 		}
@@ -113,6 +113,8 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		return app.runExecutors(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "runs list":
 		return listRuns(flags, remaining, stdout, stderr)
+	case "runs checkpoints", "runs diff", "runs cleanup":
+		return runWorktreeCommand(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "instances list", "instances create", "instances inspect", "instances check", "instances remove":
 		return app.runInstances(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "config init", "config show", "config validate":
@@ -160,9 +162,10 @@ func writeJSON(stdout, stderr io.Writer, result any) bool {
 func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, args []string, stderr io.Writer) workflow.RunResult {
 	parseErr := flags.Parse(args)
 	req := workflow.RunRequest{
-		Requirement: flagValue[string](flags, "task"),
-		TaskID:      flagValue[string](flags, "task-id"),
-		RunID:       flagValue[string](flags, "run-id"),
+		Requirement:   flagValue[string](flags, "task"),
+		TaskID:        flagValue[string](flags, "task-id"),
+		RunID:         flagValue[string](flags, "run-id"),
+		WorkspaceMode: workflow.WorkspaceMode(flagValue[string](flags, "workspace-mode")),
 		Limits: workflow.RunLimits{
 			MaxVerifyReworks: flagValue[int](flags, "max-verify-reworks"),
 			MaxReviewReworks: flagValue[int](flags, "max-review-reworks"),
@@ -255,6 +258,10 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	ctx, cancel := executionContext(ctx, timeout)
 	defer cancel()
+	repo, err := app.resolveWorkspace(ctx, &req)
+	if err != nil {
+		return app.cliFailure(req, "invalid_request", err, stderr)
+	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
 		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags); err != nil {
 			return app.cliFailure(req, executorErrorCode(err, "invalid_request"), err, stderr)
@@ -306,26 +313,41 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	defer lock.Close()
 
+	if name := req.ExecutorSelection.BuilderInstance; ex != nil && name != "" {
+		dir, err := store.PrepareInstanceSnapshotDir(req.RunID, name)
+		if err != nil {
+			return app.cliFailure(req, "storage_error", err, stderr)
+		}
+		if selected != nil {
+			snapshot, err := selected.SnapshotToRun(dir)
+			if err != nil {
+				return app.cliFailure(req, "invalid_instance_snapshot", err, stderr)
+			}
+			req.BuilderResources = workflow.ResourceSnapshot(snapshot)
+		}
+	}
 	meta := storage.RunMetadata{
 		RunID: req.RunID, TaskID: req.TaskID, Requirement: req.Requirement, Limits: req.Limits, RoleModes: req.RoleModes,
 		Status: workflow.StatusRunning, StateSnapshot: initialState(req, workflow.StatusRunning),
 		ExecutorMode: req.RoleModes.ExecutorMode(), Simulated: req.RoleModes.AnySimulatedWithBuilder(!app.realBuilder(req)),
 		Disclaimer: req.RoleModes.SimulationDisclaimerForBuilder(app.realBuilder(req)), MockConfig: config,
 	}
-	if ex != nil {
-		if name := req.ExecutorSelection.BuilderInstance; name != "" {
-			dir, err := store.PrepareInstanceSnapshotDir(req.RunID, name)
-			if err != nil {
-				return app.cliFailure(req, "storage_error", err, stderr)
-			}
-			if selected != nil {
-				snapshot, err := selected.SnapshotToRun(dir)
-				if err != nil {
-					return app.cliFailure(req, "invalid_instance_snapshot", err, stderr)
-				}
-				req.BuilderResources = workflow.ResourceSnapshot(snapshot)
-			}
+	req.WorkspaceSpec.Mode = req.WorkspaceMode
+	if req.WorkspaceMode == workflow.WorkspaceModeWorktree {
+		if repo.MainRepoDirtyAtStart {
+			fmt.Fprintf(stderr, "%s Warning: main repository has %d uncommitted changes. The worktree starts from committed HEAD %s.\n",
+				app.diagnosticPrefix(req), repo.MainRepoDirtyCount, repo.BaseCommit)
 		}
+		manager, err := createManagedWorktree(ctx, store, req.RunID, repo)
+		if err != nil {
+			return app.cliFailure(req, executorErrorCode(err, "workspace_setup"), err, stderr)
+		}
+		req.WorkspaceSpec, req.Workspace = manager.snapshot, manager.spec.WorktreePath
+		meta.CodeCheckpointsSHA256, meta.ExpectedWorktreeHEAD = manager.manifestSHA, manager.manifest.ActiveHead
+		components.CodeManager = manager
+	}
+	meta.WorkspaceSpec = req.WorkspaceSpec
+	if ex != nil {
 		meta.ExecutorSelection, meta.Workspace, meta.BuilderPolicy = req.ExecutorSelection, req.Workspace, req.BuilderPolicy
 		meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources = req.BuilderConfig, req.BuilderAuth, req.BuilderResources
 		meta.BuilderCLIVersion = req.BuilderCLIVersion.Clone()
@@ -379,6 +401,7 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		decision:   flagValue[string](flags, "decision"),
 		summary:    flagValue[string](flags, "summary"),
 		feedback:   flagValue[string](flags, "feedback"),
+		rollbackTo: flagValue[string](flags, "rollback-to"),
 		abort:      flagValue[bool](flags, "abort"),
 		reason:     flagValue[string](flags, "reason"),
 	}
@@ -406,15 +429,39 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		ExecutorSelection: meta.ExecutorSelection, Workspace: meta.Workspace, BuilderPolicy: meta.BuilderPolicy,
 		BuilderConfig: meta.BuilderConfig, BuilderAuth: meta.BuilderAuth, BuilderResources: meta.BuilderResources,
 		BuilderCLIVersion: meta.BuilderCLIVersion.Clone(),
+		WorkspaceMode:     meta.WorkspaceSpec.Mode, WorkspaceSpec: meta.WorkspaceSpec,
 	}
 	if err := workflow.ValidateResumePayload(*meta.PendingInterrupt, payload); err != nil {
 		return failure("invalid_resume", err)
 	}
+	ctx, cancel := executionContext(ctx, timeout)
+	defer cancel()
+	var codeManager workflow.CodeManager
+	if snapshot.CodeCheckpoints != nil {
+		spec, err := savedWorktreeSpec(store, meta)
+		if err != nil {
+			return failure("invalid_run_state", err)
+		}
+		if err := verifySavedWorktree(ctx, spec, meta, payload.Abort); err != nil {
+			return failure(executorErrorCode(err, "invalid_run_state"), err)
+		}
+		if payload.RollbackTo != "" {
+			if _, _, err := rollbackTarget(*snapshot.CodeCheckpoints, payload.RollbackTo); err != nil {
+				return failure("invalid_resume", err)
+			}
+		}
+		if meta.WorktreeCleanedAt.IsZero() {
+			codeManager = &worktreeCodeManager{
+				store: store, spec: spec, snapshot: meta.WorkspaceSpec,
+				manifest: *snapshot.CodeCheckpoints, manifestSHA: meta.CodeCheckpointsSHA256,
+			}
+		}
+	} else if payload.RollbackTo != "" {
+		return failure("invalid_resume", errors.New("--rollback-to requires a managed worktree"))
+	}
 	if err := validateResumeMetadata(req, meta); err != nil {
 		return failure("invalid_run_state", err)
 	}
-	ctx, cancel := executionContext(ctx, timeout)
-	defer cancel()
 	nonBuilder := payload.Abort || (meta.PendingInterrupt.Kind == workflow.InterruptReviewRequired &&
 		payload.ReviewOutput != nil && payload.ReviewOutput.Decision == workflow.ReviewDecisionApprove)
 	var ex executor.Executor
@@ -431,6 +478,7 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 	if err != nil {
 		return failure("invalid_mock_config", err)
 	}
+	components.CodeManager = codeManager
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
 		if flagWasSet(flags, "builder-session-action") {
 			req.BuilderPolicy.SessionAction = sessionAction
@@ -458,9 +506,9 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 }
 
 type resumeInput struct {
-	planJSON, planFile, reviewJSON, reviewFile string
-	decision, summary, feedback, reason        string
-	abort                                      bool
+	planJSON, planFile, reviewJSON, reviewFile      string
+	decision, summary, feedback, reason, rollbackTo string
+	abort                                           bool
 }
 
 func (input resumeInput) payload(flags *flag.FlagSet, interruptID string) (workflow.ResumePayload, error) {
@@ -518,6 +566,10 @@ func (input resumeInput) payload(flags *flag.FlagSet, interruptID string) (workf
 		}
 		payload.Abort, payload.AbortReason = true, input.reason
 	}
+	if flagWasSet(flags, "rollback-to") && (payload.ReviewOutput == nil || payload.ReviewOutput.Decision != workflow.ReviewDecisionReplan) {
+		return payload, errors.New("--rollback-to requires a replan review decision")
+	}
+	payload.RollbackTo = input.rollbackTo
 	return payload, nil
 }
 
@@ -567,8 +619,18 @@ func resumeJSON(inline, path string, fromFile bool) ([]byte, error) {
 }
 
 func validateResumeMetadata(req workflow.RunRequest, meta storage.RunMetadata) error {
-	if err := req.Validate(); err != nil {
-		return err
+	if meta.WorktreeCleanedAt.IsZero() {
+		if err := req.Validate(); err != nil {
+			return err
+		}
+	} else {
+		// A validated abort of a cleaned run does not need a workspace directory.
+		if err := req.RoleModes.Validate(); err != nil {
+			return err
+		}
+		if err := req.Limits.Validate(); err != nil {
+			return err
+		}
 	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor && req.BuilderCLIVersion.IsZero() {
 		return errors.New("executor run has no pinned Builder CLI version")

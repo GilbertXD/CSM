@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 5
+	StorageSchemaVersion = 6
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -43,6 +43,12 @@ type RunMetadata struct {
 	RoleModes             workflow.RoleModes          `json:"role_modes"`
 	ExecutorSelection     workflow.ExecutorSelection  `json:"executor_selection,omitzero"`
 	Workspace             string                      `json:"workspace,omitempty"`
+	WorkspaceSpec         workflow.WorkspaceSnapshot  `json:"workspace_spec,omitzero"`
+	CodeCheckpointsSHA256 string                      `json:"code_checkpoints_sha256,omitempty"`
+	LastCodeCheckpointID  string                      `json:"last_code_checkpoint_id,omitempty"`
+	ExpectedWorktreeHEAD  string                      `json:"expected_worktree_head,omitempty"`
+	Delivery              *workflow.DeliverySummary   `json:"delivery,omitempty"`
+	WorktreeCleanedAt     time.Time                   `json:"worktree_cleaned_at,omitzero"`
 	BuilderPolicy         workflow.BuilderPolicy      `json:"builder_policy,omitzero"`
 	BuilderConfig         json.RawMessage             `json:"builder_config,omitempty"`
 	BuilderCLIVersion     workflow.CLIVersionSnapshot `json:"builder_cli_version,omitzero"`
@@ -72,9 +78,10 @@ type RunMetadata struct {
 }
 
 type RunSnapshot struct {
-	Metadata   RunMetadata
-	Trace      workflow.ExecutionTrace
-	ActiveLock bool
+	Metadata        RunMetadata
+	Trace           workflow.ExecutionTrace
+	ActiveLock      bool
+	CodeCheckpoints *workflow.CodeCheckpointManifest
 }
 
 type Store struct {
@@ -146,6 +153,12 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 			return errors.New("committed builder snapshot cannot be changed")
 		}
 		run.NextStepSeq, run.LastStepID = previous.NextStepSeq, previous.LastStepID
+		// Code updates are published while the graph is running. A workflow
+		// snapshot must preserve the latest independently committed Git state.
+		run.CodeCheckpointsSHA256 = previous.CodeCheckpointsSHA256
+		run.LastCodeCheckpointID = previous.LastCodeCheckpointID
+		run.ExpectedWorktreeHEAD = previous.ExpectedWorktreeHEAD
+		run.WorktreeCleanedAt = previous.WorktreeCleanedAt
 		if run.BuilderSession == nil {
 			run.BuilderSession = previous.BuilderSession
 		}
@@ -155,6 +168,10 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 	if err := verifyRunResources(dir, run); err != nil {
 		return err
 	}
+	if _, err := loadRunCodeCheckpoints(dir, run); err != nil {
+		return err
+	}
+	run.Delivery = run.StateSnapshot.Delivery
 	if run.StateSnapshot.BuilderSession != nil ||
 		(run.StateSnapshot.BuildResult != nil && run.StateSnapshot.BuildResult.Observed != nil) {
 		run.BuilderSession = run.StateSnapshot.BuilderSession
@@ -230,7 +247,7 @@ func (s *Store) LoadStatus(runID string) (RunSnapshot, error) {
 	if err != nil {
 		return RunSnapshot{}, err
 	}
-	if err := validateStatusSnapshot(dir, snapshot); err != nil {
+	if err := validateStatusSnapshot(dir, &snapshot); err != nil {
 		return RunSnapshot{}, err
 	}
 	snapshot.ActiveLock, err = probeRunLock(dir, runID)
@@ -240,11 +257,16 @@ func (s *Store) LoadStatus(runID string) (RunSnapshot, error) {
 	return snapshot, nil
 }
 
-func validateStatusSnapshot(dir string, snapshot RunSnapshot) error {
+func validateStatusSnapshot(dir string, snapshot *RunSnapshot) error {
 	run := snapshot.Metadata
 	if err := verifyRunResources(dir, run); err != nil {
 		return err
 	}
+	manifest, err := loadRunCodeCheckpoints(dir, run)
+	if err != nil {
+		return err
+	}
+	snapshot.CodeCheckpoints = manifest
 	if run.Status == workflow.StatusInterrupted {
 		if err := validatePause(run, snapshot.Trace.Events); err != nil {
 			return err
@@ -289,6 +311,10 @@ func (s *Store) ValidateForResume(runID, expectedGraphVersion string) (RunSnapsh
 	if err := verifyRunResources(dir, snapshot.Metadata); err != nil {
 		return RunSnapshot{}, err
 	}
+	snapshot.CodeCheckpoints, err = loadRunCodeCheckpoints(dir, snapshot.Metadata)
+	if err != nil {
+		return RunSnapshot{}, err
+	}
 	return snapshot, nil
 }
 
@@ -307,6 +333,9 @@ func (s *Store) MarkRunning(runID string) error {
 	}
 	if run.Status != workflow.StatusInterrupted {
 		return fmt.Errorf("cannot resume run %q with status %q", runID, run.Status)
+	}
+	if _, err := loadRunCodeCheckpoints(dir, run); err != nil {
+		return err
 	}
 	run.Status = workflow.StatusRunning
 	run.UpdatedAt = time.Now().UTC()
@@ -543,7 +572,8 @@ func (s *Store) runPath(runID string) (string, error) {
 	return path, nil
 }
 
-func (s *Store) existingRunPath(runID string) (string, error) {
+// RunDir returns the private, existing run directory.
+func (s *Store) RunDir(runID string) (string, error) {
 	path, err := s.runPath(runID)
 	if err != nil {
 		return "", err
@@ -552,6 +582,10 @@ func (s *Store) existingRunPath(runID string) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+func (s *Store) existingRunPath(runID string) (string, error) {
+	return s.RunDir(runID)
 }
 
 func ensurePrivateDir(path string) error {
@@ -641,12 +675,23 @@ func validateMetadata(run RunMetadata, runID string) error {
 }
 
 func builderSnapshotDigest(run RunMetadata) (string, error) {
+	if err := run.WorkspaceSpec.Validate(run.RunID); err != nil {
+		return "", err
+	}
 	if run.RoleModes.Builder != workflow.RoleModeExecutor {
 		if run.ExecutorSelection != (workflow.ExecutorSelection{}) || len(run.BuilderConfig) != 0 || !run.BuilderCLIVersion.IsZero() ||
-			run.BuilderAuth != (workflow.AuthSelector{}) || !run.BuilderResources.IsZero() {
+			run.BuilderAuth != (workflow.AuthSelector{}) || !run.BuilderResources.IsZero() ||
+			run.WorkspaceSpec.Mode == workflow.WorkspaceModeWorktree {
 			return "", errors.New("builder snapshot requires executor mode")
 		}
-		return "", nil
+		if run.WorkspaceSpec == (workflow.WorkspaceSnapshot{}) {
+			return "", nil
+		}
+		data, err := json.Marshal(run.WorkspaceSpec)
+		if err != nil {
+			return "", err
+		}
+		return digest(data), nil
 	}
 	if err := run.ExecutorSelection.Validate(); err != nil {
 		return "", err
@@ -675,15 +720,16 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		return "", errors.New("builder resources require an instance selection")
 	}
 	data, err := json.Marshal(struct {
-		Selection  workflow.ExecutorSelection
-		Workspace  string
-		Policy     workflow.BuilderPolicy
-		Config     json.RawMessage
-		Auth       workflow.AuthSelector
-		Resources  workflow.ResourceSnapshot
-		CLIVersion workflow.CLIVersionSnapshot `json:",omitzero"`
+		Selection     workflow.ExecutorSelection
+		Workspace     string
+		WorkspaceSpec workflow.WorkspaceSnapshot
+		Policy        workflow.BuilderPolicy
+		Config        json.RawMessage
+		Auth          workflow.AuthSelector
+		Resources     workflow.ResourceSnapshot
+		CLIVersion    workflow.CLIVersionSnapshot `json:",omitzero"`
 	}{
-		Selection: run.ExecutorSelection, Workspace: run.Workspace, Policy: run.BuilderPolicy,
+		Selection: run.ExecutorSelection, Workspace: run.Workspace, WorkspaceSpec: run.WorkspaceSpec, Policy: run.BuilderPolicy,
 		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion,
 	})
 	if err != nil {

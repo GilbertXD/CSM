@@ -12,7 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-const GraphVersion = "csm-p5-v1"
+const GraphVersion = "csm-p7a-v1"
 
 var errExternalAbort = errors.New("external agent aborted the run")
 
@@ -22,6 +22,8 @@ type nodeInterruptState struct {
 }
 
 func init() {
+	// CodeCheckpoint and DeliverySummary are concrete fields of State or
+	// PendingInterrupt. The serializer infers them from the registered types.
 	schema.RegisterName[workflow.State]("csm_workflow_state")
 	schema.RegisterName[graphSignal]("csm_graph_signal")
 	schema.RegisterName[workflow.PendingInterrupt]("csm_pending_interrupt")
@@ -129,6 +131,9 @@ func (engine *Engine) validateResume(req ResumeRequest, components workflow.Comp
 	}
 	if err := workflow.ValidateResumePayload(req.Pending, req.Payload); err != nil {
 		return err
+	}
+	if req.Payload.RollbackTo != "" && components.CodeManager == nil {
+		return errors.New("code rollback requires a managed worktree")
 	}
 	return validateComponents(modes, components)
 }

@@ -25,6 +25,25 @@ func (r ResourceSnapshot) IsZero() bool {
 	return r.SkillsDir == "" && len(r.SkillDigests) == 0 && !r.MCPEnabled && len(r.MCPServerNames) == 0 && r.MCPDigest == ""
 }
 
+// Clone copies the checkpoint and its list of changed files.
+func (c *CodeCheckpoint) Clone() *CodeCheckpoint {
+	cloned := clonePointer(c)
+	if cloned != nil {
+		cloned.DiffStat.Files = slices.Clone(c.DiffStat.Files)
+	}
+	return cloned
+}
+
+// LastActiveCheckpoint returns the active tip, or nil at the base commit.
+func (m CodeCheckpointManifest) LastActiveCheckpoint() *CodeCheckpoint {
+	for i := len(m.Checkpoints) - 1; i >= 0; i-- {
+		if m.Checkpoints[i].Status == CodeCheckpointActive {
+			return m.Checkpoints[i].Clone()
+		}
+	}
+	return nil
+}
+
 type Status string
 
 const (
@@ -113,20 +132,22 @@ type Quotas struct {
 
 // State holds business data for one workflow run. It can be serialized as JSON.
 type State struct {
-	TaskID         string          `json:"task_id"`
-	Requirement    string          `json:"requirement"`
-	Plan           *Plan           `json:"plan"`
-	PlanVersion    int             `json:"plan_version"`
-	PlanHistory    []Plan          `json:"plan_history"`
-	BuildResult    *BuilderOutput  `json:"build_result"`
-	BuilderSession *SessionRef     `json:"builder_session,omitempty"`
-	VerifyResult   *VerifierOutput `json:"verify_result"`
-	ReviewResult   *ReviewerOutput `json:"review_result"`
-	Quotas         Quotas          `json:"quotas"`
-	ExecutionMode  ExecutionMode   `json:"execution_mode"`
-	LastFeedback   string          `json:"last_feedback"`
-	Status         Status          `json:"status"`
-	Error          *ErrorInfo      `json:"error"`
+	TaskID         string           `json:"task_id"`
+	Requirement    string           `json:"requirement"`
+	Plan           *Plan            `json:"plan"`
+	PlanVersion    int              `json:"plan_version"`
+	PlanHistory    []Plan           `json:"plan_history"`
+	BuildResult    *BuilderOutput   `json:"build_result"`
+	BuilderSession *SessionRef      `json:"builder_session,omitempty"`
+	VerifyResult   *VerifierOutput  `json:"verify_result"`
+	ReviewResult   *ReviewerOutput  `json:"review_result"`
+	CodeCheckpoint *CodeCheckpoint  `json:"code_checkpoint,omitempty"`
+	Delivery       *DeliverySummary `json:"delivery,omitempty"`
+	Quotas         Quotas           `json:"quotas"`
+	ExecutionMode  ExecutionMode    `json:"execution_mode"`
+	LastFeedback   string           `json:"last_feedback"`
+	Status         Status           `json:"status"`
+	Error          *ErrorInfo       `json:"error"`
 }
 
 // Clone returns a snapshot whose pointers and slices can be changed independently.
@@ -147,6 +168,12 @@ func (s State) Clone() State {
 	cloned.BuilderSession = clonePointer(s.BuilderSession)
 	cloned.VerifyResult = clonePointer(s.VerifyResult)
 	cloned.ReviewResult = clonePointer(s.ReviewResult)
+	cloned.CodeCheckpoint = s.CodeCheckpoint.Clone()
+	cloned.Delivery = clonePointer(s.Delivery)
+	if cloned.Delivery != nil {
+		cloned.Delivery.DiffStat.Files = slices.Clone(s.Delivery.DiffStat.Files)
+		cloned.Delivery.Limitations = slices.Clone(s.Delivery.Limitations)
+	}
 	cloned.Error = clonePointer(s.Error)
 	if cloned.Error != nil {
 		cloned.Error.Diagnostics = clonePointer(s.Error.Diagnostics)

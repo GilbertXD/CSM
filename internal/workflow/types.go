@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -176,11 +177,12 @@ type VerifierOutput struct {
 }
 
 type ReviewerInput struct {
-	TaskID       string         `json:"task_id"`
-	Requirement  string         `json:"requirement"`
-	Plan         Plan           `json:"plan"`
-	BuildResult  BuilderOutput  `json:"build_result"`
-	VerifyResult VerifierOutput `json:"verify_result"`
+	TaskID         string          `json:"task_id"`
+	Requirement    string          `json:"requirement"`
+	Plan           Plan            `json:"plan"`
+	BuildResult    BuilderOutput   `json:"build_result"`
+	VerifyResult   VerifierOutput  `json:"verify_result"`
+	CodeCheckpoint *CodeCheckpoint `json:"code_checkpoint,omitempty"`
 }
 
 type ReviewerOutput struct {
@@ -325,6 +327,87 @@ type ResumePayload struct {
 	AbortReason  string          `json:"abort_reason,omitempty"`
 	PlanOutput   *PlannerOutput  `json:"plan_output,omitempty"`
 	ReviewOutput *ReviewerOutput `json:"review_output,omitempty"`
+	RollbackTo   string          `json:"rollback_to,omitempty"`
+}
+
+type WorkspaceMode string
+
+const (
+	WorkspaceModeDirect   WorkspaceMode = "direct"
+	WorkspaceModeWorktree WorkspaceMode = "worktree"
+)
+
+// WorkspaceSnapshot records the identity and base of the execution worktree.
+type WorkspaceSnapshot struct {
+	Mode                 WorkspaceMode `json:"mode"`
+	RepoRoot             string        `json:"repo_root,omitempty"`
+	BaseBranch           string        `json:"base_branch,omitempty"`
+	BaseCommit           string        `json:"base_commit,omitempty"`
+	WorktreePath         string        `json:"worktree_path,omitempty"`
+	WorktreeGitDir       string        `json:"worktree_git_dir,omitempty"`
+	Branch               string        `json:"branch,omitempty"`
+	MainRepoDirtyAtStart bool          `json:"main_repo_dirty_at_start"`
+	MainRepoDirtyCount   int           `json:"main_repo_dirty_count"`
+	IsolationNote        string        `json:"isolation_note,omitempty"`
+}
+
+type DiffStat struct {
+	FilesChanged int      `json:"files_changed"`
+	Insertions   int      `json:"insertions"`
+	Deletions    int      `json:"deletions"`
+	Files        []string `json:"files"`
+}
+
+const (
+	CodeCheckpointActive           = "active"
+	CodeCheckpointRolledBack       = "rolled_back"
+	CodeCheckpointPostBuild        = "post_build"
+	CodeCheckpointPostVerifyRepair = "post_verify_repair"
+	CodeCheckpointPostReviewRepair = "post_review_repair"
+)
+
+type CodeCheckpoint struct {
+	ID            string        `json:"id"`
+	Kind          string        `json:"kind"`
+	Status        string        `json:"status"`
+	CommitSHA     string        `json:"commit_sha"`
+	ParentSHA     string        `json:"parent_sha"`
+	EmptyDiff     bool          `json:"empty_diff"`
+	DiffStat      DiffStat      `json:"diff_stat"`
+	PlanVersion   int           `json:"plan_version"`
+	ExecutionMode ExecutionMode `json:"execution_mode"`
+	StepID        string        `json:"step_id,omitempty"`
+	CreatedAt     time.Time     `json:"created_at"`
+}
+
+type CodeRollback struct {
+	TargetID      string    `json:"target_id"`
+	FromHead      string    `json:"from_head"`
+	ToHead        string    `json:"to_head"`
+	PlanVersion   int       `json:"plan_version"`
+	RolledBackIDs []string  `json:"rolled_back_ids"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type CodeCheckpointManifest struct {
+	RunID       string           `json:"run_id"`
+	BaseCommit  string           `json:"base_commit"`
+	ActiveHead  string           `json:"active_head"`
+	Checkpoints []CodeCheckpoint `json:"checkpoints"`
+	Rollbacks   []CodeRollback   `json:"rollbacks"`
+}
+
+type DeliverySummary struct {
+	Branch               string   `json:"branch"`
+	FinalCommit          string   `json:"final_commit"`
+	WorktreeClean        bool     `json:"worktree_clean"`
+	DiffStat             DiffStat `json:"diff_stat"`
+	VerificationMode     RoleMode `json:"verification_mode"`
+	CodeVerified         bool     `json:"code_verified"`
+	VerificationNote     string   `json:"verification_note"`
+	MainRepoDirtyAtStart bool     `json:"main_repo_dirty_at_start"`
+	MainRepoDirtyCount   int      `json:"main_repo_dirty_count"`
+	Limitations          []string `json:"limitations"`
 }
 
 type RunLimits struct {
@@ -351,6 +434,8 @@ type RunRequest struct {
 	RoleModes         RoleModes         `json:"role_modes"`
 	ExecutorSelection ExecutorSelection `json:"executor_selection,omitzero"`
 	Workspace         string            `json:"workspace,omitempty"`
+	WorkspaceMode     WorkspaceMode     `json:"workspace_mode,omitempty"`
+	WorkspaceSpec     WorkspaceSnapshot `json:"workspace_spec,omitzero"`
 	BuilderPolicy     BuilderPolicy     `json:"builder_policy,omitzero"`
 	// BuilderConfig is an adapter-validated, non-sensitive JSON object.
 	BuilderConfig json.RawMessage `json:"builder_config,omitempty"`
@@ -373,6 +458,7 @@ type RunResult struct {
 	Status       Status            `json:"status"`
 	Interrupt    *PendingInterrupt `json:"interrupt"`
 	ResumeCount  int               `json:"resume_count"`
+	Delivery     *DeliverySummary  `json:"delivery,omitempty"`
 	State        State             `json:"state"`
 	Trace        ExecutionTrace    `json:"trace"`
 	Error        *ErrorInfo        `json:"error"`

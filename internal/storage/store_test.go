@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 )
 
 const (
-	testGraphVersion = "csm-p5-v1"
+	testGraphVersion = "csm-p7a-v1"
 	testRunID        = "Run_1"
 )
 
@@ -260,7 +261,7 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 5)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 6)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
@@ -268,12 +269,14 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 5)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 5)"},
-		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 5)"},
-		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p5-v1")`},
-		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p5-v1")`},
-		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p5-v1")`},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 6)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 6)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 6)"},
+		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 6)"},
+		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-p7a-v1")`},
+		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p7a-v1")`},
+		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p7a-v1")`},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p7a-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -346,6 +349,206 @@ func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
+	for version := 1; version <= 5; version++ {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			store, _ := createTestRun(t)
+			savePaused(t, store)
+			changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = version })(t, store)
+			list, err := store.ListRuns(ListRunsOptions{})
+			if err != nil || len(list.Runs) != 1 {
+				t.Fatalf("legacy run listing = %+v, %v", list, err)
+			}
+			item := list.Runs[0]
+			if item.Compatible || !item.Readable || item.StorageSchemaVersion != version ||
+				!strings.Contains(item.Error, "incompatible storage schema") {
+				t.Fatalf("legacy list entry = %+v", item)
+			}
+			if _, err := store.LoadStatus(testRunID); err == nil {
+				t.Fatal("legacy run returned status")
+			}
+			if _, err := store.ValidateForResume(testRunID, testGraphVersion); err == nil {
+				t.Fatal("legacy run could resume")
+			}
+		})
+	}
+}
+
+func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
+	store, _ := createTestRun(t)
+	initial, trace, manifest := newWorktreeSnapshot(t, store)
+	if err := store.Commit(initial, trace); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := store.ValidateForResume(testRunID, testGraphVersion)
+	if err != nil || paused.Metadata.StorageSchemaVersion != 6 || paused.CodeCheckpoints == nil ||
+		paused.CodeCheckpoints.LastActiveCheckpoint() != nil {
+		t.Fatalf("base code checkpoint snapshot = %+v, %v", paused, err)
+	}
+	if err := store.MarkRunning(testRunID); err != nil {
+		t.Fatal(err)
+	}
+	running, err := store.LoadStatus(testRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := runFiles(t, store)
+	head := strings.Repeat("b", 40)
+	manifest.ActiveHead = head
+	manifest.Checkpoints = []workflow.CodeCheckpoint{{
+		ID: "cp-001", Status: workflow.CodeCheckpointActive, Kind: workflow.CodeCheckpointPostBuild,
+		ParentSHA: manifest.BaseCommit, CommitSHA: head, PlanVersion: 1,
+	}}
+	sum, err := store.CommitCodeCheckpoints(testRunID, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, err := os.Stat(filepath.Join(store.root, testRunID, codeCheckpointsFile))
+	if err != nil || mode.Mode().Perm() != 0o600 {
+		t.Fatalf("code manifest permissions = %v, %v", mode, err)
+	}
+	if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), "checkpoints.json SHA-256") {
+		t.Fatalf("status during partial publication error = %v", err)
+	}
+	if err := store.UpdateCodeCheckpointCommit(testRunID, sum, "cp-002", head); err == nil {
+		t.Fatal("published a mismatched last checkpoint ID")
+	}
+	if err := store.UpdateCodeCheckpointCommit(testRunID, sum, "cp-001", head); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.LoadStatus(testRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := running.Metadata
+	want.CodeCheckpointsSHA256, want.LastCodeCheckpointID, want.ExpectedWorktreeHEAD = sum, "cp-001", head
+	want.UpdatedAt = after.Metadata.UpdatedAt
+	if !reflect.DeepEqual(after.Metadata, want) || !reflect.DeepEqual(after.Trace, trace) ||
+		!reflect.DeepEqual(after.CodeCheckpoints, &manifest) {
+		t.Fatalf("checkpoint publication changed workflow state: %+v", after)
+	}
+	updated := runFiles(t, store)
+	if !bytes.Equal(before[checkpointFile], updated[checkpointFile]) || !bytes.Equal(before[traceFile], updated[traceFile]) {
+		t.Fatal("code checkpoint publication modified the workflow checkpoint or trace")
+	}
+	if err := store.Commit(initial, trace); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := store.ValidateForResume(testRunID, testGraphVersion)
+	if err != nil || resumed.Metadata.LastCodeCheckpointID != "cp-001" ||
+		resumed.Metadata.ExpectedWorktreeHEAD != head || resumed.Metadata.CodeCheckpointsSHA256 != sum {
+		t.Fatalf("workflow commit lost the latest code checkpoint: %+v, %v", resumed, err)
+	}
+	if err := store.MarkRunning(testRunID); err != nil {
+		t.Fatal(err)
+	}
+	manifest.ActiveHead = manifest.BaseCommit
+	manifest.Checkpoints[0].Status = workflow.CodeCheckpointRolledBack
+	manifest.Rollbacks = []workflow.CodeRollback{{
+		TargetID: "base", FromHead: head, ToHead: manifest.BaseCommit,
+		PlanVersion: 1, RolledBackIDs: []string{"cp-001"},
+	}}
+	sum, err = store.CommitCodeCheckpoints(testRunID, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateCodeCheckpointCommit(testRunID, sum, "", manifest.BaseCommit); err != nil {
+		t.Fatal(err)
+	}
+	rolledBack, err := store.LoadStatus(testRunID)
+	if err != nil || rolledBack.Metadata.LastCodeCheckpointID != "" ||
+		rolledBack.Metadata.ExpectedWorktreeHEAD != manifest.BaseCommit ||
+		!reflect.DeepEqual(rolledBack.CodeCheckpoints, &manifest) || !reflect.DeepEqual(rolledBack.Trace, trace) {
+		t.Fatalf("rolling back code lost code or workflow history: %+v, %v", rolledBack, err)
+	}
+}
+
+func TestCodeCheckpointSnapshotRejectsCorruption(t *testing.T) {
+	badJSON := []byte("{")
+	for _, tc := range []struct {
+		name string
+		edit func(*testing.T, *Store)
+		want string
+	}{
+		{"missing manifest", removeFile(codeCheckpointsFile), "read checkpoints.json"},
+		{"digest mismatch", replaceFile(codeCheckpointsFile, badJSON), "checkpoints.json SHA-256 mismatch"},
+		{"unreadable manifest", func(t *testing.T, store *Store) {
+			replaceFile(codeCheckpointsFile, badJSON)(t, store)
+			changeMetadata(func(run *RunMetadata) { run.CodeCheckpointsSHA256 = digest(badJSON) })(t, store)
+		}, "parse checkpoints.json"},
+		{"active head drift", changeMetadata(func(run *RunMetadata) {
+			run.ExpectedWorktreeHEAD = strings.Repeat("b", 40)
+		}), "active head disagrees"},
+		{"last checkpoint drift", changeMetadata(func(run *RunMetadata) {
+			run.LastCodeCheckpointID = "cp-001"
+		}), "active checkpoint disagrees"},
+		{"base mismatch", func(t *testing.T, store *Store) {
+			head := strings.Repeat("b", 40)
+			sum, err := store.CommitCodeCheckpoints(testRunID, workflow.CodeCheckpointManifest{
+				RunID: testRunID, BaseCommit: head, ActiveHead: head,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			changeMetadata(func(run *RunMetadata) { run.CodeCheckpointsSHA256 = sum })(t, store)
+		}, "base commit disagrees"},
+		{"workspace digest tampering", changeMetadata(func(run *RunMetadata) {
+			run.WorkspaceSpec.BaseBranch = "other"
+		}), "builder snapshot SHA-256 mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := createTestRun(t)
+			run, trace, _ := newWorktreeSnapshot(t, store)
+			if err := store.Commit(run, trace); err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(t, store)
+			before := runFiles(t, store)
+			for _, check := range []func() error{
+				func() error { _, err := store.LoadStatus(testRunID); return err },
+				func() error { _, err := store.ValidateForResume(testRunID, testGraphVersion); return err },
+				func() error { return store.MarkRunning(testRunID) },
+			} {
+				if err := check(); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("worktree snapshot check = %v, want %q", err, tc.want)
+				}
+			}
+			if !reflect.DeepEqual(runFiles(t, store), before) {
+				t.Fatal("failed worktree snapshot validation changed durable state")
+			}
+		})
+	}
+}
+
+func newWorktreeSnapshot(t *testing.T, store *Store) (RunMetadata, workflow.ExecutionTrace, workflow.CodeCheckpointManifest) {
+	t.Helper()
+	runDir, err := filepath.EvalSymlinks(filepath.Join(store.root, testRunID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, trace := pausedRun()
+	run.RoleModes.Builder = workflow.RoleModeExecutor
+	run.ExecutorSelection.Builder = "stub"
+	run.BuilderConfig = json.RawMessage(`{}`)
+	run.Workspace = filepath.Join(runDir, "worktree")
+	base := strings.Repeat("a", 40)
+	run.WorkspaceSpec = workflow.WorkspaceSnapshot{
+		Mode: workflow.WorkspaceModeWorktree, RepoRoot: store.root, BaseBranch: "main", BaseCommit: base,
+		WorktreePath: run.Workspace, WorktreeGitDir: filepath.Join(store.root, ".git", "worktrees", "worktree"),
+		Branch: "csm/" + testRunID,
+	}
+	manifest := workflow.CodeCheckpointManifest{RunID: testRunID, BaseCommit: base, ActiveHead: base}
+	run.CodeCheckpointsSHA256, err = store.CommitCodeCheckpoints(testRunID, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.ExpectedWorktreeHEAD = base
+	if err := store.BlobStore().Set(t.Context(), testRunID, []byte("checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	return run, trace, manifest
 }
 
 func TestTerminalRunSnapshots(t *testing.T) {
@@ -477,7 +680,7 @@ func savePaused(t *testing.T, store *Store) {
 func runFiles(t *testing.T, store *Store) map[string][]byte {
 	t.Helper()
 	files := make(map[string][]byte)
-	for _, name := range []string{checkpointFile, traceFile, metadataFile, lockFile} {
+	for _, name := range []string{checkpointFile, codeCheckpointsFile, traceFile, metadataFile, lockFile} {
 		data, err := os.ReadFile(filepath.Join(store.root, testRunID, name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue

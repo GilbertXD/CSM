@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
+	"time"
 
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/workspace"
 )
 
 func listRuns(flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
@@ -50,6 +54,10 @@ type statusResult struct {
 	Error             *workflow.ErrorInfo            `json:"error"`
 	ExecutorSelection workflow.ExecutorSelection     `json:"executor_selection,omitzero"`
 	Workspace         string                         `json:"workspace,omitempty"`
+	WorkspaceSpec     workflow.WorkspaceSnapshot     `json:"workspace_spec,omitzero"`
+	CodeCheckpoint    *workflow.CodeCheckpoint       `json:"code_checkpoint,omitempty"`
+	Delivery          *workflow.DeliverySummary      `json:"delivery,omitempty"`
+	WorktreeCleanedAt time.Time                      `json:"worktree_cleaned_at,omitzero"`
 	BuilderPolicy     *workflow.BuilderPolicy        `json:"builder_policy,omitempty"`
 	BuilderConfig     json.RawMessage                `json:"builder_config,omitempty"`
 	BuilderCLIVersion workflow.CLIVersionSnapshot    `json:"builder_cli_version,omitzero"`
@@ -63,7 +71,7 @@ type statusResult struct {
 	Disclaimer        string                         `json:"disclaimer,omitempty"`
 }
 
-func statusWorkflow(flags *flag.FlagSet, args []string) statusResult {
+func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) statusResult {
 	parseErr := parseRunFlags(flags, args)
 	runID := flagValue[string](flags, "run-id")
 	failure := func(code string, err error) statusResult {
@@ -81,11 +89,26 @@ func statusWorkflow(flags *flag.FlagSet, args []string) statusResult {
 		return failure("invalid_run_state", err)
 	}
 	meta := snapshot.Metadata
+	var checkpoint *workflow.CodeCheckpoint
+	if snapshot.CodeCheckpoints != nil {
+		if requiresWorktreeCheckForInspection(meta.Status) {
+			spec, err := savedWorktreeSpec(store, meta)
+			if err != nil {
+				return failure("invalid_run_state", err)
+			}
+			if err := verifySavedWorktree(ctx, spec, meta, true); err != nil {
+				return failure(executorErrorCode(err, "invalid_run_state"), err)
+			}
+		}
+		checkpoint = snapshot.CodeCheckpoints.LastActiveCheckpoint()
+	}
 	usage := store.SummarizeRunUsage(runID, meta)
 	result := statusResult{
 		RunID: meta.RunID, Status: meta.Status, ActiveLock: snapshot.ActiveLock, RoleModes: meta.RoleModes,
 		ResumeCount: meta.ResumeCount, Interrupt: meta.PendingInterrupt, State: meta.StateSnapshot,
 		Trace: &snapshot.Trace, TokenUsage: &usage, Error: meta.Error,
+		WorkspaceSpec: meta.WorkspaceSpec, CodeCheckpoint: checkpoint, Delivery: meta.Delivery,
+		WorktreeCleanedAt: meta.WorktreeCleanedAt,
 	}
 	if meta.RoleModes.Builder == workflow.RoleModeExecutor {
 		result.ExecutorSelection, result.Workspace, result.BuilderPolicy = meta.ExecutorSelection, meta.Workspace, &meta.BuilderPolicy
@@ -95,4 +118,129 @@ func statusWorkflow(flags *flag.FlagSet, args []string) statusResult {
 		result.ExecutorMode, result.Simulated, result.Disclaimer = meta.ExecutorMode, meta.Simulated, meta.Disclaimer
 	}
 	return result
+}
+
+func requiresWorktreeCheckForInspection(status workflow.Status) bool {
+	// These statuses can have in-progress or leftover Builder edits. Inspection
+	// uses the committed snapshot that LoadStatus has already validated.
+	switch status {
+	case workflow.StatusRunning, workflow.StatusFailed, workflow.StatusTimedOut,
+		workflow.StatusCanceled, workflow.StatusPausedLimit:
+		return false
+	default:
+		return true
+	}
+}
+
+func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
+	if err := parseRunFlags(flags, args); err != nil {
+		return commandError(stdout, stderr, "invalid_arguments", err.Error())
+	}
+	runID := flagValue[string](flags, "run-id")
+	store, err := openStore(flags)
+	if err != nil {
+		return commandError(stdout, stderr, "state_dir", err.Error())
+	}
+	if command == "cleanup" {
+		lock, err := store.LockRun(runID)
+		if err != nil {
+			return commandError(stdout, stderr, storageErrorCode(err), err.Error())
+		}
+		defer lock.Close()
+	}
+	snapshot, err := store.LoadStatus(runID)
+	if err != nil {
+		return commandError(stdout, stderr, "invalid_run_state", err.Error())
+	}
+	meta, manifest := snapshot.Metadata, snapshot.CodeCheckpoints
+	if manifest == nil {
+		return commandError(stdout, stderr, "worktree_required", "this command requires a managed worktree run")
+	}
+	if command == "cleanup" && meta.Status == workflow.StatusRunning {
+		return commandError(stdout, stderr, "run_running", "cannot clean up a running workflow")
+	}
+	spec, err := savedWorktreeSpec(store, meta)
+	if err != nil {
+		return commandError(stdout, stderr, "invalid_run_state", err.Error())
+	}
+	if command == "cleanup" || requiresWorktreeCheckForInspection(meta.Status) {
+		if err := verifySavedWorktree(ctx, spec, meta, true); err != nil {
+			return commandError(stdout, stderr, executorErrorCode(err, "invalid_run_state"), err.Error())
+		}
+	}
+
+	var result any
+	switch command {
+	case "checkpoints":
+		result = manifest
+	case "diff":
+		from, to := flagValue[string](flags, "from"), flagValue[string](flags, "to")
+		fromSHA, err := diffEndpoint(*manifest, from, "base", manifest.BaseCommit)
+		if err != nil {
+			return commandError(stdout, stderr, "invalid_arguments", err.Error())
+		}
+		toSHA, err := diffEndpoint(*manifest, to, "head", manifest.ActiveHead)
+		if err != nil {
+			return commandError(stdout, stderr, "invalid_arguments", err.Error())
+		}
+		diff, err := workspace.DiffBetween(ctx, spec, fromSHA, toSHA)
+		if err != nil {
+			return commandError(stdout, stderr, "git_diff", err.Error())
+		}
+		result = runDiffResult{
+			RunID: runID, From: from, To: to, FromSHA: fromSHA, ToSHA: toSHA,
+			Patch: diff.Patch, DiffStat: workflow.DiffStat(diff.DiffStat),
+		}
+	case "cleanup":
+		if meta.WorktreeCleanedAt.IsZero() {
+			if err := workspace.CleanupWorktree(ctx, spec); err != nil {
+				return commandError(stdout, stderr, executorErrorCode(err, "worktree_cleanup"), err.Error())
+			}
+			if err := store.MarkWorktreeCleaned(runID); err != nil {
+				return commandError(stdout, stderr, "storage_error", err.Error())
+			}
+			snapshot, err := store.LoadStatus(runID)
+			if err != nil {
+				return commandError(stdout, stderr, "storage_error", err.Error())
+			}
+			meta = snapshot.Metadata
+		}
+		result = runCleanupResult{
+			OK: true, RunID: runID, WorktreePath: spec.WorktreePath, Branch: spec.Branch, WorktreeCleanedAt: meta.WorktreeCleanedAt,
+		}
+	}
+	if !writeJSON(stdout, stderr, result) {
+		return 1
+	}
+	return 0
+}
+
+type runDiffResult struct {
+	RunID    string            `json:"run_id"`
+	From     string            `json:"from"`
+	To       string            `json:"to"`
+	FromSHA  string            `json:"from_sha"`
+	ToSHA    string            `json:"to_sha"`
+	Patch    string            `json:"patch"`
+	DiffStat workflow.DiffStat `json:"diff_stat"`
+}
+
+type runCleanupResult struct {
+	OK                bool      `json:"ok"`
+	RunID             string    `json:"run_id"`
+	WorktreePath      string    `json:"worktree_path"`
+	Branch            string    `json:"branch"`
+	WorktreeCleanedAt time.Time `json:"worktree_cleaned_at"`
+}
+
+func diffEndpoint(manifest workflow.CodeCheckpointManifest, endpoint, defaultName, defaultSHA string) (string, error) {
+	if endpoint == defaultName {
+		return defaultSHA, nil
+	}
+	for _, checkpoint := range manifest.Checkpoints {
+		if checkpoint.ID == endpoint {
+			return checkpoint.CommitSHA, nil
+		}
+	}
+	return "", fmt.Errorf("unknown diff endpoint %q. Expected %s or a code checkpoint ID", endpoint, defaultName)
 }

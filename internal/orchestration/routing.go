@@ -37,7 +37,7 @@ func afterReview(ctx context.Context, signal graphSignal) (string, error) {
 			return builderNode, "Review requested revisions."
 		case workflow.ReviewDecisionReplan:
 			state.LastFeedback = state.ReviewResult.Feedback
-			if state.Quotas.ReplanCount >= state.Quotas.MaxReplans {
+			if !canReplan(state) {
 				return stopForBudget(state, signal.From, workflow.StatusReplanBudgetExhausted, "Replan budget exhausted.")
 			}
 			state.Quotas.ReplanCount++
@@ -48,6 +48,10 @@ func afterReview(ctx context.Context, signal graphSignal) (string, error) {
 			return finalizeNode, "Review approved the build."
 		}
 	})
+}
+
+func canReplan(state *workflow.State) bool {
+	return state.Quotas.ReplanCount < state.Quotas.MaxReplans
 }
 
 func stopForBudget(state *workflow.State, node string, status workflow.Status, message string) (string, string) {

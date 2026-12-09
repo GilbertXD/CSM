@@ -190,8 +190,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 5 ||
-		version.GraphVersion != "csm-p5-v1" || version.SkillProtocolVersion != "p6.5" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 6 ||
+		version.GraphVersion != "csm-p7a-v1" || version.SkillProtocolVersion != "p7a" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -612,14 +612,15 @@ func TestCrossProcessP2(t *testing.T) {
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 6`, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-p5-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 1`, "storage schema version 1 (expected 5)"},
-			{"P3 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 2`, "storage schema version 2 (expected 5)"},
-			{"P4 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 3`, "storage schema version 3 (expected 5)"},
-			{"P5 storage schema", "run.json", `"storage_schema_version": 5`, `"storage_schema_version": 4`, "storage schema version 4 (expected 5)"},
-			{"P3 graph version", "run.json", `"graph_version": "csm-p5-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p5-v1")`},
-			{"P2 graph version", "run.json", `"graph_version": "csm-p5-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p5-v1")`},
+			{"storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 7`, "storage schema version"},
+			{"graph version", "run.json", `"graph_version": "csm-p7a-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 1`, "storage schema version 1 (expected 6)"},
+			{"P3 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 2`, "storage schema version 2 (expected 6)"},
+			{"P4 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 3`, "storage schema version 3 (expected 6)"},
+			{"P5 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 4`, "storage schema version 4 (expected 6)"},
+			{"P6.5 storage schema", "run.json", `"storage_schema_version": 6`, `"storage_schema_version": 5`, "storage schema version 5 (expected 6)"},
+			{"P3 graph version", "run.json", `"graph_version": "csm-p7a-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p7a-v1")`},
+			{"P2 graph version", "run.json", `"graph_version": "csm-p7a-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p7a-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -1136,7 +1137,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 5 || metadata.GraphVersion != "csm-p5-v1" {
+			metadata.StorageSchemaVersion != 6 || metadata.GraphVersion != "csm-p7a-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1399,7 +1400,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 
 			args := []string{"run", "--run-id", run.id, "--task", "Execute the offline fixture",
-				"--planner-mode=external", "--reviewer-mode=external", "--builder-executor=codex", "--workspace", workspace}
+				"--planner-mode=external", "--reviewer-mode=external", "--builder-executor=codex", "--workspace", workspace, "--workspace-mode=direct"}
 			var stdout, stderr bytes.Buffer
 			cmd := exec.CommandContext(t.Context(), binary, args...)
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -1490,7 +1491,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 5 || meta.GraphVersion != "csm-p5-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 6 || meta.GraphVersion != "csm-p7a-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Codex metadata or leaked credentials")
 			}
@@ -1748,7 +1749,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	}
 	t.Setenv("CSM_STATE_DIR", t.TempDir())
 	paused, code := runWithVersionRegistry(t, reg, "run", "--run-id", "inspect-fixture", "--task", "Fixture",
-		"--planner-mode=external", "--builder-executor", "codex", "--codex-bin", binary, "--workspace", workspace)
+		"--planner-mode=external", "--builder-executor", "codex", "--codex-bin", binary, "--workspace", workspace, "--workspace-mode=direct")
 	assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
 	if err := os.WriteFile(binary, sentinel, 0o700); err != nil {
 		t.Fatal(err)
@@ -1946,7 +1947,7 @@ func TestCLIRunVersionGate(t *testing.T) {
 				reg = codexRegistryWithIncompatibleVersion(t)
 			}
 			base := []string{"run", "--task", "Fixture", "--planner-mode=external", "--builder-executor", tc.adapter,
-				"--" + tc.adapter + "-bin", path, "--" + tc.adapter + "-preflight=false", "--workspace", t.TempDir()}
+				"--" + tc.adapter + "-bin", path, "--" + tc.adapter + "-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct"}
 			args := append(slices.Clone(base), "--run-id", run.id)
 			if tc.allow {
 				args = append(args, "--allow-unverified-cli")
@@ -2007,7 +2008,7 @@ func TestCLIBuilderResumeRejectsChangedVersionBeforeMarkRunning(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "codex")
 			writeVersionFixture(t, path, "codex-cli "+tc.initialVersion, 0, successfulCodexVersionFixtureBuild)
 			args := []string{"run", "--task", "Fixture", "--run-id", run.id, "--builder-executor", "codex",
-				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir()}
+				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct"}
 			kind, reply := workflow.InterruptPlanRequired, []string{"--plan-json", externalPlanJSON}
 			if tc.decision == "" {
 				args = append(args, "--planner-mode=external")
@@ -2058,7 +2059,7 @@ func TestCLIApproveAndAbortResumeWithoutVersionProbe(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "codex")
 			writeVersionFixture(t, path, "codex-cli 0.171.0", 0, successfulCodexVersionFixtureBuild)
 			args := []string{"run", "--task", "Fixture", "--run-id", run.id, "--builder-executor", "codex",
-				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir()}
+				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct"}
 			kind, reply, status, wantExit := workflow.InterruptPlanRequired, []string{"--abort"}, workflow.StatusAborted, 2
 			if tc.approve {
 				args = append(args, "--reviewer-mode=external")
@@ -2096,7 +2097,7 @@ func TestCLIBuilderPreLaunchGuardRejectsMidRunDrift(t *testing.T) {
 				"/bin/mv \"$0.next\" \"$0\"\n"+successfulCodexVersionFixtureBuild)
 			result, code := runWithVersionRegistry(t, builtins.NewRegistry(), "run", "--task", "Fixture",
 				"--run-id", run.id, "--mock-scenario=verify_rework", "--builder-executor=codex",
-				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir())
+				"--codex-bin", path, "--codex-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct")
 			assertProcessTerminal(t, result, code, 1, workflow.StatusFailed)
 			if result.Error == nil || result.Error.Code != "executor_version_changed" || result.Error.Node != "builder" {
 				t.Fatalf("unexpected pre-launch guard failure: %+v", result.Error)
@@ -2216,7 +2217,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	t.Setenv("CSM_CONFIG", "")
 	root := t.TempDir()
 	t.Setenv("CSM_STATE_DIR", root)
-	store, err := storage.New(root, "csm-p5-v1")
+	store, err := storage.New(root, "csm-p7a-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2272,13 +2273,13 @@ func TestCLIRunsListResilience(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corrupt, "run.json"), []byte(`{"storage_schema_version":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, version := range []int{1, 2, 3, 4} {
+	for version := 1; version <= 5; version++ {
 		id := fmt.Sprintf("legacy-%d", version)
 		path := filepath.Join(root, id)
 		if err := os.Mkdir(path, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		legacy := fmt.Sprintf(`{"run_id":%q,"status":"completed","storage_schema_version":%d,"graph_version":"csm-p%d-v1","updated_at":"2000-01-01T00:00:00Z"}`, id, version, version+1)
+		legacy := fmt.Sprintf(`{"run_id":%q,"status":"completed","storage_schema_version":%d,"graph_version":"csm-p%d-v1","updated_at":"2000-01-01T00:00:00Z"}`, id, version, min(version+1, 5))
 		if err := os.WriteFile(filepath.Join(path, "run.json"), []byte(legacy), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -2296,7 +2297,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	var list storage.RunListResult
 	readDiscovery(t, 0, &list, "runs", "list", "--state-dir", root)
-	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "corrupt", "uncommitted"}
+	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "corrupt", "uncommitted"}
 	if list.StateDir != root || list.Total != len(wantOrder) || len(list.Runs) != len(wantOrder) {
 		t.Fatalf("list: %+v", list)
 	}
@@ -2309,7 +2310,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 5 || item.GraphVersion != "csm-p5-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 6 || item.GraphVersion != "csm-p7a-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -2325,7 +2326,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 			t.Errorf("trace error item %s: %+v", id, item)
 		}
 	}
-	for i, id := range []string{"legacy-1", "legacy-2", "legacy-3", "legacy-4"} {
+	for i, id := range []string{"legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5"} {
 		item := items[id]
 		if item.Compatible || !item.Readable || item.StorageSchemaVersion != i+1 || !strings.Contains(item.Error, "incompatible") {
 			t.Errorf("legacy item %s: %+v", id, item)
@@ -2566,7 +2567,7 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 
 	var paused workflow.RunResult
 	call(10, &paused, "run", "--task", "Implement fixture", "--run-id", "fixture-run", "--planner-mode", "external",
-		"--builder-instance", "fixture", "--workspace", t.TempDir(), "--dummy-label", "cli")
+		"--builder-instance", "fixture", "--workspace", t.TempDir(), "--workspace-mode=direct", "--dummy-label", "cli")
 	assertProcessPause(t, paused, 10, workflow.InterruptPlanRequired, 1, 0)
 	var done workflow.RunResult
 	call(0, &done, "resume", "--run-id", "fixture-run", "--interrupt-id", paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
@@ -2680,7 +2681,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runs, err := storage.New(state, "csm-p5-v1")
+	runs, err := storage.New(state, "csm-p7a-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2891,11 +2892,11 @@ func TestCrossProcessP5InstanceSnapshotAndIsolation(t *testing.T) {
 
 		alphaWorkspace, betaWorkspace := t.TempDir(), t.TempDir()
 		paused, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", "run", "--run-id", run.id, "--task", "Alpha fixture",
-			"--builder-instance", "dev-a", "--workspace", alphaWorkspace, "--planner-mode", "external",
+			"--builder-instance", "dev-a", "--workspace", alphaWorkspace, "--workspace-mode=direct", "--planner-mode", "external",
 			"--builder-model", "alpha-override", "--codex-all-proxy", "socks5://alpha-override.invalid")
 		assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
 		beta, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", "run", "--run-id", "beta-run", "--task", "Beta fixture",
-			"--builder-instance", "dev-b", "--workspace", betaWorkspace)
+			"--builder-instance", "dev-b", "--workspace", betaWorkspace, "--workspace-mode=direct")
 		assertManagedBuild(t, code, beta, betaWorkspace, "beta")
 		alpha, code := run.status(t)
 		if code != 0 || alpha.ExecutorSelection.BuilderInstance != "dev-a" || alpha.BuilderAuth.EnvVar != "ALPHA_AUTH_VAR" ||
@@ -2940,7 +2941,7 @@ func TestCrossProcessP5InstanceSnapshotAndIsolation(t *testing.T) {
 		createManagedCodexInstance(t, binary, "dev", "alpha")
 		workspace := t.TempDir()
 		paused, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", "run", "--run-id", run.id, "--task", "Pause fixture",
-			"--builder-instance", "dev", "--workspace", workspace, "--planner-mode", "external")
+			"--builder-instance", "dev", "--workspace", workspace, "--workspace-mode=direct", "--planner-mode", "external")
 		assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
 		skill := filepath.Join(run.stateDir, run.id, "executors", "dev", "config", "skills", "skill-alpha", "SKILL.md")
 		content := readExecutorFile(t, skill)
@@ -2982,5 +2983,645 @@ func TestSkillMatchesCLIProtocol(t *testing.T) {
 		if !bytes.Contains(data, []byte(fragment)) {
 			t.Errorf("the CSM skill is missing the CLI contract fragment %q", fragment)
 		}
+	}
+}
+
+func TestCLIWorkspaceModeDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, executor, flag, repository, wantError string
+		wantMode                                    workflow.WorkspaceMode
+	}{
+		{name: "real defaults to worktree", executor: "codex", repository: "git", wantMode: workflow.WorkspaceModeWorktree},
+		{name: "real outside Git", executor: "codex", wantError: "--workspace-mode direct"},
+		{name: "real with explicit direct", executor: "codex", flag: "direct", wantMode: workflow.WorkspaceModeDirect},
+		{name: "real outside Git with explicit worktree", executor: "codex", flag: "worktree", wantError: "requires a Git repository"},
+		{name: "fake defaults to direct even in Git", executor: "fake", repository: "git", wantMode: workflow.WorkspaceModeDirect},
+		{name: "fake with explicit worktree", executor: "fake", repository: "git", flag: "worktree", wantMode: workflow.WorkspaceModeWorktree},
+		{name: "fake with unborn Git", executor: "fake", repository: "unborn", flag: "worktree", wantError: "requires a committed HEAD"},
+		{name: "mock defaults to direct", wantMode: workflow.WorkspaceModeDirect},
+		{name: "mock rejects worktree", flag: "worktree", wantError: "requires an executor Builder"},
+		{name: "invalid mode", flag: "other", wantError: "unsupported workspace mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newVersionFixtureRun(t)
+			args := []string{"run", "--run-id", run.id, "--task", "Workspace mode fixture", "--planner-mode=external"}
+			if tc.flag != "" {
+				args = append(args, "--workspace-mode", tc.flag)
+			}
+			dir := t.TempDir()
+			switch tc.repository {
+			case "git":
+				dir, _ = initWorktreeFixtureRepo(t)
+			case "unborn":
+				worktreeFixtureGit(t, dir, "init", "-qb", "main")
+			}
+			var fixture string
+			if tc.executor != "" {
+				args = append(args, "--builder-executor", tc.executor, "--workspace", dir)
+			}
+			if tc.executor == "codex" {
+				fixture = filepath.Join(t.TempDir(), "codex")
+				writeVersionFixture(t, fixture, "codex-cli 0.171.0", 0, successfulCodexVersionFixtureBuild)
+				args = append(args, "--codex-bin", fixture, "--codex-preflight=false")
+			}
+			result, code := runWithVersionRegistry(t, builtins.NewRegistry(), args...)
+			if tc.wantError != "" {
+				assertRejectedRun(t, result, code, "invalid_request")
+				if !strings.Contains(result.Error.Message, tc.wantError) {
+					t.Fatalf("unexpected workspace error: %s", result.Error.Message)
+				}
+				assertWorktreeFixtureAbsent(t, filepath.Join(run.stateDir, run.id))
+				if fixture != "" {
+					assertWorktreeFixtureAbsent(t, fixture+".probes")
+				}
+				return
+			}
+			assertProcessPause(t, result, code, workflow.InterruptPlanRequired, 1, 0)
+			var status statusResult
+			readDiscovery(t, 0, &status, "status", "--run-id", run.id)
+			if status.WorkspaceSpec.Mode != tc.wantMode {
+				t.Fatalf("workspace spec = %+v", status.WorkspaceSpec)
+			}
+			runDir, err := filepath.EvalSymlinks(filepath.Join(run.stateDir, run.id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			worktree := filepath.Join(runDir, "worktree")
+			if tc.wantMode == workflow.WorkspaceModeWorktree {
+				if status.Workspace != worktree || status.WorkspaceSpec.WorktreePath != worktree ||
+					status.WorkspaceSpec.Branch != "csm/"+run.id || status.WorkspaceSpec.RepoRoot != dir ||
+					status.CodeCheckpoint != nil || status.Delivery != nil {
+					t.Fatalf("unexpected worktree snapshot before build: %+v", status)
+				}
+				var manifest workflow.CodeCheckpointManifest
+				readDiscovery(t, 0, &manifest, "runs", "checkpoints", "--run-id", run.id)
+				if manifest.BaseCommit != status.WorkspaceSpec.BaseCommit || manifest.ActiveHead != manifest.BaseCommit ||
+					len(manifest.Checkpoints) != 0 || len(manifest.Rollbacks) != 0 {
+					t.Fatalf("initial manifest = %+v", manifest)
+				}
+			} else {
+				assertWorktreeFixtureAbsent(t, worktree)
+				assertWorktreeFixtureAbsent(t, filepath.Join(runDir, "checkpoints.json"))
+				if tc.executor != "" && status.Workspace != dir {
+					t.Fatalf("direct workspace = %q, want %q", status.Workspace, dir)
+				}
+			}
+		})
+	}
+}
+
+func TestCrossProcessP7aWorktrees(t *testing.T) {
+	binary := buildCSM(t)
+	t.Run("delivery", func(t *testing.T) { testWorktreeDelivery(t, binary) })
+	t.Run("rollback", func(t *testing.T) { testWorktreeRollback(t, binary) })
+	t.Run("exclusive Git state", func(t *testing.T) { testWorktreeBuilderGitViolation(t, binary) })
+	t.Run("live and failed inspection", func(t *testing.T) { testDirtyWorktreeInspection(t, binary) })
+	t.Run("pre-resume integrity", func(t *testing.T) { testWorktreeResumeIntegrity(t, binary) })
+	t.Run("safe cleanup", func(t *testing.T) { testWorktreeCleanup(t, binary) })
+}
+
+func testWorktreeDelivery(t *testing.T, binary string) {
+	run, fixture := newWorktreeFixtureRun(t, binary, `
+test "$(/bin/cat source.txt)" = "committed"
+test ! -e local.txt
+if [ -f implementation.txt ]; then
+	printf 'review repair\n' > revision.txt
+else
+	printf 'first implementation\n' > implementation.txt
+fi
+`+successfulCodexVersionFixtureBuild)
+	repo, base := initWorktreeFixtureRepo(t)
+	writeWorktreeFixtureFile(t, filepath.Join(repo, "source.txt"), "local edit\n")
+	writeWorktreeFixtureFile(t, filepath.Join(repo, "local.txt"), "untracked\n")
+	mainBefore := worktreeFixtureGit(t, repo, "status", "--porcelain")
+	args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external")
+	var stdout, stderr bytes.Buffer
+	process := exec.CommandContext(t.Context(), binary, args...)
+	process.Stdout, process.Stderr = &stdout, &stderr
+	code := processExitCode(t, process.Run())
+	first := decodeResult(t, &stdout)
+	assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 0)
+	if !strings.Contains(stderr.String(), "Warning: main repository has 2 uncommitted changes") ||
+		!strings.Contains(stderr.String(), "committed HEAD "+base) {
+		t.Fatalf("worktree creation did not disclose the dirty main repository: %s", &stderr)
+	}
+	status, code := run.status(t)
+	spec := status.WorkspaceSpec
+	if code != 0 || !spec.MainRepoDirtyAtStart || spec.MainRepoDirtyCount != 2 ||
+		spec.BaseCommit != base || spec.Branch != "csm/"+run.id || !strings.Contains(spec.IsolationNote, "OS sandbox") ||
+		!reflect.DeepEqual(status.CodeCheckpoint, first.Interrupt.ReviewerInput.CodeCheckpoint) {
+		t.Fatalf("worktree status did not expose the first checkpoint: %+v", status)
+	}
+	if got := string(readExecutorFile(t, filepath.Join(spec.WorktreePath, "source.txt"))); got != "committed\n" {
+		t.Fatalf("worktree source content = %q", got)
+	}
+	assertWorktreeFixtureAbsent(t, filepath.Join(spec.WorktreePath, "local.txt"))
+	second, code := run.resumeWorktree(t, first, "--review-json", `{"decision":"revise","summary":"Repair requested"}`)
+	assertProcessPause(t, second, code, workflow.InterruptReviewRequired, 1, 1)
+	var manifest workflow.CodeCheckpointManifest
+	runProcessDiscovery(t, binary, 0, &manifest, "runs", "checkpoints", "--run-id", run.id)
+	if len(manifest.Checkpoints) != 2 || manifest.Checkpoints[0].Kind != workflow.CodeCheckpointPostBuild ||
+		manifest.Checkpoints[1].Kind != workflow.CodeCheckpointPostReviewRepair ||
+		manifest.Checkpoints[1].ParentSHA != manifest.Checkpoints[0].CommitSHA ||
+		manifest.Checkpoints[1].StepID != "step-002-codex" ||
+		manifest.ActiveHead != manifest.Checkpoints[1].CommitSHA || len(manifest.Rollbacks) != 0 {
+		t.Fatalf("unexpected revision checkpoints: %+v", manifest)
+	}
+	assertExecutorFileMode(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"), 0o600)
+
+	var diff runDiffResult
+	runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id, "--from", "cp-001", "--to", "head")
+	if diff.FromSHA != manifest.Checkpoints[0].CommitSHA || diff.ToSHA != manifest.ActiveHead ||
+		!strings.Contains(diff.Patch, "+review repair") || !slices.Equal(diff.DiffStat.Files, []string{"revision.txt"}) {
+		t.Fatalf("unexpected review diff: %+v", diff)
+	}
+	probes := readExecutorFile(t, fixture+".probes")
+	if err := os.Remove(fixture); err != nil {
+		t.Fatal(err)
+	}
+	dirtyFile := filepath.Join(spec.WorktreePath, "pending.txt")
+	writeWorktreeFixtureFile(t, dirtyFile, "uncommitted\n")
+	before := run.files(t)
+	rejected, code := run.resumeWorktree(t, second, "--decision=approve", "--summary=Approved")
+	assertRejected(t, rejected, code, "git_state_violation")
+	run.checkFiles(t, before)
+	if err := os.Remove(dirtyFile); err != nil {
+		t.Fatal(err)
+	}
+	done, code := run.resumeWorktree(t, second, "--decision=approve", "--summary=Approved")
+	assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+	delivery := done.Delivery
+	if delivery == nil || !reflect.DeepEqual(delivery, done.State.Delivery) || delivery.Branch != spec.Branch ||
+		delivery.FinalCommit != manifest.ActiveHead || !delivery.WorktreeClean ||
+		delivery.CodeVerified || delivery.VerificationMode != workflow.RoleModeMock || !strings.Contains(delivery.VerificationNote, "Mock Verifier") ||
+		len(delivery.Limitations) != 4 || !delivery.MainRepoDirtyAtStart || delivery.MainRepoDirtyCount != 2 ||
+		!slices.Equal(delivery.DiffStat.Files, []string{"implementation.txt", "revision.txt"}) {
+		t.Fatalf("unexpected delivery summary: %+v", delivery)
+	}
+	var inspect statusResult
+	runProcessDiscovery(t, binary, 0, &inspect, "runs", "inspect", "--run-id", run.id)
+	if !reflect.DeepEqual(inspect.Delivery, delivery) || inspect.CodeCheckpoint == nil ||
+		inspect.CodeCheckpoint.ID != "cp-002" || !bytes.Equal(probes, readExecutorFile(t, fixture+".probes")) {
+		t.Fatalf("inspection lost delivery or ran an executor probe: %+v", inspect)
+	}
+	var cleaned runCleanupResult
+	runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id)
+	if !cleaned.OK || cleaned.WorktreePath != spec.WorktreePath || cleaned.Branch != spec.Branch || cleaned.WorktreeCleanedAt.IsZero() {
+		t.Fatalf("cleanup result = %+v", cleaned)
+	}
+	assertWorktreeFixtureAbsent(t, spec.WorktreePath)
+	runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id)
+	if diff.FromSHA != base || diff.ToSHA != delivery.FinalCommit || !reflect.DeepEqual(diff.DiffStat, delivery.DiffStat) {
+		t.Fatalf("diff after cleanup = %+v", diff)
+	}
+	if got := worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch); got != delivery.FinalCommit {
+		t.Fatalf("delivery branch moved during cleanup: %s", got)
+	}
+	if worktreeFixtureGit(t, repo, "status", "--porcelain") != mainBefore || worktreeFixtureGit(t, repo, "rev-parse", "HEAD") != base ||
+		string(readExecutorFile(t, filepath.Join(repo, "source.txt"))) != "local edit\n" {
+		t.Fatal("worktree run overwrote main repository changes")
+	}
+	assertWorktreeFixtureAbsent(t, filepath.Join(repo, "implementation.txt"))
+	assertWorktreeFixtureAbsent(t, filepath.Join(repo, "revision.txt"))
+}
+
+func testWorktreeRollback(t *testing.T, binary string) {
+	for _, target := range []string{"base", "cp-001"} {
+		t.Run(target, func(t *testing.T) {
+			run, fixture := newWorktreeFixtureRun(t, binary, "printf 'agent edit\n' >> changes.txt\n"+successfulCodexVersionFixtureBuild)
+			repo, base := initWorktreeFixtureRepo(t)
+			args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
+			plan, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+			assertProcessPause(t, plan, code, workflow.InterruptPlanRequired, 1, 0)
+			first, code := run.resumeWorktree(t, plan, "--plan-json", externalPlanJSON)
+			assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 1)
+			second, code := run.resumeWorktree(t, first, "--decision=revise", "--summary=Revise")
+			assertProcessPause(t, second, code, workflow.InterruptReviewRequired, 1, 2)
+			status, code := run.status(t)
+			if code != 0 || status.CodeCheckpoint == nil || status.CodeCheckpoint.ID != "cp-002" {
+				t.Fatalf("expected two checkpoints before rollback: %+v", status)
+			}
+			worktree := status.WorkspaceSpec.WorktreePath
+			writeWorktreeFixtureFile(t, filepath.Join(worktree, "local.ignored"), "ignored output\n")
+			for _, invalid := range []struct {
+				flags        []string
+				code, prefix string
+			}{
+				{[]string{"--decision=approve", "--summary=Approve", "--rollback-to=base"}, "invalid_arguments", "[MOCK] "},
+				{[]string{"--decision=replan", "--summary=Replan", "--rollback-to=cp-999"}, "invalid_resume", "[CSM] "},
+			} {
+				before := run.files(t)
+				rejected, code := executeWorkflowWithPrefix(t, binary, invalid.prefix, run.resumeArgs(second.Interrupt.InterruptID, invalid.flags...)...)
+				assertRejected(t, rejected, code, invalid.code)
+				run.checkFiles(t, before)
+			}
+			reply := []string{"--decision=replan", "--summary=Plan again", "--feedback=Simplify"}
+			if target != "base" {
+				reply = []string{"--review-file", writeResponseFile(t, `{"decision":"replan","summary":"Plan again","feedback":"Simplify"}`)}
+			}
+			rolled, code := run.resumeWorktree(t, second, append(reply, "--rollback-to", target)...)
+			assertProcessPause(t, rolled, code, workflow.InterruptPlanRequired, 2, 3)
+			if rolled.State.PlanVersion != 1 || !reflect.DeepEqual(rolled.State.PlanHistory, second.State.PlanHistory) ||
+				rolled.State.Quotas.ReplanCount != 1 || rolled.State.Quotas.ReviewReworkCount != 1 ||
+				rolled.Trace.CompletedSteps != second.Trace.CompletedSteps+1 ||
+				!reflect.DeepEqual(rolled.Trace.Events[:len(second.Trace.Events)], second.Trace.Events) {
+				t.Fatalf("code rollback rewound workflow state: %+v", rolled)
+			}
+			wantHead := base
+			wantRolled := []string{"cp-001", "cp-002"}
+			if target == "cp-001" {
+				wantHead = first.State.CodeCheckpoint.CommitSHA
+				wantRolled = []string{"cp-002"}
+				if rolled.State.CodeCheckpoint == nil || rolled.State.CodeCheckpoint.ID != target ||
+					string(readExecutorFile(t, filepath.Join(worktree, "changes.txt"))) != "agent edit\n" {
+					t.Fatalf("worktree did not reset to %s", target)
+				}
+			} else {
+				if rolled.State.CodeCheckpoint != nil {
+					t.Fatalf("base rollback retained active checkpoint %+v", rolled.State.CodeCheckpoint)
+				}
+				assertWorktreeFixtureAbsent(t, filepath.Join(worktree, "changes.txt"))
+			}
+			if worktreeFixtureGit(t, worktree, "rev-parse", "HEAD") != wantHead ||
+				string(readExecutorFile(t, filepath.Join(worktree, "local.ignored"))) != "ignored output\n" {
+				t.Fatal("rollback did not reset Git HEAD or removed ignored output")
+			}
+			var manifest workflow.CodeCheckpointManifest
+			runProcessDiscovery(t, binary, 0, &manifest, "runs", "checkpoints", "--run-id", run.id)
+			if manifest.ActiveHead != wantHead || len(manifest.Rollbacks) != 1 || manifest.Rollbacks[0].TargetID != target ||
+				!slices.Equal(manifest.Rollbacks[0].RolledBackIDs, wantRolled) {
+				t.Fatalf("rollback record = %+v", manifest)
+			}
+			for _, cp := range manifest.Checkpoints {
+				if (cp.Status == workflow.CodeCheckpointRolledBack) != slices.Contains(wantRolled, cp.ID) {
+					t.Errorf("checkpoint %s has status %s", cp.ID, cp.Status)
+				}
+			}
+			next, code := run.resumeWorktree(t, rolled, "--plan-json", externalPlanJSON)
+			assertProcessPause(t, next, code, workflow.InterruptReviewRequired, 2, 4)
+			if next.State.CodeCheckpoint == nil || next.State.CodeCheckpoint.ID != "cp-003" ||
+				next.State.CodeCheckpoint.ParentSHA != wantHead || next.State.CodeCheckpoint.StepID != "step-003-codex" ||
+				next.State.PlanVersion != 2 || len(next.State.PlanHistory) != 2 || next.State.Quotas.ReplanCount != 1 || next.Trace.CompletedSteps != rolled.Trace.CompletedSteps+3 {
+				t.Fatalf("replanned build lost checkpoint lineage or quotas: %+v", next)
+			}
+			done, code := run.resumeWorktree(t, next, "--decision=approve", "--summary=Approved")
+			assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+			assertProcessLifecycle(t, done, plan, first, second, rolled, next)
+		})
+	}
+}
+
+func testWorktreeBuilderGitViolation(t *testing.T, binary string) {
+	const commit = "git -c user.name=Fixture -c user.email=fixture@local -c commit.gpgSign=false commit -q --allow-empty -m 'Builder commit'\n"
+	for _, tc := range []struct{ name, script string }{
+		{"commit", commit + successfulCodexVersionFixtureBuild},
+		{"branch switch", "git switch -qc builder-branch\n" + successfulCodexVersionFixtureBuild},
+		{"commit then reset", "old=$(git rev-parse HEAD)\n" + commit + "git reset --hard \"$old\"\n" + successfulCodexVersionFixtureBuild},
+		{"commit then fail", commit + "exit 42\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, fixture := newWorktreeFixtureRun(t, binary, tc.script)
+			repo, base := initWorktreeFixtureRepo(t)
+			got, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(run, repo, fixture)...)
+			assertProcessTerminal(t, got, code, 1, workflow.StatusFailed)
+			if got.Error == nil || got.Error.Code != "git_state_violation" || got.Error.Node != "builder" ||
+				!slices.Equal(got.Trace.NodeSequence, []string{"planner", "builder"}) || got.State.CodeCheckpoint != nil {
+				t.Fatalf("Builder Git operation entered the checkpoint chain: %+v", got)
+			}
+			store, err := storage.New(run.stateDir, "csm-p7a-v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := store.LoadStatus(run.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.CodeCheckpoints == nil || len(stored.CodeCheckpoints.Checkpoints) != 0 ||
+				stored.Metadata.ExpectedWorktreeHEAD != base || stored.Metadata.NextStepSeq != 2 {
+				t.Fatalf("failed Builder left checkpoint state %+v, expected HEAD %q and step sequence %d",
+					stored.CodeCheckpoints, stored.Metadata.ExpectedWorktreeHEAD, stored.Metadata.NextStepSeq)
+			}
+		})
+	}
+}
+
+func testDirtyWorktreeInspection(t *testing.T, binary string) {
+	for _, tc := range []struct {
+		errorCode, gitCommand string
+	}{
+		{errorCode: "execution_error"},
+		{errorCode: "git_state_violation", gitCommand: "git switch -qc builder-branch\n"},
+	} {
+		t.Run(tc.errorCode, func(t *testing.T) {
+			run, fixture := newWorktreeFixtureRun(t, binary, `
+if [ ! -f implementation.txt ]; then
+	printf 'committed edit\n' > implementation.txt
+`+successfulCodexVersionFixtureBuild+`
+	exit 0
+fi
+/bin/cat >/dev/null
+printf 'pending edit\n' >> implementation.txt
+while [ ! -f "$0.release" ]; do /bin/sleep 0.05; done
+`+tc.gitCommand+`
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":8,"output_tokens":2}}'
+printf 'fixture Builder failed\n' >&2
+exit 42
+`)
+			repo, base := initWorktreeFixtureRepo(t)
+			args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external")
+			first, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+			assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 0)
+			checkpoint := first.State.CodeCheckpoint
+			if checkpoint == nil || checkpoint.ID != "cp-001" {
+				t.Fatalf("expected a committed checkpoint before the repair: %+v", checkpoint)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			cmd := exec.CommandContext(ctx, binary, run.resumeArgs(first.Interrupt.InterruptID, "--decision=revise", "--summary=Revise")...)
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			var waitErr error
+			go func() {
+				waitErr = cmd.Wait()
+				close(done)
+			}()
+			release := fixture + ".release"
+			defer func() {
+				_ = os.WriteFile(release, nil, 0o600)
+				<-done
+			}()
+			worktree := filepath.Join(run.stateDir, run.id, "worktree")
+			waitForExecutorCondition(t, "the Builder to edit the worktree", func() bool {
+				data, err := os.ReadFile(filepath.Join(worktree, "implementation.txt"))
+				return err == nil && bytes.Contains(data, []byte("pending edit\n"))
+			})
+
+			checkCommitted := func() {
+				t.Helper()
+				var manifest workflow.CodeCheckpointManifest
+				runProcessDiscovery(t, binary, 0, &manifest, "runs", "checkpoints", "--run-id", run.id)
+				if manifest.ActiveHead != checkpoint.CommitSHA || len(manifest.Checkpoints) != 1 ||
+					!reflect.DeepEqual(manifest.Checkpoints[0], *checkpoint) {
+					t.Fatalf("unexpected saved checkpoints: %+v", manifest)
+				}
+				var diff runDiffResult
+				runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id)
+				if diff.FromSHA != base || diff.ToSHA != checkpoint.CommitSHA ||
+					!strings.Contains(diff.Patch, "+committed edit") || strings.Contains(diff.Patch, "pending edit") {
+					t.Fatalf("unexpected committed diff: %+v", diff)
+				}
+			}
+			live, code := run.status(t)
+			if code != 0 || live.Status != workflow.StatusRunning || !live.ActiveLock || live.Error != nil ||
+				!reflect.DeepEqual(live.CodeCheckpoint, checkpoint) {
+				t.Fatalf("dirty running worktree status exit %d: %+v", code, live)
+			}
+			checkCommitted()
+			writeWorktreeFixtureFile(t, release, "finish\n")
+			<-done
+			checkDiagnosticPrefix(t, stderr.String(), "[CSM] ", true, true)
+			failed := decodeResult(t, &stdout)
+			assertProcessTerminal(t, failed, processExitCode(t, waitErr), 1, workflow.StatusFailed)
+			if failed.Error == nil || failed.Error.Code != tc.errorCode || failed.Error.Diagnostics == nil ||
+				failed.Error.Diagnostics.ExitCode != 42 || !strings.Contains(failed.Error.Diagnostics.StderrTail, "fixture Builder failed") {
+				t.Fatalf("unexpected Builder failure: %+v", failed.Error)
+			}
+			status, code := run.status(t)
+			usage := status.TokenUsage
+			if code != 0 || status.Status != workflow.StatusFailed || status.ActiveLock ||
+				!reflect.DeepEqual(status.Error, failed.Error) || !reflect.DeepEqual(status.Trace, &failed.Trace) ||
+				!reflect.DeepEqual(status.CodeCheckpoint, checkpoint) || usage == nil || len(usage.Steps) != 2 ||
+				usage.LastStep == nil || usage.LastStep.StepID != "step-002-codex" || usage.LastStep.OK ||
+				!usage.LastStep.Known || usage.LastStep.Usage.TotalTokens != 10 {
+				t.Fatalf("failed worktree status exit %d: %+v", code, status)
+			}
+			var inspect statusResult
+			runProcessDiscovery(t, binary, 0, &inspect, "runs", "inspect", "--run-id", run.id)
+			if !reflect.DeepEqual(inspect, status) {
+				t.Fatalf("runs inspect disagreed with status: %+v", inspect)
+			}
+			checkCommitted()
+
+			var rejection struct{ Error workflow.ErrorInfo }
+			runProcessDiscovery(t, binary, 1, &rejection, "runs", "cleanup", "--run-id", run.id)
+			if rejection.Error.Code != "git_state_violation" {
+				t.Fatalf("cleanup accepted a failed dirty worktree: %+v", rejection)
+			}
+			if got := string(readExecutorFile(t, filepath.Join(worktree, "implementation.txt"))); got != "committed edit\npending edit\n" {
+				t.Fatalf("failed worktree edits were lost: %q", got)
+			}
+
+			writeWorktreeFixtureFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"), "{broken")
+			for _, command := range []string{"inspect", "checkpoints", "diff"} {
+				runProcessDiscovery(t, binary, 1, &rejection, "runs", command, "--run-id", run.id)
+				if rejection.Error.Code != "invalid_run_state" || !strings.Contains(rejection.Error.Message, "checkpoints.json SHA-256") {
+					t.Fatalf("runs %s accepted a corrupt manifest: %+v", command, rejection)
+				}
+			}
+		})
+	}
+}
+
+func testWorktreeResumeIntegrity(t *testing.T, binary string) {
+	for _, tc := range []struct {
+		name, errorCode string
+		tamper          func(*testing.T, processRun, string)
+	}{
+		{"checkpoint digest", "invalid_run_state", func(t *testing.T, run processRun, _ string) {
+			writeWorktreeFixtureFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"), "{broken")
+		}},
+		{"worktree HEAD", "git_state_violation", func(t *testing.T, _ processRun, worktree string) {
+			worktreeFixtureGit(t, worktree, "commit", "-q", "--allow-empty", "-m", "Changed HEAD")
+		}},
+		{"dirty worktree", "git_state_violation", func(t *testing.T, _ processRun, worktree string) {
+			writeWorktreeFixtureFile(t, filepath.Join(worktree, "uncommitted.txt"), "outside Builder\n")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newProcessRun(t, binary)
+			repo, _ := initWorktreeFixtureRepo(t)
+			paused := run.pauseAtPlanner(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
+			status, code := run.status(t)
+			if code != 0 || status.WorkspaceSpec.WorktreePath == "" {
+				t.Fatalf("expected worktree pause: %+v", status)
+			}
+			tc.tamper(t, run, status.WorkspaceSpec.WorktreePath)
+			before := run.files(t)
+			cpPath := filepath.Join(run.stateDir, run.id, "checkpoints.json")
+			codeBefore := readExecutorFile(t, cpPath)
+			rejected, code := run.resume(t, paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+			assertRejected(t, rejected, code, tc.errorCode)
+			run.checkFiles(t, before)
+			if !bytes.Equal(codeBefore, readExecutorFile(t, cpPath)) {
+				t.Fatal("rejected resume changed checkpoints.json")
+			}
+			failed, code := run.status(t)
+			if code != 1 || failed.Error == nil || failed.Error.Code != tc.errorCode {
+				t.Fatalf("status accepted tampered worktree: %+v", failed)
+			}
+			for _, command := range []string{"checkpoints", "diff", "cleanup"} {
+				var rejection struct{ Error workflow.ErrorInfo }
+				runProcessDiscovery(t, binary, 1, &rejection, "runs", command, "--run-id", run.id)
+				if rejection.Error.Code != tc.errorCode {
+					t.Fatalf("runs %s accepted tampered worktree: %+v", command, rejection)
+				}
+			}
+			run.checkFiles(t, before)
+			assertWorktreeFixtureAbsent(t, filepath.Join(run.stateDir, run.id, "artifacts"))
+		})
+	}
+}
+
+func testWorktreeCleanup(t *testing.T, binary string) {
+	for _, scenario := range []string{"locked and unsafe path", "running"} {
+		t.Run(scenario, func(t *testing.T) {
+			run := newProcessRun(t, binary)
+			repo, base := initWorktreeFixtureRepo(t)
+			paused, code := run.run(t, "--reviewer-mode=external", "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
+			assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
+			status, code := run.status(t)
+			if code != 0 || status.WorkspaceSpec.WorktreePath == "" || status.CodeCheckpoint == nil ||
+				!status.CodeCheckpoint.EmptyDiff || status.CodeCheckpoint.CommitSHA != base {
+				t.Fatalf("expected worktree pause: %+v", status)
+			}
+			spec := status.WorkspaceSpec
+			store, err := storage.New(run.stateDir, "csm-p7a-v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, err := store.LockRun(run.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { lock.Close() })
+			arguments := []string{"runs", "cleanup", "--run-id", run.id}
+			var failure struct{ Error workflow.ErrorInfo }
+			runProcessDiscovery(t, binary, 1, &failure, arguments...)
+			if failure.Error.Code != "run_locked" {
+				t.Fatalf("locked cleanup result = %+v", failure)
+			}
+			if scenario == "running" {
+				if err := store.MarkRunning(run.id); err != nil {
+					t.Fatal(err)
+				}
+				if err := lock.Close(); err != nil {
+					t.Fatal(err)
+				}
+				before := run.files(t)
+				runProcessDiscovery(t, binary, 1, &failure, arguments...)
+				if failure.Error.Code != "run_running" {
+					t.Fatalf("running cleanup result = %+v", failure)
+				}
+				run.checkFiles(t, before)
+				return
+			}
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			saved := spec.WorktreePath + "-moved"
+			if err := os.Rename(spec.WorktreePath, saved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(repo, spec.WorktreePath); err != nil {
+				t.Fatal(err)
+			}
+			before := run.files(t)
+			runProcessDiscovery(t, binary, 1, &failure, arguments...)
+			if failure.Error.Code != "git_state_violation" {
+				t.Fatalf("cleanup accepted an unmanaged path: %+v", failure)
+			}
+			run.checkFiles(t, before)
+			if err := os.Remove(spec.WorktreePath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(saved, spec.WorktreePath); err != nil {
+				t.Fatal(err)
+			}
+			var cleaned runCleanupResult
+			runProcessDiscovery(t, binary, 0, &cleaned, arguments...)
+			assertWorktreeFixtureAbsent(t, spec.WorktreePath)
+			runProcessDiscovery(t, binary, 0, &cleaned, arguments...)
+			before = run.files(t)
+			rejected, code := run.resume(t, paused.Interrupt.InterruptID, "--decision=approve", "--summary=Approve")
+			assertRejected(t, rejected, code, "invalid_run_state")
+			run.checkFiles(t, before)
+			aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort")
+			assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
+			status, code = run.status(t)
+			if code != 0 || status.Status != workflow.StatusAborted || status.WorktreeCleanedAt != cleaned.WorktreeCleanedAt {
+				t.Fatalf("aborting the cleaned run lost cleanup metadata: %+v", status)
+			}
+			if worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch) != base ||
+				worktreeFixtureGit(t, repo, "rev-parse", "HEAD") != base {
+				t.Fatal("cleanup moved the delivery branch or main HEAD")
+			}
+		})
+	}
+}
+
+func newWorktreeFixtureRun(t *testing.T, binary, script string) (processRun, string) {
+	t.Helper()
+	run := newVersionFixtureRun(t)
+	run.binary = binary
+	fixture := filepath.Join(t.TempDir(), "codex")
+	writeVersionFixture(t, fixture, "codex-cli 0.171.0", 0, script)
+	return run, fixture
+}
+
+func worktreeRunArgs(run processRun, repo, fixture string) []string {
+	return []string{"run", "--run-id", run.id, "--task", "Worktree fixture", "--builder-executor=codex",
+		"--codex-bin", fixture, "--codex-preflight=false", "--workspace", repo}
+}
+
+func (run processRun) resumeWorktree(t *testing.T, prior workflow.RunResult, flags ...string) (workflow.RunResult, int) {
+	t.Helper()
+	return executeWorkflowWithPrefix(t, run.binary, "[CSM] ", run.resumeArgs(prior.Interrupt.InterruptID, flags...)...)
+}
+
+func initWorktreeFixtureRepo(t *testing.T) (string, string) {
+	t.Helper()
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktreeFixtureGit(t, repo, "init", "-qb", "main")
+	writeWorktreeFixtureFile(t, filepath.Join(repo, "source.txt"), "committed\n")
+	writeWorktreeFixtureFile(t, filepath.Join(repo, ".gitignore"), "*.ignored\n")
+	worktreeFixtureGit(t, repo, "add", "-A")
+	worktreeFixtureGit(t, repo, "commit", "-qm", "Base")
+	return repo, worktreeFixtureGit(t, repo, "rev-parse", "HEAD")
+}
+
+func worktreeFixtureGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	config := []string{"-c", "user.name=Fixture", "-c", "user.email=fixture@local", "-c", "commit.gpgSign=false"}
+	cmd := exec.CommandContext(t.Context(), "git", append(config, args...)...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v (%s)", args, err, &stderr)
+	}
+	return strings.TrimSuffix(string(out), "\n")
+}
+
+func writeWorktreeFixtureFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertWorktreeFixtureAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected absent path %s, got %v", path, err)
 	}
 }

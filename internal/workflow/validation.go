@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -20,7 +21,10 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
-var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+var (
+	runIDPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	commitSHAPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+)
 
 func ValidateRunID(runID string) error {
 	if !runIDPattern.MatchString(runID) {
@@ -68,6 +72,25 @@ func (req RunRequest) Validate() error {
 	if err := req.ExecutorSelection.Validate(); err != nil {
 		return err
 	}
+	switch req.WorkspaceMode {
+	case "", WorkspaceModeDirect, WorkspaceModeWorktree:
+	default:
+		return fmt.Errorf("unsupported workspace mode %q", req.WorkspaceMode)
+	}
+	if err := req.WorkspaceSpec.Validate(req.RunID); err != nil {
+		return err
+	}
+	if req.WorkspaceMode != "" && req.WorkspaceSpec.Mode != "" && req.WorkspaceMode != req.WorkspaceSpec.Mode {
+		return errors.New("workspace mode does not match the workspace snapshot")
+	}
+	if req.WorkspaceMode == WorkspaceModeWorktree || req.WorkspaceSpec.Mode == WorkspaceModeWorktree {
+		if req.RoleModes.Builder != RoleModeExecutor {
+			return errors.New("worktree mode requires an executor Builder")
+		}
+		if req.WorkspaceSpec.Mode == WorkspaceModeWorktree && req.WorkspaceSpec.WorktreePath != req.Workspace {
+			return errors.New("builder workspace does not match the managed worktree path")
+		}
+	}
 	if req.RoleModes.Builder == RoleModeExecutor {
 		if strings.TrimSpace(req.ExecutorSelection.Builder) == "" {
 			return errors.New("builder executor selection is required in executor mode")
@@ -109,6 +132,63 @@ func (req RunRequest) Validate() error {
 		return errors.New("builder resources require an instance selection")
 	}
 	return req.Limits.Validate()
+}
+
+func (s WorkspaceSnapshot) Validate(runID string) error {
+	switch s.Mode {
+	case "", WorkspaceModeDirect:
+		if s != (WorkspaceSnapshot{Mode: s.Mode}) {
+			return errors.New("Git worktree identity requires worktree mode")
+		}
+	case WorkspaceModeWorktree:
+		if err := ValidateRunID(runID); err != nil {
+			return err
+		}
+		if s.Branch != "csm/"+runID || !commitSHAPattern.MatchString(s.BaseCommit) ||
+			!filepath.IsAbs(s.RepoRoot) || !filepath.IsAbs(s.WorktreeGitDir) || !filepath.IsAbs(s.WorktreePath) ||
+			filepath.Base(s.WorktreePath) != "worktree" || s.WorktreePath == s.RepoRoot {
+			return errors.New("invalid managed worktree identity")
+		}
+		if s.MainRepoDirtyCount < 0 || s.MainRepoDirtyAtStart != (s.MainRepoDirtyCount > 0) {
+			return errors.New("invalid main repository dirty count")
+		}
+	default:
+		return fmt.Errorf("unsupported workspace snapshot mode %q", s.Mode)
+	}
+	return nil
+}
+
+// Validate checks the manifest's run identity and active commit chain.
+func (m CodeCheckpointManifest) Validate(runID string) error {
+	if m.RunID != runID || !commitSHAPattern.MatchString(m.BaseCommit) {
+		return errors.New("invalid code checkpoint manifest run ID or base commit")
+	}
+	activeHead := m.BaseCommit
+	knownCommits := map[string]struct{}{m.BaseCommit: {}}
+	for i, cp := range m.Checkpoints {
+		if cp.ID != fmt.Sprintf("cp-%03d", i+1) || !commitSHAPattern.MatchString(cp.CommitSHA) ||
+			len(cp.CommitSHA) != len(m.BaseCommit) || cp.EmptyDiff != (cp.CommitSHA == cp.ParentSHA) {
+			return fmt.Errorf("invalid code checkpoint at position %d", i+1)
+		}
+		if _, ok := knownCommits[cp.ParentSHA]; !ok {
+			return fmt.Errorf("code checkpoint %s has an unknown parent commit", cp.ID)
+		}
+		knownCommits[cp.CommitSHA] = struct{}{}
+		switch cp.Status {
+		case CodeCheckpointActive:
+			if cp.ParentSHA != activeHead {
+				return fmt.Errorf("code checkpoint %s breaks the active commit chain", cp.ID)
+			}
+			activeHead = cp.CommitSHA
+		case CodeCheckpointRolledBack:
+		default:
+			return fmt.Errorf("code checkpoint %s has invalid status %q", cp.ID, cp.Status)
+		}
+	}
+	if m.ActiveHead != activeHead {
+		return errors.New("code checkpoint manifest active head disagrees with the active chain")
+	}
+	return nil
 }
 
 func (s ExecutorSelection) Validate() error {
@@ -234,6 +314,15 @@ func ValidateResumePayload(pending PendingInterrupt, payload ResumePayload) erro
 	if payload.InterruptID == "" || payload.InterruptID != pending.InterruptID {
 		return errors.New("interrupt ID must match the pending interrupt")
 	}
+	if payload.RollbackTo != "" {
+		if payload.Abort || pending.Kind != InterruptReviewRequired ||
+			payload.ReviewOutput == nil || payload.ReviewOutput.Decision != ReviewDecisionReplan {
+			return errors.New("rollback_to requires a pending review and a replan decision")
+		}
+		if payload.RollbackTo != "base" && !validCodeCheckpointID(payload.RollbackTo) {
+			return errors.New("rollback_to must be base or a code checkpoint ID such as cp-001")
+		}
+	}
 	if payload.Abort {
 		if payload.PlanOutput != nil || payload.ReviewOutput != nil {
 			return errors.New("abort cannot be combined with a plan or review output")
@@ -273,4 +362,10 @@ func ValidateResumePayload(pending PendingInterrupt, payload ResumePayload) erro
 	default:
 		return fmt.Errorf("unsupported interrupt kind %q", pending.Kind)
 	}
+}
+
+func validCodeCheckpointID(id string) bool {
+	digits, ok := strings.CutPrefix(id, "cp-")
+	seq, err := strconv.ParseUint(digits, 10, 64)
+	return ok && err == nil && seq > 0 && fmt.Sprintf("cp-%03d", seq) == id
 }

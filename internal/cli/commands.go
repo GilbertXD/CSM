@@ -106,6 +106,7 @@ func runFlags(adapterFlags []FlagSpec) []FlagSpec {
 		flagSpec("planner-mode", string(workflow.RoleModeMock), false, "Planner mode (mock or external)"),
 		flagSpec("reviewer-mode", string(workflow.RoleModeMock), false, "Reviewer mode (mock or external)"),
 	}, builderFlags, []FlagSpec{
+		flagSpec("workspace-mode", "", false, "workspace mode (direct or worktree). Real executors default to worktree and require Git. Mock and simulated executors default to direct"),
 		flagSpec("allow-unverified-cli", false, false, "authorize the resolved unknown Builder CLI version for this run"),
 		flagSpec("max-rework", 0, false, "set both rework limits unless individually overridden"),
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
@@ -186,13 +187,14 @@ func commandTree(reg *registry.Registry) CommandSpec {
 					flagSpec("decision", "", false, "review decision (approve, revise, or replan)"),
 					flagSpec("summary", "", false, "review summary (with --decision)"),
 					flagSpec("feedback", "", false, "review feedback (with --decision)"),
+					flagSpec("rollback-to", "", false, "reset the managed worktree to base or a code checkpoint ID when replanning"),
 					flagSpec("abort", false, false, "abort the run"),
 					flagSpec("reason", "", false, "abort reason (with --abort)"),
 				},
 				Examples: []string{"csm resume --run-id example --interrupt-id <id> --plan-file plan.json", `csm resume --run-id example --interrupt-id <id> --decision approve --summary "Plan satisfied"`},
 			},
 			{
-				Name: "status", Summary: "Read a run's state, trace, interrupt, and executor token usage.",
+				Name: "status", Summary: "Read a run's state, trace, interrupt, token usage, and code delivery.",
 				Usage: "csm status --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
 				Aliases: []string{"runs inspect"}, Examples: []string{"csm status --run-id example"},
 			},
@@ -288,8 +290,8 @@ func commandTree(reg *registry.Registry) CommandSpec {
 				},
 			},
 			{
-				Name: "runs", Summary: "Discover and inspect saved runs.",
-				Usage: "csm runs <list|inspect> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
+				Name: "runs", Summary: "Discover saved runs and review or clean up code delivery.",
+				Usage: "csm runs <list|inspect|checkpoints|diff|cleanup> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List saved runs, including entries with incompatible or unreadable state.",
@@ -302,9 +304,28 @@ func commandTree(reg *registry.Registry) CommandSpec {
 						Examples: []string{"csm runs list --status interrupted --limit 10"},
 					},
 					{
-						Name: "inspect", Summary: "Read a run's state, trace, interrupt, and executor token usage.",
+						Name: "inspect", Summary: "Read a run's state, trace, interrupt, token usage, and code delivery.",
 						Usage: "csm runs inspect --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
 						AliasFor: "status", Examples: []string{"csm runs inspect --run-id example"},
+					},
+					{
+						Name: "checkpoints", Summary: "Read the code checkpoint and rollback history of a managed worktree.",
+						Usage: "csm runs checkpoints --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+						Examples: []string{"csm runs checkpoints --run-id example"},
+					},
+					{
+						Name: "diff", Summary: "Read the Git patch and diff statistics for code checkpoint commits.",
+						Usage: "csm runs diff --run-id <id> [--state-dir <directory>] [--from <base|cp-XXX>] [--to <head|cp-XXX>]",
+						Flags: slices.Concat(statusFlags, []FlagSpec{
+							flagSpec("from", "base", false, "base commit or code checkpoint ID"),
+							flagSpec("to", "head", false, "active head commit or code checkpoint ID"),
+						}),
+						ExitCodes: basicExitCodes, Examples: []string{"csm runs diff --run-id example --from cp-001 --to head"},
+					},
+					{
+						Name: "cleanup", Summary: "Remove the managed worktree and preserve its delivery branch.",
+						Usage: "csm runs cleanup --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+						Examples: []string{"csm runs cleanup --run-id example"},
 					},
 				},
 			},

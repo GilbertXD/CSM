@@ -18,11 +18,23 @@ type Reviewer interface {
 	Review(ctx context.Context, in ReviewerInput) (ReviewerOutput, error)
 }
 
+// CodeManager owns Git state independently of the workflow checkpoint.
+// Implementations can also expose CheckFailedBuild(context.Context) error
+// to check Git ownership when a Builder returns an error.
+type CodeManager interface {
+	BeforeBuild(ctx context.Context) error
+	AfterBuild(ctx context.Context, planVersion int, mode ExecutionMode, stepID string) (*CodeCheckpoint, error)
+	// Rollback returns nil for the base commit, which has no active checkpoint.
+	Rollback(ctx context.Context, target string, planVersion int) (*CodeCheckpoint, error)
+	FinalizeDelivery(ctx context.Context, state State) (*DeliverySummary, error)
+}
+
 type Components struct {
 	Planner      Planner
 	Builder      Builder
 	Verifier     Verifier
 	Reviewer     Reviewer
+	CodeManager  CodeManager
 	ExecutorMode string
 	Simulated    bool
 }

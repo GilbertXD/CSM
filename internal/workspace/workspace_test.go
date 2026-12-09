@@ -1,0 +1,368 @@
+package workspace
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestInspectRepoAndCreateIsolatedWorktree(t *testing.T) {
+	t.Setenv("GIT_DIR", "/inherited/gitdir")
+	t.Setenv("GIT_INDEX_FILE", "/inherited/index")
+	t.Setenv("GIT_AUTHOR_NAME", "Inherited Name")
+	repo, _ := fixtureRepo(t)
+	writeFile(t, repo, "tracked.txt", "unstaged\n")
+	fixtureGit(t, repo, "mv", "original.txt", "renamed.txt")
+	writeFile(t, repo, "untracked.txt", "untracked\n")
+	subdir := filepath.Join(repo, "nested")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := fixtureGit(t, repo, "status", "--porcelain")
+	info, err := InspectRepo(t.Context(), subdir)
+	if err != nil || !info.IsGitRepo || info.RepoRoot != repo || info.BaseBranch != "main" ||
+		info.BaseCommit != fixtureGit(t, repo, "rev-parse", "HEAD") || !info.MainRepoDirtyAtStart || info.MainRepoDirtyCount != 3 {
+		t.Fatalf("InspectRepo = %+v, %v", info, err)
+	}
+	spec, err := CreateWorktree(t.Context(), repo, fixtureDir(t), "dirty-main", info.BaseCommit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, spec.WorktreePath, "tracked.txt", "base\n")
+	assertFile(t, spec.WorktreePath, "original.txt", "rename this\n")
+	assertAbsent(t, spec.WorktreePath, "renamed.txt")
+	assertAbsent(t, spec.WorktreePath, "untracked.txt")
+	writeFile(t, spec.WorktreePath, "tracked.txt", "worktree edit\n")
+	checkpoint(t, spec, info.BaseCommit)
+	assertFile(t, repo, "tracked.txt", "unstaged\n")
+	assertFile(t, repo, "untracked.txt", "untracked\n")
+	assertFile(t, repo, "renamed.txt", "rename this\n")
+	if got := fixtureGit(t, repo, "status", "--porcelain"); got != before {
+		t.Fatalf("main worktree status changed from %q to %q", before, got)
+	}
+	if got := fixtureGit(t, repo, "rev-parse", "HEAD"); got != info.BaseCommit {
+		t.Fatalf("main HEAD changed to %s", got)
+	}
+}
+
+func TestInspectRepoOutsideUnbornAndDetached(t *testing.T) {
+	path := fixtureDir(t)
+	info, err := InspectRepo(t.Context(), path)
+	if err != nil || info.IsGitRepo {
+		t.Fatalf("non-Git directory = %+v, %v", info, err)
+	}
+	fixtureGit(t, path, "init", "-q", "-b", "main")
+	if _, err := InspectRepo(t.Context(), path); err == nil || !strings.Contains(err.Error(), "committed HEAD") {
+		t.Fatalf("unborn repository error = %v", err)
+	}
+	repo, base := fixtureRepo(t)
+	fixtureGit(t, repo, "switch", "--detach", "HEAD")
+	info, err = InspectRepo(t.Context(), repo)
+	if err != nil || !info.IsGitRepo || info.BaseBranch != "" || info.BaseCommit != base || info.MainRepoDirtyAtStart {
+		t.Fatalf("detached repository = %+v, %v", info, err)
+	}
+}
+
+func TestCreateWorktreeRejectsExistingPathOrBranch(t *testing.T) {
+	repo, base := fixtureRepo(t)
+	runDir := fixtureDir(t)
+	writeFile(t, runDir, "worktree", "existing")
+	if _, err := CreateWorktree(t.Context(), repo, runDir, "occupied", base); err == nil {
+		t.Fatal("created a worktree over an existing target")
+	}
+	assertFile(t, runDir, "worktree", "existing")
+	fixtureGit(t, repo, "branch", "csm/existing", base)
+	runDir = fixtureDir(t)
+	if _, err := CreateWorktree(t.Context(), repo, runDir, "existing", base); err == nil {
+		t.Fatal("reused an existing branch")
+	}
+	assertAbsent(t, runDir, "worktree")
+	if _, err := CreateWorktree(t.Context(), repo, runDir, "../unsafe", base); err == nil {
+		t.Fatal("accepted an invalid run ID")
+	}
+}
+
+func TestVerifyExclusiveStateRejectsBuilderGitOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, WorktreeSpec, string)
+	}{
+		{"commit", func(t *testing.T, spec WorktreeSpec, _ string) {
+			fixtureGit(t, spec.WorktreePath, "commit", "--allow-empty", "-m", "Builder commit")
+		}},
+		{"amend", func(t *testing.T, spec WorktreeSpec, _ string) {
+			fixtureGit(t, spec.WorktreePath, "commit", "--amend", "-m", "Builder amendment")
+		}},
+		{"branch switch", func(t *testing.T, spec WorktreeSpec, _ string) {
+			fixtureGit(t, spec.WorktreePath, "checkout", "-b", "builder-branch")
+		}},
+		{"detached HEAD", func(t *testing.T, spec WorktreeSpec, _ string) {
+			fixtureGit(t, spec.WorktreePath, "checkout", "--detach", "HEAD")
+		}},
+		{"reset", func(t *testing.T, spec WorktreeSpec, base string) {
+			fixtureGit(t, spec.WorktreePath, "reset", "--hard", base)
+		}},
+		{"merge in progress", func(t *testing.T, spec WorktreeSpec, base string) {
+			writeFile(t, spec.WorktreeGitDir, "MERGE_HEAD", base+"\n")
+		}},
+		{"rebase in progress", func(t *testing.T, spec WorktreeSpec, _ string) {
+			if err := os.Mkdir(filepath.Join(spec.WorktreeGitDir, "rebase-merge"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"gitdir redirect", func(t *testing.T, spec WorktreeSpec, _ string) {
+			writeFile(t, spec.WorktreePath, ".git", "gitdir: "+filepath.Join(spec.RepoRoot, ".git")+"\n")
+		}},
+		{"working directory redirect", func(t *testing.T, spec WorktreeSpec, _ string) {
+			fixtureGit(t, spec.RepoRoot, "config", "extensions.worktreeConfig", "true")
+			fixtureGit(t, spec.WorktreePath, "config", "--worktree", "core.worktree", spec.RepoRoot)
+		}},
+		{"gitfile symlink", func(t *testing.T, spec WorktreeSpec, _ string) {
+			gitFile := filepath.Join(spec.WorktreePath, ".git")
+			moved := filepath.Join(spec.RunDir, "saved-gitfile")
+			if err := os.Rename(gitFile, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(moved, gitFile); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, base := fixtureWorktree(t)
+			writeFile(t, spec.WorktreePath, "tracked.txt", "checkpoint\n")
+			cp := checkpoint(t, spec, base)
+			tc.mutate(t, spec, base)
+			assertGitViolation(t, VerifyExclusiveState(t.Context(), spec, cp.CommitSHA, false))
+			_, err := CommitCheckpoint(t.Context(), spec, cp.CommitSHA, "must not absorb Git state")
+			assertGitViolation(t, err)
+		})
+	}
+}
+
+func TestVerifyGitStateSnapshotRejectsRestoredHEAD(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, WorktreeSpec, string)
+	}{
+		{"commit then reset", func(t *testing.T, spec WorktreeSpec, base string) {
+			fixtureGit(t, spec.WorktreePath, "commit", "--allow-empty", "-m", "temporary commit")
+			fixtureGit(t, spec.WorktreePath, "reset", "--hard", base)
+		}},
+		{"reset to same head", func(t *testing.T, spec WorktreeSpec, base string) {
+			fixtureGit(t, spec.WorktreePath, "reset", "--hard", base)
+		}},
+		{"detach then reattach", func(t *testing.T, spec WorktreeSpec, base string) {
+			fixtureGit(t, spec.WorktreePath, "checkout", "--detach", base)
+			fixtureGit(t, spec.WorktreePath, "checkout", spec.Branch)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, base := fixtureWorktree(t)
+			before, err := CaptureGitState(t.Context(), spec, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(t, spec, base)
+			if err := VerifyExclusiveState(t.Context(), spec, base, true); err != nil {
+				t.Fatal(err)
+			}
+			assertGitViolation(t, before.VerifyUnchanged(t.Context(), spec, base))
+		})
+	}
+}
+
+func TestCommitCheckpointAndDiff(t *testing.T) {
+	spec, base := fixtureWorktree(t)
+	before, err := CaptureGitState(t.Context(), spec, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, spec.WorktreePath, "tracked.txt", "edited\n")
+	writeFile(t, spec.WorktreePath, "extra file.txt", "one\ntwo\n")
+	assertGitViolation(t, VerifyExclusiveState(t.Context(), spec, base, true))
+	if err := before.VerifyUnchanged(t.Context(), spec, base); err != nil {
+		t.Fatal(err)
+	}
+	cp1 := checkpoint(t, spec, base)
+	want1 := DiffStat{FilesChanged: 2, Insertions: 3, Deletions: 1, Files: []string{"extra file.txt", "tracked.txt"}}
+	if cp1.ParentSHA != base || cp1.CommitSHA == base || cp1.EmptyDiff || !reflect.DeepEqual(cp1.DiffStat, want1) {
+		t.Fatalf("first checkpoint = %+v, want diff %+v", cp1, want1)
+	}
+	identity := fixtureGit(t, spec.WorktreePath, "show", "-s", "--format=%an <%ae>|%cn <%ce>", cp1.CommitSHA)
+	if identity != "CSM Checkpoint <csm@local>|CSM Checkpoint <csm@local>" {
+		t.Fatalf("checkpoint identity = %q", identity)
+	}
+
+	renamed := "new\tname\n.txt"
+	fixtureGit(t, spec.WorktreePath, "mv", "original.txt", renamed)
+	writeFile(t, spec.WorktreePath, "binary.dat", "\x00\x01")
+	cp2 := checkpoint(t, spec, cp1.CommitSHA)
+	want2 := DiffStat{FilesChanged: 2, Files: []string{"binary.dat", renamed}}
+	if cp2.ParentSHA != cp1.CommitSHA || !reflect.DeepEqual(cp2.DiffStat, want2) {
+		t.Fatalf("second checkpoint = %+v, want diff %+v", cp2, want2)
+	}
+	empty := checkpoint(t, spec, cp2.CommitSHA)
+	if !empty.EmptyDiff || empty.CommitSHA != cp2.CommitSHA || empty.ParentSHA != cp2.CommitSHA || empty.DiffStat.FilesChanged != 0 {
+		t.Fatalf("empty checkpoint = %+v", empty)
+	}
+	diff, err := DiffBetween(t.Context(), spec, base, cp2.CommitSHA)
+	wantAll := DiffStat{FilesChanged: 4, Insertions: 3, Deletions: 1, Files: []string{"binary.dat", "extra file.txt", renamed, "tracked.txt"}}
+	if err != nil || !reflect.DeepEqual(diff.DiffStat, wantAll) || !strings.Contains(diff.Patch, "+edited\n") ||
+		!strings.Contains(diff.Patch, "GIT binary patch") || !strings.Contains(diff.Patch, "rename from original.txt") {
+		t.Fatalf("cumulative diff = %+v, %v", diff, err)
+	}
+}
+
+func TestRollbackPreservesIgnoredFilesAndResetsCode(t *testing.T) {
+	spec, base := fixtureWorktree(t)
+	writeFile(t, spec.WorktreePath, "tracked.txt", "cp-001\n")
+	one := checkpoint(t, spec, base)
+	writeFile(t, spec.WorktreePath, "tracked.txt", "cp-002\n")
+	writeFile(t, spec.WorktreePath, "added.txt", "later file\n")
+	two := checkpoint(t, spec, one.CommitSHA)
+	fixtureGit(t, spec.WorktreePath, "tag", "-a", "-m", "release", "annotated", base)
+	tag := fixtureGit(t, spec.WorktreePath, "rev-parse", "annotated")
+	if err := Rollback(t.Context(), spec, tag, two.CommitSHA); err == nil {
+		t.Fatal("accepted an annotated tag SHA as a rollback commit")
+	}
+	if err := VerifyExclusiveState(t.Context(), spec, two.CommitSHA, true); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, spec.WorktreePath, "untracked.txt", "discard\n")
+	writeFile(t, spec.WorktreePath, "keep.ignored", "keep\n")
+	writeFile(t, spec.WorktreePath, "tracked.txt", "unstaged\n")
+	if err := Rollback(t.Context(), spec, one.CommitSHA, two.CommitSHA); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, spec.WorktreePath, "tracked.txt", "cp-001\n")
+	assertFile(t, spec.WorktreePath, "keep.ignored", "keep\n")
+	assertAbsent(t, spec.WorktreePath, "added.txt")
+	assertAbsent(t, spec.WorktreePath, "untracked.txt")
+	if err := Rollback(t.Context(), spec, base, one.CommitSHA); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, spec.WorktreePath, "tracked.txt", "base\n")
+	assertFile(t, spec.WorktreePath, "keep.ignored", "keep\n")
+}
+
+func TestCleanupOnlyRemovesRegisteredManagedWorktree(t *testing.T) {
+	spec, base := fixtureWorktree(t)
+	main := spec
+	main.RunDir = filepath.Dir(spec.RepoRoot)
+	main.WorktreePath = spec.RepoRoot
+	assertGitViolation(t, CleanupWorktree(t.Context(), main))
+
+	other := spec
+	other.RunDir = fixtureDir(t)
+	other.WorktreePath = filepath.Join(other.RunDir, "worktree")
+	if err := os.Symlink(spec.WorktreePath, other.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	assertGitViolation(t, CleanupWorktree(t.Context(), other))
+
+	unregistered := spec
+	unregistered.RunDir = fixtureDir(t)
+	unregistered.WorktreePath = filepath.Join(unregistered.RunDir, "worktree")
+	fixtureGit(t, unregistered.RunDir, "init", "-q", "-b", "main", unregistered.WorktreePath)
+	assertGitViolation(t, CleanupWorktree(t.Context(), unregistered))
+	if err := VerifyExclusiveState(t.Context(), spec, base, true); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, spec.WorktreePath, "tracked.txt", "delivery\n")
+	cp := checkpoint(t, spec, base)
+	if err := CleanupWorktree(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	assertAbsent(t, spec.RunDir, "worktree")
+	if got := fixtureGit(t, spec.RepoRoot, "rev-parse", "refs/heads/"+spec.Branch); got != cp.CommitSHA {
+		t.Fatalf("delivery branch points to %s, want %s", got, cp.CommitSHA)
+	}
+	diff, err := DiffBetween(t.Context(), spec, base, cp.CommitSHA)
+	if err != nil || diff.DiffStat.FilesChanged != 1 || !strings.Contains(diff.Patch, "+delivery\n") {
+		t.Fatalf("diff after cleanup = %+v, %v", diff, err)
+	}
+	assertFile(t, spec.RepoRoot, "tracked.txt", "base\n")
+}
+
+func fixtureDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func fixtureRepo(t *testing.T) (string, string) {
+	t.Helper()
+	repo := fixtureDir(t)
+	fixtureGit(t, repo, "init", "-q", "-b", "main")
+	writeFile(t, repo, "tracked.txt", "base\n")
+	writeFile(t, repo, "original.txt", "rename this\n")
+	writeFile(t, repo, ".gitignore", "*.ignored\n")
+	fixtureGit(t, repo, "add", "-A")
+	fixtureGit(t, repo, "commit", "-q", "-m", "base")
+	return repo, fixtureGit(t, repo, "rev-parse", "HEAD")
+}
+
+func fixtureWorktree(t *testing.T) (WorktreeSpec, string) {
+	t.Helper()
+	repo, base := fixtureRepo(t)
+	spec, err := CreateWorktree(t.Context(), repo, fixtureDir(t), "test-run", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return spec, base
+}
+
+func fixtureGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := gitLine(t.Context(), dir, args...)
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return out
+}
+
+func checkpoint(t *testing.T, spec WorktreeSpec, head string) CommitResult {
+	t.Helper()
+	result, err := CommitCheckpoint(t.Context(), spec, head, "CSM code checkpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func writeFile(t *testing.T, dir, name, text string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertFile(t *testing.T, dir, name, want string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || string(data) != want {
+		t.Fatalf("%s = %q, %v, want %q", name, data, err, want)
+	}
+}
+
+func assertAbsent(t *testing.T, dir, name string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s exists or cannot be inspected: %v", name, err)
+	}
+}
+
+func assertGitViolation(t *testing.T, err error) {
+	t.Helper()
+	var violation *GitStateViolationError
+	if !errors.As(err, &violation) || violation.ErrorCode() != "git_state_violation" {
+		t.Fatalf("expected git_state_violation, got %v", err)
+	}
+}

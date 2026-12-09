@@ -2,7 +2,7 @@
 
 CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor or Daphnis CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier uses a mock agent.
 
-CSM P6.5 uses `StorageSchemaVersion = 5`, `GraphVersion = "csm-p5-v1"`, and `SkillProtocolVersion = "p6.5"`. Runs from schemas `1` through `4` remain visible in `csm runs list` with `compatible: false`. Start a new run after upgrading from those schemas.
+CSM P7a uses `StorageSchemaVersion = 6`, `GraphVersion = "csm-p7a-v1"`, and `SkillProtocolVersion = "p7a"`. Runs from schemas `1` through `5` remain visible in `csm runs list` with `compatible: false`. Status and resume reject those runs. Start a new run after upgrading from those schemas.
 
 ## Install or update
 
@@ -41,7 +41,7 @@ csm help --json
 csm executors inspect codex
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p6.5"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p7a"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -66,10 +66,13 @@ csm
 │   └── validate
 ├── runs
 │   ├── list
-│   └── inspect --run-id <id>
-├── run --task <requirement>
+│   ├── inspect --run-id <id>
+│   ├── checkpoints --run-id <id>
+│   ├── diff --run-id <id> [--from <base|cp-XXX>] [--to <head|cp-XXX>]
+│   └── cleanup --run-id <id>
+├── run --task <requirement> [--workspace-mode <direct|worktree>]
 ├── status --run-id <id>
-└── resume --run-id <id> --interrupt-id <id>
+└── resume --run-id <id> --interrupt-id <id> [--rollback-to <base|cp-XXX>]
 ```
 
 `csm` with no arguments and `csm ping` both print `{"status":"ok","name":"CSM"}` and exit 0. Use `csm --help`, `csm -h`, or help for a specific command such as `csm executors check --help`. Use `csm help --json` for the complete command and configuration contract or `csm help --json run` for a single command. Help describes flags, types, defaults, required values, examples, and exit codes.
@@ -97,7 +100,7 @@ Daphnis resolves from a configured binary path (`--daphnis-bin`), `PATH`, or `~/
 
 ## Builder CLI compatibility
 
-`executors inspect` and `instances inspect` show the adapter's static `version_support`. The corresponding `check` commands run an isolated version probe on an available executable and attach a `cli_version` report with the resolved binary path, SHA-256, version, compatibility status, and diagnostic. `--preflight=false` keeps the version check active while disabling the upstream connectivity check. Executor and instance list and inspect commands, run list and inspect commands, `status`, `version`, and `help` launch zero external CLI processes.
+`executors inspect` and `instances inspect` show the adapter's static `version_support`. The corresponding `check` commands run an isolated version probe on an available executable and attach a `cli_version` report with the resolved binary path, SHA-256, version, compatibility status, and diagnostic. `--preflight=false` keeps the version check active while disabling the upstream connectivity check. Executor and instance discovery, run listing, `version`, and `help` launch no subprocesses. `status` and `runs inspect` use local Git for attached worktree integrity checks and skip executor probes.
 
 | Status | Meaning and behavior |
 | --- | --- |
@@ -136,6 +139,10 @@ When starting a run, mandatory executor security policy takes precedence over ex
 
 ## Start and resume a run
 
+Select a workspace with `--workspace`. Real executors default to `worktree` inside a Git repository and require explicit `--workspace-mode direct` for a non-Git directory. Fake and mock Builders default to `direct`. Fake supports explicit `--workspace-mode worktree` on a Git repository with at least one commit. Mock Builders reject worktree mode.
+
+With Git on `PATH`, CSM creates `<run_dir>/worktree` on branch `csm/<run_id>` from the source repository's committed `HEAD`. CSM leaves the source checkout's files and index alone. If that checkout is dirty, CSM warns on stderr and reports `main_repo_dirty_at_start` and `main_repo_dirty_count`. The new checkout starts with committed content. Worktree creation requires a committed `HEAD`.
+
 Try the mock workflow or simulated Fake Executor before using a real Builder.
 
 ```sh
@@ -168,7 +175,7 @@ csm resume --run-id health-check --interrupt-id "$planner_interrupt_id" \
   --plan-json '{"summary":"Add a health endpoint","steps":["Implement the endpoint","Test the response"],"acceptance_criteria":["The endpoint returns HTTP 200"]}'
 ```
 
-At `review_required`, give `interrupt.reviewer_input` and independent evidence about the workspace to `agy`. Use the new pause's ID as `reviewer_interrupt_id`. The Mock Verifier and the Builder's self-report need independent review.
+At `review_required`, give `interrupt.reviewer_input` and independent evidence about the workspace to `agy`. Use the new pause's ID as `reviewer_interrupt_id`. For a worktree run, the reviewer input includes the active code checkpoint, and `csm runs diff` exposes the Git patch for independent review.
 
 ```sh
 csm resume --run-id health-check --interrupt-id "$reviewer_interrupt_id" \
@@ -177,7 +184,28 @@ csm resume --run-id health-check --interrupt-id "$reviewer_interrupt_id" \
 
 Use `revise` with `--feedback` to rework the current plan or `replan` to request a new version. Each resume takes one response source. Use `--plan-file`, `--review-json`, or `--review-file` for structured payloads. Use `--abort` with optional `--reason` to end a pause. An executor starts a new session for each build by default. Pass `--builder-session-action=continue` on a resume that triggers Builder work when you intend to reuse a saved session and the executor supports continuation.
 
-Submitting a plan or choosing `revise` or `replan` requires the pinned CLI. A version, binary path, or digest mismatch, an incompatible version, or a failed probe rejects the resume before CSM updates the run or checkpoint. A valid review `approve` or `--abort` completes without probing and tolerates a missing or upgraded executable.
+Submitting a plan or choosing `revise` or `replan` requires the pinned CLI. A version, binary path, or digest mismatch, an incompatible version, or a failed probe rejects the resume before CSM updates the run or checkpoint. Approval and abort skip the executor probe. Managed worktree approval still requires a clean checkout at the expected commit. An interrupted run can abort after recorded cleanup.
+
+## Review, roll back, and clean up code
+
+During a worktree run, CSM owns commits, branch changes, resets, and worktree management. The Builder edits files. CSM checks the registered worktree, branch, `HEAD`, `.git` identity, and Git operation state before and after Builder execution. A Git history or checkout change fails with `git_state_violation`, even when the Builder restores the original branch or commit and the reflog shows the change.
+
+`checkpoint.bin`, `run.json`, and `trace.jsonl` track workflow progress. Git commits and `checkpoints.json` track code. CSM first creates the Git commit when files change, then atomically writes the private manifest, then atomically updates `run.json` with the manifest digest and expected Git `HEAD`. A missing or inconsistent manifest or a drifted checkout fails integrity checks before resume marks the run as running.
+
+```sh
+csm runs checkpoints --run-id health-check
+csm runs diff --run-id health-check --from base --to head
+csm resume --run-id health-check --interrupt-id "$reviewer_interrupt_id" \
+  --decision replan --summary "Try a simpler implementation" --rollback-to cp-001
+```
+
+`runs checkpoints` shows checkpoint and rollback records. `runs diff` returns a patch and diff statistics. Its endpoints default to `base` and `head`, and either endpoint accepts a checkpoint ID. Use `--rollback-to base` or an active checkpoint ID with a replan decision. CSM resets the managed worktree before planning and marks superseded code checkpoints `rolled_back`. Plan history, quotas, workflow steps, and resume counts keep advancing.
+
+A completed worktree run reports `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and cumulative `delivery.diff_stat`. The Mock Verifier simulates verification, so P7a reports `verification_mode: "mock"` and `code_verified: false`. Review and test the reported commit independently when verification matters.
+
+`csm runs cleanup --run-id health-check` removes the managed checkout and records cleanup while preserving the delivery branch and run history. Cleanup requires the run lock, a non-running status, intact code metadata, and a clean checkout at the recorded commit. CSM verifies that Git registers the path as its managed secondary worktree. Merging, pushing, and branch deletion are manual operations.
+
+A Git worktree supplies a separate checkout and shares Git data. It provides no OS sandbox. An executor with host access can still modify the source checkout and host files. Code rollback operates on tracked files and uses the target ignore rules when cleaning untracked files. A hard reset can replace ignored paths that obstruct tracked files, and worktree cleanup removes ignored files inside the checkout. Checkpoints store submodule commit references. Submodule contents and files outside the managed worktree fall outside checkpoint recovery.
 
 ## Find runs and read usage
 
@@ -191,7 +219,7 @@ Use the same state root across invocations. CSM selects `--state-dir`, then `CSM
 
 In the inspection response, `token_usage.last_step` is the most recent allocated executor step, and `token_usage.steps` includes earlier steps in order. `token_usage.run_total` sums known steps once per step ID and reports `scope: "executor_only"`. Review `completeness` alongside the counters. It is `complete` when all executor steps have usage, `partial` when some do, `unknown` when none do, and `none` when no executor step was allocated. `uncached_input_known` indicates whether uncached input could be derived for the observed usage. Reasoning tokens are part of output tokens. Fake Executor counts are simulated, and model usage from external `agy` roles requires separate reporting.
 
-The run directory holds `run.json`, `trace.jsonl`, its lock, and any Eino checkpoint. Each executor step has a separate `artifacts/step-NNN-<executor>` directory with `intent.json` and, after the attempt, `usage.json` when recorded. Preserve the privacy of raw logs and results, which can contain credentials. [Storage and checkpoint details](docs/architecture.md#filesystem-consistency).
+The run directory holds `run.json`, `trace.jsonl`, its lock, and any Eino checkpoint. Worktree runs also hold `checkpoints.json` and expose `workspace_spec`, the active `code_checkpoint`, and `delivery` when available in status and inspection. Each executor step has a separate `artifacts/step-NNN-<executor>` directory with `intent.json` and, after the attempt, `usage.json` when recorded. Preserve the privacy of raw logs and results, which can contain credentials. [Storage and checkpoint details](docs/architecture.md#filesystem-consistency).
 
 ## Output and exit codes
 
@@ -216,4 +244,4 @@ go vet ./...
 go build ./cmd/csm
 ```
 
-The regular suite uses offline fixtures. The tagged commands above compile the optional Codex and Daphnis real smoke tests without running them. [Architecture](docs/architecture.md).
+The regular suite uses offline fixtures and a local Git CLI for worktree tests. The tagged commands above compile the optional Codex and Daphnis real smoke tests without running them. [Architecture](docs/architecture.md).

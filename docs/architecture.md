@@ -15,20 +15,21 @@
 | `internal/executor/contracttest` | Shared conformance tests using controlled adapter fixtures |
 | `internal/roleadapter` | Builder prompts, pre-launch version verification, step allocation, and translation from executor results to workflow state |
 | `internal/orchestration` | Eino graph compilation, LocalState, routing, callbacks, interrupt handling, and checkpoint resume |
-| `internal/storage` | Run directories, atomic writes, snapshot validation, process locks, run listing, and step usage |
-| `internal/cli` and `cmd/csm` | Registry-backed command specs, discovery, instance management, workflow commands, signal handling, and JSON output |
+| `internal/workspace` | Git repository inspection, managed worktree identity checks, code commits, diffs, rollback, and cleanup |
+| `internal/storage` | Run directories, atomic writes, workflow snapshots, code manifests, process locks, run listing, and step usage |
+| `internal/cli` and `cmd/csm` | Registry-backed command specs, discovery, worktree lifecycle, instance management, workflow commands, signal handling, and JSON output |
 
-Eino imports live in `internal/orchestration`. The executor core uses the Go standard library. Its subpackages build on that contract independently of workflow and Eino. A package import test checks these boundaries.
+Eino imports live in `internal/orchestration`. The executor core uses the Go standard library. Its subpackages build on that contract independently of workflow and Eino. The workspace package uses the Go standard library and the local Git CLI. A package import test checks these boundaries.
 
 ## CLI discovery and versioning
 
 `CommandSpec` defines the command tree, aliases, usage, exit codes, and examples. Its `FlagSpec` entries build the real Go `FlagSet` for each command. Text help and deterministic `help --json` read those same flag registrations for names, types, defaults, and descriptions. JSON help also publishes required flags and dotted `config_schema` keys derived from executor registrations. Help exits before dispatch, so asking for help on a workflow command requires no workspace, config, or run state.
 
-`csm version` uses Go build metadata for the version, revision, and toolchain. It reports `StorageSchemaVersion = 5`, `GraphVersion = "csm-p5-v1"`, `SkillProtocolVersion = "p6.5"`, default paths including `default_instances_dir`, and registered executor names. Sync the binary and Antigravity plugin from the same revision. Install all three skill directories, including `csm-expand/references` and `csm-maintain/references`. Use `csm` for workflow operation, `csm-expand` for adapter development, and `csm-maintain` for compatibility diagnosis and authorized repair. Start a fresh `agy` session after syncing and check the protocol and available capabilities in that environment. [CLI and plugin installation](../README.md#install-or-update).
+`csm version` uses Go build metadata for the version, revision, and toolchain. It reports `StorageSchemaVersion = 6`, `GraphVersion = "csm-p7a-v1"`, `SkillProtocolVersion = "p7a"`, default paths including `default_instances_dir`, and registered executor names. Sync the binary and Antigravity plugin from the same revision. Install all three skill directories, including `csm-expand/references` and `csm-maintain/references`. Use `csm` for workflow operation, `csm-expand` for adapter development, and `csm-maintain` for compatibility diagnosis and authorized repair. Start a fresh `agy` session after syncing and check the protocol and available capabilities in that environment. [CLI and plugin installation](../README.md#install-or-update).
 
 The compiled-in registry collects `Registration` values from the adapter packages. Registrations declare the roles, capabilities, security defaults, config schema, flags, and `VersionSupport` for one executor type. Hooks validate and apply configuration, inspect local prerequisites, probe versions, check readiness, and build executors. Optional run preparation pins local runtime references before the run starts. The CLI and instance store consume the same registry, and tests can inject an alternate registry.
 
-`executors list`, `executors inspect`, `instances list`, `instances inspect`, `status`, `runs inspect`, `runs list`, `version`, and `help` launch zero external CLI processes. Executor and instance inspection report static `version_support`. `config init` exclusively publishes a private template, and `config show` and `config validate` use the same loader as new runs. Readiness and inspection leave live authentication, token validity, and quota unverified.
+`executors list`, `executors inspect`, `instances list`, `instances inspect`, `runs list`, `version`, and `help` launch no subprocesses. `status` and its alias `runs inspect` use local Git to check attached worktrees and skip executor probes. Executor and instance inspection report static `version_support`. `config init` exclusively publishes a private template, and `config show` and `config validate` use the same loader as new runs. Readiness and inspection leave live authentication, token validity, and quota unverified.
 
 ### Builder CLI compatibility
 
@@ -127,15 +128,45 @@ The state root is selected by `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/
 | `run.lock` | Stable lock file protected by a non-blocking exclusive Unix `flock` during execution |
 | `checkpoint.bin` | Raw Eino checkpoint bytes, present once the graph has paused |
 | `trace.jsonl` | One ordered JSON trace event per line |
-| `run.json` | Commit point containing schema and graph versions, run and role metadata, limits, mock cursors, state snapshot, pending interrupt, and SHA-256 hashes and trace counters |
+| `run.json` | Commit point for workflow state, run and role metadata, trace and checkpoint integrity, and the current code checkpoint pointers |
+| `checkpoints.json` | Code checkpoint and rollback history for a managed worktree run |
+| `worktree/` | The linked checkout used for Builder execution and local review |
 
-CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. Status and resume reject incompatible metadata and checkpoints, including schemas `1` through `4` and graphs `csm-p2-v1`, `csm-p3-v1`, and `csm-p4-v1`. Start a fresh run after a storage or graph version mismatch. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
+CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. Status and resume reject schemas `1` through `5` and incompatible graph versions. Start a fresh run after a storage or graph version mismatch. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
 
 Resume parses IDs and payload syntax, acquires the lock, checks the committed snapshot, and validates the response against its pending interrupt. These steps leave run files unchanged on failure. CSM publishes `running` in `run.json` before calling Eino. While that process runs, status can report the active lock and the last committed trace. The operating system releases the lock if the process is killed. A leftover `running` snapshot and every terminal status are ineligible for resume.
 
-On a Builder-capable resume, the CLI re-probes before `MarkRunning`. This covers `plan_required` and the review decisions `revise` and `replan`. The probe must succeed and match the pinned raw and normalized version, resolved path, and recorded binary SHA-256. An incompatible version or a failed probe rejects the request. Rejections leave the committed metadata, checkpoint, and quotas intact. An explicit abort or `approve` at a review pause skips probing and binary checks, so it succeeds even if the CLI was removed or upgraded.
+On a Builder-capable resume, the CLI re-probes before `MarkRunning`. This covers `plan_required` and the review decisions `revise` and `replan`. The probe must succeed and match the pinned raw and normalized version, resolved path, and recorded binary SHA-256. An incompatible version or a failed probe rejects the request. Rejections leave the committed metadata, checkpoint, and quotas intact. An explicit abort or `approve` at a review pause skips probing and binary checks. Managed worktree approval still verifies the clean checkout at its expected commit. Abort also supports a run with recorded cleanup.
 
 `runs list` returns an empty list for an absent state root. It checks each run independently and probes locks without waiting or creating files. Legacy versions, unreadable metadata, broken traces, and publication races are reported on the affected entry. A readable older snapshot has `compatible: false`. Each entry reports the executor type and `builder_instance` when present. Running snapshots remain visible, with `active_lock` distinguishing an execution that holds its lock from an unlocked snapshot. Stray files and directories without run markers are ignored. The list filters by status, sorts by `updated_at` descending and then by run ID ascending, and reports the match count before applying a limit. `runs inspect` shares the handler and flag definitions of `status`.
+
+### Managed worktrees and code checkpoints
+
+The CLI resolves `--workspace-mode` using the Builder mode and the executor registration's `Simulated` flag. A real executor defaults to `worktree` on a Git repository and requires explicit `direct` outside Git. Simulated executors default to `direct` and can opt into `worktree`. Mock Builders use `direct` and reject `worktree`.
+
+CSM resolves the repository root and committed `HEAD`, inspects its porcelain status, and creates `<run_dir>/worktree` on `csm/<run_id>`. The Builder executes in that linked checkout. Source edits stay in the source checkout. A dirty source produces a stderr warning, and `workspace_spec` records `main_repo_dirty_at_start` and `main_repo_dirty_count`. A Git repository without a committed `HEAD` fails worktree setup. The saved workspace spec pins the repository root, branch, worktree path, gitdir, and base commit in `builder_snapshot_sha256`.
+
+The generic `workflow.CodeManager` connects the graph to the CLI worktree manager. Before Builder execution it checks the clean secondary worktree, its Git registration and attached branch, the regular `.git` file and gitdir identity, the expected `HEAD`, and the absence of in-progress Git operations. After execution it also compares Git identity and reflog snapshots so it can detect history or checkout changes that were reversed before the Builder returned. A Git violation fails the Builder node with `git_state_violation` before verification. A failed Builder leaves its changes outside the checkpoint chain.
+
+Workflow checkpoints track plan versions and history, quotas, step and resume counts, and the executor step cursor. Code checkpoints track commits on the managed branch and their manifest records. Each successful Builder step gets a checkpoint ID, even when no files changed. The record carries the execution mode, plan version, executor step ID, commit and parent, and diff statistics. The reviewer receives the latest active checkpoint.
+
+Code publication proceeds under the run lock in three steps.
+
+1. Create the Git commit in the managed worktree if files changed.
+2. Atomically replace `checkpoints.json` with a `0600` file.
+3. Atomically update `run.json` with `code_checkpoints_sha256`, `last_code_checkpoint_id`, and `expected_worktree_head`.
+
+The code update leaves the workflow checkpoint and trace alone. A subsequent workflow snapshot preserves the latest code pointers. Readers verify the manifest digest, base commit, active chain head, and latest active checkpoint against `run.json`. For a live checkout, resume, rollback, and cleanup strictly check its expected `HEAD`, Git registration, branch, identity, and clean state. Resume rejects a mismatch before `MarkRunning`.
+
+`status`, `runs inspect`, `runs checkpoints`, and `runs diff` apply the same live checkout checks to interrupted, completed, aborted, and budget-exhausted runs. For `running`, `failed`, `timed_out`, `canceled`, and `paused_limit`, these commands rely on the validated saved state, so persisted diagnostics and committed checkpoints remain readable while the checkout contains Builder changes. A partial publication can still produce a manifest integrity error. `runs list` reads saved state and lock information without opening worktrees.
+
+When a review chooses replan and budget remains, `--rollback-to base` or an active checkpoint ID resets the managed worktree under the run lock before the planner runs. Git resets the tracked tree and removes untracked files with `git clean -fd`. CSM marks superseded code checkpoints `rolled_back`, records the rollback, and publishes the new active head. The same workflow history and counters continue into the next plan.
+
+`runs checkpoints` reads the manifest. `runs diff` compares commit objects, defaulting to `base` through the active `head`. `runs cleanup` acquires the lock, rejects a running workflow, and checks the committed state and secondary worktree registration before removing exactly `<run_dir>/worktree`. It records cleanup in `run.json` and keeps `csm/<run_id>` and the saved run artifacts. Diffs can still read commit objects from the repository after cleanup. Merging, pushing, and deleting branches are manual operations.
+
+The delivery summary records the branch, final commit, clean worktree check, cumulative diff, and limitations. P7a uses the Mock Verifier and records `verification_mode: "mock"` and `code_verified: false`. Independent verification can evaluate the delivered commit.
+
+A Git worktree provides a separate checkout with shared Git data. It provides no OS sandbox. An executor with host access can still edit the source checkout, shared Git data, or external files. Rollback uses the target commit's ignore rules, and a hard reset can replace ignored paths that obstruct tracked files. Cleanup removes ignored files inside the checkout. Code checkpoints preserve Git submodule references, while submodule contents and files outside the worktree remain outside checkpoint recovery.
 
 ### Executor directories and credentials
 

@@ -1,13 +1,13 @@
 ---
 name: csm
-description: Operate CSM workflows through the CLI, inspect saved runs and executor readiness, and act as the external Planner or Reviewer at a resumable checkpoint.
+description: Operate CSM workflows through the CLI, act as the external Planner or Reviewer, and inspect executor readiness, saved runs, and Git delivery.
 ---
 
 # CSM
 
 ## Verify the installed CLI
 
-Run `csm version` first. This skill expects `skill_protocol_version: "p6.5"`, storage schema `5`, and graph `csm-p5-v1`. Confirm that help includes `instances` and `config init`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+Run `csm version` first. This skill expects `skill_protocol_version: "p7a"`, storage schema `6`, and graph `csm-p7a-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
 - Use `csm executors inspect codex` or `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
@@ -24,7 +24,7 @@ Managed skills live under the instance's `skills/<skill-name>/SKILL.md` and are 
 
 ## Start or find a run
 
-Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schema v1 through v4 runs remain visible in `runs list` as incompatible and require a new run.
+Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schemas 1 through 5 remain visible in `runs list` with `compatible: false`. Start a new run for the current protocol.
 
 To start a real Codex Builder with `agy` as Planner and Reviewer, select the existing workspace and keep the resulting run ID.
 
@@ -36,18 +36,36 @@ csm run --task "Implement the requested change" --run-id feature-run \
 
 Replace `dev` with the selected instance name. Use only the external role modes the user requests. Omitted roles default to mock. Choose `--builder-executor fake` for simulated subprocess work, or use `csm run --task <requirement>` for a wholly mock workflow.
 
+Real executors default to `worktree` when `--workspace` is inside a Git repository. Use explicit `--workspace-mode direct` for a real executor outside Git. Fake and a mock Builder default to `direct`. Fake accepts explicit `--workspace-mode worktree` on a repository with a commit, and a mock Builder rejects it.
+
+CSM creates `<run_dir>/worktree` on `csm/<run_id>` from the source repository's committed `HEAD`. Worktree mode requires Git and a committed base. CSM warns on stderr about source edits and records `main_repo_dirty_at_start` and `main_repo_dirty_count`. The new checkout contains the committed files. A Git worktree provides a separate checkout and shares Git data. It provides no OS sandbox, and executors with host access can still read and write source and host files.
+
 An executor run requires a verified CLI by default. If the user explicitly authorizes the detected `unknown` version for this run, pass `csm run --allow-unverified-cli`. CSM pins the authorization to the run's observed version, resolved path, and binary SHA-256. `incompatible` and `probe_failed` always block the run. Use `csm-maintain` to diagnose compatibility.
 
 ## Respond to a pause
 
 1. Read `interrupt` in the latest JSON result or `runs inspect` response. Use `interrupt.interrupt_id` from that pause and keep the run ID separate.
 2. For `plan_required`, give `agy` the `planner_input`, including any previous plan and feedback. Produce a plan JSON object with a non-blank `summary`, at least one non-blank entry in `steps`, and any `acceptance_criteria`. Submit it with `csm resume --run-id <id> --interrupt-id <id> --plan-file plan.json`.
-3. For `review_required`, give `agy` the `reviewer_input` and independent workspace evidence. The Codex Builder does real work, the Mock Verifier simulates verification, and the Builder's `reported` claims need independent confirmation. Submit `--review-file review.json` with `decision`, `summary`, and optional `feedback`. You can also pass `--decision`, `--summary`, and `--feedback` to `resume`. Use `approve` to finish, `revise` to rework the current plan, or `replan` to request a new plan.
+3. For `review_required`, give `agy` the `reviewer_input` and independent workspace evidence. For a managed worktree, use the saved `code_checkpoint` and `csm runs diff --run-id <id>` to inspect changes. Submit `--review-file review.json` with `decision`, `summary`, and optional `feedback`. You can also pass `--decision`, `--summary`, and `--feedback` to `resume`. Use `approve` to finish, `revise` to rework the current plan, or `replan` to request a new plan.
 4. Follow each new pause with its own interrupt ID. For a rejected response, re-read the pause before retrying. Use a dedicated `resume --abort` invocation with the run and interrupt IDs when asked to abort.
 
-Submitting a plan or choosing `revise` or `replan` requires the pinned CLI version and binary, including the recorded SHA-256. A version, path, or digest change, an incompatible version, or a failed probe blocks resume before CSM writes run state. A prior opt-in applies only to the exact pinned CLI. A valid `approve` at a review pause or an explicit `--abort` can finish even if the executable has been upgraded or removed.
+Submitting a plan or choosing `revise` or `replan` requires the pinned CLI version and binary, including the recorded SHA-256. A version, path, or digest change, an incompatible version, or a failed probe blocks resume before CSM writes run state. A prior opt-in applies only to the exact pinned CLI. Approval and abort skip the executor version probe. Managed worktree approval still requires the expected clean checkout. Abort can finish after recorded cleanup.
+
+To roll back code when replanning, pass `--rollback-to base` or `--rollback-to cp-001` with a `replan` decision. Use `csm runs checkpoints --run-id <id>` to find active targets. Rollback resets the managed checkout before planning, marks superseded checkpoints `rolled_back`, and preserves plan history, quotas, trace events, step counts, and resume counts.
 
 Every executor build starts a fresh session by default. For requested continuation, pass `--builder-session-action=continue` on the resume that triggers the next Builder step. It requires a saved session and an executor with session resume capability. For a failed attempt, inspect `error.diagnostics` for the exit code, redacted stderr, session, and private artifact paths.
+
+## Review and clean up Git delivery
+
+Leave commits, branch changes, resets, and worktree management to CSM during the run. A Builder Git history or checkout change can fail the run with `git_state_violation`. For an integrity error, report the CLI error and preserve the saved run and Git state for diagnosis.
+
+Read `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and the cumulative `delivery.diff_stat` for a completed worktree run. P7a reports `verification_mode: "mock"` and `code_verified: false`. The Mock Verifier simulates validation, so independently confirm code behavior and any Builder self-report used in the review.
+
+- `csm runs checkpoints --run-id <id>` lists checkpoint and rollback records.
+- `csm runs diff --run-id <id> --from base --to head` returns the patch and diff statistics. Either endpoint also accepts a checkpoint ID.
+- `csm runs cleanup --run-id <id>` removes the managed checkout and keeps the delivery branch. It requires an unlocked, non-running run with intact state and a clean checkout. Merging, pushing, and branch deletion are manual operations.
+
+Rollback cleans untracked files using the target commit's ignore rules. A hard reset can replace ignored paths that obstruct tracked files, and cleanup removes ignored files inside the checkout. Checkpoints record submodule commit references and exclude submodule contents and external files.
 
 ## Report outcomes and usage
 

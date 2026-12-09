@@ -272,10 +272,11 @@ func TestEinoImportBoundary(t *testing.T) {
 		}
 		const module = "github.com/GilbertXD/CSM/internal/"
 		inExecutor := pkg.ImportPath == module+"executor" || strings.HasPrefix(pkg.ImportPath, module+"executor/")
+		inWorkspace := pkg.ImportPath == module+"workspace" || strings.HasPrefix(pkg.ImportPath, module+"workspace/")
 		for _, imported := range slices.Concat(pkg.Imports, pkg.TestImports, pkg.XTestImports) {
 			isEino := imported == "github.com/cloudwego/eino" || strings.HasPrefix(imported, "github.com/cloudwego/eino/")
 			isWorkflow := imported == module+"workflow" || strings.HasPrefix(imported, module+"workflow/")
-			if isEino && pkg.ImportPath != module+"orchestration" || inExecutor && isWorkflow {
+			if isEino && pkg.ImportPath != module+"orchestration" || (inExecutor || inWorkspace) && isWorkflow {
 				t.Errorf("%s imports %s", pkg.ImportPath, imported)
 			}
 		}
@@ -519,6 +520,147 @@ func TestExternalReplanRestoresAuthoritativeState(t *testing.T) {
 	}
 }
 
+func TestCodeRollbackPreservesWorkflowCheckpoint(t *testing.T) {
+	for _, target := range []string{"base", "cp-001"} {
+		t.Run(target, func(t *testing.T) {
+			req := externalRequest(true, true)
+			req.Limits.MaxReplans = 1
+			run, result := startCheckpointRun(t, req, mockagent.Config{})
+			assertPause(t, result, workflow.InterruptPlanRequired, 1, 0, 0)
+			manager := &codeManagerSpy{}
+			run.codeManager = manager
+			run.builder = executorBuilderFunc(func(_ context.Context, input workflow.BuilderInput) (workflow.BuilderOutput, error) {
+				return workflow.BuilderOutput{
+					PlanVersion: input.Plan.Version, ExecutionMode: input.ExecutionMode, Simulated: true,
+					Observed: &workflow.ObservedSummary{StepID: fmt.Sprintf("step-%03d-stub", len(manager.checkpoints)+1)},
+				}, nil
+			})
+			result = run.resume(t, planReply("first plan"), nil)
+			in := assertPause(t, result, workflow.InterruptReviewRequired, 1, 3, 1).ReviewerInput
+			if in.CodeCheckpoint == nil || in.CodeCheckpoint.ID != "cp-001" || in.CodeCheckpoint.StepID != "step-001-stub" ||
+				in.CodeCheckpoint.ExecutionMode != workflow.ExecutionModeBuild {
+				t.Fatalf("review did not receive the first Build checkpoint: %+v", in)
+			}
+			result = run.resume(t, reviewReply(workflow.ReviewDecisionRevise, "revise the build"), nil)
+			in = assertPause(t, result, workflow.InterruptReviewRequired, 1, 6, 2).ReviewerInput
+			if in.CodeCheckpoint == nil || in.CodeCheckpoint.ID != "cp-002" || in.CodeCheckpoint.ExecutionMode != workflow.ExecutionModeReviewRework {
+				t.Fatalf("review did not receive the revision checkpoint: %+v", in)
+			}
+
+			rollback := reviewReply(workflow.ReviewDecisionReplan, "choose a simpler approach")
+			rollback.RollbackTo = target
+			result = run.resume(t, rollback, func(req *ResumeRequest) {
+				req.State = workflow.State{TaskID: "stale-task", PlanVersion: 99}
+			})
+			pending := assertPause(t, result, workflow.InterruptPlanRequired, 2, 7, 3)
+			if result.State.PlanVersion != 1 || len(result.State.PlanHistory) != 1 ||
+				result.State.PlanHistory[0].Summary != "first plan" || result.State.Quotas.ReplanCount != 1 ||
+				result.State.Quotas.ReviewReworkCount != 1 || pending.PlannerInput.Feedback != "choose a simpler approach" ||
+				!slices.Equal(manager.rollbacks, []string{target + "@1"}) {
+				t.Fatalf("rollback changed orchestration history: %+v, rollback calls %v", result.State, manager.rollbacks)
+			}
+			checkpoint := result.State.CodeCheckpoint
+			if target == "base" && checkpoint != nil || target == "cp-001" && (checkpoint == nil || checkpoint.ID != "cp-001") {
+				t.Fatalf("rollback target %s gave code checkpoint %+v", target, checkpoint)
+			}
+
+			result = run.resume(t, planReply("second plan"), nil)
+			in = assertPause(t, result, workflow.InterruptReviewRequired, 2, 10, 4).ReviewerInput
+			if in.CodeCheckpoint == nil || in.CodeCheckpoint.ID != "cp-003" || in.CodeCheckpoint.PlanVersion != 2 ||
+				in.CodeCheckpoint.ExecutionMode != workflow.ExecutionModeReplan {
+				t.Fatalf("replan review checkpoint = %+v", in.CodeCheckpoint)
+			}
+			result = run.resume(t, reviewReply(workflow.ReviewDecisionApprove, ""), nil)
+			assertExternalResult(t, result, workflow.StatusCompleted, 12, 5,
+				"planner builder verifier reviewer builder verifier reviewer planner builder verifier reviewer finalize")
+			if result.State.PlanVersion != 2 || len(result.State.PlanHistory) != 2 || result.State.Quotas.ReplanCount != 1 ||
+				result.Delivery == nil || !reflect.DeepEqual(result.State.Delivery, result.Delivery) || result.Delivery.CodeVerified ||
+				result.Delivery.VerificationMode != workflow.RoleModeMock || result.Delivery.FinalCommit != "cp-003" || manager.finalized != 1 {
+				t.Fatalf("completion lost workflow or delivery state: %+v", result)
+			}
+		})
+	}
+}
+
+func TestGitStateViolationStopsBuild(t *testing.T) {
+	violation := testCodedError{errors.New("managed Git state changed"), "git_state_violation"}
+	for _, phase := range []string{"before", "after", "after failure"} {
+		t.Run(phase, func(t *testing.T) {
+			manager := &codeManagerSpy{}
+			switch phase {
+			case "before":
+				manager.beforeErr = violation
+			case "after":
+				manager.afterErr = violation
+			case "after failure":
+				manager.failedErr = violation
+			}
+			components, _, err := mockagent.NewComponentsWithCursors(mockagent.Config{}, mockagent.Cursors{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			components.CodeManager = manager
+			called := false
+			components.Builder = executorBuilderFunc(func(_ context.Context, _ workflow.BuilderInput) (workflow.BuilderOutput, error) {
+				called = true
+				if phase == "after failure" {
+					return workflow.BuilderOutput{}, errors.New("Builder exited with an error")
+				}
+				return workflow.BuilderOutput{}, nil
+			})
+			got := makeEngine(t).Run(t.Context(), request(), components, nil)
+			checkResult(t, got, workflow.StatusFailed, "planner builder")
+			if got.Error.Code != "git_state_violation" || got.Error.Node != builderNode ||
+				called != (phase != "before") || got.State.CodeCheckpoint != nil || manager.finalized != 0 {
+				t.Fatalf("Git violation did not stop the workflow at the Builder: %+v", got)
+			}
+		})
+	}
+}
+
+type codeManagerSpy struct {
+	beforeErr, afterErr, failedErr error
+	checkpoints                    []*workflow.CodeCheckpoint
+	rollbacks                      []string
+	finalized                      int
+}
+
+func (m *codeManagerSpy) BeforeBuild(context.Context) error { return m.beforeErr }
+
+func (m *codeManagerSpy) CheckFailedBuild(context.Context) error { return m.failedErr }
+
+func (m *codeManagerSpy) AfterBuild(_ context.Context, version int, mode workflow.ExecutionMode, stepID string) (*workflow.CodeCheckpoint, error) {
+	if m.afterErr != nil {
+		return nil, m.afterErr
+	}
+	checkpoint := &workflow.CodeCheckpoint{
+		ID: fmt.Sprintf("cp-%03d", len(m.checkpoints)+1), PlanVersion: version,
+		ExecutionMode: mode, StepID: stepID, DiffStat: workflow.DiffStat{Files: []string{"example.go"}},
+	}
+	m.checkpoints = append(m.checkpoints, checkpoint)
+	return checkpoint, nil
+}
+
+func (m *codeManagerSpy) Rollback(_ context.Context, target string, version int) (*workflow.CodeCheckpoint, error) {
+	m.rollbacks = append(m.rollbacks, fmt.Sprintf("%s@%d", target, version))
+	if target == "base" {
+		return nil, nil
+	}
+	for _, checkpoint := range m.checkpoints {
+		if checkpoint.ID == target {
+			return checkpoint, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown rollback target %q", target)
+}
+
+func (m *codeManagerSpy) FinalizeDelivery(_ context.Context, state workflow.State) (*workflow.DeliverySummary, error) {
+	m.finalized++
+	return &workflow.DeliverySummary{
+		Branch: "csm/external-run", FinalCommit: state.CodeCheckpoint.ID, WorktreeClean: true, VerificationMode: workflow.RoleModeMock,
+	}, nil
+}
+
 func TestExternalAbort(t *testing.T) {
 	for _, tc := range []struct {
 		node    string
@@ -649,11 +791,12 @@ func TestExternalNodeReinterruptsWithoutResumeData(t *testing.T) {
 }
 
 type checkpointRun struct {
-	store   *storage.Store
-	req     workflow.RunRequest
-	config  mockagent.Config
-	cursors mockagent.Cursors
-	builder workflow.Builder
+	store       *storage.Store
+	req         workflow.RunRequest
+	config      mockagent.Config
+	cursors     mockagent.Cursors
+	builder     workflow.Builder
+	codeManager workflow.CodeManager
 }
 
 func startCheckpointRun(t *testing.T, req workflow.RunRequest, config mockagent.Config, builder ...workflow.Builder) (*checkpointRun, workflow.RunResult) {
@@ -731,6 +874,7 @@ func (run *checkpointRun) components(t *testing.T, config mockagent.Config, curs
 	if run.builder != nil {
 		components.Builder = run.builder
 	}
+	components.CodeManager = run.codeManager
 	return components, snapshot
 }
 
