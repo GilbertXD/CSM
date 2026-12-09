@@ -1,7 +1,7 @@
 package builtins
 
 import (
-	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -9,10 +9,26 @@ import (
 
 func TestBuiltins(t *testing.T) {
 	r := NewRegistry()
-	if names := r.Names(); !reflect.DeepEqual(names, []string{"codex", "fake"}) {
-		t.Fatalf("unexpected built-in executors %v", names)
+	names := r.Names()
+	if len(names) == 0 || !slices.IsSorted(names) {
+		t.Fatalf("built-in executor names must be non-empty and sorted: %v", names)
 	}
-	for _, reg := range r.List() {
+	for _, required := range []string{"codex", "daphnis", "fake"} {
+		if !slices.Contains(names, required) {
+			t.Fatalf("missing required built-in executor %q in %v", required, names)
+		}
+	}
+	list := r.List()
+	if len(list) != len(names) {
+		t.Fatalf("registry List length %d != Names length %d", len(list), len(names))
+	}
+	for i, reg := range list {
+		if reg.Name != names[i] {
+			t.Fatalf("registry List[%d] name %q != Names[%d] %q", i, reg.Name, i, names[i])
+		}
+		if _, ok := r.Lookup(reg.Name); !ok {
+			t.Fatalf("registry Lookup failed for listed executor %q", reg.Name)
+		}
 		t.Run(reg.Name, func(t *testing.T) {
 			config, err := reg.ValidateConfig(reg.DefaultConfig())
 			if err != nil {

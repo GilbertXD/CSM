@@ -1,6 +1,6 @@
 # CSM
 
-CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier uses a mock agent.
+CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor or Daphnis CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier uses a mock agent.
 
 CSM P5 uses storage schema `4`, graph `csm-p5-v1`, and skill protocol `p5`. Runs from schemas `1` through `3` remain visible in `csm runs list` with `compatible: false`. Start a new run after upgrading from those schemas.
 
@@ -87,7 +87,9 @@ Use `config show` to see the resolved paths, sources, and non-sensitive settings
 
 Codex resolves from a configured binary path, `PATH`, or the macOS desktop app when available. Supply `OPENAI_API_KEY` in the environment or let Codex use an isolated copy of `~/.codex/auth.json`. Set an alternate source file with `--codex-auth-source` or the `codex.auth_source` config key. Credential contents belong in the environment or auth file.
 
-`executors list`, `executors inspect`, and the config commands use local checks. `executors check` can also test upstream connectivity when preflight is enabled. `live_auth_verified: false` means live authentication, token validity, and quota remain unverified. Codex tools run with `workspace-write`, approval mode `never`, and tool network isolation. The Codex CLI itself connects to the model service.
+`executors list`, `executors inspect`, and the config commands use local checks. `executors check` can also test upstream connectivity when preflight is enabled. `live_auth_verified: false` means live authentication, token validity, and quota remain unverified. Codex tools run with `workspace-write`, approval mode `never`, and tool network isolation; the Codex CLI itself connects to the model service.
+
+Daphnis resolves from a configured binary path (`--daphnis-bin`), `PATH`, or `~/.local/bin/daphnis`. Supply the active provider's API key via an environment variable (`DEEPSEEK_API_KEY`, `MIMO_API_KEY`, or `--auth-env-var`), or let CSM copy a provider-filtered `0600` subset of `~/.daphnis/.env` (or `--daphnis-auth-source`) into the isolated session home. Unrelated vendor keys are excluded from the copied `.env` and child environment. Daphnis does **not** provide an OS-level filesystem sandbox (`native_sandbox: false`, `sandbox_mode: "none"`) or OS tool network isolation (`network_isolation: false`, `approval_mode: "full"`), and fails closed if a run requires either. Built-in web search/fetch tools are disabled by default (`--no-web`). See [Daphnis CLI Executor](docs/architecture.md#daphnis-cli-executor) for its capability matrix and live-verification status.
 
 ## Manage Builder instances
 
@@ -107,7 +109,7 @@ Instances live under `~/.csm/instances/<name>/`. Pass `--instances-dir <director
 
 Use `--skills-dir <directory>` on create to import and enable skills, or enable `resources.skills_enabled` and install them under the instance's `skills/<skill-name>/` directory. Each skill needs a `SKILL.md` with YAML `name` and `description` frontmatter. Use regular files for supporting material. CSM copies and verifies skills from the run snapshot into the isolated Codex session home, so the Builder only receives the selected instance's managed skills and Codex's bundled skills there.
 
-Use `--mcp-file <file>` to attach a schema v1 `mcp.json` declaration. It supports `stdio` and `http` server descriptions and environment variable names in `env_vars`. Credential values and URLs with embedded credentials are rejected. The P5 built-in executors support validation and inspection of declarations. Enabling MCP on either built-in executor fails before execution.
+Use `--mcp-file <file>` to attach a schema v1 `mcp.json` declaration. It supports `stdio` and `http` server descriptions and environment variable names in `env_vars`. Credential values and URLs with embedded credentials are rejected. Codex and Fake have `managed_mcp: false` and reject enabling MCP before execution. Daphnis supports `managed_mcp: true` but keeps it disabled by default (`allow_managed_mcp: false`, `mcp_enabled: false`, `--no-mcp`): enabling it requires explicitly setting both `--mcp-enabled` and `--daphnis-allow-managed-mcp` (`allow_managed_mcp: true`), and `http` MCP servers also require `--builder-network-access`. Enabled Daphnis MCP servers execute with host user privileges without OS filesystem sandbox or network isolation.
 
 When starting a run, mandatory executor security policy takes precedence over explicit CLI settings, the instance definition, global config defaults, and executor defaults in that order. `--builder-instance` selects the executor and implies executor mode. CSM saves the effective configuration, auth references, and SHA-256 resource manifest before starting the graph. Resume reads those run-local snapshots even after the original instance changes or is removed. Integrity failures prevent resume.
 
@@ -186,8 +188,9 @@ Structured commands write a single JSON response to stdout. Workflow diagnostics
 ```sh
 go test -race -count=1 ./...
 go test -tags codexsmoke -c -o /dev/null ./internal/executor/codex
+go test -tags daphnissmoke -c -o /dev/null ./internal/executor/daphnis
 go vet ./...
 go build ./cmd/csm
 ```
 
-The regular suite uses offline fixtures. The tagged command above compiles the optional Codex smoke test without running it. [Architecture](docs/architecture.md).
+The regular suite uses offline fixtures. The tagged commands above compile the optional Codex and Daphnis real smoke tests without running them. [Architecture](docs/architecture.md).

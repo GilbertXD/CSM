@@ -187,13 +187,15 @@ func TestCLIVersion(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &version); err != nil {
 		t.Fatal(err)
 	}
+	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
 		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 4 ||
 		version.GraphVersion != "csm-p5-v1" || version.SkillProtocolVersion != "p5" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
-		!slices.Equal(version.Executors, []string{"codex", "fake"}) {
+		!slices.Equal(version.Executors, wantExecutors) ||
+		!slices.Contains(version.Executors, "codex") || !slices.Contains(version.Executors, "fake") {
 		t.Fatalf("unexpected version response: %+v", version)
 	}
 }
@@ -1648,18 +1650,41 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 		Note             string             `json:"note"`
 	}
 	readDiscovery(t, 0, &listed, "executors", "list", "--config", config)
-	if len(listed.Executors) != 2 || listed.LiveAuthVerified == nil || *listed.LiveAuthVerified || listed.Note == "" {
-		t.Fatalf("executor list: %+v", listed)
+	reg := builtins.NewRegistry()
+	wantNames := reg.Names()
+	listedNames := make([]string, 0, len(listed.Executors))
+	byName := make(map[string]executorListItem, len(listed.Executors))
+	for _, item := range listed.Executors {
+		listedNames = append(listedNames, item.Name)
+		byName[item.Name] = item
 	}
-	codexItem, fakeItem := listed.Executors[0], listed.Executors[1]
-	if codexItem.Name != "codex" || !slices.Equal(codexItem.Roles, []string{"builder"}) || codexItem.Simulated ||
+	if !slices.Equal(listedNames, wantNames) || listed.LiveAuthVerified == nil || *listed.LiveAuthVerified || listed.Note == "" {
+		t.Fatalf("executor list: %+v (want names %v)", listed, wantNames)
+	}
+	for _, item := range listed.Executors {
+		entry, ok := reg.Lookup(item.Name)
+		if !ok || item.Summary == "" || item.Simulated != entry.Simulated ||
+			!slices.Equal(item.Roles, entry.Roles) || item.Capabilities != entry.Capabilities ||
+			item.DefaultSandboxMode != entry.SecurityDefaults.SandboxMode ||
+			item.DefaultNetworkIsolated != entry.SecurityDefaults.NetworkIsolated {
+			t.Fatalf("executor list entry %q inconsistent with registry: %+v", item.Name, item)
+		}
+	}
+	codexItem, okCodex := byName["codex"]
+	fakeItem, okFake := byName["fake"]
+	if !okCodex || !slices.Equal(codexItem.Roles, []string{"builder"}) || codexItem.Simulated ||
 		!codexItem.BinaryAvailable || codexItem.BinaryPath != binary || !codexItem.DefaultNetworkIsolated ||
 		codexItem.DefaultSandboxMode != "workspace-write" || !codexItem.Capabilities.SessionResume {
 		t.Fatalf("Codex list entry: %+v", codexItem)
 	}
-	if fakeItem.Name != "fake" || !fakeItem.Simulated || !fakeItem.BinaryAvailable ||
+	if !okFake || !fakeItem.Simulated || !fakeItem.BinaryAvailable ||
 		fakeItem.DefaultSandboxMode != "none" || fakeItem.DefaultNetworkIsolated {
 		t.Fatalf("Fake list entry: %+v", fakeItem)
+	}
+	if daphnisItem, ok := byName["daphnis"]; !ok || daphnisItem.Simulated ||
+		daphnisItem.DefaultSandboxMode != "none" || daphnisItem.DefaultNetworkIsolated ||
+		daphnisItem.Capabilities.NativeSandbox || daphnisItem.Capabilities.NetworkIsolation {
+		t.Fatalf("Daphnis list entry: %+v", daphnisItem)
 	}
 
 	var codexInfo, fakeInfo executorInspection
