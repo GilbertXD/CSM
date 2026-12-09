@@ -442,7 +442,7 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		if err != nil {
 			return failure("invalid_run_state", err)
 		}
-		if err := verifySavedWorktree(ctx, spec, meta, payload.Abort); err != nil {
+		if err := verifySavedWorktree(ctx, spec, meta, *snapshot.CodeCheckpoints, false); err != nil {
 			return failure(executorErrorCode(err, "invalid_run_state"), err)
 		}
 		if payload.RollbackTo != "" {
@@ -450,11 +450,9 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 				return failure("invalid_resume", err)
 			}
 		}
-		if meta.WorktreeCleanedAt.IsZero() {
-			codeManager = &worktreeCodeManager{
-				store: store, spec: spec, snapshot: meta.WorkspaceSpec,
-				manifest: *snapshot.CodeCheckpoints, manifestSHA: meta.CodeCheckpointsSHA256,
-			}
+		codeManager = &worktreeCodeManager{
+			store: store, spec: spec, snapshot: meta.WorkspaceSpec,
+			manifest: *snapshot.CodeCheckpoints, manifestSHA: meta.CodeCheckpointsSHA256,
 		}
 	} else if payload.RollbackTo != "" {
 		return failure("invalid_resume", errors.New("--rollback-to requires a managed worktree"))
@@ -619,18 +617,8 @@ func resumeJSON(inline, path string, fromFile bool) ([]byte, error) {
 }
 
 func validateResumeMetadata(req workflow.RunRequest, meta storage.RunMetadata) error {
-	if meta.WorktreeCleanedAt.IsZero() {
-		if err := req.Validate(); err != nil {
-			return err
-		}
-	} else {
-		// A validated abort of a cleaned run does not need a workspace directory.
-		if err := req.RoleModes.Validate(); err != nil {
-			return err
-		}
-		if err := req.Limits.Validate(); err != nil {
-			return err
-		}
+	if err := req.Validate(); err != nil {
+		return err
 	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor && req.BuilderCLIVersion.IsZero() {
 		return errors.New("executor run has no pinned Builder CLI version")

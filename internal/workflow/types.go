@@ -372,12 +372,19 @@ type CodeCheckpoint struct {
 	Status        string        `json:"status"`
 	CommitSHA     string        `json:"commit_sha"`
 	ParentSHA     string        `json:"parent_sha"`
+	GitRef        string        `json:"git_ref,omitempty"`
 	EmptyDiff     bool          `json:"empty_diff"`
 	DiffStat      DiffStat      `json:"diff_stat"`
 	PlanVersion   int           `json:"plan_version"`
 	ExecutionMode ExecutionMode `json:"execution_mode"`
 	StepID        string        `json:"step_id,omitempty"`
 	CreatedAt     time.Time     `json:"created_at"`
+}
+
+// CodeCheckpointRef returns the private Git ref name that pins a code
+// checkpoint commit against Git garbage collection.
+func CodeCheckpointRef(runID, checkpointID string) string {
+	return "refs/csm/" + runID + "/checkpoints/" + checkpointID
 }
 
 type CodeRollback struct {

@@ -96,7 +96,7 @@ func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) sta
 			if err != nil {
 				return failure("invalid_run_state", err)
 			}
-			if err := verifySavedWorktree(ctx, spec, meta, true); err != nil {
+			if err := verifySavedWorktree(ctx, spec, meta, *snapshot.CodeCheckpoints, true); err != nil {
 				return failure(executorErrorCode(err, "invalid_run_state"), err)
 			}
 		}
@@ -132,6 +132,20 @@ func requiresWorktreeCheckForInspection(status workflow.Status) bool {
 	}
 }
 
+func cleanupStatusAllowed(status workflow.Status) (string, string, bool) {
+	if status.AllowsWorktreeCleanup() {
+		return "", "", true
+	}
+	switch status {
+	case workflow.StatusRunning:
+		return "run_running", "cannot clean up a running workflow", false
+	case workflow.StatusInterrupted:
+		return "run_interrupted", "cannot clean up an interrupted workflow; abort it via resume --abort first, then run cleanup", false
+	default:
+		return "cleanup_not_allowed", fmt.Sprintf("cannot clean up a workflow with non-terminal status %q", status), false
+	}
+}
+
 func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
 	if err := parseRunFlags(flags, args); err != nil {
 		return commandError(stdout, stderr, "invalid_arguments", err.Error())
@@ -156,15 +170,17 @@ func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet
 	if manifest == nil {
 		return commandError(stdout, stderr, "worktree_required", "this command requires a managed worktree run")
 	}
-	if command == "cleanup" && meta.Status == workflow.StatusRunning {
-		return commandError(stdout, stderr, "run_running", "cannot clean up a running workflow")
+	if command == "cleanup" {
+		if code, message, ok := cleanupStatusAllowed(meta.Status); !ok {
+			return commandError(stdout, stderr, code, message)
+		}
 	}
 	spec, err := savedWorktreeSpec(store, meta)
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_run_state", err.Error())
 	}
 	if command == "cleanup" || requiresWorktreeCheckForInspection(meta.Status) {
-		if err := verifySavedWorktree(ctx, spec, meta, true); err != nil {
+		if err := verifySavedWorktree(ctx, spec, meta, *manifest, true); err != nil {
 			return commandError(stdout, stderr, executorErrorCode(err, "invalid_run_state"), err.Error())
 		}
 	}

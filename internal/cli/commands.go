@@ -323,7 +323,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 						ExitCodes: basicExitCodes, Examples: []string{"csm runs diff --run-id example --from cp-001 --to head"},
 					},
 					{
-						Name: "cleanup", Summary: "Remove the managed worktree and preserve its delivery branch.",
+						Name: "cleanup", Summary: "Remove the managed worktree of a terminal run and preserve its delivery branch.",
 						Usage: "csm runs cleanup --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
 						Examples: []string{"csm runs cleanup --run-id example"},
 					},

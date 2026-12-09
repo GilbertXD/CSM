@@ -288,6 +288,133 @@ func TestCleanupOnlyRemovesRegisteredManagedWorktree(t *testing.T) {
 	assertFile(t, spec.RepoRoot, "tracked.txt", "base\n")
 }
 
+func TestCheckpointRefsSurviveRollbackCleanupBranchDeleteAndGC(t *testing.T) {
+	spec, base := fixtureWorktree(t)
+
+	writeFile(t, spec.WorktreePath, "tracked.txt", "checkpoint one\n")
+	cp1 := checkpoint(t, spec, base)
+	ref1, err := CreateCheckpointRef(t.Context(), spec, "cp-001", cp1.CommitSHA)
+	if err != nil || ref1 != "refs/csm/"+spec.RunID+"/checkpoints/cp-001" {
+		t.Fatalf("CreateCheckpointRef(cp-001) = %q, %v", ref1, err)
+	}
+	// Empty-diff checkpoint still gets its own create-only ref pinning cp1.CommitSHA.
+	cp2 := checkpoint(t, spec, cp1.CommitSHA)
+	if !cp2.EmptyDiff || cp2.CommitSHA != cp1.CommitSHA {
+		t.Fatalf("expected empty-diff cp-002, got %+v", cp2)
+	}
+	ref2, err := CreateCheckpointRef(t.Context(), spec, "cp-002", cp2.CommitSHA)
+	if err != nil || ref2 != "refs/csm/"+spec.RunID+"/checkpoints/cp-002" {
+		t.Fatalf("CreateCheckpointRef(cp-002) = %q, %v", ref2, err)
+	}
+	// Create-only: never silently overwrite an existing ref (same or different SHA).
+	for _, targetSHA := range []string{cp1.CommitSHA, base} {
+		if _, err := CreateCheckpointRef(t.Context(), spec, "cp-001", targetSHA); err == nil {
+			t.Fatalf("CreateCheckpointRef overwrote existing ref with %s", targetSHA)
+		} else {
+			assertGitViolation(t, err)
+		}
+	}
+	// Private refs do not pollute git branch or git tag listings.
+	if branches := fixtureGit(t, spec.RepoRoot, "branch", "-a"); strings.Contains(branches, "checkpoints") {
+		t.Fatalf("private checkpoint refs leaked into git branch: %s", branches)
+	}
+	if tags := fixtureGit(t, spec.RepoRoot, "tag", "-l"); tags != "" {
+		t.Fatalf("private checkpoint refs leaked into git tag: %s", tags)
+	}
+
+	// Roll back to base and create cp-003 on a new lineage.
+	if err := Rollback(t.Context(), spec, base, cp2.CommitSHA); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, spec.WorktreePath, "tracked.txt", "checkpoint three\n")
+	cp3 := checkpoint(t, spec, base)
+	ref3, err := CreateCheckpointRef(t.Context(), spec, "cp-003", cp3.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := []CheckpointRef{
+		{ID: "cp-001", Ref: ref1, CommitSHA: cp1.CommitSHA},
+		{ID: "cp-002", Ref: ref2, CommitSHA: cp2.CommitSHA},
+		{ID: "cp-003", Ref: ref3, CommitSHA: cp3.CommitSHA},
+	}
+	if err := VerifyCheckpointRefs(t.Context(), spec, expected); err != nil {
+		t.Fatalf("VerifyCheckpointRefs after rollback: %v", err)
+	}
+
+	// Clean up worktree, explicitly delete delivery branch, expire reflogs, and GC.
+	if err := CleanupWorktree(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, spec.RepoRoot, "branch", "-D", spec.Branch)
+	fixtureGit(t, spec.RepoRoot, "reflog", "expire", "--expire-unreachable=now", "--all")
+	fixtureGit(t, spec.RepoRoot, "gc", "--prune=now", "--quiet")
+
+	if err := VerifyCheckpointRefs(t.Context(), spec, expected); err != nil {
+		t.Fatalf("VerifyCheckpointRefs after cleanup + branch delete + GC: %v", err)
+	}
+	for _, tc := range []struct {
+		name, from, to, wantPatch string
+	}{
+		{"rolled_back_cp1", base, cp1.CommitSHA, "+checkpoint one\n"},
+		{"empty_diff_cp2", base, cp2.CommitSHA, "+checkpoint one\n"},
+		{"final_cp3", base, cp3.CommitSHA, "+checkpoint three\n"},
+		{"cross_lineage", cp1.CommitSHA, cp3.CommitSHA, "+checkpoint three\n"},
+	} {
+		diff, err := DiffBetween(t.Context(), spec, tc.from, tc.to)
+		if err != nil || !strings.Contains(diff.Patch, tc.wantPatch) {
+			t.Fatalf("DiffBetween(%s) after GC = %+v, %v", tc.name, diff, err)
+		}
+	}
+	// Reusing the same run ID fails closed while historical checkpoint refs exist.
+	if _, err := CreateWorktree(t.Context(), spec.RepoRoot, fixtureDir(t), spec.RunID, base); err == nil {
+		t.Fatal("CreateWorktree accepted a run ID that already has private checkpoint refs")
+	}
+}
+
+func TestCheckpointRefIntegrityAndBuilderTampering(t *testing.T) {
+	spec, base := fixtureWorktree(t)
+	writeFile(t, spec.WorktreePath, "tracked.txt", "first\n")
+	cp1 := checkpoint(t, spec, base)
+	ref1, err := CreateCheckpointRef(t.Context(), spec, "cp-001", cp1.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := []CheckpointRef{{ID: "cp-001", Ref: ref1, CommitSHA: cp1.CommitSHA}}
+
+	// Builder deleting or adding a private checkpoint ref is caught by VerifyUnchanged.
+	before, err := CaptureGitState(t.Context(), spec, cp1.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, spec.RepoRoot, "update-ref", "refs/csm/"+spec.RunID+"/checkpoints/cp-002", cp1.CommitSHA)
+	assertGitViolation(t, before.VerifyUnchanged(t.Context(), spec, cp1.CommitSHA))
+	// Orphan ref not present in checkpoints.json also fails VerifyCheckpointRefs.
+	assertGitViolation(t, VerifyCheckpointRefs(t.Context(), spec, expected))
+	fixtureGit(t, spec.RepoRoot, "update-ref", "-d", "refs/csm/"+spec.RunID+"/checkpoints/cp-002")
+
+	// Repointed ref fails closed.
+	fixtureGit(t, spec.RepoRoot, "update-ref", ref1, base)
+	assertGitViolation(t, VerifyCheckpointRefs(t.Context(), spec, expected))
+
+	// Deleted ref fails closed for pinned checkpoints, while legacy empty-Ref entry succeeds.
+	fixtureGit(t, spec.RepoRoot, "update-ref", "-d", ref1)
+	assertGitViolation(t, VerifyCheckpointRefs(t.Context(), spec, expected))
+	legacy := []CheckpointRef{{ID: "cp-001", Ref: "", CommitSHA: cp1.CommitSHA}}
+	if err := VerifyCheckpointRefs(t.Context(), spec, legacy); err != nil {
+		t.Fatalf("legacy checkpoint without ref was rejected: %v", err)
+	}
+
+	// If an unpinned legacy commit is rolled back and pruned by Git GC, DiffBetween fails closed clearly.
+	if err := Rollback(t.Context(), spec, base, cp1.CommitSHA); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, spec.RepoRoot, "reflog", "expire", "--expire-unreachable=now", "--all")
+	fixtureGit(t, spec.RepoRoot, "gc", "--prune=now", "--quiet")
+	if _, err := DiffBetween(t.Context(), spec, base, cp1.CommitSHA); err == nil || !strings.Contains(err.Error(), "pruned by Git GC") {
+		t.Fatalf("expected clear GC-pruned error for legacy unpinned commit, got %v", err)
+	}
+}
+
 func fixtureDir(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())

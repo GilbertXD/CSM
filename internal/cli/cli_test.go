@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -3078,6 +3079,7 @@ func TestCrossProcessP7aWorktrees(t *testing.T) {
 	t.Run("live and failed inspection", func(t *testing.T) { testDirtyWorktreeInspection(t, binary) })
 	t.Run("pre-resume integrity", func(t *testing.T) { testWorktreeResumeIntegrity(t, binary) })
 	t.Run("safe cleanup", func(t *testing.T) { testWorktreeCleanup(t, binary) })
+	t.Run("checkpoint ref GC protection", func(t *testing.T) { testWorktreeCheckpointRefGCProtection(t, binary) })
 }
 
 func testWorktreeDelivery(t *testing.T, binary string) {
@@ -3467,8 +3469,12 @@ func testWorktreeResumeIntegrity(t *testing.T, binary string) {
 			for _, command := range []string{"checkpoints", "diff", "cleanup"} {
 				var rejection struct{ Error workflow.ErrorInfo }
 				runProcessDiscovery(t, binary, 1, &rejection, "runs", command, "--run-id", run.id)
-				if rejection.Error.Code != tc.errorCode {
-					t.Fatalf("runs %s accepted tampered worktree: %+v", command, rejection)
+				wantCode := tc.errorCode
+				if command == "cleanup" && tc.errorCode != "invalid_run_state" {
+					wantCode = "run_interrupted"
+				}
+				if rejection.Error.Code != wantCode {
+					t.Fatalf("runs %s accepted tampered worktree: %+v (want %q)", command, rejection, wantCode)
 				}
 			}
 			run.checkFiles(t, before)
@@ -3478,90 +3484,517 @@ func testWorktreeResumeIntegrity(t *testing.T, binary string) {
 }
 
 func testWorktreeCleanup(t *testing.T, binary string) {
-	for _, scenario := range []string{"locked and unsafe path", "running"} {
-		t.Run(scenario, func(t *testing.T) {
+	assertUnchangedWorktreeRun := func(t *testing.T, run processRun, repo string, spec workflow.WorkspaceSnapshot, wantHead string, before map[string][]byte, cpBefore []byte) {
+		t.Helper()
+		run.checkFiles(t, before)
+		if !bytes.Equal(cpBefore, readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))) {
+			t.Fatal("rejected cleanup modified checkpoints.json")
+		}
+		if info, err := os.Lstat(spec.WorktreePath); err != nil || !info.IsDir() {
+			t.Fatalf("rejected cleanup changed worktree directory %q: %v", spec.WorktreePath, err)
+		}
+		if got := worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch); got != wantHead {
+			t.Fatalf("rejected cleanup moved delivery branch %q to %s, want %s", spec.Branch, got, wantHead)
+		}
+	}
+
+	t.Run("interrupted rejects cleanup and remains resumable to completed", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		repo, base := initWorktreeFixtureRepo(t)
+		paused, code := run.run(t, "--reviewer-mode=external", "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
+		assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
+		status, code := run.status(t)
+		if code != 0 || status.Status != workflow.StatusInterrupted || status.ActiveLock || status.WorkspaceSpec.WorktreePath == "" {
+			t.Fatalf("expected unlocked interrupted worktree run: %+v", status)
+		}
+		spec := status.WorkspaceSpec
+		before := run.files(t)
+		cpBefore := readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))
+
+		var failure struct{ Error workflow.ErrorInfo }
+		runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id)
+		if failure.Error.Code != "run_interrupted" {
+			t.Fatalf("interrupted cleanup result = %+v, want run_interrupted", failure)
+		}
+		assertUnchangedWorktreeRun(t, run, repo, spec, base, before, cpBefore)
+
+		done, code := run.resume(t, paused.Interrupt.InterruptID, "--decision=approve", "--summary=Approved")
+		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+
+		var cleaned runCleanupResult
+		runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id)
+		if !cleaned.OK || cleaned.WorktreePath != spec.WorktreePath || cleaned.Branch != spec.Branch || cleaned.WorktreeCleanedAt.IsZero() {
+			t.Fatalf("cleanup after completed = %+v", cleaned)
+		}
+		assertWorktreeFixtureAbsent(t, spec.WorktreePath)
+		runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id)
+		if worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch) != base ||
+			worktreeFixtureGit(t, repo, "rev-parse", "HEAD") != base {
+			t.Fatal("cleanup moved the delivery branch or main HEAD")
+		}
+	})
+
+	t.Run("interrupted rejects cleanup until formal abort then allows cleanup and guards lock and path", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		repo, base := initWorktreeFixtureRepo(t)
+		paused, code := run.run(t, "--reviewer-mode=external", "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
+		assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
+		status, code := run.status(t)
+		if code != 0 || status.WorkspaceSpec.WorktreePath == "" {
+			t.Fatalf("expected worktree pause: %+v", status)
+		}
+		spec := status.WorkspaceSpec
+		before := run.files(t)
+		cpBefore := readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))
+
+		arguments := []string{"runs", "cleanup", "--run-id", run.id}
+		var failure struct{ Error workflow.ErrorInfo }
+		runProcessDiscovery(t, binary, 1, &failure, arguments...)
+		if failure.Error.Code != "run_interrupted" {
+			t.Fatalf("interrupted cleanup result = %+v, want run_interrupted", failure)
+		}
+		assertUnchangedWorktreeRun(t, run, repo, spec, base, before, cpBefore)
+
+		aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort", "--reason=user abandoned")
+		assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
+
+		store, err := storage.New(run.stateDir, "csm-p7a-v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := store.LockRun(run.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { lock.Close() })
+		runProcessDiscovery(t, binary, 1, &failure, arguments...)
+		if failure.Error.Code != "run_locked" {
+			t.Fatalf("locked cleanup result = %+v", failure)
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		saved := spec.WorktreePath + "-moved"
+		if err := os.Rename(spec.WorktreePath, saved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(repo, spec.WorktreePath); err != nil {
+			t.Fatal(err)
+		}
+		before = run.files(t)
+		cpBefore = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))
+		runProcessDiscovery(t, binary, 1, &failure, arguments...)
+		if failure.Error.Code != "git_state_violation" {
+			t.Fatalf("cleanup accepted an unmanaged path: %+v", failure)
+		}
+		run.checkFiles(t, before)
+		if !bytes.Equal(cpBefore, readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))) {
+			t.Fatal("rejected unsafe cleanup modified checkpoints.json")
+		}
+		if err := os.Remove(spec.WorktreePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(saved, spec.WorktreePath); err != nil {
+			t.Fatal(err)
+		}
+
+		var cleaned runCleanupResult
+		runProcessDiscovery(t, binary, 0, &cleaned, arguments...)
+		assertWorktreeFixtureAbsent(t, spec.WorktreePath)
+		runProcessDiscovery(t, binary, 0, &cleaned, arguments...)
+		status, code = run.status(t)
+		if code != 0 || status.Status != workflow.StatusAborted || status.WorktreeCleanedAt != cleaned.WorktreeCleanedAt {
+			t.Fatalf("cleanup metadata lost on aborted run: %+v", status)
+		}
+		if worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch) != base ||
+			worktreeFixtureGit(t, repo, "rev-parse", "HEAD") != base {
+			t.Fatal("cleanup moved the delivery branch or main HEAD")
+		}
+	})
+
+	t.Run("running locked and unlocked crash leftover reject cleanup", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		repo, base := initWorktreeFixtureRepo(t)
+		paused, code := run.run(t, "--reviewer-mode=external", "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
+		assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
+		status, code := run.status(t)
+		if code != 0 {
+			t.Fatalf("status failed: %+v", status)
+		}
+		spec := status.WorkspaceSpec
+		store, err := storage.New(run.stateDir, "csm-p7a-v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := store.LockRun(run.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { lock.Close() })
+		if err := store.MarkRunning(run.id); err != nil {
+			t.Fatal(err)
+		}
+		before := run.files(t)
+		cpBefore := readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))
+		var failure struct{ Error workflow.ErrorInfo }
+		runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id)
+		if failure.Error.Code != "run_locked" {
+			t.Fatalf("locked running cleanup result = %+v", failure)
+		}
+		assertUnchangedWorktreeRun(t, run, repo, spec, base, before, cpBefore)
+
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		before = run.files(t)
+		cpBefore = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))
+		runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id)
+		if failure.Error.Code != "run_running" {
+			t.Fatalf("abandoned running cleanup result = %+v", failure)
+		}
+		assertUnchangedWorktreeRun(t, run, repo, spec, base, before, cpBefore)
+	})
+
+	t.Run("non-terminal allowlist rejects pending and unknown status", func(t *testing.T) {
+		for _, tc := range []struct {
+			status   workflow.Status
+			wantCode string
+			wantOK   bool
+		}{
+			{workflow.StatusPending, "cleanup_not_allowed", false},
+			{workflow.StatusRunning, "run_running", false},
+			{workflow.StatusInterrupted, "run_interrupted", false},
+			{workflow.Status(""), "cleanup_not_allowed", false},
+			{workflow.Status("custom_active"), "cleanup_not_allowed", false},
+			{workflow.StatusCompleted, "", true},
+			{workflow.StatusAborted, "", true},
+			{workflow.StatusVerifyReworkBudgetExhausted, "", true},
+			{workflow.StatusReviewReworkBudgetExhausted, "", true},
+			{workflow.StatusReplanBudgetExhausted, "", true},
+			{workflow.StatusMaxStepsExceeded, "", true},
+			{workflow.StatusFailed, "", true},
+			{workflow.StatusTimedOut, "", true},
+			{workflow.StatusCanceled, "", true},
+			{workflow.StatusPausedLimit, "", true},
+		} {
+			code, _, ok := cleanupStatusAllowed(tc.status)
+			if ok != tc.wantOK || code != tc.wantCode {
+				t.Fatalf("cleanupStatusAllowed(%q) = (%q, %t), want (%q, %t)", tc.status, code, ok, tc.wantCode, tc.wantOK)
+			}
+		}
+		for _, statusValue := range []workflow.Status{workflow.StatusPending, workflow.Status("custom_active")} {
+			t.Run(string(statusValue), func(t *testing.T) {
+				run := newProcessRun(t, binary)
+				repo, base := initWorktreeFixtureRepo(t)
+				done, code := run.run(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
+				assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+				status, code := run.status(t)
+				if code != 0 {
+					t.Fatalf("status failed: %+v", status)
+				}
+				spec := status.WorkspaceSpec
+				metaPath := filepath.Join(run.stateDir, run.id, "run.json")
+				var meta storage.RunMetadata
+				if err := json.Unmarshal(readExecutorFile(t, metaPath), &meta); err != nil {
+					t.Fatal(err)
+				}
+				meta.Status = statusValue
+				meta.StateSnapshot.Status = statusValue
+				encoded, err := json.MarshalIndent(meta, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeWorktreeFixtureFile(t, metaPath, string(encoded)+"\n")
+
+				metaBefore := readExecutorFile(t, metaPath)
+				cpBefore := readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))
+				var failure struct{ Error workflow.ErrorInfo }
+				runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id)
+				if failure.Error.Code != "invalid_run_state" {
+					t.Fatalf("cleanup for %q result = %+v, want invalid_run_state", statusValue, failure)
+				}
+				if !bytes.Equal(metaBefore, readExecutorFile(t, metaPath)) {
+					t.Fatal("rejected cleanup modified run.json")
+				}
+				if !bytes.Equal(cpBefore, readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))) {
+					t.Fatal("rejected cleanup modified checkpoints.json")
+				}
+				if info, err := os.Lstat(spec.WorktreePath); err != nil || !info.IsDir() {
+					t.Fatalf("rejected cleanup changed worktree directory %q: %v", spec.WorktreePath, err)
+				}
+				if got := worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch); got != base {
+					t.Fatalf("rejected cleanup moved delivery branch %q to %s, want %s", spec.Branch, got, base)
+				}
+			})
+		}
+	})
+
+	t.Run("all allowed terminal statuses permit cleanup", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			args     []string
+			wantExit int
+			status   workflow.Status
+		}{
+			{"verify_rework_budget_exhausted", []string{"--mock-scenario=verify_budget_exhausted"}, 2, workflow.StatusVerifyReworkBudgetExhausted},
+			{"review_rework_budget_exhausted", []string{"--mock-scenario=review_budget_exhausted"}, 2, workflow.StatusReviewReworkBudgetExhausted},
+			{"replan_budget_exhausted", []string{"--mock-scenario=replan_budget_exhausted"}, 2, workflow.StatusReplanBudgetExhausted},
+			{"max_steps_exceeded", []string{"--max-steps=2"}, 2, workflow.StatusMaxStepsExceeded},
+			{"failed", []string{"--fake-executor-scenario=env_error"}, 1, workflow.StatusFailed},
+			{"timed_out", []string{"--fake-executor-scenario=idle_timeout", "--builder-idle-timeout=300ms"}, 124, workflow.StatusTimedOut},
+			{"paused_limit", []string{"--fake-executor-scenario=paused_limit"}, 2, workflow.StatusPausedLimit},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				run := newProcessRun(t, binary)
+				repo, base := initWorktreeFixtureRepo(t)
+				args := append([]string{"--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree"}, tc.args...)
+				done, code := run.run(t, args...)
+				assertProcessTerminal(t, done, code, tc.wantExit, tc.status)
+				status, code := run.status(t)
+				if code != 0 || status.Status != tc.status {
+					t.Fatalf("status before cleanup (%s) exit %d: %+v", tc.name, code, status)
+				}
+				spec := status.WorkspaceSpec
+				var cleaned runCleanupResult
+				runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id)
+				if !cleaned.OK || cleaned.WorktreePath != spec.WorktreePath || cleaned.Branch != spec.Branch || cleaned.WorktreeCleanedAt.IsZero() {
+					t.Fatalf("cleanup for %s = %+v", tc.name, cleaned)
+				}
+				assertWorktreeFixtureAbsent(t, spec.WorktreePath)
+				if worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch) != base {
+					t.Fatalf("cleanup for %s moved or deleted delivery branch", tc.name)
+				}
+			})
+		}
+
+		t.Run("canceled", func(t *testing.T) {
 			run := newProcessRun(t, binary)
 			repo, base := initWorktreeFixtureRepo(t)
-			paused, code := run.run(t, "--reviewer-mode=external", "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
-			assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
+			active := startAtBuilder(t, binary, "run", "--state-dir", run.stateDir, "--run-id", run.id,
+				"--task", "Cancel worktree fixture", "--builder-executor=fake", "--workspace", repo,
+				"--workspace-mode=worktree", "--fake-executor-scenario=cancel_with_grandchild")
+			artifact := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-fake")
+			waitForExecutorCondition(t, "fake grandchild to start in worktree", func() bool {
+				data, err := os.ReadFile(filepath.Join(artifact, "stdout.log"))
+				return err == nil && strings.Contains(string(data), "fake grandchild ready")
+			})
+			if err := active.cmd.Process.Signal(os.Interrupt); err != nil {
+				t.Fatal(err)
+			}
+			<-active.done
+			done := decodeResult(t, &active.stdout)
+			assertProcessTerminal(t, done, processExitCode(t, active.waitErr), 130, workflow.StatusCanceled)
 			status, code := run.status(t)
-			if code != 0 || status.WorkspaceSpec.WorktreePath == "" || status.CodeCheckpoint == nil ||
-				!status.CodeCheckpoint.EmptyDiff || status.CodeCheckpoint.CommitSHA != base {
-				t.Fatalf("expected worktree pause: %+v", status)
+			if code != 0 || status.Status != workflow.StatusCanceled {
+				t.Fatalf("canceled status exit %d: %+v", code, status)
 			}
 			spec := status.WorkspaceSpec
-			store, err := storage.New(run.stateDir, "csm-p7a-v1")
-			if err != nil {
-				t.Fatal(err)
-			}
-			lock, err := store.LockRun(run.id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { lock.Close() })
-			arguments := []string{"runs", "cleanup", "--run-id", run.id}
-			var failure struct{ Error workflow.ErrorInfo }
-			runProcessDiscovery(t, binary, 1, &failure, arguments...)
-			if failure.Error.Code != "run_locked" {
-				t.Fatalf("locked cleanup result = %+v", failure)
-			}
-			if scenario == "running" {
-				if err := store.MarkRunning(run.id); err != nil {
-					t.Fatal(err)
-				}
-				if err := lock.Close(); err != nil {
-					t.Fatal(err)
-				}
-				before := run.files(t)
-				runProcessDiscovery(t, binary, 1, &failure, arguments...)
-				if failure.Error.Code != "run_running" {
-					t.Fatalf("running cleanup result = %+v", failure)
-				}
-				run.checkFiles(t, before)
-				return
-			}
-			if err := lock.Close(); err != nil {
-				t.Fatal(err)
-			}
-			saved := spec.WorktreePath + "-moved"
-			if err := os.Rename(spec.WorktreePath, saved); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(repo, spec.WorktreePath); err != nil {
-				t.Fatal(err)
-			}
-			before := run.files(t)
-			runProcessDiscovery(t, binary, 1, &failure, arguments...)
-			if failure.Error.Code != "git_state_violation" {
-				t.Fatalf("cleanup accepted an unmanaged path: %+v", failure)
-			}
-			run.checkFiles(t, before)
-			if err := os.Remove(spec.WorktreePath); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Rename(saved, spec.WorktreePath); err != nil {
-				t.Fatal(err)
-			}
 			var cleaned runCleanupResult
-			runProcessDiscovery(t, binary, 0, &cleaned, arguments...)
-			assertWorktreeFixtureAbsent(t, spec.WorktreePath)
-			runProcessDiscovery(t, binary, 0, &cleaned, arguments...)
-			before = run.files(t)
-			rejected, code := run.resume(t, paused.Interrupt.InterruptID, "--decision=approve", "--summary=Approve")
-			assertRejected(t, rejected, code, "invalid_run_state")
-			run.checkFiles(t, before)
-			aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort")
-			assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
-			status, code = run.status(t)
-			if code != 0 || status.Status != workflow.StatusAborted || status.WorktreeCleanedAt != cleaned.WorktreeCleanedAt {
-				t.Fatalf("aborting the cleaned run lost cleanup metadata: %+v", status)
+			runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id)
+			if !cleaned.OK || cleaned.WorktreeCleanedAt.IsZero() {
+				t.Fatalf("cleanup for canceled = %+v", cleaned)
 			}
-			if worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch) != base ||
-				worktreeFixtureGit(t, repo, "rev-parse", "HEAD") != base {
-				t.Fatal("cleanup moved the delivery branch or main HEAD")
+			assertWorktreeFixtureAbsent(t, spec.WorktreePath)
+			if worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+spec.Branch) != base {
+				t.Fatal("cleanup for canceled moved or deleted delivery branch")
 			}
 		})
-	}
+	})
+}
+
+func testWorktreeCheckpointRefGCProtection(t *testing.T, binary string) {
+	t.Run("rolled back and empty-diff checkpoints survive reflog expire, GC, cleanup, and branch delete", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, `
+if [ ! -f "$0.step" ]; then
+	printf '1' > "$0.step"
+	printf 'first plan code\n' > feature.txt
+elif [ "$(cat "$0.step")" = "1" ]; then
+	printf '2' > "$0.step"
+	# Second build after rollback to base produces an empty-diff checkpoint on base.
+fi
+`+successfulCodexVersionFixtureBuild)
+		repo, base := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
+		plan1, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessPause(t, plan1, code, workflow.InterruptPlanRequired, 1, 0)
+		rev1, code := run.resumeWorktree(t, plan1, "--plan-json", externalPlanJSON)
+		assertProcessPause(t, rev1, code, workflow.InterruptReviewRequired, 1, 1)
+		if rev1.State.CodeCheckpoint == nil || rev1.State.CodeCheckpoint.GitRef != workflow.CodeCheckpointRef(run.id, "cp-001") {
+			t.Fatalf("cp-001 missing private git_ref: %+v", rev1.State.CodeCheckpoint)
+		}
+		cp1SHA := rev1.State.CodeCheckpoint.CommitSHA
+
+		rolled, code := run.resumeWorktree(t, rev1, "--decision=replan", "--summary=Redo", "--rollback-to=base")
+		assertProcessPause(t, rolled, code, workflow.InterruptPlanRequired, 2, 2)
+		rev2, code := run.resumeWorktree(t, rolled, "--plan-json", externalPlanJSON)
+		assertProcessPause(t, rev2, code, workflow.InterruptReviewRequired, 2, 3)
+		if rev2.State.CodeCheckpoint == nil || !rev2.State.CodeCheckpoint.EmptyDiff ||
+			rev2.State.CodeCheckpoint.CommitSHA != base ||
+			rev2.State.CodeCheckpoint.GitRef != workflow.CodeCheckpointRef(run.id, "cp-002") {
+			t.Fatalf("empty-diff cp-002 missing private git_ref: %+v", rev2.State.CodeCheckpoint)
+		}
+		done, code := run.resumeWorktree(t, rev2, "--decision=approve", "--summary=Approved")
+		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+
+		var cleaned runCleanupResult
+		runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id)
+		assertWorktreeFixtureAbsent(t, cleaned.WorktreePath)
+
+		// Delete the delivery branch, expire all reflogs, and aggressively prune unreachable objects.
+		worktreeFixtureGit(t, repo, "branch", "-D", cleaned.Branch)
+		worktreeFixtureGit(t, repo, "reflog", "expire", "--expire-unreachable=now", "--all")
+		worktreeFixtureGit(t, repo, "gc", "--prune=now", "--quiet")
+
+		if got := worktreeFixtureGit(t, repo, "rev-parse", "--verify", workflow.CodeCheckpointRef(run.id, "cp-001")+"^{commit}"); got != cp1SHA {
+			t.Fatalf("cp-001 ref after GC = %q, want %q", got, cp1SHA)
+		}
+		if got := worktreeFixtureGit(t, repo, "rev-parse", "--verify", workflow.CodeCheckpointRef(run.id, "cp-002")+"^{commit}"); got != base {
+			t.Fatalf("cp-002 empty-diff ref after GC = %q, want %q", got, base)
+		}
+		status, code := run.status(t)
+		if code != 0 || status.Status != workflow.StatusCompleted || status.CodeCheckpoint == nil || status.CodeCheckpoint.ID != "cp-002" {
+			t.Fatalf("status after branch delete + GC exit %d: %+v", code, status)
+		}
+		var manifest workflow.CodeCheckpointManifest
+		runProcessDiscovery(t, binary, 0, &manifest, "runs", "checkpoints", "--run-id", run.id)
+		if len(manifest.Checkpoints) != 2 || manifest.Checkpoints[0].Status != workflow.CodeCheckpointRolledBack ||
+			manifest.Checkpoints[0].GitRef != workflow.CodeCheckpointRef(run.id, "cp-001") ||
+			manifest.Checkpoints[1].GitRef != workflow.CodeCheckpointRef(run.id, "cp-002") {
+			t.Fatalf("manifest after GC = %+v", manifest)
+		}
+		var diff runDiffResult
+		runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id, "--from", "base", "--to", "cp-001")
+		if diff.FromSHA != base || diff.ToSHA != cp1SHA || !strings.Contains(diff.Patch, "+first plan code") {
+			t.Fatalf("rolled-back cp-001 diff after GC = %+v", diff)
+		}
+	})
+
+	t.Run("orphan or tampered checkpoint ref fails closed without forging metadata", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			tamper func(*testing.T, string, string, string, string)
+		}{
+			{"orphan ref from incomplete publish", func(t *testing.T, repo, runID, _, cp1SHA string) {
+				worktreeFixtureGit(t, repo, "update-ref", workflow.CodeCheckpointRef(runID, "cp-002"), cp1SHA)
+			}},
+			{"deleted pinned ref", func(t *testing.T, repo, runID, _, _ string) {
+				worktreeFixtureGit(t, repo, "update-ref", "-d", workflow.CodeCheckpointRef(runID, "cp-001"))
+			}},
+			{"repointed pinned ref", func(t *testing.T, repo, runID, base, _ string) {
+				worktreeFixtureGit(t, repo, "update-ref", workflow.CodeCheckpointRef(runID, "cp-001"), base)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				run, fixture := newWorktreeFixtureRun(t, binary, "printf 'code\\n' > a.txt\n"+successfulCodexVersionFixtureBuild)
+				repo, base := initWorktreeFixtureRepo(t)
+				args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external")
+				paused, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+				assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
+				cp1SHA := paused.State.CodeCheckpoint.CommitSHA
+
+				tc.tamper(t, repo, run.id, base, cp1SHA)
+				before := run.files(t)
+				cpBefore := readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))
+				rejected, code := run.resumeWorktree(t, paused, "--decision=approve", "--summary=Approve")
+				assertRejected(t, rejected, code, "git_state_violation")
+				run.checkFiles(t, before)
+				if !bytes.Equal(cpBefore, readExecutorFile(t, filepath.Join(run.stateDir, run.id, "checkpoints.json"))) {
+					t.Fatal("failed resume modified checkpoints.json")
+				}
+				failed, code := run.status(t)
+				if code != 1 || failed.Error == nil || failed.Error.Code != "git_state_violation" {
+					t.Fatalf("status accepted %s: %+v", tc.name, failed)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy schema 6 run without git_ref stays readable and fails closed if GC pruned", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, `
+if [ ! -f "$0.step" ]; then
+	printf '1' > "$0.step"
+	printf 'legacy rolled back\n' > legacy.txt
+else
+	printf 'legacy final\n' > final.txt
+fi
+`+successfulCodexVersionFixtureBuild)
+		repo, base := initWorktreeFixtureRepo(t)
+		args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
+		plan1, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		assertProcessPause(t, plan1, code, workflow.InterruptPlanRequired, 1, 0)
+		rev1, code := run.resumeWorktree(t, plan1, "--plan-json", externalPlanJSON)
+		assertProcessPause(t, rev1, code, workflow.InterruptReviewRequired, 1, 1)
+		rolled, code := run.resumeWorktree(t, rev1, "--decision=replan", "--summary=Redo", "--rollback-to=base")
+		assertProcessPause(t, rolled, code, workflow.InterruptPlanRequired, 2, 2)
+		rev2, code := run.resumeWorktree(t, rolled, "--plan-json", externalPlanJSON)
+		assertProcessPause(t, rev2, code, workflow.InterruptReviewRequired, 2, 3)
+		done, code := run.resumeWorktree(t, rev2, "--decision=approve", "--summary=Approved")
+		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+
+		// Rewrite persisted run into an exact pre-ref schema 6 layout: no git_ref fields and no refs/csm/<run_id>/checkpoints/*.
+		cpPath := filepath.Join(run.stateDir, run.id, "checkpoints.json")
+		var manifest workflow.CodeCheckpointManifest
+		if err := json.Unmarshal(readExecutorFile(t, cpPath), &manifest); err != nil {
+			t.Fatal(err)
+		}
+		for i := range manifest.Checkpoints {
+			worktreeFixtureGit(t, repo, "update-ref", "-d", manifest.Checkpoints[i].GitRef)
+			manifest.Checkpoints[i].GitRef = ""
+		}
+		cpData, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cpData = append(cpData, '\n')
+		writeWorktreeFixtureFile(t, cpPath, string(cpData))
+		sum := sha256.Sum256(cpData)
+		metaPath := filepath.Join(run.stateDir, run.id, "run.json")
+		var meta storage.RunMetadata
+		if err := json.Unmarshal(readExecutorFile(t, metaPath), &meta); err != nil {
+			t.Fatal(err)
+		}
+		meta.CodeCheckpointsSHA256 = hex.EncodeToString(sum[:])
+		metaData, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeWorktreeFixtureFile(t, metaPath, string(metaData)+"\n")
+
+		// While the unpinned commit is still in reflogs, legacy inspection and diff continue to work without forging refs.
+		status, code := run.status(t)
+		if code != 0 || status.Status != workflow.StatusCompleted {
+			t.Fatalf("legacy schema 6 status exit %d: %+v", code, status)
+		}
+		var diff runDiffResult
+		runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id, "--from", "base", "--to", "cp-001")
+		if !strings.Contains(diff.Patch, "+legacy rolled back") {
+			t.Fatalf("legacy diff before GC = %+v", diff)
+		}
+		if refs := worktreeFixtureGit(t, repo, "for-each-ref", "refs/csm/"+run.id+"/"); refs != "" {
+			t.Fatalf("inspection fabricated refs for legacy run: %s", refs)
+		}
+
+		// After reflog expiry + GC prunes the unpinned rolled-back commit, diff fails closed cleanly while metadata remains readable.
+		worktreeFixtureGit(t, repo, "reflog", "expire", "--expire-unreachable=now", "--all")
+		worktreeFixtureGit(t, repo, "gc", "--prune=now", "--quiet")
+		var loaded workflow.CodeCheckpointManifest
+		runProcessDiscovery(t, binary, 0, &loaded, "runs", "checkpoints", "--run-id", run.id)
+		if len(loaded.Checkpoints) != 2 || loaded.Checkpoints[0].GitRef != "" {
+			t.Fatalf("legacy manifest after GC = %+v", loaded)
+		}
+		var failure struct{ Error workflow.ErrorInfo }
+		runProcessDiscovery(t, binary, 1, &failure, "runs", "diff", "--run-id", run.id, "--from", "base", "--to", "cp-001")
+		if failure.Error.Code != "git_diff" || !strings.Contains(failure.Error.Message, "pruned by Git GC") {
+			t.Fatalf("expected clear GC-pruned diff error for legacy unpinned cp-001, got %+v", failure)
+		}
+		// Active delivered cp-002 is still reachable from refs/heads/csm/<run_id>.
+		runProcessDiscovery(t, binary, 0, &diff, "runs", "diff", "--run-id", run.id, "--from", "base", "--to", "cp-002")
+		if !strings.Contains(diff.Patch, "+legacy final") {
+			t.Fatalf("legacy active cp-002 diff after GC = %+v", diff)
+		}
+		_ = base
+	})
 }
 
 func newWorktreeFixtureRun(t *testing.T, binary, script string) (processRun, string) {

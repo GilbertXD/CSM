@@ -62,6 +62,26 @@ const (
 	StatusPausedLimit                 Status = "paused_limit"
 )
 
+// AllowsWorktreeCleanup reports whether a run in this status has reached a
+// terminal state whose managed worktree may be removed.
+func (s Status) AllowsWorktreeCleanup() bool {
+	switch s {
+	case StatusCompleted,
+		StatusAborted,
+		StatusVerifyReworkBudgetExhausted,
+		StatusReviewReworkBudgetExhausted,
+		StatusReplanBudgetExhausted,
+		StatusMaxStepsExceeded,
+		StatusFailed,
+		StatusTimedOut,
+		StatusCanceled,
+		StatusPausedLimit:
+		return true
+	default:
+		return false
+	}
+}
+
 // CodedError carries a stable workflow error code across integration layers.
 type CodedError interface {
 	error

@@ -170,6 +170,9 @@ func (m CodeCheckpointManifest) Validate(runID string) error {
 			len(cp.CommitSHA) != len(m.BaseCommit) || cp.EmptyDiff != (cp.CommitSHA == cp.ParentSHA) {
 			return fmt.Errorf("invalid code checkpoint at position %d", i+1)
 		}
+		if cp.GitRef != "" && cp.GitRef != CodeCheckpointRef(runID, cp.ID) {
+			return fmt.Errorf("code checkpoint %s has invalid git ref %q", cp.ID, cp.GitRef)
+		}
 		if _, ok := knownCommits[cp.ParentSHA]; !ok {
 			return fmt.Errorf("code checkpoint %s has an unknown parent commit", cp.ID)
 		}

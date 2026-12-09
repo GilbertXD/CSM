@@ -52,6 +52,14 @@ type DiffResult struct {
 	DiffStat DiffStat
 }
 
+// CheckpointRef describes an expected private Git ref pinning a code checkpoint.
+// An empty Ref represents a legacy schema 6 checkpoint created before ref pinning.
+type CheckpointRef struct {
+	ID        string
+	Ref       string
+	CommitSHA string
+}
+
 type GitStateViolationError struct {
 	Reason string
 }
@@ -60,9 +68,25 @@ func (e *GitStateViolationError) Error() string   { return "git_state_violation:
 func (*GitStateViolationError) ErrorCode() string { return "git_state_violation" }
 
 var (
-	runIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-	commitPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+	runIDPattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	checkpointIDPattern = regexp.MustCompile(`^cp-[0-9]{3,}$`)
+	commitPattern       = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 )
+
+// CheckpointRefName returns the private Git ref for one run's code checkpoint.
+func CheckpointRefName(runID, checkpointID string) (string, error) {
+	if !runIDPattern.MatchString(runID) {
+		return "", fmt.Errorf("invalid run ID %q", runID)
+	}
+	if !checkpointIDPattern.MatchString(checkpointID) || strings.TrimLeft(checkpointID[3:], "0") == "" {
+		return "", fmt.Errorf("invalid code checkpoint ID %q", checkpointID)
+	}
+	return "refs/csm/" + runID + "/checkpoints/" + checkpointID, nil
+}
+
+func checkpointRefPrefix(runID string) string {
+	return "refs/csm/" + runID + "/checkpoints/"
+}
 
 func InspectRepo(ctx context.Context, dir string) (RepoInfo, error) {
 	root, err := gitLine(ctx, dir, "rev-parse", "--show-toplevel")
@@ -126,6 +150,13 @@ func CreateWorktree(ctx context.Context, repoRoot, runDir, runID, baseCommit str
 	}
 	if err := requireCommit(ctx, root, baseCommit); err != nil {
 		return WorktreeSpec{}, fmt.Errorf("validate base commit: %w", err)
+	}
+	existingRefs, err := git(ctx, root, "for-each-ref", "--format=%(refname)", "refs/csm/"+runID+"/")
+	if err != nil {
+		return WorktreeSpec{}, fmt.Errorf("inspect existing checkpoint refs: %w", err)
+	}
+	if len(bytes.TrimSpace(existingRefs)) != 0 {
+		return WorktreeSpec{}, fmt.Errorf("private checkpoint refs already exist for run %q", runID)
 	}
 	// Git checks that the branch is new with -b, including concurrent additions.
 	if _, err := git(ctx, root, "worktree", "add", "-b", spec.Branch, spec.WorktreePath, baseCommit); err != nil {
@@ -230,6 +261,7 @@ type GitStateSnapshot struct {
 	gitFileDigest   [sha256.Size]byte
 	headLog         [sha256.Size]byte
 	branchLog       [sha256.Size]byte
+	checkpointRefs  [sha256.Size]byte
 }
 
 func CaptureGitState(ctx context.Context, spec WorktreeSpec, expectedHEAD string) (GitStateSnapshot, error) {
@@ -242,8 +274,9 @@ func (before GitStateSnapshot) VerifyUnchanged(ctx context.Context, spec Worktre
 		return err
 	}
 	if !os.SameFile(before.gitFile, after.gitFile) || !os.SameFile(before.gitDir, after.gitDir) ||
-		before.gitFileDigest != after.gitFileDigest || before.headLog != after.headLog || before.branchLog != after.branchLog {
-		return gitViolation("worktree Git identity or reflog changed during Builder execution")
+		before.gitFileDigest != after.gitFileDigest || before.headLog != after.headLog ||
+		before.branchLog != after.branchLog || before.checkpointRefs != after.checkpointRefs {
+		return gitViolation("worktree Git identity, reflog, or checkpoint refs changed during Builder execution")
 	}
 	return nil
 }
@@ -273,10 +306,104 @@ func captureGitState(ctx context.Context, spec WorktreeSpec, expectedHEAD string
 	if err != nil {
 		return GitStateSnapshot{}, gitViolation("read worktree branch reflog: %v", err)
 	}
+	cpRefs, err := git(ctx, spec.RepoRoot, "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/csm/"+spec.RunID+"/")
+	if err != nil {
+		return GitStateSnapshot{}, gitViolation("read private checkpoint refs: %v", err)
+	}
 	return GitStateSnapshot{
 		gitFile: gitFile, gitDir: gitDir, gitFileDigest: sha256.Sum256(pointer),
 		headLog: sha256.Sum256(headLog), branchLog: sha256.Sum256(branchLog),
+		checkpointRefs: sha256.Sum256(cpRefs),
 	}, nil
+}
+
+// CreateCheckpointRef atomically creates a private GC-protecting ref for a code
+// checkpoint commit. It fails closed if the ref already exists.
+func CreateCheckpointRef(ctx context.Context, spec WorktreeSpec, checkpointID, commitSHA string) (string, error) {
+	ref, err := CheckpointRefName(spec.RunID, checkpointID)
+	if err != nil {
+		return "", err
+	}
+	if !isCanonicalDir(spec.RepoRoot) {
+		return "", gitViolation("invalid repository root %q", spec.RepoRoot)
+	}
+	if err := requireCommit(ctx, spec.RepoRoot, commitSHA); err != nil {
+		return "", fmt.Errorf("validate checkpoint commit: %w", err)
+	}
+	if _, err := git(ctx, spec.RepoRoot, "update-ref", ref, commitSHA, ""); err != nil {
+		return "", gitViolation("create checkpoint ref %q: %v", ref, err)
+	}
+	resolved, err := gitLine(ctx, spec.RepoRoot, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil {
+		return "", gitViolation("verify checkpoint ref %q: %v", ref, err)
+	}
+	if resolved != commitSHA {
+		return "", gitViolation("checkpoint ref %q resolves to %s, expected %s", ref, resolved, commitSHA)
+	}
+	return ref, nil
+}
+
+// VerifyCheckpointRefs confirms that every ref-pinned checkpoint in the manifest
+// resolves strictly to its recorded commit SHA and that no undocumented refs
+// exist under refs/csm/<run_id>/checkpoints/. Legacy checkpoints with an empty
+// Ref do not require a Git ref.
+func VerifyCheckpointRefs(ctx context.Context, spec WorktreeSpec, expected []CheckpointRef) error {
+	if !runIDPattern.MatchString(spec.RunID) {
+		return gitViolation("invalid run ID %q", spec.RunID)
+	}
+	if !isCanonicalDir(spec.RepoRoot) {
+		return gitViolation("invalid repository root %q", spec.RepoRoot)
+	}
+	prefix := checkpointRefPrefix(spec.RunID)
+	output, err := git(ctx, spec.RepoRoot, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", prefix)
+	if err != nil {
+		return gitViolation("list checkpoint refs under %q: %v", prefix, err)
+	}
+	type refTarget struct {
+		sha  string
+		kind string
+	}
+	actual := make(map[string]refTarget)
+	for _, line := range strings.Split(strings.TrimSuffix(string(output), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\x00")
+		if len(parts) != 3 {
+			return gitViolation("unexpected checkpoint ref record %q", line)
+		}
+		actual[parts[0]] = refTarget{sha: parts[1], kind: parts[2]}
+	}
+	accounted := make(map[string]struct{}, len(expected))
+	for _, item := range expected {
+		wantRef, err := CheckpointRefName(spec.RunID, item.ID)
+		if err != nil {
+			return gitViolation("invalid expected checkpoint %q: %v", item.ID, err)
+		}
+		if item.Ref == "" {
+			continue
+		}
+		if item.Ref != wantRef {
+			return gitViolation("checkpoint %s has unexpected git ref %q, expected %q", item.ID, item.Ref, wantRef)
+		}
+		if !commitPattern.MatchString(item.CommitSHA) {
+			return gitViolation("checkpoint %s has invalid commit SHA %q", item.ID, item.CommitSHA)
+		}
+		target, ok := actual[item.Ref]
+		if !ok {
+			return gitViolation("missing checkpoint ref %q for %s (%s)", item.Ref, item.ID, item.CommitSHA)
+		}
+		if target.kind != "commit" || target.sha != item.CommitSHA {
+			return gitViolation("checkpoint ref %q points to %s (%s), expected commit %s", item.Ref, target.sha, target.kind, item.CommitSHA)
+		}
+		accounted[item.Ref] = struct{}{}
+	}
+	for ref := range actual {
+		if _, ok := accounted[ref]; !ok {
+			return gitViolation("unexpected checkpoint ref %q is not recorded in checkpoints.json", ref)
+		}
+	}
+	return nil
 }
 
 func CommitCheckpoint(ctx context.Context, spec WorktreeSpec, expectedHEAD, message string) (CommitResult, error) {
@@ -474,6 +601,12 @@ func gitStatus(ctx context.Context, path string) ([]byte, error) {
 func gitDiff(ctx context.Context, spec WorktreeSpec, fromSHA, toSHA string, options ...string) ([]byte, error) {
 	if !commitPattern.MatchString(fromSHA) || !commitPattern.MatchString(toSHA) {
 		return nil, errors.New("diff endpoints must be full commit SHAs")
+	}
+	if err := requireCommit(ctx, spec.RepoRoot, fromSHA); err != nil {
+		return nil, fmt.Errorf("commit %s is unavailable in Git repository (it may have been pruned by Git GC): %w", fromSHA, err)
+	}
+	if err := requireCommit(ctx, spec.RepoRoot, toSHA); err != nil {
+		return nil, fmt.Errorf("commit %s is unavailable in Git repository (it may have been pruned by Git GC): %w", toSHA, err)
 	}
 	args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--find-renames", "--ignore-submodules=none"}
 	args = append(args, options...)

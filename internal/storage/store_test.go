@@ -551,6 +551,65 @@ func newWorktreeSnapshot(t *testing.T, store *Store) (RunMetadata, workflow.Exec
 	return run, trace, manifest
 }
 
+func TestMarkWorktreeCleanedTerminalAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		status  workflow.Status
+		wantErr string
+	}{
+		{workflow.StatusRunning, "terminal run status"},
+		{workflow.StatusInterrupted, "terminal run status"},
+		{workflow.StatusPending, "unsupported persisted run status"},
+		{workflow.Status("unknown"), "unsupported persisted run status"},
+	} {
+		t.Run("reject_"+string(tc.status), func(t *testing.T) {
+			store, _ := createTestRun(t)
+			run, trace, _ := newWorktreeSnapshot(t, store)
+			run.Status = tc.status
+			if tc.status != workflow.StatusInterrupted {
+				run.PendingInterrupt = nil
+			}
+			if err := store.Commit(run, trace); err != nil {
+				t.Fatal(err)
+			}
+			before := runFiles(t, store)
+			if err := store.MarkWorktreeCleaned(testRunID); err == nil {
+				t.Fatalf("MarkWorktreeCleaned accepted non-terminal status %q", tc.status)
+			}
+			if !reflect.DeepEqual(runFiles(t, store), before) {
+				t.Fatalf("rejected MarkWorktreeCleaned modified run files for %q", tc.status)
+			}
+			changeMetadata(func(meta *RunMetadata) { meta.WorktreeCleanedAt = time.Now().UTC() })(t, store)
+			if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("LoadStatus accepted WorktreeCleanedAt on non-terminal status %q: %v (want %q)", tc.status, err, tc.wantErr)
+			}
+		})
+	}
+	for _, status := range []workflow.Status{
+		workflow.StatusCompleted, workflow.StatusAborted, workflow.StatusFailed,
+		workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusMaxStepsExceeded,
+		workflow.StatusPausedLimit,
+		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
+		workflow.StatusReplanBudgetExhausted,
+	} {
+		t.Run("allow_"+string(status), func(t *testing.T) {
+			store, _ := createTestRun(t)
+			run, trace, _ := newWorktreeSnapshot(t, store)
+			run.Status = status
+			run.PendingInterrupt = nil
+			if err := store.Commit(run, trace); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.MarkWorktreeCleaned(testRunID); err != nil {
+				t.Fatalf("MarkWorktreeCleaned rejected terminal status %q: %v", status, err)
+			}
+			loaded, err := store.LoadStatus(testRunID)
+			if err != nil || loaded.Metadata.WorktreeCleanedAt.IsZero() {
+				t.Fatalf("LoadStatus after cleanup for %q = %+v, %v", status, loaded, err)
+			}
+		})
+	}
+}
+
 func TestTerminalRunSnapshots(t *testing.T) {
 	for _, status := range []workflow.Status{
 		workflow.StatusCompleted, workflow.StatusAborted, workflow.StatusFailed,

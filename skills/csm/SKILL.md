@@ -49,7 +49,7 @@ An executor run requires a verified CLI by default. If the user explicitly autho
 3. For `review_required`, give `agy` the `reviewer_input` and independent workspace evidence. For a managed worktree, use the saved `code_checkpoint` and `csm runs diff --run-id <id>` to inspect changes. Submit `--review-file review.json` with `decision`, `summary`, and optional `feedback`. You can also pass `--decision`, `--summary`, and `--feedback` to `resume`. Use `approve` to finish, `revise` to rework the current plan, or `replan` to request a new plan.
 4. Follow each new pause with its own interrupt ID. For a rejected response, re-read the pause before retrying. Use a dedicated `resume --abort` invocation with the run and interrupt IDs when asked to abort.
 
-Submitting a plan or choosing `revise` or `replan` requires the pinned CLI version and binary, including the recorded SHA-256. A version, path, or digest change, an incompatible version, or a failed probe blocks resume before CSM writes run state. A prior opt-in applies only to the exact pinned CLI. Approval and abort skip the executor version probe. Managed worktree approval still requires the expected clean checkout. Abort can finish after recorded cleanup.
+Submitting a plan or choosing `revise` or `replan` requires the pinned CLI version and binary, including the recorded SHA-256. A version, path, or digest change, an incompatible version, or a failed probe blocks resume before CSM writes run state. A prior opt-in applies only to the exact pinned CLI. Approval and abort skip the executor version probe. Managed worktree approval still requires the expected clean checkout. To discard a paused worktree run, abort it first via `resume --abort`, then run `csm runs cleanup`.
 
 To roll back code when replanning, pass `--rollback-to base` or `--rollback-to cp-001` with a `replan` decision. Use `csm runs checkpoints --run-id <id>` to find active targets. Rollback resets the managed checkout before planning, marks superseded checkpoints `rolled_back`, and preserves plan history, quotas, trace events, step counts, and resume counts.
 
@@ -61,9 +61,9 @@ Leave commits, branch changes, resets, and worktree management to CSM during the
 
 Read `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and the cumulative `delivery.diff_stat` for a completed worktree run. P7a reports `verification_mode: "mock"` and `code_verified: false`. The Mock Verifier simulates validation, so independently confirm code behavior and any Builder self-report used in the review.
 
-- `csm runs checkpoints --run-id <id>` lists checkpoint and rollback records.
-- `csm runs diff --run-id <id> --from base --to head` returns the patch and diff statistics. Either endpoint also accepts a checkpoint ID.
-- `csm runs cleanup --run-id <id>` removes the managed checkout and keeps the delivery branch. It requires an unlocked, non-running run with intact state and a clean checkout. Merging, pushing, and branch deletion are manual operations.
+- `csm runs checkpoints --run-id <id>` lists checkpoint and rollback records, including each checkpoint's private GC-protecting `git_ref` (`refs/csm/<run_id>/checkpoints/<cp-ID>`) when recorded.
+- `csm runs diff --run-id <id> --from base --to head` returns the patch and diff statistics. Either endpoint also accepts a checkpoint ID. Historical pinned checkpoints remain readable after rollback, worktree cleanup, and delivery branch deletion.
+- `csm runs cleanup --run-id <id>` removes the managed checkout and keeps the delivery branch and private checkpoint refs. It requires acquiring the run lock, an allowed terminal run status (`completed`, `aborted`, budget/step-exhausted, `failed`, `timed_out`, `canceled`, or `paused_limit`), intact state, and a clean checkout. Interrupted runs (even when unlocked) and running runs (including abandoned crash leftovers) are rejected; abort a paused run first via `resume --abort`. Merging, pushing, and branch deletion are manual operations.
 
 Rollback cleans untracked files using the target commit's ignore rules. A hard reset can replace ignored paths that obstruct tracked files, and cleanup removes ignored files inside the checkout. Checkpoints record submodule commit references and exclude submodule contents and external files.
 

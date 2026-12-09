@@ -93,6 +93,9 @@ func loadRunCodeCheckpoints(dir string, run RunMetadata) (*workflow.CodeCheckpoi
 	if lastID != run.LastCodeCheckpointID {
 		return nil, errors.New("checkpoints.json active checkpoint disagrees with run.json last_code_checkpoint_id")
 	}
+	if !run.WorktreeCleanedAt.IsZero() && !run.Status.AllowsWorktreeCleanup() {
+		return nil, errors.New("worktree cleanup metadata requires a terminal run status")
+	}
 	return &manifest, nil
 }
 
@@ -134,8 +137,8 @@ func (s *Store) MarkWorktreeCleaned(runID string) error {
 	if err != nil {
 		return err
 	}
-	if run.Status == workflow.StatusRunning || run.WorkspaceSpec.Mode != workflow.WorkspaceModeWorktree {
-		return errors.New("recording cleanup requires a non-running managed worktree")
+	if !run.Status.AllowsWorktreeCleanup() || run.WorkspaceSpec.Mode != workflow.WorkspaceModeWorktree {
+		return errors.New("recording cleanup requires a terminal managed worktree run")
 	}
 	if _, err := loadRunCodeCheckpoints(dir, run); err != nil {
 		return err

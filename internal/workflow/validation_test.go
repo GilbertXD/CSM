@@ -284,3 +284,58 @@ func TestStateCloneIncludesFailureDiagnostics(t *testing.T) {
 		t.Fatal("cloned diagnostics aliased the original state")
 	}
 }
+
+func TestStatusAllowsWorktreeCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		status Status
+		allow  bool
+	}{
+		{StatusPending, false},
+		{StatusRunning, false},
+		{StatusInterrupted, false},
+		{"", false},
+		{"unknown_status", false},
+		{StatusCompleted, true},
+		{StatusAborted, true},
+		{StatusVerifyReworkBudgetExhausted, true},
+		{StatusReviewReworkBudgetExhausted, true},
+		{StatusReplanBudgetExhausted, true},
+		{StatusMaxStepsExceeded, true},
+		{StatusFailed, true},
+		{StatusTimedOut, true},
+		{StatusCanceled, true},
+		{StatusPausedLimit, true},
+	} {
+		if got := tc.status.AllowsWorktreeCleanup(); got != tc.allow {
+			t.Errorf("Status(%q).AllowsWorktreeCleanup() = %t, want %t", tc.status, got, tc.allow)
+		}
+	}
+}
+
+func TestCodeCheckpointManifestGitRefValidation(t *testing.T) {
+	base := strings.Repeat("a", 40)
+	commit := strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		name   string
+		gitRef string
+		valid  bool
+	}{
+		{"pinned ref", "refs/csm/run-1/checkpoints/cp-001", true},
+		{"legacy empty ref", "", true},
+		{"wrong checkpoint id", "refs/csm/run-1/checkpoints/cp-002", false},
+		{"wrong run id", "refs/csm/other-run/checkpoints/cp-001", false},
+		{"branch ref", "refs/heads/csm/run-1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := CodeCheckpointManifest{
+				RunID: "run-1", BaseCommit: base, ActiveHead: commit,
+				Checkpoints: []CodeCheckpoint{{
+					ID: "cp-001", Status: CodeCheckpointActive, CommitSHA: commit, ParentSHA: base, GitRef: tc.gitRef,
+				}},
+			}
+			if err := manifest.Validate("run-1"); (err == nil) != tc.valid {
+				t.Fatalf("Validate(%q) = %v, want valid = %t", tc.gitRef, err, tc.valid)
+			}
+		})
+	}
+}

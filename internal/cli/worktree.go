@@ -97,17 +97,28 @@ func savedWorktreeSpec(store *storage.Store, meta storage.RunMetadata) (workspac
 	}, nil
 }
 
-func verifySavedWorktree(ctx context.Context, spec workspace.WorktreeSpec, meta storage.RunMetadata, allowCleaned bool) error {
+func checkpointRefExpectations(manifest workflow.CodeCheckpointManifest) []workspace.CheckpointRef {
+	refs := make([]workspace.CheckpointRef, len(manifest.Checkpoints))
+	for i, cp := range manifest.Checkpoints {
+		refs[i] = workspace.CheckpointRef{ID: cp.ID, Ref: cp.GitRef, CommitSHA: cp.CommitSHA}
+	}
+	return refs
+}
+
+func verifySavedWorktree(ctx context.Context, spec workspace.WorktreeSpec, meta storage.RunMetadata, manifest workflow.CodeCheckpointManifest, allowCleaned bool) error {
 	if meta.WorktreeCleanedAt.IsZero() {
-		return workspace.VerifyExclusiveState(ctx, spec, meta.ExpectedWorktreeHEAD, true)
+		if err := workspace.VerifyExclusiveState(ctx, spec, meta.ExpectedWorktreeHEAD, true); err != nil {
+			return err
+		}
+	} else {
+		if !allowCleaned {
+			return errors.New("the managed worktree was already cleaned")
+		}
+		if _, err := os.Lstat(spec.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+			return &workspace.GitStateViolationError{Reason: fmt.Sprintf("the cleaned worktree path %q must be absent", spec.WorktreePath)}
+		}
 	}
-	if !allowCleaned {
-		return errors.New("the managed worktree was already cleaned")
-	}
-	if _, err := os.Lstat(spec.WorktreePath); !errors.Is(err, os.ErrNotExist) {
-		return &workspace.GitStateViolationError{Reason: fmt.Sprintf("the cleaned worktree path %q must be absent", spec.WorktreePath)}
-	}
-	return nil
+	return workspace.VerifyCheckpointRefs(ctx, spec, checkpointRefExpectations(manifest))
 }
 
 func (m *worktreeCodeManager) checkPersistedState() error {
@@ -128,6 +139,9 @@ func (m *worktreeCodeManager) BeforeBuild(ctx context.Context) error {
 		return err
 	}
 	if err := m.checkPersistedState(); err != nil {
+		return err
+	}
+	if err := workspace.VerifyCheckpointRefs(ctx, m.spec, checkpointRefExpectations(m.manifest)); err != nil {
 		return err
 	}
 	before, err := workspace.CaptureGitState(ctx, m.spec, m.manifest.ActiveHead)
@@ -175,7 +189,13 @@ func (m *worktreeCodeManager) AfterBuild(ctx context.Context, planVersion int, m
 	if err != nil {
 		return nil, err
 	}
-	checkpoint.CommitSHA, checkpoint.ParentSHA = result.CommitSHA, result.ParentSHA
+	// Pin every checkpoint (including empty-diff checkpoints) in a private
+	// create-only Git ref before persisting checkpoints.json and run.json.
+	ref, err := workspace.CreateCheckpointRef(ctx, m.spec, checkpoint.ID, result.CommitSHA)
+	if err != nil {
+		return nil, err
+	}
+	checkpoint.CommitSHA, checkpoint.ParentSHA, checkpoint.GitRef = result.CommitSHA, result.ParentSHA, ref
 	checkpoint.EmptyDiff, checkpoint.DiffStat = result.EmptyDiff, workflow.DiffStat(result.DiffStat)
 	next := m.manifest
 	next.ActiveHead = result.CommitSHA
@@ -197,7 +217,13 @@ func (m *worktreeCodeManager) Rollback(ctx context.Context, target string, planV
 	if err := workspace.VerifyExclusiveState(ctx, m.spec, m.manifest.ActiveHead, true); err != nil {
 		return nil, err
 	}
+	if err := workspace.VerifyCheckpointRefs(ctx, m.spec, checkpointRefExpectations(m.manifest)); err != nil {
+		return nil, err
+	}
 	if err := workspace.Rollback(ctx, m.spec, targetSHA, m.manifest.ActiveHead); err != nil {
+		return nil, err
+	}
+	if err := workspace.VerifyCheckpointRefs(ctx, m.spec, checkpointRefExpectations(m.manifest)); err != nil {
 		return nil, err
 	}
 	record := workflow.CodeRollback{
@@ -256,6 +282,9 @@ func (m *worktreeCodeManager) FinalizeDelivery(ctx context.Context, _ workflow.S
 		return nil, err
 	}
 	if err := workspace.VerifyExclusiveState(ctx, m.spec, m.manifest.ActiveHead, true); err != nil {
+		return nil, err
+	}
+	if err := workspace.VerifyCheckpointRefs(ctx, m.spec, checkpointRefExpectations(m.manifest)); err != nil {
 		return nil, err
 	}
 	stat, err := workspace.DiffStatBetween(ctx, m.spec, m.manifest.BaseCommit, m.manifest.ActiveHead)
