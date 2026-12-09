@@ -91,3 +91,14 @@ func selectRoute(ctx context.Context, signal graphSignal, policy func(*workflow.
 	trace.recordRoute(signal.From, next, reason)
 	return next, nil
 }
+
+func builderRetryQuota(state *workflow.State, category workflow.FaultCategory) (*int, int, workflow.Status) {
+	switch category {
+	case workflow.FaultEnvTransient:
+		return &state.Quotas.EnvRetryCount, state.Quotas.MaxEnvRetries, workflow.StatusEnvRetryBudgetExhausted
+	case workflow.FaultProtocol:
+		return &state.Quotas.ProtocolRetryCount, state.Quotas.MaxProtocolRetries, workflow.StatusProtocolRetryBudgetExhausted
+	default:
+		return nil, 0, ""
+	}
+}

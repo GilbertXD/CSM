@@ -17,22 +17,23 @@ var (
 )
 
 type eventStream struct {
-	session, failure   string
-	sessionMismatch    bool
-	completed          bool
-	continuing         bool
-	turnStarted        bool
-	cumulativeInTurn   bool
-	turnUsage          usageObservation
-	lastUsage          usageObservation
-	cumulativeUsage    usageObservation
-	cumulativeBaseline usageObservation
-	usage              executor.Usage
-	transportMu        sync.Mutex
-	transportErrors    int
-	transportLimit     int
-	cancel             context.CancelCauseFunc
-	turnDone           chan struct{}
+	session, failure    string
+	sessionMismatch     bool
+	completed           bool
+	continuing          bool
+	turnStarted         bool
+	cumulativeInTurn    bool
+	turnUsage           usageObservation
+	lastUsage           usageObservation
+	cumulativeUsage     usageObservation
+	cumulativeBaseline  usageObservation
+	usage               executor.Usage
+	transportMu         sync.Mutex
+	transportErrors     int
+	structuredTransient string
+	transportLimit      int
+	cancel              context.CancelCauseFunc
+	turnDone            chan struct{}
 }
 
 type usagePayload struct {
@@ -196,6 +197,7 @@ func (s *eventStream) classify(line string) (executor.Event, bool) {
 		event.RawType += "." + entry.Item.Type
 		s.transportMu.Lock()
 		s.transportErrors = 0
+		s.structuredTransient = ""
 		s.transportMu.Unlock()
 		return event, true
 	case "turn.completed":
@@ -221,6 +223,7 @@ func (s *eventStream) classify(line string) (executor.Event, bool) {
 		if benignMessage(event.Message) && entry.Type == "error" {
 			event.Kind = executor.EventLog
 		} else {
+			s.observeStructuredTransport(event.Message)
 			s.transport(event.Message)
 		}
 	}
@@ -236,6 +239,15 @@ func benignMessage(message string) bool {
 func (s *eventStream) classifyStderr(line string) executor.Event {
 	s.transport(line)
 	return executor.Event{Kind: executor.EventLog, RawType: "stderr", Message: line}
+}
+
+func (s *eventStream) observeStructuredTransport(message string) {
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	s.structuredTransient = ""
+	if executor.IsTransientUpstreamDiagnostic(message) {
+		s.structuredTransient = message
+	}
 }
 
 func (s *eventStream) transport(message string) {

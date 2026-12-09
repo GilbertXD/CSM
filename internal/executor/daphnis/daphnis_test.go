@@ -786,3 +786,27 @@ func TestRegistryConfigAndOfflineInspection(t *testing.T) {
 		t.Fatalf("unexpected offline readiness report: %+v", report)
 	}
 }
+
+func TestStructuredTransportFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		message   string
+		exit      int
+		retryable bool
+	}{
+		{"upstream TLS handshake timeout", 1, true},
+		{"upstream returned 502 Bad Gateway", 1, true},
+		{"upstream returned 429 Too Many Requests", 1, true},
+		{"HTTP 401 unauthorized after a connection reset", 1, false},
+		{"HTTP 403 forbidden after a connection reset", 1, false},
+		{"missing credentials", 1, false},
+		{"TLS certificate verification failed", 1, false},
+		{"error sending request", 1, false},
+		{"connection reset", 4, false},
+	} {
+		result := &cliResultData{Status: "FAILED", ExitCode: tc.exit, Error: tc.message}
+		got := classifyTransportFailure(result, executor.ObservedExecution{ExitCode: tc.exit})
+		if (got != nil) != tc.retryable || (got != nil && (!got.Retryable || got.Kind != executor.FailureEnvError)) {
+			t.Errorf("classification of %q (exit %d) = %+v", tc.message, tc.exit, got)
+		}
+	}
+}

@@ -353,7 +353,7 @@ func TestTurnCompletionAndTransport(t *testing.T) {
 					t.Fatalf("failed turn: %+v (%v)", got, err)
 				}
 			default:
-				if err == nil || got.FailureKind != executor.FailureEnvError || got.Observed.EffectiveProgressCount != 0 {
+				if err == nil || got.FailureKind != executor.FailureEnvError || got.Observed.EffectiveProgressCount != 0 || got.Retryable != (scenario == "transport") {
 					t.Fatalf("transport failure: %+v (%v)", got, err)
 				}
 			}
@@ -891,5 +891,25 @@ func TestRegistryConfigAndOfflineInspection(t *testing.T) {
 	if !report.OK || report.LiveAuthVerified || report.CLIVersion == nil || report.CLIVersion.Status != registry.CompatibilityVerified ||
 		len(report.Checks) != 7 || !report.Checks[6].Skipped {
 		t.Fatalf("unexpected offline readiness report: %+v", report)
+	}
+}
+
+func TestStructuredTurnFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		message   string
+		retryable bool
+	}{
+		{"upstream TLS handshake timeout", true},
+		{"server returned 503 Service Unavailable", true},
+		{"upstream stream disconnected", true},
+		{"upstream returned 401 unauthorized: connection reset", false},
+		{"missing API key", false},
+		{"invalid proxy configuration", false},
+		{"error sending request", false},
+	} {
+		got := classifyTurnTransportFailure(tc.message, executor.ObservedExecution{})
+		if (got != nil) != tc.retryable || (got != nil && (!got.Retryable || got.Kind != executor.FailureEnvError)) {
+			t.Errorf("classification of %q = %+v", tc.message, got)
+		}
 	}
 }

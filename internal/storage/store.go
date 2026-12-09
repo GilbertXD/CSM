@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 7
+	StorageSchemaVersion = 8
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -33,6 +33,11 @@ var ErrRunExists = errors.New("run already exists")
 func (*ErrRunLocked) ErrorCode() string { return "lock_conflict" }
 
 type RunMetadata struct {
+	PreResumeBoundary    PreResumeBoundary              `json:"pre_resume_boundary,omitzero"`
+	FailedAttempts       []workflow.FailedAttemptRecord `json:"failed_attempts,omitempty"`
+	RecoveryTracePending []byte                         `json:"recovery_trace_pending,omitempty"`
+	CrashAborted         bool                           `json:"crash_aborted,omitempty"`
+
 	StorageSchemaVersion  int                         `json:"storage_schema_version"`
 	GraphVersion          string                      `json:"graph_version"`
 	RunID                 string                      `json:"run_id"`
@@ -160,6 +165,7 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 		if previous.BuilderSnapshotSHA256 != run.BuilderSnapshotSHA256 {
 			return errors.New("committed builder snapshot cannot be changed")
 		}
+		run.FailedAttempts = previous.FailedAttempts
 		run.NextStepSeq, run.LastStepID = previous.NextStepSeq, previous.LastStepID
 		run.NextVerifySeq, run.LastVerification, run.VerificationHistory = previous.NextVerifySeq, previous.LastVerification, previous.VerificationHistory
 		// Code updates are published while the graph is running. A workflow
@@ -180,6 +186,8 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 	if _, err := loadRunCodeCheckpoints(dir, run); err != nil {
 		return err
 	}
+	run.PreResumeBoundary = PreResumeBoundary{}
+	run.RecoveryTracePending = nil
 	run.Delivery = run.StateSnapshot.Delivery
 	if run.StateSnapshot.BuilderSession != nil ||
 		(run.StateSnapshot.BuildResult != nil && run.StateSnapshot.BuildResult.Observed != nil) {
@@ -212,13 +220,13 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 		return errors.New("trace completed step count does not match node finish events")
 	}
 
-	if run.Status == workflow.StatusInterrupted {
+	if run.Status.IsResumablePause() {
 		if err := validatePause(run, trace.Events); err != nil {
 			return err
 		}
 	}
 	checkpoint, err := readRegularFile(filepath.Join(dir, checkpointFile))
-	if err != nil && (!errors.Is(err, os.ErrNotExist) || run.Status == workflow.StatusInterrupted) {
+	if err != nil && (!errors.Is(err, os.ErrNotExist) || run.Status.IsResumablePause()) {
 		return fmt.Errorf("read checkpoint.bin: %w", err)
 	}
 	if err == nil && len(checkpoint) == 0 {
@@ -285,7 +293,7 @@ func validateStatusSnapshot(dir string, snapshot *RunSnapshot) error {
 		return err
 	}
 	snapshot.CodeCheckpoints = manifest
-	if run.Status == workflow.StatusInterrupted {
+	if run.Status.IsResumablePause() {
 		if err := validatePause(run, snapshot.Trace.Events); err != nil {
 			return err
 		}
@@ -355,14 +363,31 @@ func (s *Store) MarkRunning(runID string) error {
 	if err := validateLastVerification(dir, run); err != nil {
 		return err
 	}
-	if run.Status != workflow.StatusInterrupted {
+	if !run.Status.IsResumablePause() {
 		return fmt.Errorf("cannot resume run %q with status %q", runID, run.Status)
 	}
 	if _, err := loadRunCodeCheckpoints(dir, run); err != nil {
 		return err
 	}
+	if err := flushRecoveryTrace(dir, &run); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	fingerprint, err := pauseBoundaryDigest(run)
+	if err != nil {
+		return err
+	}
+	usageSHA256, err := s.recoveryUsageDigest(run)
+	if err != nil {
+		return err
+	}
+	run.PreResumeBoundary = PreResumeBoundary{
+		Active: true, PriorPauseStatus: run.Status, UsageSHA256: usageSHA256, BoundaryStepSeq: run.NextStepSeq,
+		BoundaryVerifySeq: run.NextVerifySeq, BoundaryCheckpointID: run.LastCodeCheckpointID,
+		BoundaryHead: run.ExpectedWorktreeHEAD, StartedAt: now, PauseSHA256: fingerprint,
+	}
 	run.Status = workflow.StatusRunning
-	run.UpdatedAt = time.Now().UTC()
+	run.UpdatedAt = now
 	metadata, err := encodeMetadata(run)
 	if err != nil {
 		return err
@@ -667,7 +692,7 @@ func validateMetadataVersion(run RunMetadata, graphVersion string) error {
 		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
 	switch run.GraphVersion {
-	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1":
+	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1", "csm-p7b-v1":
 		return fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
 	}
 	return nil
@@ -681,7 +706,7 @@ func validateMetadata(run RunMetadata, runID string) error {
 	case workflow.StatusRunning, workflow.StatusInterrupted, workflow.StatusCompleted, workflow.StatusAborted,
 		workflow.StatusFailed, workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusPausedLimit, workflow.StatusMaxStepsExceeded,
 		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
-		workflow.StatusReplanBudgetExhausted:
+		workflow.StatusReplanBudgetExhausted, workflow.StatusEnvRetryBudgetExhausted, workflow.StatusProtocolRetryBudgetExhausted:
 	default:
 		return fmt.Errorf("unsupported persisted run status %q", run.Status)
 	}
@@ -784,13 +809,27 @@ func loadSnapshot(dir, runID, graphVersion string) (RunSnapshot, error) {
 	return loadTrace(dir, run)
 }
 
-func loadTrace(dir string, run RunMetadata) (RunSnapshot, error) {
+func readCommittedTrace(dir string, run RunMetadata) ([]byte, error) {
+	if len(run.RecoveryTracePending) != 0 {
+		if digest(run.RecoveryTracePending) != run.TraceSHA256 {
+			return nil, errors.New("pending recovery trace SHA-256 mismatch")
+		}
+		return run.RecoveryTracePending, nil
+	}
 	data, err := readRegularFile(filepath.Join(dir, traceFile))
 	if err != nil {
-		return RunSnapshot{}, fmt.Errorf("read trace.jsonl: %w", err)
+		return nil, fmt.Errorf("read trace.jsonl: %w", err)
 	}
 	if digest(data) != run.TraceSHA256 {
-		return RunSnapshot{}, errors.New("trace.jsonl SHA-256 mismatch")
+		return nil, errors.New("trace.jsonl SHA-256 mismatch")
+	}
+	return data, nil
+}
+
+func loadTrace(dir string, run RunMetadata) (RunSnapshot, error) {
+	data, err := readCommittedTrace(dir, run)
+	if err != nil {
+		return RunSnapshot{}, err
 	}
 
 	trace := workflow.ExecutionTrace{
@@ -838,7 +877,7 @@ func validExecutionMode(mode workflow.ExecutionMode) bool {
 }
 
 func validatePause(run RunMetadata, events []workflow.TraceEvent) error {
-	if run.Status != workflow.StatusInterrupted {
+	if !run.Status.IsResumablePause() {
 		return fmt.Errorf("cannot resume run %q with status %q", run.RunID, run.Status)
 	}
 	if run.PendingInterrupt == nil || run.PendingInterrupt.InterruptID == "" {
@@ -851,7 +890,20 @@ func validatePause(run RunMetadata, events []workflow.TraceEvent) error {
 		return errors.New("interrupted run is missing its interrupt trace event")
 	}
 	last := events[len(events)-1]
-	if last.Type != workflow.TraceInterrupted || last.InterruptID != run.PendingInterrupt.InterruptID {
+	if last.Type == workflow.TraceCrashRecovered && len(events) > 1 && last.Status == run.Status &&
+		last.InterruptID == run.PendingInterrupt.InterruptID {
+		for i := len(events) - 2; i >= 0; i-- {
+			last = events[i]
+			if last.Type != workflow.TraceCrashRecovered {
+				break
+			}
+		}
+	}
+	if run.Status == workflow.StatusPausedLimit && run.PendingInterrupt.PausedLimit == nil {
+		return errors.New("Builder pause is missing its usage-limit information")
+	}
+	if (run.Status == workflow.StatusPausedLimit) != (run.PendingInterrupt.Kind == workflow.InterruptBuilderPausedLimit) ||
+		last.Type != workflow.TraceInterrupted || last.InterruptID != run.PendingInterrupt.InterruptID {
 		return errors.New("last trace event does not match the pending interrupt")
 	}
 	return nil
@@ -859,7 +911,7 @@ func validatePause(run RunMetadata, events []workflow.TraceEvent) error {
 
 func verifyCheckpoint(dir string, run RunMetadata) error {
 	if run.CheckpointSHA256 == "" {
-		if run.Status == workflow.StatusInterrupted {
+		if run.Status.IsResumablePause() {
 			return errors.New("interrupted run is missing its checkpoint SHA-256")
 		}
 		return nil

@@ -191,8 +191,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 7 ||
-		version.GraphVersion != "csm-p7b-v1" || version.SkillProtocolVersion != "p7b" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 8 ||
+		version.GraphVersion != "csm-p7c-v1" || version.SkillProtocolVersion != "p7c" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -613,15 +613,15 @@ func TestCrossProcessP2(t *testing.T) {
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 8`, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-p7b-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 1`, "storage schema version 1 (expected 7)"},
-			{"P3 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 2`, "storage schema version 2 (expected 7)"},
-			{"P4 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 3`, "storage schema version 3 (expected 7)"},
-			{"P5 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 4`, "storage schema version 4 (expected 7)"},
-			{"P6.5 storage schema", "run.json", `"storage_schema_version": 7`, `"storage_schema_version": 5`, "storage schema version 5 (expected 7)"},
-			{"P3 graph version", "run.json", `"graph_version": "csm-p7b-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p7b-v1")`},
-			{"P2 graph version", "run.json", `"graph_version": "csm-p7b-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p7b-v1")`},
+			{"storage schema", "run.json", `"storage_schema_version": 8`, `"storage_schema_version": 9`, "storage schema version"},
+			{"graph version", "run.json", `"graph_version": "csm-p7c-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", `"storage_schema_version": 8`, `"storage_schema_version": 1`, "storage schema version 1 (expected 8)"},
+			{"P3 storage schema", "run.json", `"storage_schema_version": 8`, `"storage_schema_version": 2`, "storage schema version 2 (expected 8)"},
+			{"P4 storage schema", "run.json", `"storage_schema_version": 8`, `"storage_schema_version": 3`, "storage schema version 3 (expected 8)"},
+			{"P5 storage schema", "run.json", `"storage_schema_version": 8`, `"storage_schema_version": 4`, "storage schema version 4 (expected 8)"},
+			{"P6.5 storage schema", "run.json", `"storage_schema_version": 8`, `"storage_schema_version": 5`, "storage schema version 5 (expected 8)"},
+			{"P3 graph version", "run.json", `"graph_version": "csm-p7c-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-p7c-v1")`},
+			{"P2 graph version", "run.json", `"graph_version": "csm-p7c-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-p7c-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -1143,7 +1143,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 7 || metadata.GraphVersion != "csm-p7b-v1" {
+			metadata.StorageSchemaVersion != 8 || metadata.GraphVersion != "csm-p7c-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1157,7 +1157,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}{
 			{"protocol_error", "protocol_error", nil, 1, workflow.StatusFailed},
 			{"env_error", "env_error", nil, 1, workflow.StatusFailed},
-			{"paused_limit", "paused_limit", nil, 2, workflow.StatusPausedLimit},
+			{"paused_limit", "paused_limit", nil, 10, workflow.StatusPausedLimit},
 			{"happy_path", "policy_unsupported", []string{"--require-native-sandbox"}, 1, workflow.StatusFailed},
 			{"happy_path", "policy_unsupported", []string{"--require-network-isolation"}, 1, workflow.StatusFailed},
 			{"idle_timeout", "idle_timeout", []string{"--builder-idle-timeout=300ms"}, 124, workflow.StatusTimedOut},
@@ -1171,6 +1171,19 @@ func TestCrossProcessP3(t *testing.T) {
 				workspace := t.TempDir()
 				start := pauseForExecutor(t, run, workspace, append([]string{"--fake-executor-scenario", tc.scenario}, tc.flags...)...)
 				got, code := run.resume(t, start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+				if tc.status == workflow.StatusPausedLimit {
+					if code != tc.exit || got.Status != tc.status || got.Interrupt == nil ||
+						got.Interrupt.Kind != workflow.InterruptBuilderPausedLimit || got.Interrupt.Reason != tc.errorCode ||
+						got.Interrupt.PausedLimit == nil || got.State.BuildResult != nil ||
+						slices.Contains(got.Trace.NodeSequence, "verifier") {
+						t.Fatalf("unexpected Builder pause: %+v", got)
+					}
+					status, code := run.status(t)
+					if code != 0 || status.Status != tc.status || !reflect.DeepEqual(status.Interrupt, got.Interrupt) {
+						t.Fatalf("Builder pause status lost metadata: %+v", status)
+					}
+					return
+				}
 				assertProcessTerminal(t, got, code, tc.exit, tc.status)
 				if got.Error == nil || got.Error.Code != tc.errorCode || got.Error.Node != "builder" ||
 					got.State.BuildResult != nil || !got.Simulated {
@@ -1497,7 +1510,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 7 || meta.GraphVersion != "csm-p7b-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 8 || meta.GraphVersion != "csm-p7c-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Codex metadata or leaked credentials")
 			}
@@ -2223,7 +2236,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	t.Setenv("CSM_CONFIG", "")
 	root := t.TempDir()
 	t.Setenv("CSM_STATE_DIR", root)
-	store, err := storage.New(root, "csm-p7b-v1")
+	store, err := storage.New(root, "csm-p7c-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2316,7 +2329,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 7 || item.GraphVersion != "csm-p7b-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 8 || item.GraphVersion != "csm-p7c-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -2687,7 +2700,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runs, err := storage.New(state, "csm-p7b-v1")
+	runs, err := storage.New(state, "csm-p7c-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3295,7 +3308,7 @@ func testWorktreeBuilderGitViolation(t *testing.T, binary string) {
 				!slices.Equal(got.Trace.NodeSequence, []string{"planner", "builder"}) || got.State.CodeCheckpoint != nil {
 				t.Fatalf("Builder Git operation entered the checkpoint chain: %+v", got)
 			}
-			store, err := storage.New(run.stateDir, "csm-p7b-v1")
+			store, err := storage.New(run.stateDir, "csm-p7c-v1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3563,7 +3576,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 		aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort", "--reason=user abandoned")
 		assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
 
-		store, err := storage.New(run.stateDir, "csm-p7b-v1")
+		store, err := storage.New(run.stateDir, "csm-p7c-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3628,7 +3641,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			t.Fatalf("status failed: %+v", status)
 		}
 		spec := status.WorkspaceSpec
-		store, err := storage.New(run.stateDir, "csm-p7b-v1")
+		store, err := storage.New(run.stateDir, "csm-p7c-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3681,7 +3694,9 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			{workflow.StatusFailed, "", true},
 			{workflow.StatusTimedOut, "", true},
 			{workflow.StatusCanceled, "", true},
-			{workflow.StatusPausedLimit, "", true},
+			{workflow.StatusPausedLimit, "run_paused_limit", false},
+			{workflow.StatusEnvRetryBudgetExhausted, "", true},
+			{workflow.StatusProtocolRetryBudgetExhausted, "", true},
 		} {
 			code, _, ok := cleanupStatusAllowed(tc.status)
 			if ok != tc.wantOK || code != tc.wantCode {
@@ -3747,17 +3762,32 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			{"replan_budget_exhausted", []string{"--mock-scenario=replan_budget_exhausted"}, 2, workflow.StatusReplanBudgetExhausted},
 			{"max_steps_exceeded", []string{"--max-steps=2"}, 2, workflow.StatusMaxStepsExceeded},
 			{"failed", []string{"--fake-executor-scenario=env_error"}, 1, workflow.StatusFailed},
-			{"timed_out", []string{"--fake-executor-scenario=idle_timeout", "--builder-idle-timeout=300ms"}, 124, workflow.StatusTimedOut},
-			{"paused_limit", []string{"--fake-executor-scenario=paused_limit"}, 2, workflow.StatusPausedLimit},
+			{"timed_out", []string{"--fake-executor-scenario=idle_timeout", "--builder-idle-timeout=300ms", "--max-env-retries=0"}, 124, workflow.StatusTimedOut},
+			{"paused_limit", []string{"--fake-executor-scenario=paused_limit"}, 10, workflow.StatusPausedLimit},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
 				repo, base := initWorktreeFixtureRepo(t)
 				args := append([]string{"--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree"}, tc.args...)
 				done, code := run.run(t, args...)
-				assertProcessTerminal(t, done, code, tc.wantExit, tc.status)
+				wantStatus := tc.status
+				if tc.status == workflow.StatusPausedLimit {
+					if code != tc.wantExit || done.Status != tc.status || done.Interrupt == nil {
+						t.Fatalf("usage-limit pause: exit %d, %+v", code, done)
+					}
+					var failure struct{ Error workflow.ErrorInfo }
+					runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id)
+					if failure.Error.Code != "run_paused_limit" {
+						t.Fatalf("cleanup accepted usage-limit pause: %+v", failure)
+					}
+					done, code = run.resume(t, done.Interrupt.InterruptID, "--abort")
+					wantStatus = workflow.StatusAborted
+					assertProcessTerminal(t, done, code, 2, wantStatus)
+				} else {
+					assertProcessTerminal(t, done, code, tc.wantExit, wantStatus)
+				}
 				status, code := run.status(t)
-				if code != 0 || status.Status != tc.status {
+				if code != 0 || status.Status != wantStatus {
 					t.Fatalf("status before cleanup (%s) exit %d: %+v", tc.name, code, status)
 				}
 				spec := status.WorkspaceSpec
@@ -4415,7 +4445,7 @@ func initCommandGoRepo(t *testing.T) string {
 
 func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 	t.Helper()
-	store, err := storage.New(run.stateDir, "csm-p7b-v1")
+	store, err := storage.New(run.stateDir, "csm-p7c-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4424,7 +4454,7 @@ func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lock.Close() })
-	snapshot, err := store.ValidateForResume(run.id, "csm-p7b-v1")
+	snapshot, err := store.ValidateForResume(run.id, "csm-p7c-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4437,4 +4467,365 @@ func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 	}
 	return &worktreeCodeManager{store: store, spec: spec, snapshot: snapshot.Metadata.WorkspaceSpec,
 		manifest: *snapshot.CodeCheckpoints, manifestSHA: snapshot.Metadata.CodeCheckpointsSHA256}
+}
+
+func TestCrossProcessP7cBuilderFaults(t *testing.T) {
+	binary := buildCSM(t)
+	for _, tc := range []struct {
+		scenario                string
+		exit                    int
+		status                  workflow.Status
+		env, protocol, attempts int
+	}{
+		{"transient_tls_then_pass", 0, workflow.StatusCompleted, 1, 0, 2},
+		{"transient_tls_always", 2, workflow.StatusEnvRetryBudgetExhausted, 1, 0, 2},
+		{"protocol_error_then_pass", 0, workflow.StatusCompleted, 0, 1, 2},
+		{"protocol_error_always", 2, workflow.StatusProtocolRetryBudgetExhausted, 0, 1, 2},
+		{"permanent_auth_error", 1, workflow.StatusFailed, 0, 0, 1},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			run := newProcessRun(t, binary)
+			repo, base := initWorktreeFixtureRepo(t)
+			got, code := run.run(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree",
+				"--fake-executor-scenario="+tc.scenario, "--retry-backoff=0s",
+				"--verifier-mode=command", "--verify-cmd=test ! -e failed-edit.txt")
+			assertProcessTerminal(t, got, code, tc.exit, tc.status)
+			q := got.State.Quotas
+			if q.EnvRetryCount != tc.env || q.ProtocolRetryCount != tc.protocol || q.ReworkCount != 0 ||
+				q.VerifyReworkCount != 0 || q.ReviewReworkCount != 0 || q.ReplanCount != 0 {
+				t.Fatalf("unexpected independent quotas: %+v", q)
+			}
+			status, code := run.status(t)
+			if code != 0 || status.NextStepSeq != tc.attempts+1 || len(status.TokenUsage.Steps) != tc.attempts {
+				t.Fatalf("unexpected attempt history: %+v", status)
+			}
+			wantRecords := tc.attempts
+			if tc.exit == 0 {
+				wantRecords--
+				assertVerifiedDelivery(t, got, tc.exit, "verify-001")
+			}
+			if len(status.FailedAttempts) != wantRecords {
+				t.Fatalf("failed attempts = %+v", status.FailedAttempts)
+			}
+			for i, attempt := range status.FailedAttempts {
+				expectedRollback := i == 0 && tc.attempts == 2
+				if attempt.WorktreeRolledBack != expectedRollback || attempt.WorktreeDirty != (tc.attempts == 2) {
+					t.Fatalf("unexpected worktree evidence: %+v", attempt)
+				}
+				patch := readExecutorFile(t, attempt.PatchPath)
+				assertExecutorFileMode(t, attempt.PatchPath, 0600)
+				assertExecutorFileMode(t, filepath.Join(filepath.Dir(attempt.PatchPath), "failed-attempt.json"), 0600)
+				if fmt.Sprintf("%x", sha256.Sum256(patch)) != attempt.PatchSHA256 ||
+					(attempt.WorktreeDirty && (attempt.PatchStatus != "complete" || !bytes.Contains(patch, []byte("half-finished Builder edit")))) ||
+					(!attempt.WorktreeDirty && attempt.PatchStatus != "empty") {
+					t.Fatalf("unexpected patch: %+v, %q", attempt, patch)
+				}
+			}
+			for i := 1; i <= tc.attempts; i++ {
+				step := filepath.Join(run.stateDir, run.id, "artifacts", fmt.Sprintf("step-%03d-fake", i))
+				data := readExecutorFile(t, filepath.Join(step, "intent.json"))
+				if !bytes.Contains(data, []byte(`"session_action":"new"`)) {
+					t.Fatalf("unexpected attempt intent: %s", data)
+				}
+				assertExecutorFileMode(t, filepath.Join(step, "process.json"), 0600)
+			}
+			if tc.exit == 2 {
+				path := status.WorkspaceSpec.WorktreePath
+				if !strings.Contains(worktreeFixtureGit(t, path, "status", "--porcelain"), "failed-edit.txt") {
+					t.Fatal("terminal failure lost dirty files")
+				}
+				var failure struct{ Error workflow.ErrorInfo }
+				runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id)
+				if failure.Error.Code != "git_state_violation" {
+					t.Fatalf("cleanup accepted dirty files: %+v", failure)
+				}
+				var cleaned runCleanupResult
+				runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id, "--discard-dirty")
+				if !cleaned.OK || worktreeFixtureGit(t, repo, "rev-parse", "refs/heads/"+status.WorkspaceSpec.Branch) != base {
+					t.Fatalf("cleanup damaged the delivery branch: %+v", cleaned)
+				}
+			}
+		})
+	}
+	t.Run("capture failure preserves both index and worktree", func(t *testing.T) {
+		run, fixture := newWorktreeFixtureRun(t, binary, `
+printf 'staged version\n' > source.txt
+git add source.txt || exit 2
+printf 'worktree version\n' > source.txt
+printf '%s\n' '{"type":"turn.failed","error":{"message":"upstream TLS handshake timeout"}}'
+exit 1
+`)
+		repo, _ := initWorktreeFixtureRepo(t)
+		got, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(run, repo, fixture)...)
+		assertProcessTerminal(t, got, code, 1, workflow.StatusFailed)
+		if got.Error.Code != "failed_attempt_capture_failed" || got.State.Quotas.EnvRetryCount != 0 ||
+			got.Error.Diagnostics == nil || got.Error.Diagnostics.FailedAttempt == nil {
+			t.Fatalf("capture failure did not stop retry: %+v", got.Error)
+		}
+		record := got.Error.Diagnostics.FailedAttempt
+		status, code := run.status(t)
+		if code != 0 || status.NextStepSeq != 2 || record.PatchStatus != "capture_failed" ||
+			!record.WorktreeDirty || record.WorktreeRolledBack {
+			t.Fatalf("failed capture was not preserved: %+v", record)
+		}
+		path := status.WorkspaceSpec.WorktreePath
+		if got := worktreeFixtureGit(t, path, "show", ":source.txt"); got != "staged version" {
+			t.Fatalf("failed capture changed the index to %q", got)
+		}
+		if got := string(readExecutorFile(t, filepath.Join(path, "source.txt"))); got != "worktree version\n" {
+			t.Fatalf("failed capture changed the worktree to %q", got)
+		}
+	})
+
+	t.Run("direct mode has no retries", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		args := []string{"--builder-executor=fake", "--workspace", t.TempDir(), "--workspace-mode=direct", "--fake-executor-scenario=transient_tls_always"}
+		rejected, code := run.run(t, append(slices.Clone(args), "--max-env-retries=1")...)
+		if code != 1 || rejected.Error == nil || rejected.Error.Code != "invalid_request" {
+			t.Fatalf("accepted direct-mode retry budget: %+v", rejected)
+		}
+		got, code := run.run(t, args...)
+		assertProcessTerminal(t, got, code, 1, workflow.StatusFailed)
+		if q := got.State.Quotas; q.EnvRetryCount != 0 || q.MaxEnvRetries != 0 || got.Error.Code != "env_error" {
+			t.Fatalf("unexpected direct-mode retry: %+v", got)
+		}
+	})
+}
+
+func TestCrossProcessP7cUsageLimit(t *testing.T) {
+	binary := buildCSM(t)
+	for _, tc := range []struct {
+		name, action string
+		maxSteps     int
+		exit         int
+		status       workflow.Status
+	}{
+		{"resume", "--resume-build", 64, 0, workflow.StatusCompleted},
+		{"abort", "--abort", 64, 2, workflow.StatusAborted},
+		{"step limit", "--resume-build", 2, 2, workflow.StatusMaxStepsExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := newProcessRun(t, binary)
+			repo, base := initWorktreeFixtureRepo(t)
+			pause, code := run.run(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree",
+				"--max-steps="+strconv.Itoa(tc.maxSteps), "--fake-executor-scenario=dirty_paused_limit_then_pass")
+			if code != 10 || pause.Status != workflow.StatusPausedLimit || pause.Interrupt == nil ||
+				pause.Interrupt.Kind != workflow.InterruptBuilderPausedLimit || pause.Interrupt.PausedLimit == nil {
+				t.Fatalf("unexpected usage-limit pause with exit %d: %+v", code, pause)
+			}
+			var failure struct{ Error workflow.ErrorInfo }
+			runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id, "--discard-dirty")
+			if failure.Error.Code != "run_paused_limit" {
+				t.Fatalf("cleanup accepted usage-limit pause: %+v", failure)
+			}
+			before := run.files(t)
+			for _, action := range []string{"continue", "recover_turn"} {
+				rejected, code := run.resume(t, pause.Interrupt.InterruptID, "--resume-build", "--builder-session-action="+action)
+				if code != 1 || rejected.Error == nil {
+					t.Fatalf("accepted %s session: %+v", action, rejected)
+				}
+				run.checkFiles(t, before)
+			}
+			status, code := run.status(t)
+			attempt := pause.Interrupt.PausedLimit.Diagnostics.FailedAttempt
+			if code != 0 || attempt == nil || !attempt.WorktreeRolledBack || attempt.PatchStatus != "complete" ||
+				worktreeFixtureGit(t, status.WorkspaceSpec.WorktreePath, "status", "--porcelain") != "" ||
+				worktreeFixtureGit(t, status.WorkspaceSpec.WorktreePath, "rev-parse", "HEAD") != base {
+				t.Fatalf("usage-limit rollback missing: %+v", status)
+			}
+			got, code := run.resume(t, pause.Interrupt.InterruptID, tc.action)
+			assertProcessTerminal(t, got, code, tc.exit, tc.status)
+			status, code = run.status(t)
+			wantNext := 2
+			if tc.exit == 0 {
+				wantNext = 3
+				if got.State.BuilderSession == nil || got.State.BuilderSession.Action != workflow.SessionActionNew {
+					t.Fatalf("resumed Builder did not use a new session: %+v", got.State)
+				}
+			}
+			if code != 0 || status.NextStepSeq != wantNext {
+				t.Fatalf("unexpected resume allocations: %+v", status)
+			}
+			if tc.status == workflow.StatusAborted {
+				var cleaned runCleanupResult
+				runProcessDiscovery(t, binary, 0, &cleaned, "runs", "cleanup", "--run-id", run.id)
+				if !cleaned.OK {
+					t.Fatal("aborted pause failed cleanup")
+				}
+			}
+		})
+	}
+}
+
+func TestCrossProcessP7cCrashRecovery(t *testing.T) {
+	binary := buildCSM(t)
+	t.Run("live inherited lock then post-allocation abort", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		repo, _ := initWorktreeFixtureRepo(t)
+		pause := run.pauseAtPlanner(t, "--builder-executor=fake", "--fake-executor-scenario=orphan_grandchild_crash",
+			"--workspace", repo, "--workspace-mode=worktree")
+		dir := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-fake")
+		release := func() { _ = os.WriteFile(filepath.Join(dir, "orphan-release"), nil, 0o600) }
+		t.Cleanup(release)
+		cmd := exec.CommandContext(t.Context(), binary, run.resumeArgs(pause.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
+		killRecoveryFixture(t, cmd, filepath.Join(dir, "orphan-ready"))
+		var assessment storage.RecoveryAssessment
+		args := []string{"runs", "recover", "--run-id", run.id}
+		before := run.files(t)
+		runProcessDiscovery(t, binary, 0, &assessment, args...)
+		if !assessment.ResidualProcessActive || assessment.CanAbort || assessment.CanRecoverToPause ||
+			assessment.ProcessDetectionScope != "inherited_exec_lock" ||
+			!strings.Contains(assessment.ProcessDetectionLimitation, "setsid") ||
+			!slices.Equal(assessment.ResidualProcessSteps, []string{"step-001-fake"}) {
+			t.Fatalf("orphan Executor not detected: %+v", assessment)
+		}
+		for _, action := range []string{"--to-pause", "--abort"} {
+			runProcessDiscovery(t, binary, 1, &assessment, append(slices.Clone(args), action)...)
+			if assessment.Error == nil || assessment.Error.Code != "residual_process_running" {
+				t.Fatalf("live Executor did not block %s: %+v", action, assessment)
+			}
+		}
+		var failure struct{ Error workflow.ErrorInfo }
+		runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id, "--discard-dirty")
+		if failure.Error.Code != "residual_process_running" {
+			t.Fatalf("cleanup missed locked Executor: %+v", failure)
+		}
+		run.checkFiles(t, before)
+		release()
+		store, err := storage.New(run.stateDir, "csm-p7c-v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			active, err := store.ProbeResidualProcesses(run.id)
+			if err != nil || time.Now().After(deadline) {
+				t.Fatalf("Executor lock failed to release: %v, %v", active, err)
+			}
+			if len(active) == 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		assessment = storage.RecoveryAssessment{}
+		runProcessDiscovery(t, binary, 1, &assessment, append(slices.Clone(args), "--to-pause")...)
+		if assessment.Error == nil || assessment.Error.Code != "recovery_unsafe" || !assessment.CanAbort ||
+			!slices.Contains(assessment.BlockingReasons, "step_cursor_changed") ||
+			!slices.Contains(assessment.BlockingReasons, "post_boundary_artifact:step-001-fake") {
+			t.Fatalf("post-allocation recovery not blocked: %+v", assessment)
+		}
+		assessment = storage.RecoveryAssessment{}
+		runProcessDiscovery(t, binary, 0, &assessment, append(slices.Clone(args), "--abort")...)
+		if !assessment.CrashAborted || assessment.Status != workflow.StatusAborted || assessment.FailedAttempt == nil ||
+			!assessment.FailedAttempt.WorktreeDirty || assessment.FailedAttempt.WorktreeRolledBack {
+			t.Fatalf("crash abort lost its evidence: %+v", assessment)
+		}
+		after := run.files(t)
+		if !bytes.Equal(before["checkpoint.bin"], after["checkpoint.bin"]) ||
+			!bytes.HasPrefix(after["trace.jsonl"], before["trace.jsonl"]) {
+			t.Fatal("crash abort changed the checkpoint or previous trace")
+		}
+		runProcessDiscovery(t, binary, 1, &failure, "runs", "cleanup", "--run-id", run.id)
+		runProcessDiscovery(t, binary, 0, new(runCleanupResult), "runs", "cleanup", "--run-id", run.id, "--discard-dirty")
+	})
+	t.Run("pre-allocation crash restores the original pause", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		repo, _ := initWorktreeFixtureRepo(t)
+		pause := run.pauseAtPlanner(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree",
+			"--builder-session-action=continue")
+		before := run.files(t)
+		ready := filepath.Join(t.TempDir(), "marked-running")
+		helper, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), helper, "-test.run=^TestP7cRecoveryBoundaryHelper$")
+		cmd.Env = append(os.Environ(), "CSM_TEST_RECOVERY_MARKER="+ready, "CSM_TEST_RECOVERY_RUN_ID="+run.id)
+		killRecoveryFixture(t, cmd, ready)
+		var assessment storage.RecoveryAssessment
+		args := []string{"runs", "recover", "--run-id", run.id}
+		runProcessDiscovery(t, binary, 0, &assessment, args...)
+		if !assessment.CanRecoverToPause || !assessment.CheckpointIntact || !assessment.TraceIntact || !assessment.WorktreeClean {
+			t.Fatalf("safe boundary misclassified: %+v", assessment)
+		}
+		runProcessDiscovery(t, binary, 0, &assessment, append(args, "--to-pause")...)
+		if assessment.Status != workflow.StatusInterrupted {
+			t.Fatalf("unexpected recovered state: %+v", assessment)
+		}
+		after := run.files(t)
+		if !bytes.Equal(before["checkpoint.bin"], after["checkpoint.bin"]) || !bytes.HasPrefix(after["trace.jsonl"], before["trace.jsonl"]) {
+			t.Fatal("recovering the original pause regressed checkpoint or history")
+		}
+		status, code := run.status(t)
+		if code != 0 || status.Interrupt.InterruptID != pause.Interrupt.InterruptID ||
+			status.State.Quotas != pause.State.Quotas || status.NextStepSeq != 1 || status.ResumeCount != pause.ResumeCount ||
+			status.Trace.CompletedSteps != pause.Trace.CompletedSteps ||
+			status.Trace.Events[len(status.Trace.Events)-1].Type != workflow.TraceCrashRecovered {
+			t.Fatalf("unexpected restored pause: %+v", status)
+		}
+		done, code := run.resume(t, pause.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
+		if done.State.BuilderSession == nil || done.State.BuilderSession.Action != workflow.SessionActionNew {
+			t.Fatalf("recovered Builder did not start a new session: %+v", done.State)
+		}
+	})
+}
+
+func killRecoveryFixture(t *testing.T, cmd *exec.Cmd, barrier string) {
+	t.Helper()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if _, err := os.Stat(barrier); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("crash fixture exited before reaching its barrier: %v, %s", err, &stderr)
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("crash fixture did not reach its barrier")
+		}
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	err := <-done
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("fixture did not die by SIGKILL: %v, %s", err, &stderr)
+	}
+}
+
+func TestP7cRecoveryBoundaryHelper(t *testing.T) {
+	ready := os.Getenv("CSM_TEST_RECOVERY_MARKER")
+	if ready == "" {
+		return
+	}
+	id := os.Getenv("CSM_TEST_RECOVERY_RUN_ID")
+	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), "csm-p7c-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.LockRun(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if _, err := store.ValidateForResume(id, "csm-p7c-v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkRunning(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ready, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Second)
 }

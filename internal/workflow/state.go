@@ -3,6 +3,7 @@ package workflow
 import (
 	"maps"
 	"slices"
+	"time"
 )
 
 func (v CLIVersionSnapshot) Clone() CLIVersionSnapshot {
@@ -47,19 +48,21 @@ func (m CodeCheckpointManifest) LastActiveCheckpoint() *CodeCheckpoint {
 type Status string
 
 const (
-	StatusPending                     Status = "pending"
-	StatusRunning                     Status = "running"
-	StatusInterrupted                 Status = "interrupted"
-	StatusCompleted                   Status = "completed"
-	StatusAborted                     Status = "aborted"
-	StatusVerifyReworkBudgetExhausted Status = "verify_rework_budget_exhausted"
-	StatusReviewReworkBudgetExhausted Status = "review_rework_budget_exhausted"
-	StatusReplanBudgetExhausted       Status = "replan_budget_exhausted"
-	StatusMaxStepsExceeded            Status = "max_steps_exceeded"
-	StatusFailed                      Status = "failed"
-	StatusTimedOut                    Status = "timed_out"
-	StatusCanceled                    Status = "canceled"
-	StatusPausedLimit                 Status = "paused_limit"
+	StatusPending                      Status = "pending"
+	StatusRunning                      Status = "running"
+	StatusInterrupted                  Status = "interrupted"
+	StatusCompleted                    Status = "completed"
+	StatusAborted                      Status = "aborted"
+	StatusVerifyReworkBudgetExhausted  Status = "verify_rework_budget_exhausted"
+	StatusReviewReworkBudgetExhausted  Status = "review_rework_budget_exhausted"
+	StatusReplanBudgetExhausted        Status = "replan_budget_exhausted"
+	StatusMaxStepsExceeded             Status = "max_steps_exceeded"
+	StatusFailed                       Status = "failed"
+	StatusTimedOut                     Status = "timed_out"
+	StatusCanceled                     Status = "canceled"
+	StatusEnvRetryBudgetExhausted      Status = "env_retry_budget_exhausted"
+	StatusProtocolRetryBudgetExhausted Status = "protocol_retry_budget_exhausted"
+	StatusPausedLimit                  Status = "paused_limit"
 )
 
 // AllowsWorktreeCleanup reports whether a run in this status has reached a
@@ -75,7 +78,7 @@ func (s Status) AllowsWorktreeCleanup() bool {
 		StatusFailed,
 		StatusTimedOut,
 		StatusCanceled,
-		StatusPausedLimit:
+		StatusEnvRetryBudgetExhausted, StatusProtocolRetryBudgetExhausted:
 		return true
 	default:
 		return false
@@ -93,16 +96,47 @@ type DiagnosticError interface {
 	FailureDiagnostics() *FailureDiagnostics
 }
 
+func (s Status) AllowsDiscardDirtyCleanup() bool {
+	return s != StatusCompleted && s.AllowsWorktreeCleanup()
+}
+
+func (s Status) IsResumablePause() bool {
+	return s == StatusInterrupted || s == StatusPausedLimit
+}
+
+type FailedAttemptRecord struct {
+	StepID             string        `json:"step_id"`
+	PlanVersion        int           `json:"plan_version"`
+	ExecutionMode      ExecutionMode `json:"execution_mode"`
+	FailureCategory    FaultCategory `json:"failure_category"`
+	FailureCode        string        `json:"failure_code"`
+	Message            string        `json:"message"`
+	BaseCheckpointID   string        `json:"base_checkpoint_id,omitempty"`
+	BaseCommit         string        `json:"base_commit,omitempty"`
+	WorktreeDirty      bool          `json:"worktree_dirty"`
+	WorktreeRolledBack bool          `json:"worktree_rolled_back"`
+	PatchPath          string        `json:"patch_path"`
+	PatchStatus        string        `json:"patch_status"`
+	PatchSHA256        string        `json:"patch_sha256"`
+	PatchTruncated     bool          `json:"patch_truncated"`
+	ChangedFiles       []string      `json:"changed_files,omitempty"`
+	DiffStat           DiffStat      `json:"diff_stat"`
+	CreatedAt          time.Time     `json:"created_at"`
+}
+
 type FailureDiagnostics struct {
-	StepID      string      `json:"step_id"`
-	ExitCode    int         `json:"exit_code"`
-	StderrTail  string      `json:"stderr_tail,omitempty"`
-	ArtifactDir string      `json:"artifact_dir"`
-	StdoutLog   string      `json:"stdout_log,omitempty"`
-	StderrLog   string      `json:"stderr_log,omitempty"`
-	OutputFile  string      `json:"output_file,omitempty"`
-	Usage       TokenUsage  `json:"usage,omitzero"`
-	Session     *SessionRef `json:"session,omitempty"`
+	FailedAttempt *FailedAttemptRecord `json:"failed_attempt,omitempty"`
+	FaultCategory FaultCategory        `json:"fault_category,omitempty"`
+	Retryable     bool                 `json:"retryable,omitempty"`
+	StepID        string               `json:"step_id"`
+	ExitCode      int                  `json:"exit_code"`
+	StderrTail    string               `json:"stderr_tail,omitempty"`
+	ArtifactDir   string               `json:"artifact_dir"`
+	StdoutLog     string               `json:"stdout_log,omitempty"`
+	StderrLog     string               `json:"stderr_log,omitempty"`
+	OutputFile    string               `json:"output_file,omitempty"`
+	Usage         TokenUsage           `json:"usage,omitzero"`
+	Session       *SessionRef          `json:"session,omitempty"`
 }
 
 // StepTokenUsage records the outcome and usage of one allocated executor step.
@@ -141,17 +175,24 @@ type ErrorInfo struct {
 }
 
 type Quotas struct {
-	VerifyReworkCount int `json:"verify_rework_count"`
-	MaxVerifyReworks  int `json:"max_verify_reworks"`
-	ReviewReworkCount int `json:"review_rework_count"`
-	MaxReviewReworks  int `json:"max_review_reworks"`
-	ReworkCount       int `json:"rework_count"`
-	ReplanCount       int `json:"replan_count"`
-	MaxReplans        int `json:"max_replans"`
+	EnvRetryCount      int `json:"env_retry_count"`
+	MaxEnvRetries      int `json:"max_env_retries"`
+	ProtocolRetryCount int `json:"protocol_retry_count"`
+	MaxProtocolRetries int `json:"max_protocol_retries"`
+	VerifyReworkCount  int `json:"verify_rework_count"`
+	MaxVerifyReworks   int `json:"max_verify_reworks"`
+	ReviewReworkCount  int `json:"review_rework_count"`
+	MaxReviewReworks   int `json:"max_review_reworks"`
+	ReworkCount        int `json:"rework_count"`
+	ReplanCount        int `json:"replan_count"`
+	MaxReplans         int `json:"max_replans"`
 }
 
 // State holds business data for one workflow run. It can be serialized as JSON.
 type State struct {
+	FailedBuilderSteps     int  `json:"failed_builder_steps,omitempty"`
+	ForceNewBuilderSession bool `json:"force_new_builder_session,omitempty"`
+
 	TaskID         string           `json:"task_id"`
 	Requirement    string           `json:"requirement"`
 	Plan           *Plan            `json:"plan"`
@@ -202,6 +243,12 @@ func (s State) Clone() State {
 		cloned.Error.Diagnostics = clonePointer(s.Error.Diagnostics)
 		if cloned.Error.Diagnostics != nil {
 			cloned.Error.Diagnostics.Session = clonePointer(s.Error.Diagnostics.Session)
+			if attempt := s.Error.Diagnostics.FailedAttempt; attempt != nil {
+				copy := *attempt
+				copy.ChangedFiles = slices.Clone(copy.ChangedFiles)
+				copy.DiffStat.Files = slices.Clone(copy.DiffStat.Files)
+				cloned.Error.Diagnostics.FailedAttempt = &copy
+			}
 		}
 	}
 	return cloned

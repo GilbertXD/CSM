@@ -485,10 +485,164 @@ func CleanupWorktree(ctx context.Context, spec WorktreeSpec) error {
 	if err := verifyExclusiveState(ctx, spec, "", true); err != nil {
 		return err
 	}
+	return removeWorktree(ctx, spec)
+}
+
+// CleanupWorktreeWithOptions checks the recorded HEAD and private checkpoint
+// refs before removing the managed worktree. It leaves all refs in place.
+func CleanupWorktreeWithOptions(ctx context.Context, spec WorktreeSpec, expectedHEAD string, allowDirty bool, refs ...CheckpointRef) error {
+	if err := VerifyExclusiveState(ctx, spec, expectedHEAD, !allowDirty); err != nil {
+		return err
+	}
+	if err := VerifyCheckpointRefs(ctx, spec, refs); err != nil {
+		return err
+	}
+	return removeWorktree(ctx, spec)
+}
+
+func removeWorktree(ctx context.Context, spec WorktreeSpec) error {
 	if _, err := git(ctx, spec.RepoRoot, "worktree", "remove", "--force", spec.WorktreePath); err != nil {
 		return err
 	}
 	return requireAbsent(spec.WorktreePath)
+}
+
+const MaxDirtyPatchBytes = 4 * 1024 * 1024
+
+type DirtyPatchResult struct {
+	Dirty                               bool
+	Patch                               []byte
+	PatchStatus, PatchSHA256            string
+	Modified, Added, Deleted, Untracked []string
+	DiffStat                            DiffStat
+}
+
+// CaptureDirtyPatch snapshots tracked and non-ignored untracked changes using
+// a private index, leaving the actual index and worktree untouched.
+func CaptureDirtyPatch(ctx context.Context, spec WorktreeSpec, expectedHEAD string, maxBytes int) (DirtyPatchResult, error) {
+	result := DirtyPatchResult{PatchStatus: "empty", PatchSHA256: fmt.Sprintf("%x", sha256.Sum256(nil))}
+	if err := VerifyExclusiveState(ctx, spec, expectedHEAD, false); err != nil {
+		return result, err
+	}
+	status, err := gitStatus(ctx, spec.WorktreePath)
+	if err != nil || len(status) == 0 {
+		return result, err
+	}
+	result.Dirty = true
+	for entry := range bytes.SplitSeq(status, []byte{0}) {
+		if bytes.HasPrefix(entry, []byte("?? ")) {
+			result.Untracked = append(result.Untracked, string(entry[3:]))
+		}
+	}
+	temp, err := os.MkdirTemp(spec.RunDir, ".patch-index-")
+	if err != nil {
+		return result, err
+	}
+	defer os.RemoveAll(temp)
+	index := filepath.Join(temp, "index")
+	actual, err := os.ReadFile(filepath.Join(spec.WorktreeGitDir, "index"))
+	if err != nil {
+		return result, err
+	}
+	if err := os.WriteFile(index, actual, 0o600); err != nil {
+		return result, err
+	}
+	command := func(args ...string) *exec.Cmd {
+		cmd := gitCommand(ctx, spec.WorktreePath, args...)
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+		return cmd
+	}
+	// A single patch cannot represent both index and worktree versions of
+	// the same path. Refuse to erase staged content absent from the patch.
+	staged, err := git(ctx, spec.WorktreePath, "diff", "--cached", "--no-renames", "--name-only", "-z", expectedHEAD, "--")
+	if err != nil {
+		return result, err
+	}
+	unstaged, err := git(ctx, spec.WorktreePath, "diff", "--no-renames", "--name-only", "-z", "--ignore-submodules=none", "--")
+	if err != nil {
+		return result, err
+	}
+	unstagedNames := make(map[string]bool)
+	for name := range bytes.SplitSeq(unstaged, []byte{0}) {
+		unstagedNames[string(name)] = true
+	}
+	for name := range bytes.SplitSeq(staged, []byte{0}) {
+		if len(name) != 0 && unstagedNames[string(name)] {
+			return result, fmt.Errorf("cannot capture differing staged and unstaged versions of %q in one patch", name)
+		}
+	}
+	if _, err := runGit(command("add", "-A", "--", "."), "add"); err != nil {
+		return result, err
+	}
+	diff := func(options ...string) *exec.Cmd {
+		args := []string{"diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--no-renames", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/"}
+		args = append(args, options...)
+		return command(append(args, expectedHEAD, "--")...)
+	}
+	stats, err := runGit(diff("--numstat", "-z"), "diff")
+	if err != nil {
+		return result, err
+	}
+	result.DiffStat, err = parseNumstat(stats)
+	if err != nil {
+		return result, err
+	}
+	raw, err := runGit(diff("--raw", "-z"), "diff")
+	if err != nil {
+		return result, err
+	}
+	for len(raw) != 0 {
+		header, rest, _ := bytes.Cut(raw, []byte{0})
+		name, rest, ok := bytes.Cut(rest, []byte{0})
+		fields := bytes.Fields(header)
+		if !ok || len(fields) != 5 {
+			return result, errors.New("invalid Git raw diff record")
+		}
+		if string(fields[0]) == ":160000" || string(fields[1]) == "160000" {
+			return result, fmt.Errorf("cannot capture nested repository content for %q", name)
+		}
+		switch string(fields[4]) {
+		case "A":
+			result.Added = append(result.Added, string(name))
+		case "D":
+			result.Deleted = append(result.Deleted, string(name))
+		default:
+			result.Modified = append(result.Modified, string(name))
+		}
+		raw = rest
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxDirtyPatchBytes
+	}
+	patch := boundedPatch{limit: maxBytes}
+	cmd := diff("--binary")
+	cmd.Stdout = &patch
+	if _, err := runGit(cmd, "diff"); err != nil {
+		return result, err
+	}
+	if patch.data.Len() == 0 {
+		return result, errors.New("dirty worktree produced an empty patch")
+	}
+	result.Patch = patch.data.Bytes()
+	result.PatchSHA256 = fmt.Sprintf("%x", sha256.Sum256(result.Patch))
+	result.PatchStatus = "complete"
+	if patch.truncated {
+		result.PatchStatus = "truncated"
+	}
+	return result, nil
+}
+
+type boundedPatch struct {
+	data      bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (p *boundedPatch) Write(data []byte) (int, error) {
+	n := min(p.limit-p.data.Len(), len(data))
+	p.truncated = p.truncated || n < len(data)
+	_, _ = p.data.Write(data[:n])
+	return len(data), nil
 }
 
 func canonicalDir(path string) (string, error) {
@@ -666,7 +820,7 @@ func gitLine(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSuffix(string(data), "\n"), err
 }
 
-func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	config := []string{
 		"-c", "core.hooksPath=" + os.DevNull,
 		"-c", "core.fsmonitor=false",
@@ -684,17 +838,29 @@ func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 		"GIT_AUTHOR_NAME=CSM Checkpoint", "GIT_AUTHOR_EMAIL=csm@local",
 		"GIT_COMMITTER_NAME=CSM Checkpoint", "GIT_COMMITTER_EMAIL=csm@local",
 	}
+	return cmd
+}
+
+func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return runGit(gitCommand(ctx, dir, args...), args[0])
+}
+
+func runGit(cmd *exec.Cmd, operation string) ([]byte, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	output, err := cmd.Output()
+	var output bytes.Buffer
+	if cmd.Stdout == nil {
+		cmd.Stdout = &output
+	}
+	err := cmd.Run()
 	if err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
-			return nil, fmt.Errorf("git %s: %w: %s", args[0], err, detail)
+			return nil, fmt.Errorf("git %s: %w: %s", operation, err, detail)
 		}
-		return nil, fmt.Errorf("git %s: %w", args[0], err)
+		return nil, fmt.Errorf("git %s: %w", operation, err)
 	}
-	return output, nil
+	return output.Bytes(), nil
 }
 
 // VerificationSnapshot captures the managed checkout and Git state observable

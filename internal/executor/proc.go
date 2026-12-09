@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,8 +27,9 @@ const (
 // effective progress. A nil classifier treats stdout as ordinary logs.
 type ProcessRequest struct {
 	ExecuteRequest
-	Path string
-	Args []string
+	Path            string
+	ProcessLockPath string
+	Args            []string
 	// BaseEnv replaces the inherited environment when non-nil. Policy.Env
 	// is applied on top of either base.
 	BaseEnv      []string
@@ -105,7 +107,26 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 	}
 	start := time.Now()
 	defer func() { observed.DurationMs = time.Since(start).Milliseconds() }()
-	if err := cmd.Start(); err != nil {
+	if req.ProcessLockPath != "" {
+		if req.ProcessLockPath != filepath.Join(req.Dirs.StepArtifactDir, "exec.lock") {
+			return observed, environmentError("process lock must be inside the step artifact directory")
+		}
+		lock, err := createStepProcessLock(req.ProcessLockPath)
+		if err != nil {
+			return observed, &ExecutionError{Outcome: OutcomeFailed, Kind: FailureLockConflict, Message: err.Error()}
+		}
+		cmd.ExtraFiles = []*os.File{lock}
+		startErr := cmd.Start()
+		lock.Close()
+		if startErr != nil {
+			return observed, startFailure(startErr)
+		}
+		if err := recordProcess(req.Dirs.StepArtifactDir, cmd.Process.Pid, start); err != nil {
+			_ = terminateProcessGroup(cmd.Process.Pid)
+			_ = cmd.Wait()
+			return observed, environmentError(fmt.Sprintf("record subprocess identity: %v", err))
+		}
+	} else if err := cmd.Start(); err != nil {
 		return observed, startFailure(err)
 	}
 	stdin.read.Close()
@@ -170,6 +191,19 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 		return observed, &ExecutionError{Outcome: OutcomeFailed, Kind: FailureExecutionError, Message: fmt.Sprintf("subprocess: %v", waitErr)}
 	}
 	return observed, nil
+}
+
+func recordProcess(dir string, pid int, started time.Time) error {
+	file, err := os.OpenFile(filepath.Join(dir, "process.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	record := struct {
+		PID       int       `json:"pid"`
+		PGID      int       `json:"pgid"`
+		StartedAt time.Time `json:"started_at"`
+	}{pid, pid, started.UTC()}
+	return errors.Join(json.NewEncoder(file).Encode(record), file.Close())
 }
 
 type processPipe struct {
@@ -272,7 +306,7 @@ func awaitProcess(ctx context.Context, cmd *exec.Cmd, policy Policy, start time.
 			if remaining := policy.IdleTimeout - sinceProgress; remaining > 0 {
 				idle.Reset(remaining)
 			} else {
-				failure = &ExecutionError{Outcome: OutcomeIdleTimedOut, Kind: FailureIdleTimeout, Message: "subprocess reached the effective-progress idle timeout"}
+				failure = &ExecutionError{Outcome: OutcomeIdleTimedOut, Kind: FailureIdleTimeout, Retryable: true, Message: "subprocess reached the effective-progress idle timeout"}
 			}
 		}
 	}

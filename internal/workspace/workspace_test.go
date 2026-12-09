@@ -493,3 +493,75 @@ func assertGitViolation(t *testing.T, err error) {
 		t.Fatalf("expected git_state_violation, got %v", err)
 	}
 }
+
+func TestCaptureDirtyPatchPreservesIndexAndCapsBytes(t *testing.T) {
+	spec, head := fixtureWorktree(t)
+	ctx := t.Context()
+	clean, err := CaptureDirtyPatch(ctx, spec, head, 0)
+	if err != nil || clean.Dirty || clean.PatchStatus != "empty" || len(clean.Patch) != 0 || len(clean.PatchSHA256) != 64 {
+		t.Fatalf("clean patch = %+v, %v", clean, err)
+	}
+	writeFile(t, spec.WorktreePath, "tracked.txt", "updated\n")
+	fixtureGit(t, spec.WorktreePath, "add", "tracked.txt")
+	writeFile(t, spec.WorktreePath, "untracked.txt", "preserved work\n")
+	if err := os.Remove(filepath.Join(spec.WorktreePath, "original.txt")); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(spec.WorktreeGitDir, "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := CaptureDirtyPatch(ctx, spec, head, 0)
+	if err != nil || !full.Dirty || full.PatchStatus != "complete" || full.DiffStat.FilesChanged != 3 ||
+		!reflect.DeepEqual(full.Modified, []string{"tracked.txt"}) || !reflect.DeepEqual(full.Untracked, []string{"untracked.txt"}) ||
+		!reflect.DeepEqual(full.Deleted, []string{"original.txt"}) || !reflect.DeepEqual(full.Added, []string{"untracked.txt"}) ||
+		!strings.Contains(string(full.Patch), "+preserved work") {
+		t.Fatalf("dirty patch = %+v, %v", full, err)
+	}
+	truncated, err := CaptureDirtyPatch(ctx, spec, head, 17)
+	if err != nil || truncated.PatchStatus != "truncated" || string(truncated.Patch) != string(full.Patch[:17]) ||
+		truncated.PatchSHA256 == full.PatchSHA256 {
+		t.Fatalf("truncated patch = %+v, %v", truncated, err)
+	}
+	after, err := os.ReadFile(index)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("capture changed the worktree index: %v", err)
+	}
+	writeFile(t, spec.WorktreePath, "tracked.txt", "worktree differs from staging\n")
+	if patch, err := CaptureDirtyPatch(ctx, spec, head, 0); err == nil || !patch.Dirty {
+		t.Fatalf("accepted incomplete staged evidence: %+v, %v", patch, err)
+	}
+	_, err = CaptureDirtyPatch(ctx, spec, strings.Repeat("a", len(head)), 0)
+	assertGitViolation(t, err)
+}
+
+func TestCleanupWorktreeWithOptionsChecksHeadAndRefs(t *testing.T) {
+	spec, base := fixtureWorktree(t)
+	writeFile(t, spec.WorktreePath, "tracked.txt", "checkpoint\n")
+	cp := checkpoint(t, spec, base)
+	ref, err := CreateCheckpointRef(t.Context(), spec, "cp-001", cp.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := CheckpointRef{ID: "cp-001", Ref: ref, CommitSHA: cp.CommitSHA}
+	writeFile(t, spec.WorktreePath, "dirty.txt", "untracked\n")
+	assertGitViolation(t, CleanupWorktreeWithOptions(t.Context(), spec, cp.CommitSHA, false, expected))
+	assertGitViolation(t, CleanupWorktreeWithOptions(t.Context(), spec, base, true, expected))
+	assertGitViolation(t, CleanupWorktreeWithOptions(t.Context(), spec, cp.CommitSHA, true))
+	wrong := spec
+	wrong.Branch = "main"
+	assertGitViolation(t, CleanupWorktreeWithOptions(t.Context(), wrong, cp.CommitSHA, true, expected))
+	wrong = spec
+	wrong.WorktreePath = spec.RepoRoot
+	assertGitViolation(t, CleanupWorktreeWithOptions(t.Context(), wrong, cp.CommitSHA, true, expected))
+	if err := CleanupWorktreeWithOptions(t.Context(), spec, cp.CommitSHA, true, expected); err != nil {
+		t.Fatal(err)
+	}
+	assertAbsent(t, spec.RunDir, "worktree")
+	for _, name := range []string{ref, "refs/heads/" + spec.Branch} {
+		if actual := fixtureGit(t, spec.RepoRoot, "rev-parse", name); actual != cp.CommitSHA {
+			t.Fatalf("cleanup moved %s to %s", name, actual)
+		}
+	}
+}

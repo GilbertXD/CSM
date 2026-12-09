@@ -160,6 +160,96 @@ func (m *worktreeCodeManager) BeforeBuild(ctx context.Context) error {
 	return nil
 }
 
+type directFailedBuildHandler struct {
+	store *storage.Store
+	runID string
+}
+
+func (h directFailedBuildHandler) HandleFailedBuild(_ context.Context, opts workflow.FailedBuildRequest) (*workflow.FailedAttemptRecord, error) {
+	if err := h.store.RequireNoResidualProcesses(h.runID); err != nil {
+		return nil, err
+	}
+	record := opts.Record
+	record.PatchStatus = "capture_failed"
+	return persistFailedAttempt(h.store, h.runID, record, nil)
+}
+
+func (m *worktreeCodeManager) HandleFailedBuild(ctx context.Context, opts workflow.FailedBuildRequest) (*workflow.FailedAttemptRecord, error) {
+	if err := m.store.RequireNoResidualProcesses(m.spec.RunID); err != nil {
+		return nil, err
+	}
+	if err := m.CheckFailedBuild(ctx); err != nil {
+		return nil, err
+	}
+	meta, err := m.loadPersistedState()
+	if err != nil {
+		return nil, err
+	}
+	evidenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	record, captureErr := captureFailedAttempt(evidenceCtx, m.store, m.spec, meta, opts.Record)
+	if record == nil {
+		return nil, captureErr
+	}
+	if !opts.Rollback {
+		return record, nil
+	}
+	if captureErr != nil {
+		return record, &worktreeVerificationError{code: "failed_attempt_capture_failed", err: captureErr}
+	}
+	if err := ctx.Err(); err != nil {
+		return record, err
+	}
+	if err := m.store.RequireNoResidualProcesses(m.spec.RunID); err != nil {
+		return record, err
+	}
+	if err := m.verifyBuilderState(evidenceCtx); err != nil {
+		return record, err
+	}
+	if record.WorktreeDirty {
+		if err := workspace.Rollback(evidenceCtx, m.spec, meta.ExpectedWorktreeHEAD, meta.ExpectedWorktreeHEAD); err != nil {
+			return record, err
+		}
+	}
+	if err := workspace.VerifyCheckpointRefs(evidenceCtx, m.spec, checkpointRefExpectations(m.manifest)); err != nil {
+		return record, err
+	}
+	record.WorktreeRolledBack = true
+	return record, m.store.RecordFailedAttempt(m.spec.RunID, *record)
+}
+
+func captureFailedAttempt(ctx context.Context, store *storage.Store, spec workspace.WorktreeSpec, meta storage.RunMetadata, record workflow.FailedAttemptRecord) (*workflow.FailedAttemptRecord, error) {
+	record.BaseCheckpointID = meta.LastCodeCheckpointID
+	record.BaseCommit = meta.ExpectedWorktreeHEAD
+	patch, captureErr := workspace.CaptureDirtyPatch(ctx, spec, meta.ExpectedWorktreeHEAD, workspace.MaxDirtyPatchBytes)
+	var violation *workspace.GitStateViolationError
+	if errors.As(captureErr, &violation) {
+		return nil, captureErr
+	}
+	record.WorktreeDirty, record.PatchStatus = patch.Dirty, patch.PatchStatus
+	if captureErr != nil {
+		record.PatchStatus = "capture_failed"
+	}
+	record.PatchTruncated = record.PatchStatus == "truncated"
+	record.ChangedFiles, record.DiffStat = patch.DiffStat.Files, workflow.DiffStat(patch.DiffStat)
+	saved, err := persistFailedAttempt(store, spec.RunID, record, patch.Patch)
+	if err != nil {
+		return nil, err
+	}
+	return saved, captureErr
+}
+
+func persistFailedAttempt(store *storage.Store, runID string, record workflow.FailedAttemptRecord, patch []byte) (*workflow.FailedAttemptRecord, error) {
+	record.CreatedAt = time.Now().UTC()
+	if err := store.SaveFailedAttemptPatch(runID, &record, patch); err != nil {
+		return nil, err
+	}
+	if err := store.RecordFailedAttempt(runID, record); err != nil {
+		return nil, err
+	}
+	return &record, nil
+}
+
 func (m *worktreeCodeManager) CheckFailedBuild(ctx context.Context) error {
 	return m.verifyBuilderState(ctx)
 }
@@ -172,6 +262,9 @@ func (m *worktreeCodeManager) verifyBuilderState(ctx context.Context) error {
 }
 
 func (m *worktreeCodeManager) AfterBuild(ctx context.Context, planVersion int, mode workflow.ExecutionMode, stepID string) (*workflow.CodeCheckpoint, error) {
+	if err := m.store.RequireNoResidualProcesses(m.spec.RunID); err != nil {
+		return nil, err
+	}
 	if err := m.verifyBuilderState(ctx); err != nil {
 		return nil, err
 	}

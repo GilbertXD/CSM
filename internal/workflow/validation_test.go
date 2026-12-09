@@ -304,7 +304,9 @@ func TestStatusAllowsWorktreeCleanup(t *testing.T) {
 		{StatusFailed, true},
 		{StatusTimedOut, true},
 		{StatusCanceled, true},
-		{StatusPausedLimit, true},
+		{StatusPausedLimit, false},
+		{StatusEnvRetryBudgetExhausted, true},
+		{StatusProtocolRetryBudgetExhausted, true},
 	} {
 		if got := tc.status.AllowsWorktreeCleanup(); got != tc.allow {
 			t.Errorf("Status(%q).AllowsWorktreeCleanup() = %t, want %t", tc.status, got, tc.allow)
@@ -385,5 +387,45 @@ func TestVerifierConfigurationAndPlan(t *testing.T) {
 	}
 	if err := (VerificationReport{Passed: true}).Validate(); err == nil {
 		t.Fatal("reported passing status without evidence passed validation")
+	}
+}
+
+func TestBuilderPausePayloadAndRetryLimits(t *testing.T) {
+	pending := PendingInterrupt{Kind: InterruptBuilderPausedLimit, InterruptID: "limit"}
+	for _, tc := range []struct {
+		payload ResumePayload
+		valid   bool
+	}{
+		{ResumePayload{ResumeBuild: true}, true},
+		{ResumePayload{Abort: true}, true},
+		{ResumePayload{}, false},
+		{ResumePayload{ResumeBuild: true, Abort: true}, false},
+		{ResumePayload{ResumeBuild: true, PlanOutput: &PlannerOutput{}}, false},
+		{ResumePayload{ResumeBuild: true, ReviewOutput: &ReviewerOutput{}}, false},
+		{ResumePayload{ResumeBuild: true, RollbackTo: "base"}, false},
+	} {
+		tc.payload.InterruptID = pending.InterruptID
+		if err := ValidateResumePayload(pending, tc.payload); (err == nil) != tc.valid {
+			t.Errorf("payload %+v accepted=%t, error=%v", tc.payload, tc.valid, err)
+		}
+	}
+	if err := ValidateResumePayload(PendingInterrupt{Kind: InterruptPlanRequired, InterruptID: "limit"},
+		ResumePayload{InterruptID: "limit", ResumeBuild: true}); err == nil {
+		t.Fatal("accepted Builder resume on Planner interrupt")
+	}
+	for _, limits := range []RunLimits{
+		{MaxEnvRetries: -1, MaxSteps: 64}, {MaxProtocolRetries: -1, MaxSteps: 64}, {RetryBackoffMs: -1, MaxSteps: 64},
+	} {
+		if err := limits.Validate(); err == nil {
+			t.Errorf("accepted invalid retry limits: %+v", limits)
+		}
+	}
+	req := RunRequest{Requirement: "test", WorkspaceMode: WorkspaceModeDirect, Limits: RunLimits{MaxEnvRetries: 1, MaxSteps: 64}}
+	if err := req.Validate(); err == nil || !strings.Contains(err.Error(), "require worktree mode") {
+		t.Fatalf("direct-mode retry validation = %v", err)
+	}
+	if StatusCompleted.AllowsDiscardDirtyCleanup() || StatusPausedLimit.AllowsDiscardDirtyCleanup() ||
+		!StatusProtocolRetryBudgetExhausted.AllowsDiscardDirtyCleanup() || !StatusPausedLimit.IsResumablePause() {
+		t.Fatal("status capabilities disagree with pause and cleanup rules")
 	}
 }

@@ -86,3 +86,10 @@ func readResult(path string) (string, executor.ReportedOutcome, error) {
 	}
 	return out.Status, report, nil
 }
+
+func classifyTurnTransportFailure(message string, observed executor.ObservedExecution) *executor.ExecutionError {
+	if observed.TimedOut || observed.Canceled || !executor.IsTransientUpstreamDiagnostic(message) {
+		return nil
+	}
+	return executor.TransientUpstreamError(message)
+}

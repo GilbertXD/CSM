@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	testGraphVersion = "csm-p7b-v1"
+	testGraphVersion = "csm-p7c-v1"
 	testRunID        = "Run_1"
 )
 
@@ -168,6 +169,12 @@ func TestRunSnapshotLifecycle(t *testing.T) {
 	want := got
 	want.Status = workflow.StatusRunning
 	want.UpdatedAt = status.Metadata.UpdatedAt
+	boundary := status.Metadata.PreResumeBoundary
+	if !boundary.Active || boundary.PriorPauseStatus != got.Status || boundary.BoundaryStepSeq != got.NextStepSeq ||
+		boundary.BoundaryVerifySeq != got.NextVerifySeq || boundary.PauseSHA256 == "" || !boundary.StartedAt.Equal(want.UpdatedAt) {
+		t.Fatalf("invalid resume boundary: %+v", boundary)
+	}
+	want.PreResumeBoundary = boundary
 	if !reflect.DeepEqual(status.Metadata, want) || !reflect.DeepEqual(status.Trace, trace) {
 		t.Fatalf("MarkRunning unexpectedly changed snapshot metadata or trace: %+v", status)
 	}
@@ -262,7 +269,7 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 7)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 8)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
@@ -270,14 +277,14 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 7)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 7)"},
-		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 7)"},
-		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 7)"},
-		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-p7b-v1")`},
-		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p7b-v1")`},
-		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p7b-v1")`},
-		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p7b-v1")`},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 8)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 8)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 8)"},
+		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 8)"},
+		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-p7c-v1")`},
+		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p7c-v1")`},
+		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p7c-v1")`},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p7c-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -333,7 +340,7 @@ func TestTraceSupportsLongEvents(t *testing.T) {
 }
 
 func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
-	for _, version := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1"} {
+	for _, version := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p7b-v1"} {
 		t.Run(version, func(t *testing.T) {
 			store, _ := createTestRun(t)
 			savePaused(t, store)
@@ -353,7 +360,7 @@ func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
 }
 
 func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
-	for version := 1; version <= 6; version++ {
+	for version := 1; version <= 7; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			store, _ := createTestRun(t)
 			savePaused(t, store)
@@ -384,7 +391,7 @@ func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
 		t.Fatal(err)
 	}
 	paused, err := store.ValidateForResume(testRunID, testGraphVersion)
-	if err != nil || paused.Metadata.StorageSchemaVersion != 7 || paused.CodeCheckpoints == nil ||
+	if err != nil || paused.Metadata.StorageSchemaVersion != 8 || paused.CodeCheckpoints == nil ||
 		paused.CodeCheckpoints.LastActiveCheckpoint() != nil {
 		t.Fatalf("base code checkpoint snapshot = %+v, %v", paused, err)
 	}
@@ -559,6 +566,7 @@ func TestMarkWorktreeCleanedTerminalAllowlist(t *testing.T) {
 	}{
 		{workflow.StatusRunning, "terminal run status"},
 		{workflow.StatusInterrupted, "terminal run status"},
+		{workflow.StatusPausedLimit, "terminal run status"},
 		{workflow.StatusPending, "unsupported persisted run status"},
 		{workflow.Status("unknown"), "unsupported persisted run status"},
 	} {
@@ -566,7 +574,12 @@ func TestMarkWorktreeCleanedTerminalAllowlist(t *testing.T) {
 			store, _ := createTestRun(t)
 			run, trace, _ := newWorktreeSnapshot(t, store)
 			run.Status = tc.status
-			if tc.status != workflow.StatusInterrupted {
+			if tc.status == workflow.StatusPausedLimit {
+				run.StateSnapshot.Status = tc.status
+				run.PendingInterrupt.Kind = workflow.InterruptBuilderPausedLimit
+				run.PendingInterrupt.PausedLimit = &workflow.PausedLimitInfo{WorktreeRolledBack: true}
+				trace.Events[len(trace.Events)-1].Status = tc.status
+			} else if tc.status != workflow.StatusInterrupted {
 				run.PendingInterrupt = nil
 			}
 			if err := store.Commit(run, trace); err != nil {
@@ -588,7 +601,7 @@ func TestMarkWorktreeCleanedTerminalAllowlist(t *testing.T) {
 	for _, status := range []workflow.Status{
 		workflow.StatusCompleted, workflow.StatusAborted, workflow.StatusFailed,
 		workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusMaxStepsExceeded,
-		workflow.StatusPausedLimit,
+		workflow.StatusEnvRetryBudgetExhausted, workflow.StatusProtocolRetryBudgetExhausted,
 		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
 		workflow.StatusReplanBudgetExhausted,
 	} {
@@ -615,7 +628,7 @@ func TestTerminalRunSnapshots(t *testing.T) {
 	for _, status := range []workflow.Status{
 		workflow.StatusCompleted, workflow.StatusAborted, workflow.StatusFailed,
 		workflow.StatusTimedOut, workflow.StatusCanceled, workflow.StatusMaxStepsExceeded,
-		workflow.StatusPausedLimit,
+		workflow.StatusEnvRetryBudgetExhausted, workflow.StatusProtocolRetryBudgetExhausted,
 		workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
 		workflow.StatusReplanBudgetExhausted,
 	} {
@@ -1217,7 +1230,7 @@ func TestVerificationReportAndConfigIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, err := store.LoadStatus(testRunID)
-	if err != nil || snapshot.Metadata.StorageSchemaVersion != 7 || snapshot.Metadata.NextVerifySeq != 2 ||
+	if err != nil || snapshot.Metadata.StorageSchemaVersion != 8 || snapshot.Metadata.NextVerifySeq != 2 ||
 		snapshot.Metadata.LastVerification == nil || *snapshot.Metadata.LastVerification != ref {
 		t.Fatalf("verification state %+v: %v", snapshot.Metadata, err)
 	}
@@ -1281,4 +1294,85 @@ func readVerificationFixture(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestFailedAttemptPersistenceAndHashGuard(t *testing.T) {
+	store, _ := createTestRun(t)
+	run, trace := pausedRun()
+	run.Status, run.StateSnapshot.Status, run.PendingInterrupt = workflow.StatusRunning, workflow.StatusRunning, nil
+	run.RoleModes.Builder = workflow.RoleModeExecutor
+	run.ExecutorSelection.Builder = "stub"
+	run.Workspace = t.TempDir()
+	run.BuilderConfig = json.RawMessage(`{}`)
+	if err := store.Commit(run, trace); err != nil {
+		t.Fatal(err)
+	}
+	step, err := store.AllocateStep(testRunID, "stub", workflow.ExecutionModeBuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := workflow.FailedAttemptRecord{
+		StepID: step.StepID, ExecutionMode: workflow.ExecutionModeBuild,
+		PatchStatus: "complete", FailureCode: "protocol_error", FailureCategory: workflow.FaultProtocol,
+		CreatedAt: time.Now().UTC(), WorktreeDirty: true,
+	}
+	data := []byte("patch evidence")
+	if err := store.SaveFailedAttemptPatch(testRunID, &record, data); err != nil {
+		t.Fatal(err)
+	}
+	tampered := record
+	tampered.PatchSHA256 = digest([]byte("different"))
+	if err := store.RecordFailedAttempt(testRunID, tampered); err == nil {
+		t.Fatal("committed failed attempt with mismatched patch hash")
+	}
+	if err := store.RecordFailedAttempt(testRunID, record); err != nil {
+		t.Fatal(err)
+	}
+	record.WorktreeRolledBack = true
+	if err := store.RecordFailedAttempt(testRunID, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Commit(run, trace); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LoadStatus(testRunID)
+	if err != nil || !reflect.DeepEqual(got.Metadata.FailedAttempts, []workflow.FailedAttemptRecord{record}) {
+		t.Fatalf("failed attempt state = %+v, %v", got.Metadata.FailedAttempts, err)
+	}
+	for _, path := range []string{record.PatchPath, filepath.Join(step.StepArtifactDir, "failed-attempt.json")} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("invalid failed attempt artifact at %s: %v, %v", path, info, err)
+		}
+	}
+}
+
+func TestCrashRecoveryRejectsMissingBoundariesAndPreservesCorruptCheckpoint(t *testing.T) {
+	store, _ := createTestRun(t)
+	savePaused(t, store)
+	if err := store.MarkRunning(testRunID); err != nil {
+		t.Fatal(err)
+	}
+	replaceFile(checkpointFile, []byte("damaged checkpoint"))(t, store)
+	before := runFiles(t, store)
+	_, a, err := store.AssessRecovery(t.Context(), testRunID)
+	if err != nil || a.CanRecoverToPause || !a.CanAbort || a.CheckpointIntact ||
+		!slices.Contains(a.BlockingReasons, "worktree_required") ||
+		!slices.Contains(a.BlockingReasons, "checkpoint_integrity_failed") {
+		t.Fatalf("invalid recovery assessment: %+v, %v", a, err)
+	}
+	if _, err := store.RecoverToPause(testRunID, "unsafe", ""); err == nil {
+		t.Fatal("restored an invalid pause")
+	}
+	if !reflect.DeepEqual(before, runFiles(t, store)) {
+		t.Fatal("diagnosis or unsafe recovery modified committed files")
+	}
+	run, err := store.RecoverAbort(testRunID, "crash test", nil)
+	if err != nil || run.Status != workflow.StatusAborted || !run.CrashAborted || run.PendingInterrupt != nil ||
+		run.PreResumeBoundary.Active || !bytes.Equal(runFiles(t, store)[checkpointFile], before[checkpointFile]) {
+		t.Fatalf("crash abort changed checkpoint evidence: %+v, %v", run, err)
+	}
+	if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), "checkpoint.bin SHA-256") {
+		t.Fatalf("ordinary status integrity check accepted the damaged checkpoint: %v", err)
+	}
 }

@@ -336,3 +336,31 @@ func TestFakeRegistryScenario(t *testing.T) {
 		t.Fatalf("scenario override failed: %s, %v", got, err)
 	}
 }
+
+func TestScriptedTransientAndPermanentFaultEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		scenario  string
+		retryable bool
+	}{
+		{ScenarioTransientAlways, true},
+		{ScenarioPermanentAuth, false},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			base := t.TempDir()
+			req := executor.ExecuteRequest{
+				StepID: "step-001-fake", Workspace: t.TempDir(), Prompt: "fixture",
+				Session: executor.SessionRef{Action: executor.SessionActionNew},
+				Dirs: executor.ExecutionDirs{
+					StepArtifactDir: filepath.Join(base, "step"), InstanceConfigDir: filepath.Join(base, "config"),
+					SessionDataDir: filepath.Join(base, "session"),
+				},
+			}
+			got, err := New(helperConfig(t, tc.scenario)).Execute(t.Context(), req)
+			var typed *executor.ExecutionError
+			if !errors.As(err, &typed) || got.OK || got.FailureKind != executor.FailureEnvError ||
+				got.Retryable != tc.retryable || typed.Retryable != tc.retryable {
+				t.Fatalf("result = %+v, %v", got, err)
+			}
+		})
+	}
+}

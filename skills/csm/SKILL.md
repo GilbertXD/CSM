@@ -7,7 +7,7 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 ## Verify the installed CLI
 
-Run `csm version` first. This skill expects `skill_protocol_version: "p7b"`, storage schema `7`, and graph `csm-p7b-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+Run `csm version` first. This skill expects `skill_protocol_version: "p7c"`, storage schema `8`, and graph `csm-p7c-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
 - Use `csm executors inspect codex` or `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
@@ -24,7 +24,7 @@ Managed skills live under the instance's `skills/<skill-name>/SKILL.md` and are 
 
 ## Start or find a run
 
-Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schemas 1 through 6 remain visible in `runs list` with `compatible: false`. Start a new run for the current protocol.
+Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schemas 1 through 7 remain visible in `runs list` with `compatible: false`. Start a new run for the current protocol.
 
 To start a real Codex Builder with `agy` as Planner and Reviewer, select the existing workspace and keep the resulting run ID.
 
@@ -75,7 +75,16 @@ Use `csm runs verification --run-id <id>` to read integrity-checked command repo
 
 - `csm runs checkpoints --run-id <id>` lists checkpoint and rollback records, including each checkpoint's private GC-protecting `git_ref` (`refs/csm/<run_id>/checkpoints/<cp-ID>`) when recorded.
 - `csm runs diff --run-id <id> --from base --to head` returns the patch and diff statistics. Either endpoint also accepts a checkpoint ID. Historical pinned checkpoints remain readable after rollback, worktree cleanup, and delivery branch deletion.
-- `csm runs cleanup --run-id <id>` removes the managed checkout and keeps the delivery branch and private checkpoint refs. It requires acquiring the run lock, an allowed terminal run status (`completed`, `aborted`, budget/step-exhausted, `failed`, `timed_out`, `canceled`, or `paused_limit`), intact state, and a clean checkout. Interrupted runs (even when unlocked) and running runs (including abandoned crash leftovers) are rejected; abort a paused run first via `resume --abort`. Merging, pushing, and branch deletion are manual operations.
+- `csm runs cleanup --run-id <id>` removes the managed checkout and preserves the delivery branch and private checkpoint refs. It requires an allowed terminal status, the run lock, released Executor locks, and the recorded Git ownership, HEAD, and refs. Use `--discard-dirty` only after terminal failure, abort, or exhaustion. For `interrupted` and `paused_limit`, run `resume --abort` first.
+- `csm runs recover --run-id <id>` diagnoses an abandoned running run without writes. Add `--to-pause` to restore the prior pause only before any new step or verification allocation and with intact checkpoint, trace, pause metadata, clean worktree, and checkpoint refs. Use `--abort` to stop other abandoned runs and preserve available crash evidence. A held `exec.lock` blocks recovery actions and cleanup until it clears.
+
+Set `--max-env-retries` and `--max-protocol-retries` independently. Worktree mode defaults each to 1. Direct mode defaults each to 0 and requires zero. `--retry-backoff` defaults to `1s`. Idle timeouts and structured upstream transport errors can use the environment budget. CLI protocol errors use the protocol budget. Authentication, version, binary, policy, cancellation, run timeouts, and Git integrity faults stop immediately. Each retry starts a new session and leaves verification, review, and replan budgets independent.
+
+The step directory contains a private `failed.patch` (up to 4 MiB) and `failed-attempt.json` with `patch_sha256` and status `complete`, `truncated`, `empty`, or `capture_failed`. A capture failure prevents automatic rollback. Patch bytes stay out of prompts and Eino checkpoints. Terminal failures preserve dirty worktrees. Git rollback excludes ignored files, external host files, MCP side effects, and `SessionDataDir` state.
+
+A `paused_limit` result has exit 10 and an interrupt ID. Worktree mode captures evidence and rolls back before pausing. Resume with `csm resume --run-id <id> --interrupt-id <id> --resume-build` after the limit clears, or use `--abort`. Usage-limit resume and post-crash Builder re-execution start a new session. Direct mode can pause without Git rollback. Normal verification repair keeps its explicit session policy.
+
+Recovery reports `process_detection_scope: inherited_exec_lock`. A held lock detects a live Executor or descendant retaining the inherited descriptor independently of PID reuse. Detached descendants can close inherited descriptors (including through `FD_CLOEXEC`) and leave the process group with `setsid`. Proving their absence requires OS containment.
 
 Rollback cleans untracked files using the target commit's ignore rules. A hard reset can replace ignored paths that obstruct tracked files, and cleanup removes ignored files inside the checkout. Checkpoints record submodule commit references and exclude submodule contents and external files.
 
@@ -85,8 +94,8 @@ Rollback cleans untracked files using the target commit's ignore rules. A hard r
 | --- | --- |
 | 0 | Workflow completed or the command succeeded |
 | 1 | Rejected command, failed readiness check, or workflow error |
-| 2 | Aborted or reached an executor usage limit or workflow budget |
-| 10 | Interrupted and waiting for the named external role |
+| 2 | Run aborted or exhausted a workflow, retry, or step budget |
+| 10 | Waiting for the named external role or a Builder usage-limit resume |
 | 124 | Timed out, including `idle_timeout` |
 | 130 | Canceled |
 

@@ -50,12 +50,14 @@ type PlannerOutput struct {
 }
 
 type BuilderInput struct {
-	TaskID        string
-	Requirement   string
-	Plan          Plan
-	ExecutionMode ExecutionMode
-	Feedback      string
-	Session       SessionRef
+	TaskID          string
+	Requirement     string
+	Plan            Plan
+	ExecutionMode   ExecutionMode
+	Feedback        string
+	Session         SessionRef
+	ForceNewSession bool
+	RetryHint       string
 }
 
 type BuilderOutput struct {
@@ -337,23 +339,56 @@ func (modes RoleModes) SimulationDisclaimerForBuilder(realBuilder bool) string {
 type InterruptKind string
 
 const (
-	InterruptPlanRequired   InterruptKind = "plan_required"
-	InterruptReviewRequired InterruptKind = "review_required"
+	InterruptBuilderPausedLimit InterruptKind = "builder_paused_limit"
+	InterruptPlanRequired       InterruptKind = "plan_required"
+	InterruptReviewRequired     InterruptKind = "review_required"
 )
 
+type FaultCategory string
+
+const (
+	FaultEnvTransient FaultCategory = "env_transient"
+	FaultProtocol     FaultCategory = "protocol"
+	FaultPausedLimit  FaultCategory = "paused_limit"
+	FaultNonRetryable FaultCategory = "non_retryable"
+)
+
+func ClassifyBuilderFault(code string, retryable bool) FaultCategory {
+	switch code {
+	case "idle_timeout":
+		return FaultEnvTransient
+	case "env_error":
+		if retryable {
+			return FaultEnvTransient
+		}
+	case "protocol_error":
+		return FaultProtocol
+	case "paused_limit":
+		return FaultPausedLimit
+	}
+	return FaultNonRetryable
+}
+
+type PausedLimitInfo struct {
+	Diagnostics        *FailureDiagnostics `json:"diagnostics,omitempty"`
+	WorktreeRolledBack bool                `json:"worktree_rolled_back"`
+}
+
 type PendingInterrupt struct {
-	InterruptID    string         `json:"interrupt_id"`
-	Node           string         `json:"node"`
-	Kind           InterruptKind  `json:"kind"`
-	Reason         string         `json:"reason"`
-	Summary        string         `json:"summary"`
-	AllowedActions []string       `json:"allowed_actions"`
-	PlanVersion    int            `json:"plan_version"`
-	PlannerInput   *PlannerInput  `json:"planner_input,omitempty"`
-	ReviewerInput  *ReviewerInput `json:"reviewer_input,omitempty"`
+	PausedLimit    *PausedLimitInfo `json:"paused_limit,omitempty"`
+	InterruptID    string           `json:"interrupt_id"`
+	Node           string           `json:"node"`
+	Kind           InterruptKind    `json:"kind"`
+	Reason         string           `json:"reason"`
+	Summary        string           `json:"summary"`
+	AllowedActions []string         `json:"allowed_actions"`
+	PlanVersion    int              `json:"plan_version"`
+	PlannerInput   *PlannerInput    `json:"planner_input,omitempty"`
+	ReviewerInput  *ReviewerInput   `json:"reviewer_input,omitempty"`
 }
 
 type ResumePayload struct {
+	ResumeBuild  bool            `json:"resume_build,omitempty"`
 	InterruptID  string          `json:"interrupt_id"`
 	Abort        bool            `json:"abort,omitempty"`
 	AbortReason  string          `json:"abort_reason,omitempty"`
@@ -454,10 +489,13 @@ type DeliverySummary struct {
 }
 
 type RunLimits struct {
-	MaxVerifyReworks int `json:"max_verify_reworks"`
-	MaxReviewReworks int `json:"max_review_reworks"`
-	MaxReplans       int `json:"max_replans"`
-	MaxSteps         int `json:"max_steps"`
+	MaxEnvRetries      int   `json:"max_env_retries"`
+	MaxProtocolRetries int   `json:"max_protocol_retries"`
+	RetryBackoffMs     int64 `json:"retry_backoff_ms"`
+	MaxVerifyReworks   int   `json:"max_verify_reworks"`
+	MaxReviewReworks   int   `json:"max_review_reworks"`
+	MaxReplans         int   `json:"max_replans"`
+	MaxSteps           int   `json:"max_steps"`
 }
 
 func DefaultRunLimits() RunLimits {

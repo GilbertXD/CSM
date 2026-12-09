@@ -5,14 +5,17 @@ import "time"
 type TraceEventType string
 
 const (
-	TraceNodeStarted   TraceEventType = "node_started"
-	TraceNodeFinished  TraceEventType = "node_finished"
-	TraceNodeError     TraceEventType = "node_error"
-	TraceRouteSelected TraceEventType = "route_selected"
-	TraceStateUpdated  TraceEventType = "state_updated"
-	TraceInterrupted   TraceEventType = "interrupted"
-	TraceResumed       TraceEventType = "resumed"
-	TraceRunFinished   TraceEventType = "run_finished"
+	TraceNodeStarted        TraceEventType = "node_started"
+	TraceNodeFinished       TraceEventType = "node_finished"
+	TraceNodeError          TraceEventType = "node_error"
+	TraceRouteSelected      TraceEventType = "route_selected"
+	TraceStateUpdated       TraceEventType = "state_updated"
+	TraceInterrupted        TraceEventType = "interrupted"
+	TraceRetryScheduled     TraceEventType = "retry_scheduled"
+	TraceWorktreeRolledBack TraceEventType = "worktree_rolled_back"
+	TraceCrashRecovered     TraceEventType = "crash_recovered"
+	TraceResumed            TraceEventType = "resumed"
+	TraceRunFinished        TraceEventType = "run_finished"
 )
 
 type TraceEvent struct {

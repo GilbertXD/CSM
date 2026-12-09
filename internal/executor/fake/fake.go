@@ -29,15 +29,23 @@ const (
 	Name          = "fake"
 	WorkerCommand = "__csm-fake-executor"
 
-	ScenarioHappyPath      = "happy_path"
-	ScenarioProtocolError  = "protocol_error"
-	ScenarioEnvError       = "env_error"
-	ScenarioPausedLimit    = "paused_limit"
-	ScenarioIdleTimeout    = "idle_timeout"
-	ScenarioSlow           = "slow"
-	scenarioGrandchild     = "cancel_with_grandchild"
-	scenarioCredentialEcho = "credential_redaction"
-	scenarioInterrupted    = "interrupted_turn"
+	ScenarioHappyPath          = "happy_path"
+	ScenarioProtocolError      = "protocol_error"
+	ScenarioEnvError           = "env_error"
+	ScenarioPausedLimit        = "paused_limit"
+	ScenarioIdleTimeout        = "idle_timeout"
+	ScenarioSlow               = "slow"
+	ScenarioTransientThenPass  = "transient_tls_then_pass"
+	ScenarioTransientAlways    = "transient_tls_always"
+	ScenarioProtocolThenPass   = "protocol_error_then_pass"
+	ScenarioProtocolAlways     = "protocol_error_always"
+	ScenarioPermanentAuth      = "permanent_auth_error"
+	ScenarioDirtyFailThenPass  = "dirty_fail_then_pass"
+	ScenarioDirtyPauseThenPass = "dirty_paused_limit_then_pass"
+	ScenarioOrphanCrash        = "orphan_grandchild_crash"
+	scenarioGrandchild         = "cancel_with_grandchild"
+	scenarioCredentialEcho     = "credential_redaction"
+	scenarioInterrupted        = "interrupted_turn"
 
 	workerEnv      = "CSM_FAKE_EXECUTOR_SUBPROCESS"
 	grandchildEnv  = "CSM_FAKE_GRANDCHILD_LOCK"
@@ -46,6 +54,7 @@ const (
 
 	exitEnvironment = 20
 	exitProtocol    = 21
+	exitTransient   = 22
 	outputName      = "result.json"
 	instanceFile    = "worker.json"
 	grandchildFile  = "grandchild.lock"
@@ -158,6 +167,7 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 	redactor := runtimeRedactor(req.Policy.Env)
 	fail := func(err error) (executor.ExecuteResult, error) {
 		typed := redactFailure(err, redactor)
+		result.Retryable = typed.Retryable
 		result.OK, result.Outcome, result.FailureKind, result.FailureMessage = false, typed.Outcome, typed.Kind, typed.Error()
 		result.Observed.TimedOut = typed.Kind == executor.FailureTimeout
 		result.Observed.IdleTimedOut = typed.Kind == executor.FailureIdleTimeout
@@ -209,8 +219,15 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 	req.Policy.Env = env
 	redactor = runtimeRedactor(env)
 
+	// The standalone fake contract has a fixed artifact set. CSM's managed
+	// steps carry an intent and opt in to inherited process tracking.
+	var lockPath string
+	if _, err := os.Lstat(filepath.Join(req.Dirs.StepArtifactDir, "intent.json")); err == nil || f.config.Scenario == ScenarioOrphanCrash {
+		lockPath = filepath.Join(req.Dirs.StepArtifactDir, "exec.lock")
+	}
 	observed, err := executor.RunProcess(ctx, executor.ProcessRequest{
-		ExecuteRequest: req, Path: binary, Args: args, ClassifyLine: classifyLine,
+		ProcessLockPath: lockPath,
+		ExecuteRequest:  req, Path: binary, Args: args, ClassifyLine: classifyLine,
 	})
 	if f.capabilityProfile != nil {
 		boundary.NativeSandboxEnforced = f.capabilityProfile.NativeSandbox && req.Policy.RequireNativeSandbox
@@ -225,6 +242,8 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 			switch observed.ExitCode {
 			case exitEnvironment:
 				return fail(envFailure("fake worker environment error: " + strings.TrimSpace(observed.StderrTail)))
+			case exitTransient:
+				return fail(executor.TransientUpstreamError("scripted upstream TLS handshake timeout"))
 			case exitProtocol:
 				return fail(protocolFailure("fake worker protocol error: " + strings.TrimSpace(observed.StderrTail)))
 			}
@@ -254,7 +273,9 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 func validScenario(scenario string) bool {
 	switch scenario {
 	case ScenarioHappyPath, ScenarioProtocolError, ScenarioEnvError, ScenarioPausedLimit, ScenarioIdleTimeout,
-		ScenarioSlow, scenarioGrandchild, scenarioCredentialEcho, scenarioInterrupted:
+		ScenarioSlow, scenarioGrandchild, scenarioCredentialEcho, scenarioInterrupted,
+		ScenarioTransientThenPass, ScenarioTransientAlways, ScenarioProtocolThenPass, ScenarioProtocolAlways,
+		ScenarioPermanentAuth, ScenarioDirtyFailThenPass, ScenarioDirtyPauseThenPass, ScenarioOrphanCrash:
 		return true
 	default:
 		return false
@@ -289,7 +310,9 @@ func protocolFailure(message string) *executor.ExecutionError {
 func redactFailure(err error, redactor executor.Redactor) *executor.ExecutionError {
 	var typed *executor.ExecutionError
 	if errors.As(err, &typed) {
-		return failure(typed.Outcome, typed.Kind, redactor.String(typed.Error()))
+		clean := *typed
+		clean.Message = redactor.String(typed.Error())
+		return &clean
 	}
 	return failure(executor.OutcomeFailed, executor.FailureExecutionError, redactor.String(err.Error()))
 }
@@ -360,6 +383,9 @@ func MaybeRunWorker(args []string, stdin io.Reader, stdout, stderr io.Writer) (c
 	if len(args) == 0 || args[0] != WorkerCommand || os.Getenv(workerEnv) != "1" {
 		return 0, false
 	}
+	if lockPath, ok := strings.CutPrefix(os.Getenv(grandchildEnv), "orphan:"); ok {
+		return runOrphan(lockPath), true
+	}
 	if lockPath := os.Getenv(grandchildEnv); lockPath != "" {
 		return runGrandchild(lockPath, stdout, stderr), true
 	}
@@ -405,6 +431,44 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 	}
 
 	switch opts.scenario {
+	case ScenarioTransientThenPass, ScenarioDirtyFailThenPass, ScenarioProtocolThenPass, ScenarioDirtyPauseThenPass:
+		if err := ensurePrivateDir(opts.sessionDir); err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitEnvironment
+		}
+		marker := filepath.Join(opts.sessionDir, opts.scenario+".attempt")
+		err := writePrivateFile(marker, nil)
+		if errors.Is(err, os.ErrExist) {
+			if opts.action != string(executor.SessionActionNew) {
+				fmt.Fprintln(stderr, "retry fixture requires a new session")
+				return exitEnvironment
+			}
+			opts.scenario = ScenarioHappyPath
+		} else if err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitEnvironment
+		}
+	}
+	switch opts.scenario {
+	case ScenarioTransientThenPass, ScenarioTransientAlways, ScenarioDirtyFailThenPass,
+		ScenarioProtocolThenPass, ScenarioProtocolAlways, ScenarioDirtyPauseThenPass, ScenarioOrphanCrash:
+		if err := os.WriteFile("failed-edit.txt", []byte("half-finished Builder edit\n"), 0o600); err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitEnvironment
+		}
+		switch opts.scenario {
+		case ScenarioProtocolThenPass, ScenarioProtocolAlways:
+			return exitProtocol
+		case ScenarioDirtyPauseThenPass:
+			opts.scenario = ScenarioPausedLimit
+		case ScenarioOrphanCrash:
+			return spawnOrphan(filepath.Dir(opts.output), stderr)
+		default:
+			return exitTransient
+		}
+	case ScenarioPermanentAuth:
+		fmt.Fprintln(stderr, "upstream HTTP 401 unauthorized")
+		return exitEnvironment
 	case ScenarioEnvError:
 		fmt.Fprintln(stderr, "scripted environment failure", os.Getenv(echoTokenEnv))
 		return exitEnvironment
@@ -652,4 +716,37 @@ func watchParent(parentPID int) func() {
 		}
 	}()
 	return func() { close(done) }
+}
+
+func spawnOrphan(dir string, stderr io.Writer) int {
+	binary, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitEnvironment
+	}
+	cmd := exec.Command(binary, os.Args[1:]...)
+	cmd.Env = append(os.Environ(), grandchildEnv+"=orphan:"+dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	lock := os.NewFile(3, "inherited exec.lock")
+	cmd.ExtraFiles = []*os.File{lock}
+	defer lock.Close()
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitEnvironment
+	}
+	return exitEnvironment
+}
+
+func runOrphan(dir string) int {
+	if err := writePrivateFile(filepath.Join(dir, "orphan-ready"), nil); err != nil {
+		return exitEnvironment
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(dir, "orphan-release")); err == nil {
+			return 0
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return 0
 }

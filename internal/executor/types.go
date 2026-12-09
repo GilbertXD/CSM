@@ -3,6 +3,8 @@ package executor
 
 import (
 	"context"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -143,6 +145,7 @@ type ExecuteResult struct {
 	Outcome        OutcomeStatus
 	FailureKind    FailureKind
 	FailureMessage string
+	Retryable      bool `json:"retryable,omitempty"`
 	Reported       *ReportedOutcome
 	Observed       ObservedExecution
 }
@@ -205,10 +208,11 @@ type ObservedExecution struct {
 }
 
 type ExecutionError struct {
-	Outcome OutcomeStatus
-	Kind    FailureKind
-	Message string
-	Cause   error
+	Outcome   OutcomeStatus
+	Kind      FailureKind
+	Message   string
+	Cause     error
+	Retryable bool `json:"retryable,omitempty"`
 }
 
 func (e *ExecutionError) Error() string {
@@ -228,4 +232,37 @@ func (e *ExecutionError) Unwrap() error {
 		return context.Canceled
 	}
 	return e.Cause
+}
+
+var transientHTTPStatus = regexp.MustCompile(`(?:http(?:/[0-9.]+)?(?: status)?|status code)[ :=]+(?:429|500|502|503|504)`)
+
+// IsTransientUpstreamDiagnostic recognizes known upstream failures in a
+// structured provider diagnostic. Callers must exclude arbitrary log text.
+func IsTransientUpstreamDiagnostic(message string) bool {
+	message = strings.ToLower(message)
+	for _, marker := range []string{
+		"401", "403", "unauthorized", "forbidden", "api key", "credential",
+		"authentication", "certificate", "invalid configuration", "invalid proxy",
+	} {
+		if strings.Contains(message, marker) {
+			return false
+		}
+	}
+	for _, marker := range []string{
+		"connection reset", "connection refused", "network is unreachable",
+		"tls handshake timeout", "tls handshake eof", "tls handshake: eof",
+		"stream disconnected", "stream reset", "upstream request timeout",
+		"proxy connection closed", "proxy connect timeout", "temporary failure in name resolution",
+		"429 too many requests", "500 internal server error", "502 bad gateway",
+		"503 service unavailable", "504 gateway timeout",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return transientHTTPStatus.MatchString(message)
+}
+
+func TransientUpstreamError(message string) *ExecutionError {
+	return &ExecutionError{Outcome: OutcomeFailed, Kind: FailureEnvError, Message: message, Retryable: true}
 }

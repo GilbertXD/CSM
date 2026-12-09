@@ -31,7 +31,7 @@ type BuilderExecutorAdapter struct {
 	// executable can still change between verification and execve.
 	VerifyVersion func(context.Context) error
 	AllocateStep  StepAllocator
-	OnStepUsage   func(stepID, executorName string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage)
+	OnStepUsage   func(stepID, executorName string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) error
 }
 
 var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
@@ -39,11 +39,21 @@ var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
 // IsSimulated describes the selected executor before the first Builder step.
 func (a *BuilderExecutorAdapter) IsSimulated() bool { return a.Simulated }
 
-func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
+func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderInput) (output workflow.BuilderOutput, buildErr error) {
 	redactor := executor.NewRedactor(a.Policy.Env)
 	var diagnostics *workflow.FailureDiagnostics
+	var retryable bool
 	fail := func(code string, err error) (workflow.BuilderOutput, error) {
-		return workflow.BuilderOutput{}, &builderError{code: code, message: redactor.String(err.Error()), cause: err, diagnostics: diagnostics}
+		var executionErr *executor.ExecutionError
+		if errors.As(err, &executionErr) && string(executionErr.Kind) == code {
+			retryable = retryable || executionErr.Retryable
+		}
+		category := workflow.ClassifyBuilderFault(code, retryable)
+		if diagnostics != nil {
+			diagnostics.FaultCategory = category
+			diagnostics.Retryable = category == workflow.FaultEnvTransient
+		}
+		return workflow.BuilderOutput{}, &builderError{code: code, message: redactor.String(err.Error()), cause: err, diagnostics: diagnostics, category: category}
 	}
 	if a.Executor == nil || a.AllocateStep == nil {
 		return fail("env_error", errors.New("builder executor and step allocator are required"))
@@ -59,6 +69,9 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		return fail(errorCode(err, "env_error"), err)
 	}
 	session := a.session(in.Session, in.ExecutionMode)
+	if in.ForceNewSession {
+		session = executor.SessionRef{Executor: a.Executor.Name(), Action: executor.SessionActionNew}
+	}
 	if session.Executor != a.Executor.Name() {
 		return fail("policy_unsupported", errors.New("builder session belongs to another executor"))
 	}
@@ -94,7 +107,9 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	ok := false
 	if a.OnStepUsage != nil {
 		defer func() {
-			a.OnStepUsage(step.StepID, a.Executor.Name(), in.ExecutionMode, ok, diagnostics.Usage)
+			if err := a.OnStepUsage(step.StepID, a.Executor.Name(), in.ExecutionMode, ok, diagnostics.Usage); err != nil {
+				output, buildErr = fail("step_usage_persistence_failed", errors.Join(err, buildErr))
+			}
 		}()
 	}
 	if err := validateAllocation(a.Workspace, step, dirs); err != nil {
@@ -117,6 +132,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	}
 	diagnostics.Session = a.observedSession(observed.Session)
 	if err != nil || !result.OK {
+		retryable = result.Retryable
 		code := string(result.FailureKind)
 		if code == "" || result.FailureKind == executor.FailureNone {
 			code = "execution_error"
@@ -231,6 +247,9 @@ func builderPrompt(in workflow.BuilderInput) string {
 	if in.Feedback != "" {
 		fmt.Fprintf(&prompt, "\nFeedback:\n%s\n", in.Feedback)
 	}
+	if in.RetryHint != "" {
+		fmt.Fprintf(&prompt, "\n%s\n", in.RetryHint)
+	}
 	prompt.WriteString("\nReport the outcome, changed files, commands run, and any risks or blockers.")
 	return prompt.String()
 }
@@ -240,11 +259,13 @@ type builderError struct {
 	message     string
 	cause       error
 	diagnostics *workflow.FailureDiagnostics
+	category    workflow.FaultCategory
 }
 
 func (e *builderError) Error() string                                    { return e.message }
 func (e *builderError) ErrorCode() string                                { return e.code }
 func (e *builderError) FailureDiagnostics() *workflow.FailureDiagnostics { return e.diagnostics }
+func (e *builderError) FaultCategory() workflow.FaultCategory            { return e.category }
 func (e *builderError) Unwrap() error {
 	switch e.code {
 	case "timed_out", "idle_timeout":

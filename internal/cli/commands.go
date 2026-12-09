@@ -93,7 +93,7 @@ var (
 		{0, "Workflow completed"},
 		{1, "Invalid arguments or workflow failed"},
 		{2, "Workflow aborted or reached an execution limit"},
-		{10, "Workflow interrupted for an external Planner or Reviewer"},
+		{10, "Workflow paused for an external response or Builder usage limit"},
 		{124, "Workflow timed out"},
 		{130, "Workflow canceled"},
 	}
@@ -120,7 +120,10 @@ func runFlags(adapterFlags []FlagSpec) []FlagSpec {
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),
 		flagSpec("max-replans", limits.MaxReplans, false, "replan limit"),
-		flagSpec("max-steps", limits.MaxSteps, false, "graph step limit"),
+		flagSpec("max-steps", limits.MaxSteps, false, "workflow step limit including failed Builder attempts"),
+		flagSpec("max-env-retries", 0, false, "transient Builder retries (default 1 in worktree mode, 0 in direct mode)"),
+		flagSpec("max-protocol-retries", 0, false, "Builder protocol retries (default 1 in worktree mode, 0 in direct mode)"),
+		flagSpec("retry-backoff", time.Second, false, "delay before retrying a transient Builder fault"),
 		timeoutFlag,
 		flagSpec("mock-scenario", "happy_path", false, "named mock scenario"),
 		flagSpec("mock-config", "", false, "mock configuration JSON or file path"),
@@ -180,7 +183,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 				Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
 			},
 			{
-				Name: "resume", Summary: "Resume a paused workflow with one Planner response, Reviewer response, or abort request.",
+				Name: "resume", Summary: "Resume a paused workflow with a Planner response, Reviewer response, Builder retry, or abort request.",
 				Usage: "csm resume --run-id <id> --interrupt-id <id> [options]", ExitCodes: workflowExitCodes,
 				Flags: []FlagSpec{
 					runIDFlag,
@@ -196,6 +199,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 					flagSpec("summary", "", false, "review summary (with --decision)"),
 					flagSpec("feedback", "", false, "review feedback (with --decision)"),
 					flagSpec("rollback-to", "", false, "reset the managed worktree to base or a code checkpoint ID when replanning"),
+					flagSpec("resume-build", false, false, "retry the Builder after a usage-limit pause"),
 					flagSpec("abort", false, false, "abort the run"),
 					flagSpec("reason", "", false, "abort reason (with --abort)"),
 				},
@@ -299,7 +303,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 			},
 			{
 				Name: "runs", Summary: "Discover saved runs and review or clean up code delivery.",
-				Usage: "csm runs <list|inspect|verification|checkpoints|diff|cleanup> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
+				Usage: "csm runs <list|inspect|verification|checkpoints|diff|cleanup|recover> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List saved runs, including entries with incompatible or unreadable state.",
@@ -336,8 +340,20 @@ func commandTree(reg *registry.Registry) CommandSpec {
 						ExitCodes: basicExitCodes, Examples: []string{"csm runs diff --run-id example --from cp-001 --to head"},
 					},
 					{
+						Name: "recover", Summary: "Diagnose an abandoned workflow using inherited Executor locks, restore an untouched pause, or abort. Detached descendants that close the inherited lock can go undetected.",
+						Usage: "csm runs recover --run-id <id> [--state-dir <directory>] [--to-pause | --abort] [--reason <text>]",
+						Flags: slices.Concat(statusFlags, []FlagSpec{
+							flagSpec("to-pause", false, false, "restore the committed pause after a crash before Builder or Verifier allocation"),
+							flagSpec("abort", false, false, "abort an abandoned run and preserve worktree evidence"),
+							flagSpec("reason", "", false, "explanation for a recovery action"),
+						}),
+						ExitCodes: basicExitCodes,
+						Examples:  []string{"csm runs recover --run-id example"},
+					},
+					{
 						Name: "cleanup", Summary: "Remove the managed worktree of a terminal run and preserve its delivery branch.",
-						Usage: "csm runs cleanup --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+						Usage: "csm runs cleanup --run-id <id> [--state-dir <directory>] [--discard-dirty]",
+						Flags: slices.Concat(statusFlags, []FlagSpec{flagSpec("discard-dirty", false, false, "allow removal of dirty worktree files after a terminal failure or abort")}), ExitCodes: basicExitCodes,
 						Examples: []string{"csm runs cleanup --run-id example"},
 					},
 				},

@@ -12,7 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-const GraphVersion = "csm-p7b-v1"
+const GraphVersion = "csm-p7c-v1"
 
 var errExternalAbort = errors.New("external agent aborted the run")
 
@@ -69,6 +69,7 @@ func (engine *Engine) Resume(ctx context.Context, req ResumeRequest, components 
 	run := &runData{
 		id: req.RunID, modes: modes, components: components, builderExecutor: req.ExecutorSelection.Builder,
 		state: req.State.Clone(), resumeCount: req.ResumeCount, interruptID: req.Pending.InterruptID,
+		limits: req.Limits, pending: req.Pending, checkpointEnabled: true,
 	}
 	if err := engine.validateResume(req, components); err != nil {
 		run.trace = newTraceCollector(diagnostic)
@@ -84,7 +85,10 @@ func (engine *Engine) Resume(ctx context.Context, req ResumeRequest, components 
 	})
 	remaining := req.Limits.MaxSteps - req.Trace.CompletedSteps
 	if remaining <= 0 {
-		return run.failInvocation(compose.ErrExceedMaxSteps)
+		if !req.Payload.Abort {
+			return run.failInvocation(compose.ErrExceedMaxSteps)
+		}
+		remaining = 1
 	}
 	if err := ctx.Err(); err != nil {
 		return run.failInvocation(err)
@@ -97,6 +101,7 @@ func (engine *Engine) Resume(ctx context.Context, req ResumeRequest, components 
 			if !ok || state == nil {
 				return fmt.Errorf("unexpected checkpoint state type %T", restored)
 			}
+			state.ForceNewBuilderSession = state.ForceNewBuilderSession || req.State.ForceNewBuilderSession
 			run.syncState(state)
 			return nil
 		}))
@@ -120,6 +125,10 @@ func (engine *Engine) validateResume(req ResumeRequest, components workflow.Comp
 	}
 	modes := req.RoleModes.WithDefaults()
 	switch req.Pending.Kind {
+	case workflow.InterruptBuilderPausedLimit:
+		if req.Pending.Node != builderNode || req.Pending.PausedLimit == nil {
+			return errors.New("pending usage-limit interrupt must target the Builder")
+		}
 	case workflow.InterruptPlanRequired:
 		if req.Pending.Node != plannerNode || modes.Planner != workflow.RoleModeExternal {
 			return errors.New("pending interrupt must target an external planner")
@@ -154,9 +163,12 @@ func (run *runData) pause(info *compose.InterruptInfo) workflow.RunResult {
 		}
 		pending.InterruptID = interrupt.ID
 		run.state.Status, run.state.Error = workflow.StatusInterrupted, nil
+		if pending.Kind == workflow.InterruptBuilderPausedLimit {
+			run.state.Status = workflow.StatusPausedLimit
+		}
 		run.trace.record(workflow.TraceEvent{
 			Type: workflow.TraceInterrupted, Node: pending.Node, InterruptID: pending.InterruptID,
-			Status: workflow.StatusInterrupted, PlanVersion: pending.PlanVersion, Summary: pending.Summary,
+			Status: run.state.Status, PlanVersion: pending.PlanVersion, Summary: pending.Summary,
 		})
 		return run.result(&pending)
 	}

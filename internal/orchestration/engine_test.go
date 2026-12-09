@@ -1068,7 +1068,7 @@ func TestBuilderErrorCodesInResultAndTrace(t *testing.T) {
 		{"protocol_error", workflow.StatusFailed, nil},
 		{"policy_unsupported", workflow.StatusFailed, nil},
 		{"env_error", workflow.StatusFailed, nil},
-		{"paused_limit", workflow.StatusPausedLimit, nil},
+		{"paused_limit", workflow.StatusFailed, nil},
 		{"idle_timeout", workflow.StatusTimedOut, context.DeadlineExceeded},
 		{"timed_out", workflow.StatusTimedOut, context.DeadlineExceeded},
 		{"canceled", workflow.StatusCanceled, context.Canceled},
@@ -1289,4 +1289,90 @@ func (f *commandDeliveryFixture) FinalizeDelivery(_ context.Context, state workf
 	// A manager receives a clone of the graph state.
 	state.CodeCheckpoint.ID = "changed"
 	return nil, verificationFailure("unverified_delivery")
+}
+
+type scriptedBuilderFault struct {
+	testCodedError
+	category    workflow.FaultCategory
+	diagnostics workflow.FailureDiagnostics
+}
+
+func (e scriptedBuilderFault) FaultCategory() workflow.FaultCategory { return e.category }
+func (e scriptedBuilderFault) FailureDiagnostics() *workflow.FailureDiagnostics {
+	return &e.diagnostics
+}
+
+type retryCodeManager struct {
+	requests []workflow.FailedBuildRequest
+}
+
+func (*retryCodeManager) BeforeBuild(context.Context) error { return nil }
+func (*retryCodeManager) AfterBuild(context.Context, int, workflow.ExecutionMode, string) (*workflow.CodeCheckpoint, error) {
+	return nil, nil
+}
+func (*retryCodeManager) Rollback(context.Context, string, int) (*workflow.CodeCheckpoint, error) {
+	return nil, errors.New("unexpected code checkpoint rollback")
+}
+func (*retryCodeManager) FinalizeDelivery(context.Context, workflow.State) (*workflow.DeliverySummary, error) {
+	return nil, nil
+}
+func (m *retryCodeManager) HandleFailedBuild(_ context.Context, req workflow.FailedBuildRequest) (*workflow.FailedAttemptRecord, error) {
+	m.requests = append(m.requests, req)
+	req.Record.WorktreeRolledBack = req.Rollback
+	return &req.Record, nil
+}
+
+func TestBuilderRetryBudgetsAndStepLimit(t *testing.T) {
+	engine := makeEngine(t)
+	for _, tc := range []struct {
+		name, code                     string
+		category                       workflow.FaultCategory
+		status                         workflow.Status
+		failures, retryCount, maxSteps int
+	}{
+		{"env success", "env_error", workflow.FaultEnvTransient, workflow.StatusCompleted, 1, 1, 64},
+		{"env exhausted", "env_error", workflow.FaultEnvTransient, workflow.StatusEnvRetryBudgetExhausted, 2, 1, 64},
+		{"protocol success", "protocol_error", workflow.FaultProtocol, workflow.StatusCompleted, 1, 1, 64},
+		{"protocol exhausted", "protocol_error", workflow.FaultProtocol, workflow.StatusProtocolRetryBudgetExhausted, 2, 1, 64},
+		{"permanent", "env_error", workflow.FaultNonRetryable, workflow.StatusFailed, 1, 0, 64},
+		{"step limit", "protocol_error", workflow.FaultProtocol, workflow.StatusMaxStepsExceeded, 1, 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := request()
+			req.RoleModes.Builder = workflow.RoleModeExecutor
+			req.ExecutorSelection.Builder = "stub"
+			req.WorkspaceMode, req.Workspace = workflow.WorkspaceModeWorktree, t.TempDir()
+			req.Limits.MaxEnvRetries, req.Limits.MaxProtocolRetries, req.Limits.MaxSteps = 1, 1, tc.maxSteps
+			components := preset(t, "happy_path")
+			original := components.Builder
+			manager := &retryCodeManager{}
+			components.CodeManager = manager
+			calls := 0
+			components.Builder = executorBuilderFunc(func(ctx context.Context, input workflow.BuilderInput) (workflow.BuilderOutput, error) {
+				calls++
+				if input.ForceNewSession != (calls > 1) || (input.RetryHint != "") != (calls > 1 && tc.category == workflow.FaultProtocol) {
+					t.Errorf("attempt %d used unexpected Builder input: %+v", calls, input)
+				}
+				if calls <= tc.failures {
+					return workflow.BuilderOutput{}, scriptedBuilderFault{
+						testCodedError: testCodedError{error: errors.New("scripted Builder failure"), code: tc.code},
+						category:       tc.category, diagnostics: workflow.FailureDiagnostics{StepID: fmt.Sprintf("step-%03d-stub", calls)},
+					}
+				}
+				return original.Build(ctx, input)
+			})
+			got := engine.Run(t.Context(), req, components, nil)
+			q := got.State.Quotas
+			if got.Status != tc.status || calls != tc.retryCount+1 || q.EnvRetryCount+q.ProtocolRetryCount != tc.retryCount ||
+				q.VerifyReworkCount != 0 || q.ReviewReworkCount != 0 || q.ReplanCount != 0 ||
+				len(manager.requests) != tc.failures {
+				t.Fatalf("unexpected attempts or budgets: %d calls, %+v", calls, got)
+			}
+			for i, outcome := range manager.requests {
+				if outcome.Rollback != (i < tc.retryCount) || outcome.Record.FailureCategory != tc.category {
+					t.Errorf("unexpected failed-build request: %+v", outcome)
+				}
+			}
+		})
+	}
 }

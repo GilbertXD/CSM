@@ -75,6 +75,7 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 		}
 		clean := *typed
 		clean.Message = redactor.String(clean.Message)
+		result.Retryable = clean.Retryable
 		result.Outcome, result.FailureKind, result.FailureMessage = clean.Outcome, clean.Kind, clean.Message
 		result.Observed.Canceled = clean.Kind == executor.FailureCanceled
 		result.Observed.TimedOut = clean.Kind == executor.FailureTimeout
@@ -150,6 +151,7 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 	// Policy overrides have already been filtered into base.
 	req.Policy.Env = nil
 	observed, runErr := executor.RunProcess(ctx, executor.ProcessRequest{
+		ProcessLockPath:    filepath.Join(req.Dirs.StepArtifactDir, "exec.lock"),
 		ExecuteRequest:     req,
 		Path:               binary,
 		Args:               args,
@@ -202,6 +204,12 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 			Kind:    executor.FailurePausedLimit,
 			Message: summary,
 		})
+	}
+	if transportErr := classifyTransportFailure(stream.result, observed); transportErr != nil {
+		return fail(transportErr)
+	}
+	if observed.IdleTimedOut && stream.result != nil && stream.result.Status != "COMPLETED" && stream.result.Error != "" {
+		return fail(executionError(executor.FailureExecutionError, stream.result.Error))
 	}
 	if runErr != nil {
 		var typed *executor.ExecutionError

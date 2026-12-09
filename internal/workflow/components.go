@@ -30,17 +30,28 @@ type CodeManager interface {
 }
 
 // VerificationWorktree checks the live checkout around command verification.
+type FailedBuildRequest struct {
+	Record   FailedAttemptRecord
+	Rollback bool
+}
+
+// FailedBuildHandler preserves the failed attempt before any requested rollback.
+type FailedBuildHandler interface {
+	HandleFailedBuild(context.Context, FailedBuildRequest) (*FailedAttemptRecord, error)
+}
+
 type VerificationWorktree interface {
 	BeforeVerify(context.Context, *CodeCheckpoint) error
 	AfterVerify(context.Context) error
 }
 
 type Components struct {
-	Planner      Planner
-	Builder      Builder
-	Verifier     Verifier
-	Reviewer     Reviewer
-	CodeManager  CodeManager
-	ExecutorMode string
-	Simulated    bool
+	Planner            Planner
+	Builder            Builder
+	Verifier           Verifier
+	Reviewer           Reviewer
+	CodeManager        CodeManager
+	FailedBuildHandler FailedBuildHandler
+	ExecutorMode       string
+	Simulated          bool
 }

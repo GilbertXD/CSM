@@ -463,3 +463,44 @@ func TestProcessBaseEnvironment(t *testing.T) {
 		})
 	}
 }
+
+func TestRunProcessRecordsAndReleasesInheritedLock(t *testing.T) {
+	req := processRequest(t, "noisy")
+	req.ProcessLockPath = filepath.Join(req.Dirs.StepArtifactDir, "exec.lock")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunProcess(ctx, req)
+		done <- err
+	}()
+	metaPath := filepath.Join(req.Dirs.StepArtifactDir, "process.json")
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if info, err := os.Stat(metaPath); err == nil && info.Size() > 0 {
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("process.json permissions = %v", info.Mode())
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("process.json was not recorded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if held, err := ProbeStepProcessLock(req.Dirs.StepArtifactDir); err != nil || !held {
+		t.Fatalf("live Executor lock = %t, %v", held, err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunProcess after cancellation = %v", err)
+	}
+	if held, err := ProbeStepProcessLock(req.Dirs.StepArtifactDir); err != nil || held {
+		t.Fatalf("exited Executor lock = %t, %v", held, err)
+	}
+	if err := os.Remove(req.ProcessLockPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProbeStepProcessLock(req.Dirs.StepArtifactDir); err == nil {
+		t.Fatal("missing lock with recorded process passed the probe")
+	}
+}

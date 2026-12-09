@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/cloudwego/eino/compose"
@@ -34,14 +35,17 @@ type graphSignal struct {
 type runKey struct{}
 
 type runData struct {
-	builderExecutor string
-	id              string
-	modes           workflow.RoleModes
-	state           workflow.State
-	components      workflow.Components
-	trace           *traceCollector
-	resumeCount     int
-	interruptID     string
+	builderExecutor   string
+	id                string
+	modes             workflow.RoleModes
+	state             workflow.State
+	components        workflow.Components
+	trace             *traceCollector
+	resumeCount       int
+	interruptID       string
+	checkpointEnabled bool
+	limits            workflow.RunLimits
+	pending           workflow.PendingInterrupt
 }
 
 func currentRun(ctx context.Context) *runData {
@@ -121,12 +125,14 @@ func newEngine(ctx context.Context, blobs BlobStore) (*Engine, error) {
 func (engine *Engine) Run(ctx context.Context, req workflow.RunRequest, components workflow.Components, diagnostic func(workflow.TraceEvent)) workflow.RunResult {
 	run := &runData{
 		id: req.RunID, modes: req.RoleModes.WithDefaults(), builderExecutor: req.ExecutorSelection.Builder,
+		limits: req.Limits, checkpointEnabled: engine.checkpointEnabled && req.RunID != "",
 		state: workflow.State{
 			TaskID: req.TaskID, Requirement: req.Requirement,
 			Quotas: workflow.Quotas{
 				MaxVerifyReworks: req.Limits.MaxVerifyReworks,
 				MaxReviewReworks: req.Limits.MaxReviewReworks,
 				MaxReplans:       req.Limits.MaxReplans,
+				MaxEnvRetries:    req.Limits.MaxEnvRetries, MaxProtocolRetries: req.Limits.MaxProtocolRetries,
 			},
 			ExecutionMode: workflow.ExecutionModeBuild,
 			Status:        workflow.StatusPending,
@@ -227,8 +233,10 @@ func failureStatus(code string) workflow.Status {
 		return workflow.StatusTimedOut
 	case "canceled":
 		return workflow.StatusCanceled
-	case "paused_limit":
-		return workflow.StatusPausedLimit
+	case string(workflow.StatusEnvRetryBudgetExhausted):
+		return workflow.StatusEnvRetryBudgetExhausted
+	case string(workflow.StatusProtocolRetryBudgetExhausted):
+		return workflow.StatusProtocolRetryBudgetExhausted
 	case string(workflow.StatusMaxStepsExceeded):
 		return workflow.StatusMaxStepsExceeded
 	default:
@@ -336,40 +344,53 @@ func plan(ctx context.Context, _ graphSignal) (graphSignal, error) {
 
 func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 	return updateState(ctx, builderNode, func(state *workflow.State) (string, error) {
-		state.VerifyResult = nil
 		run := currentRun(ctx)
+		if run.pending.Kind == workflow.InterruptBuilderPausedLimit {
+			wasInterrupted, hasState, _ := compose.GetInterruptState[nodeInterruptState](ctx)
+			if !wasInterrupted || !hasState {
+				return "", errors.New("Builder pause is missing its Eino interrupt state")
+			}
+			if _, _, err := externalResponse(ctx, state, run.pending); err != nil {
+				return "", err
+			}
+			state.ForceNewBuilderSession = true
+			run.pending = workflow.PendingInterrupt{}
+		}
+		state.VerifyResult = nil
 		input := workflow.BuilderInput{
 			TaskID: state.TaskID, Requirement: state.Requirement, Plan: state.Plan.Clone(),
 			ExecutionMode: state.ExecutionMode, Feedback: state.LastFeedback,
+			ForceNewSession: state.ForceNewBuilderSession,
 		}
 		if state.BuilderSession != nil {
 			input.Session = *state.BuilderSession
 		}
 		manager := run.components.CodeManager
-		if manager != nil {
-			if err := manager.BeforeBuild(ctx); err != nil {
-				state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
+		var output workflow.BuilderOutput
+		for {
+			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-		}
-		output, err := run.components.Builder.Build(ctx, input)
-		if err != nil {
-			// A failed Builder must still leave Git ownership intact. Its
-			// changes remain outside the code checkpoint chain.
-			if checker, ok := manager.(interface{ CheckFailedBuild(context.Context) error }); ok {
-				if stateErr := checker.CheckFailedBuild(ctx); stateErr != nil {
-					err = errors.Join(stateErr, err)
+			if run.stepLimitReached(state) {
+				return "", compose.ErrExceedMaxSteps
+			}
+			if manager != nil {
+				if err := manager.BeforeBuild(ctx); err != nil {
+					state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
+					return "", err
 				}
 			}
-			var diagnostic workflow.DiagnosticError
-			if errors.As(err, &diagnostic) {
-				_, code := executionFailure(err, "node_error")
-				state.Error = &workflow.ErrorInfo{Code: code, Message: err.Error(), Node: builderNode, Diagnostics: diagnostic.FailureDiagnostics()}
+			state.ForceNewBuilderSession = false
+			var err error
+			output, err = run.components.Builder.Build(ctx, input)
+			if err == nil {
+				state.Error = nil
+				break
 			}
-			if run.modes.Builder == workflow.RoleModeExecutor {
-				state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
+			retry, err := run.handleFailedBuild(ctx, state, &input, err)
+			if !retry {
+				return "", err
 			}
-			return "", err
 		}
 		if manager != nil {
 			var stepID string
@@ -393,6 +414,123 @@ func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 		state.VerifyResult, state.ReviewResult = nil, nil
 		return output.Summary, nil
 	})
+}
+
+type builderControlError struct {
+	code    string
+	message string
+}
+
+func (e *builderControlError) Error() string     { return e.message }
+func (e *builderControlError) ErrorCode() string { return e.code }
+
+func (run *runData) stepLimitReached(state *workflow.State) bool {
+	return run.trace.result().CompletedSteps >= run.limits.MaxSteps-state.FailedBuilderSteps
+}
+
+func (run *runData) handleFailedBuild(ctx context.Context, state *workflow.State, input *workflow.BuilderInput, buildErr error) (bool, error) {
+	_, code := executionFailure(buildErr, "node_error")
+	category := workflow.ClassifyBuilderFault(code, false)
+	var classified interface{ FaultCategory() workflow.FaultCategory }
+	if errors.As(buildErr, &classified) {
+		category = classified.FaultCategory()
+	}
+	var diagnostic workflow.DiagnosticError
+	var evidence *workflow.FailureDiagnostics
+	if errors.As(buildErr, &diagnostic) {
+		evidence = diagnostic.FailureDiagnostics()
+	}
+	if run.modes.Builder == workflow.RoleModeExecutor {
+		state.BuildResult, state.VerifyResult, state.ReviewResult = nil, nil, nil
+	}
+	state.Error = &workflow.ErrorInfo{Code: code, Node: builderNode, Message: buildErr.Error(), Diagnostics: evidence}
+	if evidence != nil && evidence.StepID != "" {
+		state.FailedBuilderSteps++
+	}
+	quota, maxRetries, exhausted := builderRetryQuota(state, category)
+	handler := run.components.FailedBuildHandler
+	if handler == nil {
+		handler, _ = run.components.CodeManager.(workflow.FailedBuildHandler)
+	}
+	hasAttempt := evidence != nil && evidence.StepID != ""
+	canRetry := quota != nil && hasAttempt && handler != nil && run.components.CodeManager != nil && ctx.Err() == nil
+	willRetry := canRetry && *quota < maxRetries && !run.stepLimitReached(state)
+	willPause := category == workflow.FaultPausedLimit && run.checkpointEnabled && ctx.Err() == nil
+	var record *workflow.FailedAttemptRecord
+	if handler != nil && hasAttempt && code != "git_state_violation" {
+		var err error
+		record, err = handler.HandleFailedBuild(ctx, workflow.FailedBuildRequest{
+			Record: workflow.FailedAttemptRecord{
+				StepID: evidence.StepID, PlanVersion: state.PlanVersion, ExecutionMode: state.ExecutionMode,
+				FailureCategory: category, FailureCode: code, Message: buildErr.Error(),
+			},
+			Rollback: willRetry || (willPause && run.components.CodeManager != nil),
+		})
+		evidence.FailedAttempt = record
+		if err != nil {
+			return false, err
+		}
+	} else if checker, ok := run.components.CodeManager.(interface{ CheckFailedBuild(context.Context) error }); ok && code != "git_state_violation" {
+		if err := checker.CheckFailedBuild(ctx); err != nil {
+			return false, err
+		}
+	}
+	if record != nil && record.WorktreeRolledBack {
+		run.trace.record(workflow.TraceEvent{
+			Type: workflow.TraceWorktreeRolledBack, Node: builderNode, Summary: "Failed Builder changes rolled back.",
+			Details: map[string]any{"step_id": record.StepID, "base_commit": record.BaseCommit},
+		})
+	}
+	if err := ctx.Err(); err != nil && (willRetry || willPause || category == workflow.FaultEnvTransient) {
+		return false, err
+	}
+	if willPause {
+		if run.components.CodeManager != nil && (record == nil || !record.WorktreeRolledBack) {
+			return false, &builderControlError{"failed_attempt_capture_failed", "Builder pause requires verified worktree rollback"}
+		}
+		if evidence != nil && evidence.Session != nil {
+			session := *evidence.Session
+			state.BuilderSession = &session
+		}
+		state.Error = nil
+		pending := workflow.PendingInterrupt{
+			Kind: workflow.InterruptBuilderPausedLimit, Node: builderNode, PlanVersion: state.PlanVersion,
+			Reason: code, Summary: buildErr.Error(), AllowedActions: []string{"resume_build", "abort"},
+			PausedLimit: &workflow.PausedLimitInfo{Diagnostics: evidence, WorktreeRolledBack: record != nil && record.WorktreeRolledBack},
+		}
+		return false, compose.StatefulInterrupt(ctx, pending, nodeInterruptState{Node: builderNode, PlanVersion: state.PlanVersion})
+	}
+	if !willRetry {
+		if canRetry && maxRetries > 0 {
+			if *quota >= maxRetries {
+				return false, &builderControlError{string(exhausted), buildErr.Error()}
+			}
+			if run.stepLimitReached(state) {
+				return false, compose.ErrExceedMaxSteps
+			}
+		}
+		return false, buildErr
+	}
+	(*quota)++
+	run.trace.record(workflow.TraceEvent{
+		Type: workflow.TraceRetryScheduled, Node: builderNode, Summary: "Builder retry scheduled with a new session.",
+		Details: map[string]any{"step_id": evidence.StepID, "fault_category": category, "retry_count": *quota, "max_retries": maxRetries},
+	})
+	input.ForceNewSession = true
+	input.RetryHint = ""
+	if category == workflow.FaultProtocol {
+		input.RetryHint = "Follow the required CLI result format and provide the complete structured result."
+	}
+	if category == workflow.FaultEnvTransient && run.limits.RetryBackoffMs > 0 {
+		timer := time.NewTimer(time.Duration(run.limits.RetryBackoffMs) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return true, nil
 }
 
 func verify(ctx context.Context, _ graphSignal) (graphSignal, error) {
@@ -488,6 +626,9 @@ func updateState(ctx context.Context, node string, update func(*workflow.State) 
 	var event workflow.TraceEvent
 	err := compose.ProcessState(ctx, func(_ context.Context, state *workflow.State) error {
 		defer run.syncState(state)
+		if node != builderNode && state.FailedBuilderSteps > 0 && run.stepLimitReached(state) {
+			return compose.ErrExceedMaxSteps
+		}
 		summary, err := update(state)
 		if err != nil {
 			return err

@@ -2,7 +2,7 @@
 
 CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor or Daphnis CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier defaults to mock mode. Command mode runs trusted local commands without a model.
 
-CSM P7b uses `StorageSchemaVersion = 7`, `GraphVersion = "csm-p7b-v1"`, and `SkillProtocolVersion = "p7b"`. Runs from schemas `1` through `6` remain visible in `csm runs list` with `compatible: false`. Status and resume reject those runs. Start a new run after upgrading from those schemas.
+CSM P7c uses `StorageSchemaVersion = 8`, `GraphVersion = "csm-p7c-v1"`, and `SkillProtocolVersion = "p7c"`. Runs from schemas `1` through `7` remain visible in `csm runs list` with `compatible: false`. Status, resume, and recovery reject those runs. Start a new run after upgrading from those schemas.
 
 ## Install or update
 
@@ -41,7 +41,7 @@ csm help --json
 csm executors inspect codex
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p7b"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p7c"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -70,7 +70,8 @@ csm
 │   ├── verification --run-id <id>
 │   ├── checkpoints --run-id <id>
 │   ├── diff --run-id <id> [--from <base|cp-XXX>] [--to <head|cp-XXX>]
-│   └── cleanup --run-id <id>
+│   ├── recover --run-id <id> [--to-pause | --abort]
+│   └── cleanup --run-id <id> [--discard-dirty]
 ├── run --task <requirement> [--workspace-mode <direct|worktree>]
 ├── status --run-id <id>
 └── resume --run-id <id> --interrupt-id <id> [--rollback-to <base|cp-XXX>]
@@ -223,9 +224,21 @@ csm resume --run-id health-check --interrupt-id "$reviewer_interrupt_id" \
 
 A completed worktree run reports `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and cumulative `delivery.diff_stat`. The Mock Verifier reports `verification_mode: "mock"`, `code_verified: false`, and no verified commit. The Command Verifier requires `final_commit == verified_commit` before worktree delivery.
 
-`csm runs cleanup --run-id health-check` removes the managed checkout and records cleanup while preserving the delivery branch, private checkpoint refs (`refs/csm/<run_id>/checkpoints/*`), and run history. Cleanup requires acquiring the run lock, an allowed terminal status (`completed`, `aborted`, budget/step-exhausted, `failed`, `timed_out`, `canceled`, or `paused_limit`; note that `paused_limit` is terminal in P7a and will be re-evaluated if P7c makes usage-limit pauses resumable), intact code metadata, and a clean checkout at the recorded commit. Paused (`interrupted`) runs (even when unlocked) and `running` runs (including unlocked crash leftovers) are rejected; abort a paused run via `resume --abort` before running cleanup. CSM verifies that Git registers the path as its managed secondary worktree. Merging, pushing, branch deletion, and future historical ref pruning are separate manual operations.
+### Builder retries and recovery
 
-A Git worktree supplies a separate checkout and shares Git data. It provides no OS sandbox. An executor with host access can still modify the source checkout and host files. Code rollback operates on tracked files and uses the target ignore rules when cleaning untracked files. A hard reset can replace ignored paths that obstruct tracked files, and worktree cleanup removes ignored files inside the checkout. Checkpoints store submodule commit references. Submodule contents and files outside the managed worktree fall outside checkpoint recovery.
+Worktree runs default to one environment retry and one protocol retry. Set `--max-env-retries` and `--max-protocol-retries` independently, and use `--retry-backoff` to set the cancelable environment retry delay (default `1s`). Direct mode defaults both limits to zero and rejects positive values. Idle timeouts and Executor-classified transient transport failures can use the environment budget. CLI result format errors use the protocol budget. Authentication, configuration, policy, binary, version, cancellation, run timeouts, and Git ownership faults stop immediately. Both retry budgets are independent of verification repair, review repair, and replanning. Exhaustion reports `env_retry_budget_exhausted` or `protocol_retry_budget_exhausted`, with exit 2.
+
+Managed failures save a private `failed.patch` (up to 4 MiB) and `failed-attempt.json` beside the step intent and usage. The record includes a SHA-256 of the saved bytes and a status of `complete`, `truncated`, `empty`, or `capture_failed`. CSM keeps patch bytes out of model prompts and workflow checkpoints. Automatic retries require durable capture, exclusive Git ownership, and release of all inherited Executor locks before rolling back to the recorded HEAD. Retryable terminal failures and permanent faults preserve dirty files on disk. A Git ownership violation can prevent capture.
+
+An Executor usage limit pauses the run with exit 10 and an interrupt ID. In worktree mode CSM preserves the failed attempt and restores a clean checkout before committing the pause. After the limit clears, run `csm resume --run-id <id> --interrupt-id <id> --resume-build`, or use `--abort` with the same identifiers. Builder retry, usage-limit resume, and re-execution after crash recovery use a new session. Verification repair keeps its explicit session policy during ordinary execution. Direct mode can pause without Git rollback or managed patch capture.
+
+`csm runs cleanup --run-id <id>` requires a terminal run, the run lock, released Executor locks, and an owned, registered secondary worktree at the recorded HEAD with intact private refs. Cleanup preserves the delivery branch, checkpoint refs, and run history. Add `--discard-dirty` to remove a dirty checkout only after terminal failure, abort, or budget exhaustion. For a paused run, use `resume --abort` before cleanup.
+
+Run `csm runs recover --run-id <id>` to diagnose an abandoned running run. `--to-pause` restores a committed pause only when neither the Builder nor the Verifier allocated an attempt, the clean worktree and private refs are intact, and the checkpoint, trace, and pause metadata match the committed boundary. Recovery appends an audit event and preserves the Eino checkpoint. For other abandoned runs, use `--abort` after the Executor lock clears. Abort preserves the checkout and captures crash evidence where Git ownership is intact.
+
+The recovery assessment reports `process_detection_scope: inherited_exec_lock`. A held `exec.lock` identifies a live Executor or a descendant retaining its inherited descriptor, independent of PID reuse. A detached descendant can close the descriptor (including through `FD_CLOEXEC`) and leave the process group with `setsid`, then survive without detection. The lock provides positive process detection. OS-level containment is required to prove absence of arbitrary descendants.
+
+A Git worktree supplies a separate checkout and shares Git data. It provides no OS sandbox. An executor with host access can still modify the source checkout and host files. Code rollback operates on tracked files and uses the target ignore rules when cleaning untracked files. A hard reset can replace ignored paths that obstruct tracked files, and worktree cleanup removes ignored files inside the checkout. Checkpoints store submodule commit references. Git rollback covers managed tracked and non-ignored changes. Ignored files, submodule contents, host files, MCP side effects, and Executor `SessionDataDir` state fall outside this guarantee.
 
 ## Find runs and read usage
 
@@ -235,7 +248,7 @@ csm status --run-id health-check
 csm runs inspect --run-id health-check
 ```
 
-Use the same state root across invocations. CSM selects `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/runs`. `runs list` sorts by latest update and then by run ID, and reports the matching count before applying the limit. It includes older or damaged runs with per-entry compatibility, readability, lock, and error information. `runs inspect` is an alias for `status`. Resume requires `status: "interrupted"` and the matching interrupt ID. A crashed run can remain `running` with `active_lock: false`.
+Use the same state root across invocations. CSM selects `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/runs`. `runs list` sorts by latest update and then by run ID, and reports the matching count before applying the limit. It includes older or damaged runs with per-entry compatibility, readability, lock, and error information. `runs inspect` is an alias for `status`. Resume accepts runs with status `interrupted` or `paused_limit` and requires the matching interrupt ID. A crashed run can remain `running` with `active_lock: false`.
 
 In the inspection response, `token_usage.last_step` is the most recent allocated executor step, and `token_usage.steps` includes earlier steps in order. `token_usage.run_total` sums known steps once per step ID and reports `scope: "executor_only"`. Review `completeness` alongside the counters. It is `complete` when all executor steps have usage, `partial` when some do, `unknown` when none do, and `none` when no executor step was allocated. `uncached_input_known` indicates whether uncached input could be derived for the observed usage. Reasoning tokens are part of output tokens. Fake Executor counts are simulated, and model usage from external `agy` roles requires separate reporting.
 
@@ -249,8 +262,8 @@ Structured commands write a single JSON response to stdout. Workflow diagnostics
 | --- | --- |
 | 0 | Workflow completed or the command succeeded |
 | 1 | Invalid input, failed readiness check, or workflow or command error |
-| 2 | Aborted or reached an executor usage limit or workflow budget |
-| 10 | Interrupted and waiting for an external response |
+| 2 | Run aborted or exhausted a workflow, retry, or step budget |
+| 10 | Waiting for an external response or Builder usage-limit resume |
 | 124 | Timed out, including `idle_timeout` |
 | 130 | Canceled |
 

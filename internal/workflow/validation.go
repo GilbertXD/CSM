@@ -138,6 +138,11 @@ func (req RunRequest) Validate() error {
 	if req.ExecutorSelection.BuilderInstance == "" && !req.BuilderResources.IsZero() {
 		return errors.New("builder resources require an instance selection")
 	}
+	if req.WorkspaceMode == WorkspaceModeDirect || req.WorkspaceSpec.Mode == WorkspaceModeDirect {
+		if req.Limits.MaxEnvRetries > 0 || req.Limits.MaxProtocolRetries > 0 {
+			return errors.New("automatic Builder retries require worktree mode")
+		}
+	}
 	return req.Limits.Validate()
 }
 
@@ -307,6 +312,10 @@ func validSHA256(digest string) bool {
 
 func (limits RunLimits) Validate() error {
 	switch {
+	case limits.MaxEnvRetries < 0 || limits.MaxProtocolRetries < 0:
+		return errors.New("Builder retry limits must be non-negative")
+	case limits.RetryBackoffMs < 0 || limits.RetryBackoffMs > math.MaxInt64/int64(time.Millisecond):
+		return errors.New("invalid retry backoff")
 	case limits.MaxVerifyReworks < 0:
 		return errors.New("max verify reworks must be non-negative")
 	case limits.MaxReviewReworks < 0:
@@ -333,6 +342,9 @@ func ValidateResumePayload(pending PendingInterrupt, payload ResumePayload) erro
 			return errors.New("rollback_to must be base or a code checkpoint ID such as cp-001")
 		}
 	}
+	if payload.ResumeBuild && (pending.Kind != InterruptBuilderPausedLimit || payload.Abort) {
+		return errors.New("resume_build requires a Builder usage-limit pause and cannot be combined with abort")
+	}
 	if payload.Abort {
 		if payload.PlanOutput != nil || payload.ReviewOutput != nil {
 			return errors.New("abort cannot be combined with a plan or review output")
@@ -341,6 +353,11 @@ func ValidateResumePayload(pending PendingInterrupt, payload ResumePayload) erro
 	}
 
 	switch pending.Kind {
+	case InterruptBuilderPausedLimit:
+		if !payload.ResumeBuild || payload.PlanOutput != nil || payload.ReviewOutput != nil {
+			return errors.New("Builder usage-limit pause requires resume_build or abort")
+		}
+		return nil
 	case InterruptPlanRequired:
 		if payload.PlanOutput == nil || payload.ReviewOutput != nil {
 			return errors.New("pending planner interrupt requires only a plan output")

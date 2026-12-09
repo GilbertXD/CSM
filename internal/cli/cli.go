@@ -117,6 +117,8 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		return runVerificationReports(flags, remaining, stdout, stderr)
 	case "runs list":
 		return listRuns(flags, remaining, stdout, stderr)
+	case "runs recover":
+		return recoverRun(ctx, flags, remaining, stdout, stderr)
 	case "runs checkpoints", "runs diff", "runs cleanup":
 		return runWorktreeCommand(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "instances list", "instances create", "instances inspect", "instances check", "instances remove":
@@ -133,10 +135,11 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	switch result.Status {
 	case workflow.StatusCompleted:
 		return 0
-	case workflow.StatusInterrupted:
+	case workflow.StatusInterrupted, workflow.StatusPausedLimit:
 		return 10
 	case workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
-		workflow.StatusReplanBudgetExhausted, workflow.StatusMaxStepsExceeded, workflow.StatusAborted, workflow.StatusPausedLimit:
+		workflow.StatusReplanBudgetExhausted, workflow.StatusMaxStepsExceeded, workflow.StatusAborted,
+		workflow.StatusEnvRetryBudgetExhausted, workflow.StatusProtocolRetryBudgetExhausted:
 		return 2
 	case workflow.StatusTimedOut:
 		return 124
@@ -171,10 +174,13 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		RunID:         flagValue[string](flags, "run-id"),
 		WorkspaceMode: workflow.WorkspaceMode(flagValue[string](flags, "workspace-mode")),
 		Limits: workflow.RunLimits{
-			MaxVerifyReworks: flagValue[int](flags, "max-verify-reworks"),
-			MaxReviewReworks: flagValue[int](flags, "max-review-reworks"),
-			MaxReplans:       flagValue[int](flags, "max-replans"),
-			MaxSteps:         flagValue[int](flags, "max-steps"),
+			MaxVerifyReworks:   flagValue[int](flags, "max-verify-reworks"),
+			MaxReviewReworks:   flagValue[int](flags, "max-review-reworks"),
+			MaxReplans:         flagValue[int](flags, "max-replans"),
+			MaxSteps:           flagValue[int](flags, "max-steps"),
+			MaxEnvRetries:      flagValue[int](flags, "max-env-retries"),
+			MaxProtocolRetries: flagValue[int](flags, "max-protocol-retries"),
+			RetryBackoffMs:     flagValue[time.Duration](flags, "retry-backoff").Milliseconds(),
 		},
 	}
 	if parseErr != nil {
@@ -194,6 +200,9 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		if !flagWasSet(flags, "max-review-reworks") {
 			req.Limits.MaxReviewReworks = maxRework
 		}
+	}
+	if flagValue[time.Duration](flags, "retry-backoff") < 0 {
+		return app.cliFailure(req, "invalid_arguments", errors.New("retry-backoff must be non-negative"), stderr)
 	}
 	timeout := flagValue[time.Duration](flags, "timeout")
 	if timeout < 0 {
@@ -275,6 +284,17 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	defer cancel()
 	repo, err := app.resolveWorkspace(ctx, &req)
 	if err != nil {
+		return app.cliFailure(req, "invalid_request", err, stderr)
+	}
+	if req.WorkspaceMode == workflow.WorkspaceModeWorktree {
+		if !flagWasSet(flags, "max-env-retries") {
+			req.Limits.MaxEnvRetries = 1
+		}
+		if !flagWasSet(flags, "max-protocol-retries") {
+			req.Limits.MaxProtocolRetries = 1
+		}
+	}
+	if err := req.Validate(); err != nil {
 		return app.cliFailure(req, "invalid_request", err, stderr)
 	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
@@ -371,7 +391,10 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		meta.ExecutorSelection, meta.Workspace, meta.BuilderPolicy = req.ExecutorSelection, req.Workspace, req.BuilderPolicy
 		meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources = req.BuilderConfig, req.BuilderAuth, req.BuilderResources
 		meta.BuilderCLIVersion = req.BuilderCLIVersion.Clone()
-		components.Builder = app.executorBuilder(req, ex, store, stderr, false)
+		components.Builder = app.executorBuilder(req, ex, store, false)
+		if components.CodeManager == nil {
+			components.FailedBuildHandler = directFailedBuildHandler{store, req.RunID}
+		}
 	}
 	if err := store.Commit(meta, workflow.ExecutionTrace{StartedAt: time.Now()}); err != nil {
 		return app.cliFailure(req, "storage_error", err, stderr)
@@ -444,6 +467,12 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		return failure(executorErrorCode(err, "invalid_run_state"), err)
 	}
 	meta := snapshot.Metadata
+	if err := store.RequireNoResidualProcesses(req.RunID); err != nil {
+		return failure(executorErrorCode(err, "invalid_run_state"), err)
+	}
+	if meta.Status == workflow.StatusPausedLimit && sessionAction != workflow.SessionActionNew {
+		return failure("invalid_resume", errors.New("Builder usage-limit resume requires a new session"))
+	}
 	req = workflow.RunRequest{
 		RunID: meta.RunID, TaskID: meta.TaskID, Requirement: meta.Requirement, RoleModes: meta.RoleModes, Limits: meta.Limits,
 		ExecutorSelection: meta.ExecutorSelection, Workspace: meta.Workspace, BuilderPolicy: meta.BuilderPolicy,
@@ -504,6 +533,9 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		return failure("invalid_mock_config", err)
 	}
 	components.CodeManager = codeManager
+	if req.RoleModes.Builder == workflow.RoleModeExecutor && codeManager == nil {
+		components.FailedBuildHandler = directFailedBuildHandler{store, req.RunID}
+	}
 	if req.RoleModes.Verifier == workflow.RoleModeCommand {
 		components.Verifier = commandVerifier(req, store, codeManager)
 	}
@@ -513,7 +545,7 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		}
 		// Approve and abort use a non-executable adapter to preserve the
 		// executor's simulation metadata without constructing the executor.
-		components.Builder = app.executorBuilder(req, ex, store, stderr, flagWasSet(flags, "builder-session-action"))
+		components.Builder = app.executorBuilder(req, ex, store, flagWasSet(flags, "builder-session-action"))
 	}
 	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
 	if err != nil {
@@ -542,14 +574,14 @@ type resumeInput struct {
 func (input resumeInput) payload(flags *flag.FlagSet, interruptID string) (workflow.ResumePayload, error) {
 	action := ""
 	actions := 0
-	for _, option := range []string{"plan-json", "plan-file", "review-json", "review-file", "decision", "abort"} {
+	for _, option := range []string{"plan-json", "plan-file", "review-json", "review-file", "decision", "resume-build", "abort"} {
 		if flagWasSet(flags, option) {
 			action = option
 			actions++
 		}
 	}
 	if actions != 1 {
-		return workflow.ResumePayload{}, errors.New("specify exactly one of --plan-json, --plan-file, --review-json, --review-file, --decision, or --abort")
+		return workflow.ResumePayload{}, errors.New("specify exactly one of --plan-json, --plan-file, --review-json, --review-file, --decision, --resume-build, or --abort")
 	}
 	if action != "decision" && (flagWasSet(flags, "summary") || flagWasSet(flags, "feedback")) {
 		return workflow.ResumePayload{}, errors.New("--summary and --feedback require --decision")
@@ -588,6 +620,11 @@ func (input resumeInput) payload(flags *flag.FlagSet, interruptID string) (workf
 			return payload, fmt.Errorf("unsupported review decision %q", decision)
 		}
 		payload.ReviewOutput = &workflow.ReviewerOutput{Decision: decision, Summary: input.summary, Feedback: input.feedback}
+	case "resume-build":
+		payload.ResumeBuild = flagValue[bool](flags, "resume-build")
+		if !payload.ResumeBuild {
+			return payload, errors.New("--resume-build must be true")
+		}
 	case "abort":
 		if !input.abort {
 			return payload, errors.New("--abort must be true")
@@ -664,6 +701,13 @@ func validateResumeMetadata(req workflow.RunRequest, meta storage.RunMetadata) e
 	var node string
 	var mode workflow.RoleMode
 	switch pending.Kind {
+	case workflow.InterruptBuilderPausedLimit:
+		if pending.Node != "builder" || meta.RoleModes.Builder != workflow.RoleModeExecutor ||
+			meta.Status != workflow.StatusPausedLimit || pending.PausedLimit == nil ||
+			(req.WorkspaceMode == workflow.WorkspaceModeWorktree && !pending.PausedLimit.WorktreeRolledBack) {
+			return errors.New("invalid Builder usage-limit pause")
+		}
+		return nil
 	case workflow.InterruptPlanRequired:
 		node, mode = "planner", meta.RoleModes.Planner
 	case workflow.InterruptReviewRequired:
@@ -695,7 +739,7 @@ func commitResult(ctx context.Context, store *storage.Store, meta storage.RunMet
 	return store.Commit(meta, result.Trace)
 }
 
-func (app application) executorBuilder(req workflow.RunRequest, ex executor.Executor, store *storage.Store, stderr io.Writer, resumeOverride bool) workflow.Builder {
+func (app application) executorBuilder(req workflow.RunRequest, ex executor.Executor, store *storage.Store, resumeOverride bool) workflow.Builder {
 	return &roleadapter.BuilderExecutorAdapter{
 		Executor: ex, Workspace: req.Workspace, SessionAction: req.BuilderPolicy.SessionAction, Resources: req.BuilderResources,
 		Policy: executionPolicy(req.BuilderPolicy), Simulated: !app.realBuilder(req),
@@ -707,10 +751,8 @@ func (app application) executorBuilder(req workflow.RunRequest, ex executor.Exec
 		AllocateStep: func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {
 			return store.AllocateStepForSession(req.RunID, name, mode, action)
 		},
-		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) {
-			if err := store.RecordStepUsage(req.RunID, stepID, name, mode, ok, usage); err != nil {
-				fmt.Fprintf(stderr, "%s Record step usage for %s: %q\n", app.diagnosticPrefix(req), stepID, err.Error())
-			}
+		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) error {
+			return store.RecordStepUsage(req.RunID, stepID, name, mode, ok, usage)
 		},
 	}
 }
@@ -837,6 +879,7 @@ func initialState(req workflow.RunRequest, status workflow.Status) workflow.Stat
 			MaxVerifyReworks: req.Limits.MaxVerifyReworks,
 			MaxReviewReworks: req.Limits.MaxReviewReworks,
 			MaxReplans:       req.Limits.MaxReplans,
+			MaxEnvRetries:    req.Limits.MaxEnvRetries, MaxProtocolRetries: req.Limits.MaxProtocolRetries,
 		},
 	}
 }
@@ -853,6 +896,8 @@ func logDiagnostic(stderr io.Writer, prefix string, event workflow.TraceEvent) {
 		fmt.Fprintf(stderr, "%s Run interrupted at %s\n", prefix, event.Node)
 	case workflow.TraceResumed:
 		fmt.Fprintf(stderr, "%s Run resumed at %s\n", prefix, event.Node)
+	case workflow.TraceRetryScheduled, workflow.TraceWorktreeRolledBack:
+		fmt.Fprintf(stderr, "%s %s\n", prefix, event.Summary)
 	case workflow.TraceRunFinished:
 		if event.Error != nil {
 			fmt.Fprintf(stderr, "%s Run finished with %s (%d ms) %q\n", prefix, event.Status, event.DurationMs, event.Error.Message)

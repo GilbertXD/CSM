@@ -137,12 +137,13 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 	adapter := BuilderExecutorAdapter{
 		Executor: ex, Workspace: workspace, AllocateStep: allocate,
 		Policy: executor.Policy{Model: "test-model", Effort: "high", Env: map[string]string{"API_TOKEN": secret}},
-		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) {
+		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) error {
 			if usageCalls >= len(modes) || calls != usageCalls+1 || mode != modes[usageCalls] ||
 				stepID != filepath.Base(previousDirs.StepArtifactDir) || name != "stub" || !ok || usage != wantUsage {
 				t.Fatalf("usage callback for %s %s: success %t, usage %+v", name, stepID, ok, usage)
 			}
 			usageCalls++
+			return nil
 		},
 	}
 	in := workflow.BuilderInput{
@@ -254,7 +255,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 
 func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	t.Helper()
-	store, err := storage.New(t.TempDir(), "csm-p7b-v1")
+	store, err := storage.New(t.TempDir(), "csm-p7c-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,11 +295,12 @@ func TestBuilderFailureDiagnostics(t *testing.T) {
 				},
 			}, &executor.ExecutionError{Outcome: executor.OutcomeFailed, Kind: executor.FailureExecutionError, Message: "error " + secret}
 		}},
-		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) {
+		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) error {
 			if stepID != "step-001-stub" || name != "stub" || mode != workflow.ExecutionModeBuild || ok || usage != wantUsage {
 				t.Fatalf("failed step callback: %s %s %s %+v", name, stepID, mode, usage)
 			}
 			usageCalls++
+			return nil
 		},
 	}
 	output, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
@@ -379,6 +381,50 @@ func TestVerificationRepairContinuationRequiresSavedSessionAndCapability(t *test
 			})
 			if errorCode(err, "") != tc.code {
 				t.Fatalf("continuation error = %v, code = %s", err, errorCode(err, ""))
+			}
+		})
+	}
+}
+
+func TestBuilderRetryClassificationAndNewSession(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		kind      executor.FailureKind
+		retryable bool
+		category  workflow.FaultCategory
+	}{
+		{"transient TLS", executor.FailureEnvError, true, workflow.FaultEnvTransient},
+		{"unknown or auth", executor.FailureEnvError, false, workflow.FaultNonRetryable},
+		{"protocol", executor.FailureProtocolError, false, workflow.FaultProtocol},
+		{"usage limit", executor.FailurePausedLimit, false, workflow.FaultPausedLimit},
+		{"binary", executor.FailureBinaryNotFound, true, workflow.FaultNonRetryable},
+		{"policy", executor.FailurePolicyUnsupported, true, workflow.FaultNonRetryable},
+		{"version", executor.FailureKind("executor_version_probe_failed"), true, workflow.FaultNonRetryable},
+		{"cancellation", executor.FailureCanceled, true, workflow.FaultNonRetryable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace, _, allocate := newAdapterStore(t)
+			adapter := BuilderExecutorAdapter{
+				Workspace: workspace, AllocateStep: allocate, VerifyRepairSessionAction: workflow.SessionActionContinue,
+				Executor: stubExecutor{caps: executor.Capabilities{SessionResume: true}, execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+					if req.Session.Action != executor.SessionActionNew || req.Session.SessionID != "" || req.Session.RecoveryKey != "" ||
+						strings.Contains(req.Prompt, "failed.patch") || !strings.Contains(req.Prompt, "Follow the required result format.") {
+						t.Fatalf("unexpected retry request: %+v", req)
+					}
+					return executor.ExecuteResult{
+						FailureKind: tc.kind,
+						Observed:    executor.ObservedExecution{ExitCode: 1},
+					}, &executor.ExecutionError{Kind: tc.kind, Message: tc.name, Retryable: tc.retryable}
+				}},
+			}
+			_, err := adapter.Build(t.Context(), workflow.BuilderInput{
+				ExecutionMode: workflow.ExecutionModeVerifyRework, ForceNewSession: true, RetryHint: "Follow the required result format.",
+				Session: workflow.SessionRef{Executor: "stub", SessionID: "old-session", RecoveryKey: "old-turn"},
+			})
+			var failure *builderError
+			if !errors.As(err, &failure) || failure.FaultCategory() != tc.category ||
+				failure.diagnostics == nil || failure.diagnostics.Retryable != (tc.category == workflow.FaultEnvTransient) {
+				t.Fatalf("Builder classification = %+v, %v", failure, err)
 			}
 		})
 	}

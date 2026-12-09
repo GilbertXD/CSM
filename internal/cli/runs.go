@@ -42,6 +42,8 @@ func listRuns(flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int 
 }
 
 type statusResult struct {
+	FailedAttempts    []workflow.FailedAttemptRecord  `json:"failed_attempts,omitempty"`
+	CrashAborted      bool                            `json:"crash_aborted,omitempty"`
 	VerifierConfig    workflow.VerifierConfig         `json:"verifier_config,omitzero"`
 	LastVerification  *workflow.VerificationReportRef `json:"last_verification,omitempty"`
 	RunID             string                          `json:"run_id"`
@@ -93,7 +95,7 @@ func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) sta
 	meta := snapshot.Metadata
 	var checkpoint *workflow.CodeCheckpoint
 	if snapshot.CodeCheckpoints != nil {
-		if requiresWorktreeCheckForInspection(meta.Status) {
+		if !meta.CrashAborted && requiresWorktreeCheckForInspection(meta.Status) {
 			spec, err := savedWorktreeSpec(store, meta)
 			if err != nil {
 				return failure("invalid_run_state", err)
@@ -107,6 +109,7 @@ func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) sta
 	}
 	usage := store.SummarizeRunUsage(runID, meta)
 	result := statusResult{
+		FailedAttempts: meta.FailedAttempts, CrashAborted: meta.CrashAborted,
 		RunID: meta.RunID, Status: meta.Status, ActiveLock: snapshot.ActiveLock, RoleModes: meta.RoleModes,
 		ResumeCount: meta.ResumeCount, Interrupt: meta.PendingInterrupt, State: meta.StateSnapshot,
 		Trace: &snapshot.Trace, TokenUsage: &usage, Error: meta.Error,
@@ -129,7 +132,7 @@ func requiresWorktreeCheckForInspection(status workflow.Status) bool {
 	// uses the committed snapshot that LoadStatus has already validated.
 	switch status {
 	case workflow.StatusRunning, workflow.StatusFailed, workflow.StatusTimedOut,
-		workflow.StatusCanceled, workflow.StatusPausedLimit:
+		workflow.StatusCanceled, workflow.StatusEnvRetryBudgetExhausted, workflow.StatusProtocolRetryBudgetExhausted:
 		return false
 	default:
 		return true
@@ -143,6 +146,8 @@ func cleanupStatusAllowed(status workflow.Status) (string, string, bool) {
 	switch status {
 	case workflow.StatusRunning:
 		return "run_running", "cannot clean up a running workflow", false
+	case workflow.StatusPausedLimit:
+		return "run_paused_limit", "abort the paused workflow via resume --abort before cleanup", false
 	case workflow.StatusInterrupted:
 		return "run_interrupted", "cannot clean up an interrupted workflow; abort it via resume --abort first, then run cleanup", false
 	default:
@@ -165,6 +170,9 @@ func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet
 			return commandError(stdout, stderr, storageErrorCode(err), err.Error())
 		}
 		defer lock.Close()
+		if err := store.RequireNoResidualProcesses(runID); err != nil {
+			return commandError(stdout, stderr, executorErrorCode(err, "invalid_run_state"), err.Error())
+		}
 	}
 	snapshot, err := store.LoadStatus(runID)
 	if err != nil {
@@ -174,16 +182,21 @@ func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet
 	if manifest == nil {
 		return commandError(stdout, stderr, "worktree_required", "this command requires a managed worktree run")
 	}
+	discardDirty := command == "cleanup" && flagValue[bool](flags, "discard-dirty")
 	if command == "cleanup" {
 		if code, message, ok := cleanupStatusAllowed(meta.Status); !ok {
 			return commandError(stdout, stderr, code, message)
+		}
+		if discardDirty && !meta.Status.AllowsDiscardDirtyCleanup() {
+			return commandError(stdout, stderr, "discard_dirty_not_allowed", "--discard-dirty requires a terminal failure or abort")
 		}
 	}
 	spec, err := savedWorktreeSpec(store, meta)
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_run_state", err.Error())
 	}
-	if command == "cleanup" || requiresWorktreeCheckForInspection(meta.Status) {
+	if (command == "cleanup" && !meta.WorktreeCleanedAt.IsZero()) ||
+		(command != "cleanup" && !meta.CrashAborted && requiresWorktreeCheckForInspection(meta.Status)) {
 		if err := verifySavedWorktree(ctx, spec, meta, *manifest, true); err != nil {
 			return commandError(stdout, stderr, executorErrorCode(err, "invalid_run_state"), err.Error())
 		}
@@ -213,7 +226,7 @@ func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet
 		}
 	case "cleanup":
 		if meta.WorktreeCleanedAt.IsZero() {
-			if err := workspace.CleanupWorktree(ctx, spec); err != nil {
+			if err := workspace.CleanupWorktreeWithOptions(ctx, spec, meta.ExpectedWorktreeHEAD, discardDirty, checkpointRefExpectations(*manifest)...); err != nil {
 				return commandError(stdout, stderr, executorErrorCode(err, "worktree_cleanup"), err.Error())
 			}
 			if err := store.MarkWorktreeCleaned(runID); err != nil {

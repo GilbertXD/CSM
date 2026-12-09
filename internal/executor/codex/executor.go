@@ -72,6 +72,7 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 		}
 		clean := *typed
 		clean.Message = redactor.String(clean.Message)
+		result.Retryable = clean.Retryable
 		result.Outcome, result.FailureKind, result.FailureMessage = clean.Outcome, clean.Kind, clean.Message
 		result.Observed.Canceled = clean.Kind == executor.FailureCanceled
 		result.Observed.TimedOut = clean.Kind == executor.FailureTimeout
@@ -160,7 +161,8 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 	}
 	slices.Sort(base)
 	observed, runErr := executor.RunProcess(child, executor.ProcessRequest{
-		ExecuteRequest: req, Path: binary, Args: args, BaseEnv: base, ClassifyLine: stream.classify, ClassifyStderrLine: stream.classifyStderr,
+		ProcessLockPath: filepath.Join(req.Dirs.StepArtifactDir, "exec.lock"),
+		ExecuteRequest:  req, Path: binary, Args: args, BaseEnv: base, ClassifyLine: stream.classify, ClassifyStderrLine: stream.classifyStderr,
 	})
 	cause := context.Cause(child)
 	cancel(nil)
@@ -176,11 +178,26 @@ func (ex *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (e
 	}
 	result.Observed = observed
 
-	if errors.Is(cause, errTransport) {
-		return fail(executionError(executor.FailureEnvError, "Codex stopped after consecutive upstream transport failures. Inspect the proxy, upstream connection, and step logs."))
-	}
 	if ctx.Err() != nil {
 		return fail(contextError(ctx.Err()))
+	}
+	if errors.Is(cause, errTransport) {
+		message := "Codex stopped after consecutive upstream transport failures. Inspect the proxy, upstream connection, and step logs."
+		if stream.structuredTransient != "" {
+			return fail(executor.TransientUpstreamError(message))
+		}
+		return fail(executionError(executor.FailureEnvError, message))
+	}
+	transportMessage := stream.failure
+	if transportMessage == "" && !stream.completed &&
+		(observed.ExitCode >= 0 || observed.IdleTimedOut) {
+		transportMessage = stream.structuredTransient
+	}
+	if transportErr := classifyTurnTransportFailure(transportMessage, observed); transportErr != nil {
+		return fail(transportErr)
+	}
+	if observed.IdleTimedOut && stream.failure != "" {
+		return fail(executionError(executor.FailureExecutionError, stream.failure))
 	}
 	graceExit := errors.Is(cause, errPostTurn) && errors.Is(runErr, context.Canceled)
 	if runErr != nil && !graceExit {
