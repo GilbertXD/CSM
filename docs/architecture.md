@@ -23,7 +23,7 @@ Eino imports live in `internal/orchestration`. The executor core uses the Go sta
 
 `CommandSpec` defines the command tree, aliases, usage, exit codes, and examples. Its `FlagSpec` entries build the real Go `FlagSet` for each command. Text help and deterministic `help --json` read those same flag registrations for names, types, defaults, and descriptions. JSON help also publishes required flags and dotted `config_schema` keys derived from executor registrations. Help exits before dispatch, so asking for help on a workflow command requires no workspace, config, or run state.
 
-`csm version` uses Go build metadata for the version, revision, and toolchain and reports storage schema `4`, graph `csm-p5-v1`, skill protocol `p5`, default paths including `default_instances_dir`, and registered executor names. Release the binary and Antigravity skill from the same revision and check `skill_protocol_version` and available executor capabilities in the environment that runs `agy`. See [the CLI and skill installation workflow](../README.md#install-or-update).
+`csm version` uses Go build metadata for the version, revision, and toolchain and reports storage schema `4`, graph `csm-p5-v1`, skill protocol `p5`, default paths including `default_instances_dir`, and registered executor names. Sync the binary and the Antigravity plugin from the same revision. The plugin includes `csm` for workflow operation and `csm-expand` with its executor contract reference for adapter development. Start a fresh `agy` session after syncing and check `skill_protocol_version` and available capabilities in that environment. See [the CLI and plugin installation workflow](../README.md#install-or-update).
 
 The compiled-in registry collects `Registration` values from the adapter packages. Registrations declare the roles, capabilities, security defaults, config schema, and flags for one executor type. Hooks validate and apply configuration, inspect local prerequisites, check readiness, and build executors. Optional run preparation pins local runtime references before the run starts. The CLI and instance store consume the same registry, and tests can inject an alternate registry.
 
@@ -57,9 +57,9 @@ The Unix subprocess runtime streams bounded stdout lines and retains a bounded s
 
 1. Implement `internal/executor/<name>/<name>.go`. Implement the four contract methods, validate policy and session requests, and translate agent output into the matching result and error. Reuse `executor.RunProcess` for local binaries. Report capabilities and enforcement based on the adapter's actual behavior.
 2. Add `internal/executor/<name>/<name>_test.go`. Run `contracttest.Run` with a factory and controlled scenario hooks. The suite always exercises preflight, result and error agreement, timeout, idle progress, process cleanup, credential redaction, and directory isolation. Each capability branch tests support or fail-closed behavior.
-3. Implement the adapter’s registry hooks and add its registration to `internal/executor/builtins`. The registry exposes its configuration and flags to the existing CLI, and the Builder adapter supplies prompts, resources, session routing, and step allocation.
+3. Implement the registry hooks and add the registration to `internal/executor/builtins`. Run `contracttest.RunRegistration` with valid and rejected config and flag fixtures and a controlled offline readiness request. The suite checks metadata, config and flag behavior, Build agreement, local inspection, readiness, and policy support according to the declared capabilities and security defaults. Both built-in adapters use it.
 
-The Eino graph uses the same Builder interface for each adapter.
+The Eino graph uses the same Builder interface for each adapter. The [`csm-expand` skill](../skills/csm-expand/SKILL.md) guides `agy` through CLI discovery, adapter implementation, both frozen contract suites, and acceptance with an experimental binary, an isolated Instance, and a controlled real smoke test.
 
 ## Graph and state
 

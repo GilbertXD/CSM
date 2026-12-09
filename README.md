@@ -16,16 +16,19 @@ go build -buildvcs=true -o "$HOME/.local/bin/csm" ./cmd/csm
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Install the Antigravity plugin manifest and CSM skill from the same checkout. The example uses `~/.gemini/config/plugins/csm` as the plugin directory. Use your configured Antigravity plugin directory if it differs.
+Sync the Antigravity plugin manifest and both skills from the same checkout. Use `csm` to operate workflows and `csm-expand` to add and validate Executor adapters. The example uses `~/.gemini/config/plugins/csm` as the plugin directory. Use your configured Antigravity plugin directory if it differs.
 
 ```sh
 csm_plugin_dir="$HOME/.gemini/config/plugins/csm"
-mkdir -p "$csm_plugin_dir/skills/csm"
+mkdir -p "$csm_plugin_dir/skills/csm" "$csm_plugin_dir/skills/csm-expand/references"
 install -m 0644 plugin.json "$csm_plugin_dir/plugin.json"
 install -m 0644 skills/csm/SKILL.md "$csm_plugin_dir/skills/csm/SKILL.md"
+install -m 0644 skills/csm-expand/SKILL.md "$csm_plugin_dir/skills/csm-expand/SKILL.md"
+install -m 0644 skills/csm-expand/references/executor-contract.md \
+  "$csm_plugin_dir/skills/csm-expand/references/executor-contract.md"
 ```
 
-Use the same `PATH` in the shell or environment that launches Antigravity, then start a fresh `agy` session to load the skill. Run these checks in that environment after installation and after each update.
+Use the same `PATH` in the shell or environment that launches Antigravity, then start a fresh `agy` session to load both skills. Run these checks in that environment after installation and after each update.
 
 ```sh
 command -v csm
@@ -34,7 +37,7 @@ csm help --json
 csm executors inspect codex
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p5"` to the installed skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Install both the CLI and skill from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p5"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI and both skills from the intended revision if they differ.
 
 ## Discover the CLI
 

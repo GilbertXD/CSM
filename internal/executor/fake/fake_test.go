@@ -2,6 +2,7 @@ package fake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -278,6 +279,34 @@ func TestFakeRejectsManagedResourcesBeforeStarting(t *testing.T) {
 			t.Fatalf("unsupported resources were accepted: %+v (%v)", res, err)
 		}
 	}
+}
+
+func TestFakeRegistrationContract(t *testing.T) {
+	const invalidScenario = "fixture-unknown-scenario"
+	const unknownValue = "fixture-unknown-config-value"
+	valid := json.RawMessage(`{"scenario":"` + ScenarioSlow + `"}`)
+	contracttest.RunRegistration(t, contracttest.RegistrationSuiteConfig{
+		Registration: func(*testing.T) registry.Registration { return Registration() },
+		ValidConfig:  valid,
+		InvalidConfigs: []contracttest.InvalidConfigCase{
+			{
+				Name: "unknown_scenario", Raw: json.RawMessage(`{"scenario":"` + invalidScenario + `"}`),
+				ForbiddenSubstrings: []string{invalidScenario},
+			},
+			{
+				Name: "unknown_field", Raw: json.RawMessage(`{"api_key":"` + unknownValue + `"}`),
+				ForbiddenSubstrings: []string{unknownValue},
+			},
+		},
+		ValidFlagOverrides: map[string]any{scenarioFlag: ScenarioIdleTimeout},
+		InvalidFlagOverrides: []contracttest.InvalidFlagCase{{
+			Name: "unknown_scenario", Values: map[string]any{scenarioFlag: invalidScenario},
+			ForbiddenSubstrings: []string{invalidScenario},
+		}},
+		OfflineCheckRequest: func(t *testing.T) registry.CheckRequest {
+			return registry.CheckRequest{Config: valid, Workspace: t.TempDir(), Preflight: new(false)}
+		},
+	})
 }
 
 func TestFakeRegistryScenario(t *testing.T) {

@@ -754,6 +754,60 @@ func TestRejectManagedMCPBeforeStarting(t *testing.T) {
 	}
 }
 
+func TestCodexRegistrationContract(t *testing.T) {
+	const (
+		proxyUser     = "fixture-proxy-user"
+		proxyPassword = "fixture-proxy-password"
+		proxyURL      = "http://" + proxyUser + ":" + proxyPassword + "@proxy.invalid"
+		unknownValue  = "fixture-unknown-config-value"
+	)
+	auth := registry.AuthSelector{EnvVar: "CSM_CODEX_REGISTRATION_TEST_KEY"}
+	t.Setenv(auth.EnvVar, "fixture-registration-api-key")
+	t.Setenv("HOME", t.TempDir())
+
+	contracttest.RunRegistration(t, contracttest.RegistrationSuiteConfig{
+		Registration: func(*testing.T) registry.Registration { return Registration() },
+		ValidConfig:  json.RawMessage(`{"instance_name":"registration-fixture","preflight_timeout_ms":500}`),
+		InvalidConfigs: []contracttest.InvalidConfigCase{
+			{
+				Name: "proxy_credentials", Raw: json.RawMessage(`{"proxy":{"https_proxy":"` + proxyURL + `"}}`),
+				ForbiddenSubstrings: []string{proxyUser, proxyPassword},
+			},
+			{Name: "zero_timeout", Raw: json.RawMessage(`{"preflight_timeout_ms":0}`)},
+			{Name: "negative_timeout", Raw: json.RawMessage(`{"preflight_timeout_ms":-1}`)},
+			{Name: "invalid_instance_name", Raw: json.RawMessage(`{"instance_name":"../unsafe"}`)},
+			{
+				Name: "unknown_field", Raw: json.RawMessage(`{"api_key":"` + unknownValue + `"}`),
+				ForbiddenSubstrings: []string{unknownValue},
+			},
+		},
+		ValidFlagOverrides: map[string]any{
+			"codex-http-proxy":        "http://proxy.invalid",
+			"codex-preflight":         false,
+			"codex-preflight-timeout": 350 * time.Millisecond,
+		},
+		InvalidFlagOverrides: []contracttest.InvalidFlagCase{
+			{
+				Name: "negative_timeout", Values: map[string]any{"codex-preflight-timeout": -time.Second},
+			},
+			{
+				Name: "proxy_credentials", Values: map[string]any{"codex-https-proxy": proxyURL},
+				ForbiddenSubstrings: []string{proxyUser, proxyPassword},
+			},
+		},
+		OfflineCheckRequest: func(t *testing.T) registry.CheckRequest {
+			raw, err := json.Marshal(configDocument{BinaryPath: new(fakeBinary(t, "success"))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return registry.CheckRequest{
+				Config: raw, Auth: auth, Workspace: t.TempDir(), Preflight: new(false),
+			}
+		},
+		AuthSelector: func(*testing.T) registry.AuthSelector { return auth },
+	})
+}
+
 func TestRegistryConfigAndOfflineInspection(t *testing.T) {
 	reg := Registration()
 	for _, raw := range []string{
