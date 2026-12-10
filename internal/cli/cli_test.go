@@ -97,9 +97,14 @@ func TestCLIHelp(t *testing.T) {
 			!slices.Equal(doc.Aliases, spec.Aliases) || doc.AliasFor != spec.AliasFor || !slices.Equal(doc.ExitCodes, spec.ExitCodes) {
 			t.Errorf("unexpected command metadata: %+v", doc.CommandSpec)
 		}
-		for _, key := range []string{"builder_model", "builder_effort", "fake.scenario"} {
+		for _, key := range []string{"default_model", "default_effort", "fake.scenario"} {
 			if doc.ConfigSchema[key] == "" {
 				t.Errorf("missing configuration key %q", key)
+			}
+		}
+		for _, key := range []string{"builder_model", "builder_effort"} {
+			if _, present := doc.ConfigSchema[key]; present {
+				t.Errorf("legacy configuration key %q is still supported", key)
 			}
 		}
 
@@ -201,8 +206,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 9 ||
-		version.GraphVersion != "csm-m01-v1" || version.SkillProtocolVersion != "m01.1" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 10 ||
+		version.GraphVersion != "csm-m01.2-v1" || version.SkillProtocolVersion != "m01.2" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -443,8 +448,8 @@ func TestCleanCoreProductionBinary(t *testing.T) {
 		Executors            []string `json:"executors"`
 	}
 	runProcessDiscovery(t, binary, 0, &version, "version")
-	if version.StorageSchemaVersion != 9 || version.GraphVersion != "csm-m01-v1" ||
-		version.SkillProtocolVersion != "m01.1" || !slices.Equal(version.Executors, []string{"fake"}) {
+	if version.StorageSchemaVersion != 10 || version.GraphVersion != "csm-m01.2-v1" ||
+		version.SkillProtocolVersion != "m01.2" || !slices.Equal(version.Executors, []string{"fake"}) {
 		t.Fatalf("unexpected production version: %+v", version)
 	}
 	var listed struct {
@@ -751,15 +756,15 @@ func TestCrossProcessP2(t *testing.T) {
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 9`, `"storage_schema_version": 10`, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-m01-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", `"storage_schema_version": 9`, `"storage_schema_version": 1`, "storage schema version 1 (expected 9)"},
-			{"P3 storage schema", "run.json", `"storage_schema_version": 9`, `"storage_schema_version": 2`, "storage schema version 2 (expected 9)"},
-			{"P4 storage schema", "run.json", `"storage_schema_version": 9`, `"storage_schema_version": 3`, "storage schema version 3 (expected 9)"},
-			{"P5 storage schema", "run.json", `"storage_schema_version": 9`, `"storage_schema_version": 4`, "storage schema version 4 (expected 9)"},
-			{"P6.5 storage schema", "run.json", `"storage_schema_version": 9`, `"storage_schema_version": 5`, "storage schema version 5 (expected 9)"},
-			{"P3 graph version", "run.json", `"graph_version": "csm-m01-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-m01-v1")`},
-			{"P2 graph version", "run.json", `"graph_version": "csm-m01-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-m01-v1")`},
+			{"storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 11`, "storage schema version"},
+			{"graph version", "run.json", `"graph_version": "csm-m01.2-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 1`, "storage schema version 1 (expected 10)"},
+			{"P3 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 2`, "storage schema version 2 (expected 10)"},
+			{"P4 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 3`, "storage schema version 3 (expected 10)"},
+			{"P5 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 4`, "storage schema version 4 (expected 10)"},
+			{"P6.5 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 5`, "storage schema version 5 (expected 10)"},
+			{"P3 graph version", "run.json", `"graph_version": "csm-m01.2-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-m01.2-v1")`},
+			{"P2 graph version", "run.json", `"graph_version": "csm-m01.2-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-m01.2-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -1156,7 +1161,7 @@ func TestCrossProcessP3(t *testing.T) {
 			{"missing workspace", "workspace is required", []string{"--builder-executor", "fake"}},
 			{"nonexistent workspace", "inspect workspace", []string{"--builder-executor", "fake", "--workspace", filepath.Join(workspace, "missing")}},
 			{"workspace file", "workspace must be a directory", []string{"--builder-executor", "fake", "--workspace", file}},
-			{"unknown executor", "unsupported builder executor", []string{"--builder-executor", "unknown", "--workspace", workspace}},
+			{"unknown executor", "unsupported executor", []string{"--builder-executor", "unknown", "--workspace", workspace}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -1282,7 +1287,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 9 || metadata.GraphVersion != "csm-m01-v1" {
+			metadata.StorageSchemaVersion != 10 || metadata.GraphVersion != "csm-m01.2-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1542,7 +1547,7 @@ func TestCrossProcessP4(t *testing.T) {
 				t.Fatal(err)
 			}
 			var cfg stubRuntimeFixture
-			cfg.BuilderModel, cfg.BuilderEffort = "offline-model", "high"
+			cfg.DefaultModel, cfg.DefaultEffort = "offline-model", "high"
 			cfg.Stub.InstanceName, cfg.Stub.BinaryPath = "offline-stub", cliFakeStub(t)
 			cfg.Stub.AuthSource = auth
 			cfg.Stub.Proxy.HTTPSProxy = "http://proxy.invalid:8888"
@@ -1599,7 +1604,7 @@ func TestCrossProcessP4(t *testing.T) {
 			configErr := json.Unmarshal(status.BuilderConfig, &persisted)
 			persisted.AuthSource = status.BuilderAuth.AuthSource
 			if code != 0 || configErr != nil || persisted != cfg.Stub ||
-				status.ExecutorSelection.BuilderInstance != cfg.Stub.InstanceName || status.BuilderPolicy == nil || status.BuilderPolicy.Model != cfg.BuilderModel || status.BuilderPolicy.Effort != cfg.BuilderEffort {
+				status.ExecutorSelection.BuilderInstance != cfg.Stub.InstanceName || status.BuilderPolicy == nil || status.BuilderPolicy.Model != cfg.DefaultModel || status.BuilderPolicy.Effort != cfg.DefaultEffort {
 				t.Fatalf("persisted config did not round-trip (exit %d): %+v", code, status)
 			}
 			session := filepath.Join(run.stateDir, run.id, "executors", cfg.Stub.InstanceName, "sessions")
@@ -1649,7 +1654,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 9 || meta.GraphVersion != "csm-m01-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 10 || meta.GraphVersion != "csm-m01.2-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Stub metadata or leaked credentials")
 			}
@@ -1698,7 +1703,8 @@ func TestCLIControlledStubProcess(t *testing.T) {
 		}
 	}
 	assertExecutorFileMode(t, filepath.Join(home, "auth.json"), 0o600)
-	assertExecutorFileMode(t, fixtureArg(t, args, "--output-schema"), 0o600)
+	schema := fixtureArg(t, args, "--output-schema")
+	assertExecutorFileMode(t, schema, 0o600)
 	session := filepath.Join(os.Getenv("STUB_SESSION_DIR"), "session")
 	if slices.Contains(args, "--session") {
 		if id := fixtureArg(t, args, "--session"); id != "cli-offline-thread" {
@@ -1712,7 +1718,11 @@ func TestCLIControlledStubProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := fixtureArg(t, args, "--output")
-	if err := os.WriteFile(output, []byte(`{"status":"completed","summary":"offline stub execution","files_changed":[],"commands_run":[],"risks_or_notes":[]}`), 0o600); err != nil {
+	report := json.RawMessage(`{"status":"completed","summary":"offline stub execution","files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null,"error_detail":null}`)
+	if err := executor.ValidateStructuredOutput(readExecutorFile(t, schema), report); err != nil {
+		t.Fatalf("fixture did not receive the Builder adapter's output schema: %v", err)
+	}
+	if err := os.WriteFile(output, report, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	os.Stdout.WriteString(`{"type":"session.started","session_id":"cli-offline-thread"}
@@ -1735,15 +1745,15 @@ type stubConfigFixture struct {
 }
 
 type stubRuntimeFixture struct {
-	BuilderModel  string            `json:"builder_model"`
-	BuilderEffort string            `json:"builder_effort"`
+	DefaultModel  string            `json:"default_model"`
+	DefaultEffort string            `json:"default_effort"`
 	Stub          stubConfigFixture `json:"stub"`
 }
 
 func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"builder_model":"env-model","stub":{"preflight_enabled":false}}`))
-	explicit := writeResponseFile(t, `{"builder_model":"explicit-model","stub":{"proxy":{"https_proxy":"http://explicit.invalid"},"preflight_timeout_ms":350}}`)
+	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"default_model":"env-model","stub":{"preflight_enabled":false}}`))
+	explicit := writeResponseFile(t, `{"default_model":"explicit-model","stub":{"proxy":{"https_proxy":"http://explicit.invalid"},"preflight_timeout_ms":350}}`)
 	app := application{registry: newTestCLIRegistry(t)}
 	root := commandTree(app.registry)
 	reg, _ := app.registry.Lookup("stub")
@@ -1765,7 +1775,7 @@ func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatal(err)
 		}
-		policy, err := applyBuilderPolicyFlags(flags, instance.Policy{Model: cfg.BuilderModel})
+		policy, err := applyExecutorPolicyFlags(flags, instance.Policy{Model: cfg.DefaultModel}, "builder-")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1805,13 +1815,16 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	t.Setenv("PATH", workspace)
 	authFile := writeResponseFile(t, `{"tokens":{"access_token":"discovery-oauth-secret"}}`)
 	config := writeResponseFile(t, fmt.Sprintf(
-		`{"builder_model":"offline-model","stub":{"binary_path":%q,"auth_source":%q,"proxy":{"https_proxy":"http://proxy.invalid:8080"}}}`,
+		`{"default_model":"offline-model","stub":{"binary_path":%q,"auth_source":%q,"proxy":{"https_proxy":"http://proxy.invalid:8080"}}}`,
 		binary, authFile))
 
 	var listed struct {
-		Executors        []executorListItem `json:"executors"`
-		LiveAuthVerified *bool              `json:"live_auth_verified"`
-		Note             string             `json:"note"`
+		Executors []struct {
+			executorListItem
+			Roles json.RawMessage `json:"roles"`
+		} `json:"executors"`
+		LiveAuthVerified *bool  `json:"live_auth_verified"`
+		Note             string `json:"note"`
 	}
 	readDiscoveryWithRegistry(t, reg, 0, &listed, "executors", "list", "--config", config)
 	wantNames := reg.Names()
@@ -1819,7 +1832,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	byName := make(map[string]executorListItem, len(listed.Executors))
 	for _, item := range listed.Executors {
 		listedNames = append(listedNames, item.Name)
-		byName[item.Name] = item
+		byName[item.Name] = item.executorListItem
 	}
 	if !slices.Equal(listedNames, wantNames) || listed.LiveAuthVerified == nil || *listed.LiveAuthVerified || listed.Note == "" {
 		t.Fatalf("executor list: %+v (want names %v)", listed, wantNames)
@@ -1827,7 +1840,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	for _, item := range listed.Executors {
 		entry, ok := reg.Lookup(item.Name)
 		if !ok || item.Summary == "" || item.Simulated != entry.Simulated ||
-			!slices.Equal(item.Roles, entry.Roles) || item.Capabilities != entry.Capabilities ||
+			item.Roles != nil || item.Capabilities != entry.Capabilities ||
 			item.DefaultSandboxMode != entry.SecurityDefaults.SandboxMode ||
 			item.DefaultNetworkIsolated != entry.SecurityDefaults.NetworkIsolated {
 			t.Fatalf("executor list entry %q inconsistent with registry: %+v", item.Name, item)
@@ -1835,7 +1848,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	}
 	stubItem, okStub := byName["stub"]
 	fakeItem, okFake := byName["fake"]
-	if !okStub || !slices.Equal(stubItem.Roles, []string{"builder"}) || stubItem.Simulated ||
+	if !okStub || stubItem.Simulated ||
 		!stubItem.BinaryAvailable || stubItem.BinaryPath != binary || !stubItem.DefaultNetworkIsolated ||
 		stubItem.DefaultSandboxMode != "workspace-write" || !stubItem.Capabilities.SessionResume {
 		t.Fatalf("Stub list entry: %+v", stubItem)
@@ -1845,10 +1858,13 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 		t.Fatalf("Fake list entry: %+v", fakeItem)
 	}
 
-	var stubInfo, fakeInfo executorInspection
+	var stubInfo, fakeInfo struct {
+		executorInspection
+		Roles json.RawMessage `json:"roles"`
+	}
 	readDiscoveryWithRegistry(t, reg, 0, &stubInfo, "executors", "inspect", "stub", "--config", config)
 	auth := stubInfo.AuthPrerequisites
-	if stubInfo.Name != "stub" || stubInfo.Simulated || !stubInfo.Binary.Available ||
+	if stubInfo.Name != "stub" || stubInfo.Simulated || !stubInfo.Binary.Available || stubInfo.Roles != nil ||
 		stubInfo.Binary.ResolvedPath != binary || stubInfo.Binary.Source != "config" ||
 		!slices.Equal(stubInfo.VersionSupport.VerifiedVersions, []string{"1.0.0"}) ||
 		!auth.LocalPrerequisitesMet || !auth.EnvAPIKeySet || !auth.AuthFilePresent || auth.AuthFilePath != authFile ||
@@ -1860,7 +1876,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 		t.Fatalf("Stub inspect response: %+v", stubInfo)
 	}
 	effective, ok := stubInfo.EffectiveConfig.(map[string]any)
-	if !ok || effective["builder_model"] != "offline-model" {
+	if !ok || effective["default_model"] != "offline-model" {
 		t.Fatalf("Stub effective configuration: %+v", stubInfo.EffectiveConfig)
 	}
 	readDiscoveryWithRegistry(t, reg, 0, &stubInfo, "executors", "inspect", "stub")
@@ -1869,7 +1885,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	}
 
 	readDiscoveryWithRegistry(t, reg, 0, &fakeInfo, "executors", "inspect", "--config", config, "fake")
-	if !fakeInfo.Simulated || fakeInfo.Binary.Source != "built_in" || !fakeInfo.AuthPrerequisites.LocalPrerequisitesMet ||
+	if !fakeInfo.Simulated || fakeInfo.Binary.Source != "built_in" || !fakeInfo.AuthPrerequisites.LocalPrerequisitesMet || fakeInfo.Roles != nil ||
 		fakeInfo.AuthPrerequisites.LiveAuthVerified || !slices.Contains(fakeInfo.SupportedConfigKeys, "fake.scenario") ||
 		slices.ContainsFunc(fakeInfo.SupportedFlags, func(spec FlagSpec) bool { return spec.Name == "stub-bin" }) {
 		t.Fatalf("Fake inspect response: %+v", fakeInfo)
@@ -1884,12 +1900,25 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	instances := filepath.Join(t.TempDir(), "instances")
 	readDiscoveryWithRegistry(t, reg, 0, new(map[string]any), "instances", "create", "--name", "fixture", "--executor", "stub",
 		"--stub-bin", binary, "--instances-dir", instances)
-	var instanceInfo instanceInspection
+	var instanceInfo struct {
+		instanceInspection
+		Roles json.RawMessage `json:"roles"`
+	}
 	readDiscoveryWithRegistry(t, reg, 0, &instanceInfo, "instances", "inspect", "fixture", "--instances-dir", instances)
-	if instanceInfo.Binary.ResolvedPath != binary || !reflect.DeepEqual(instanceInfo.VersionSupport, stubInfo.VersionSupport) {
+	if instanceInfo.Binary.ResolvedPath != binary || !reflect.DeepEqual(instanceInfo.VersionSupport, stubInfo.VersionSupport) ||
+		instanceInfo.SchemaVersion != 2 || instanceInfo.Roles != nil {
 		t.Fatalf("instance inspect response: %+v", instanceInfo)
 	}
-	readDiscoveryWithRegistry(t, reg, 0, new(map[string]any), "instances", "list", "--instances-dir", instances)
+	var instancesList struct {
+		Instances []struct {
+			instance.ListItem
+			Roles json.RawMessage `json:"roles"`
+		} `json:"instances"`
+	}
+	readDiscoveryWithRegistry(t, reg, 0, &instancesList, "instances", "list", "--instances-dir", instances)
+	if len(instancesList.Instances) != 1 || !instancesList.Instances[0].Valid || instancesList.Instances[0].Roles != nil {
+		t.Fatalf("instance listing exposed role metadata or omitted the instance: %+v", instancesList)
+	}
 	readDiscoveryWithRegistry(t, reg, 0, new(map[string]any), "version")
 	readDiscoveryWithRegistry(t, reg, 0, new(map[string]any), "help", "--json")
 	if _, err := os.Stat(binary + ".launched"); !errors.Is(err, os.ErrNotExist) {
@@ -2019,7 +2048,7 @@ const successfulStubVersionFixtureBuild = `
 /bin/cat >/dev/null
 while [ "$#" -ne 0 ]; do
 	if [ "$1" = "--output" ]; then
-		printf '%s\n' '{"status":"completed","summary":"offline compatibility fixture","files_changed":[],"commands_run":[],"risks_or_notes":[]}' > "$2"
+		printf '%s\n' '{"status":"completed","summary":"offline compatibility fixture","files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null,"error_detail":null}' > "$2"
 		break
 	fi
 	shift
@@ -2299,21 +2328,21 @@ func TestCLIConfigDiscovery(t *testing.T) {
 		t.Fatalf("config commands created state or configuration: %v", err)
 	}
 
-	envConfig := writeResponseFile(t, `{"builder_model":"from-env","stub":{"preflight_enabled":false}}`)
-	flagConfig := writeResponseFile(t, `{"builder_model":"from-flag","builder_effort":"medium","stub":{"preflight_timeout_ms":350}}`)
+	envConfig := writeResponseFile(t, `{"default_model":"from-env","stub":{"preflight_enabled":false}}`)
+	flagConfig := writeResponseFile(t, `{"default_model":"from-flag","default_effort":"medium","stub":{"preflight_timeout_ms":350}}`)
 	stateDir := filepath.Join(t.TempDir(), "state")
 	t.Setenv("CSM_CONFIG", envConfig)
 	t.Setenv("CSM_STATE_DIR", stateDir)
 	readDiscoveryWithRegistry(t, reg, 0, &shown, "config", "show")
 	if !shown.ConfigFound || shown.ConfigSource != "env" || shown.ConfigPath != envConfig ||
-		shown.StateDirSource != "env" || shown.StateDir != stateDir || shown.Config.BuilderModel != "from-env" ||
+		shown.StateDirSource != "env" || shown.StateDir != stateDir || shown.Config.DefaultModel != "from-env" ||
 		shown.Config.Stub.PreflightEnabled {
 		t.Fatalf("environment config: %+v", shown)
 	}
 	readDiscoveryWithRegistry(t, reg, 0, &shown, "config", "show", "--config", flagConfig, "--state-dir", stateDir+"-flag")
 	if shown.ConfigSource != "flag" || shown.ConfigPath != flagConfig || shown.StateDirSource != "flag" ||
-		shown.StateDir != stateDir+"-flag" || shown.Config.BuilderModel != "from-flag" ||
-		shown.Config.BuilderEffort != "medium" || shown.Config.Stub.PreflightTimeoutMs != 350 {
+		shown.StateDir != stateDir+"-flag" || shown.Config.DefaultModel != "from-flag" ||
+		shown.Config.DefaultEffort != "medium" || shown.Config.Stub.PreflightTimeoutMs != 350 {
 		t.Fatalf("flag overrides: %+v", shown)
 	}
 	readDiscoveryWithRegistry(t, reg, 0, &validation, "config", "validate", "--config", flagConfig)
@@ -2323,6 +2352,8 @@ func TestCLIConfigDiscovery(t *testing.T) {
 
 	for _, data := range []string{
 		`{"stub":`,
+		`{"builder_model":"legacy-model"}`,
+		`{"builder_effort":"legacy-effort"}`,
 		`{"stub":{"credential":"discovery-config-secret"}}`,
 		`{"stub":{"proxy":{"http_proxy":"http://secret:discovery-proxy-secret@proxy.invalid"}}}`,
 		`{"stub":{"preflight_timeout_ms":-1}}`,
@@ -2375,7 +2406,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	t.Setenv("CSM_CONFIG", "")
 	root := t.TempDir()
 	t.Setenv("CSM_STATE_DIR", root)
-	store, err := storage.New(root, "csm-m01-v1")
+	store, err := storage.New(root, "csm-m01.2-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2431,7 +2462,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corrupt, "run.json"), []byte(`{"storage_schema_version":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for version, graph := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p5-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1"} {
+	for version, graph := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p5-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1"} {
 		version++
 		id := fmt.Sprintf("legacy-%d", version)
 		path := filepath.Join(root, id)
@@ -2460,7 +2491,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	var list storage.RunListResult
 	readDiscovery(t, 0, &list, "runs", "list", "--state-dir", root)
-	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6", "legacy-7", "legacy-8", "corrupt", "uncommitted"}
+	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6", "legacy-7", "legacy-8", "legacy-9", "corrupt", "uncommitted"}
 	if list.StateDir != root || list.Total != len(wantOrder) || len(list.Runs) != len(wantOrder) {
 		t.Fatalf("list: %+v", list)
 	}
@@ -2473,7 +2504,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 9 || item.GraphVersion != "csm-m01-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 10 || item.GraphVersion != "csm-m01.2-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -2489,7 +2520,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 			t.Errorf("trace error item %s: %+v", id, item)
 		}
 	}
-	for i := 1; i <= 8; i++ {
+	for i := 1; i <= 9; i++ {
 		id := fmt.Sprintf("legacy-%d", i)
 		item := items[id]
 		if item.Compatible || !item.Readable || item.StorageSchemaVersion != i || !strings.Contains(item.Error, "incompatible") {
@@ -2499,7 +2530,11 @@ func TestCLIRunsListResilience(t *testing.T) {
 	if items["legacy-8"].GraphVersion != "csm-p7c-v1" {
 		t.Fatalf("P7c graph version was lost: %+v", items["legacy-8"])
 	}
-	assertLegacyP7cRejected(t, processRun{id: "legacy-8", stateDir: root}, "legacy-interrupt")
+	if items["legacy-9"].GraphVersion != "csm-m01-v1" {
+		t.Fatalf("M01.1 graph version was lost: %+v", items["legacy-9"])
+	}
+	assertLegacyRunRejected(t, processRun{id: "legacy-8", stateDir: root}, "legacy-interrupt", 8)
+	assertLegacyRunRejected(t, processRun{id: "legacy-9", stateDir: root}, "legacy-interrupt", 9)
 	if items["corrupt"].Readable || items["corrupt"].Error == "" || !items["uncommitted"].ActiveLock ||
 		items["uncommitted"].Readable || items["uncommitted"].Error == "" {
 		t.Fatalf("corrupt or uncommitted run details: %+v %+v", items["corrupt"], items["uncommitted"])
@@ -2514,7 +2549,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 }
 
-func assertLegacyP7cRejected(t *testing.T, run processRun, interruptID string) {
+func assertLegacyRunRejected(t *testing.T, run processRun, interruptID string, schema int) {
 	t.Helper()
 	path := filepath.Join(run.stateDir, run.id, "run.json")
 	before := readExecutorFile(t, path)
@@ -2534,7 +2569,7 @@ func assertLegacyP7cRejected(t *testing.T, run processRun, interruptID string) {
 			runProcessDiscovery(t, run.binary, 1, &failure, args...)
 		}
 		if failure.Error == nil || failure.Error.Code != "invalid_run_state" ||
-			!strings.Contains(failure.Error.Message, "storage schema version 8 (expected 9)") {
+			!strings.Contains(failure.Error.Message, fmt.Sprintf("storage schema version %d (expected 10)", schema)) {
 			t.Fatalf("csm %v returned %+v", args, failure.Error)
 		}
 	}
@@ -2626,7 +2661,7 @@ func (dummyCLIExecutor) Preflight(context.Context, executor.PreflightRequest) er
 func (ex dummyCLIExecutor) Execute(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
 	return executor.ExecuteResult{
 		OK: true, Simulated: true, Executor: ex.Name(), Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
-		Reported: &executor.ReportedOutcome{Summary: ex.label + "/" + req.Policy.Model + "/" + req.Policy.Effort},
+		Output:   &executor.AgentOutput{Text: ex.label + "/" + req.Policy.Model + "/" + req.Policy.Effort},
 		Observed: executor.ObservedExecution{StepID: req.StepID, ExitCode: 0},
 	}, nil
 }
@@ -2651,7 +2686,7 @@ func dummyRegistration(t *testing.T) registry.Registration {
 		})
 	}
 	return registry.Registration{
-		Name: "dummy", Simulated: true, Summary: "Runs a test Builder.", Roles: []string{"builder"},
+		Name: "dummy", Simulated: true, Summary: "Runs a test agent.",
 		ConfigSchema:   map[string]string{"label": "fixture label"},
 		Flags:          []registry.FlagOption{{Name: "dummy-label", Default: "", Description: "Set a fixture label"}},
 		DefaultConfig:  func() json.RawMessage { return json.RawMessage(`{"label":"default"}`) },
@@ -2696,7 +2731,7 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	state := t.TempDir()
 	t.Setenv("CSM_STATE_DIR", state)
-	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"builder_model":"global-model","builder_effort":"global-effort","dummy":{"label":"global"}}`))
+	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"default_model":"global-model","default_effort":"global-effort","dummy":{"label":"global"}}`))
 	reg := registry.New()
 	if err := reg.Register(dummyRegistration(t)); err != nil {
 		t.Fatal(err)
@@ -2742,7 +2777,7 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 	}
 
 	var created map[string]string
-	call(0, &created, "instances", "create", "--name", "fixture", "--executor", "dummy", "--builder-model", "instance-model",
+	call(0, &created, "instances", "create", "--name", "fixture", "--executor", "dummy", "--model", "instance-model",
 		"--auth-env-var", "CSM_FIXTURE_AUTH", "--dummy-label", "instance")
 	if created["name"] != "fixture" {
 		t.Fatalf("incorrect create result: %v", created)
@@ -2833,9 +2868,11 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		flag []string
 		want string
 	}{
-		{[]string{"--builder-sandbox-mode", "danger-full-access"}, "policy_unsupported"},
-		{[]string{"--builder-network-access"}, "policy_unsupported"},
-		{[]string{"--builder-approval-mode", "on-request"}, "policy_unsupported"},
+		{[]string{"--builder-model", "legacy"}, "invalid_arguments"},
+		{[]string{"--builder-sandbox-mode", "workspace-write"}, "invalid_arguments"},
+		{[]string{"--sandbox-mode", "danger-full-access"}, "policy_unsupported"},
+		{[]string{"--network-access"}, "policy_unsupported"},
+		{[]string{"--approval-mode", "on-request"}, "policy_unsupported"},
 		{[]string{"--mcp-enabled"}, "policy_unsupported"},
 		{[]string{"--executor-config", `{"proxy":{"https_proxy":"https://secret:discovery-proxy-secret@proxy.invalid"}}`}, "invalid_config"},
 	} {
@@ -2847,6 +2884,17 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 	}
 	mcp := writeResponseFile(t, `{"schema_version":1,"servers":{"fixture":{"transport":"stdio","command":"fixture","env_vars":["EXAMPLE_TOKEN"]}}}`)
 	var created map[string]string
+	readDiscoveryWithRegistry(t, reg, 0, &created, "instances", "create", "--name", "policy", "--executor", "stub", "--instances-dir", root,
+		"--model", "offline-model", "--effort", "high", "--idle-timeout", "1s", "--sandbox-mode", "workspace-write",
+		"--approval-mode", "never", "--network-access=false", "--session-action", "continue", "--require-native-sandbox", "--require-network-isolation")
+	var configured instance.Inspection
+	readDiscoveryWithRegistry(t, reg, 0, &configured, "instances", "inspect", "policy", "--instances-dir", root)
+	if configured.Policy != (instance.Policy{
+		Model: "offline-model", Effort: "high", IdleTimeoutMs: 1000, SandboxMode: "workspace-write", ApprovalMode: "never",
+		SessionAction: executor.SessionActionContinue, RequireNativeSandbox: true, RequireNetworkIsolation: true,
+	}) {
+		t.Fatalf("role-neutral instance policy flags were lost: %+v", configured.Policy)
+	}
 	readDiscovery(t, 0, &created, "instances", "create", "--name", "dev", "--executor", "fake", "--instances-dir", root, "--mcp-file", mcp)
 	readDiscovery(t, 1, &failure, "instances", "create", "--name", "dev", "--executor", "fake", "--instances-dir", root)
 	if failure.Error.Code != "instance_exists" {
@@ -2879,7 +2927,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runs, err := storage.New(state, "csm-m01-v1")
+	runs, err := storage.New(state, "csm-m01.2-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2981,7 +3029,7 @@ func TestCLIManagedStubProcess(t *testing.T) {
 	}
 	report, err := json.Marshal(map[string]any{
 		"status": "completed", "summary": sentinel, "files_changed": []string{"csm-instance-result.txt"},
-		"commands_run": []string{}, "risks_or_notes": []string{},
+		"commands_run": []string{}, "risks_or_notes": []string{}, "error_type": nil, "error_detail": nil,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -3016,7 +3064,7 @@ func prepareManagedStubHome(t *testing.T) string {
 	t.Setenv("ALPHA_AUTH_VAR", "fixture-auth-alpha")
 	t.Setenv("BETA_AUTH_VAR", "fixture-auth-beta")
 	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{
-		"builder_model":"global-model","builder_effort":"medium",
+		"default_model":"global-model","default_effort":"medium",
 		"stub":{"proxy":{"https_proxy":"http://global.invalid","no_proxy":"global.invalid"}}
 	}`))
 	for _, root := range []string{".stub/skills", ".agents/skills"} {
@@ -3038,11 +3086,11 @@ func createManagedStubInstance(t *testing.T, cli, name, variant string) {
 	args := []string{"instances", "create", "--name", name, "--executor", "stub",
 		"--skills-dir", skills, "--stub-bin", binary, "--stub-preflight=false", "--stub-http-proxy", "http://" + variant + ".invalid"}
 	if variant == "alpha" {
-		args = append(args, "--builder-effort", "high")
+		args = append(args, "--effort", "high")
 	} else {
 		auth, https, model = "BETA_AUTH_VAR", "http://beta.invalid", "beta-model"
 	}
-	args = append(args, "--auth-env-var", auth, "--builder-model", model, "--stub-https-proxy="+https)
+	args = append(args, "--auth-env-var", auth, "--model", model, "--stub-https-proxy="+https)
 	var created map[string]string
 	runProcessDiscovery(t, cli, 0, &created, args...)
 	if created["name"] != name || created["executor"] != "stub" {
@@ -3290,7 +3338,7 @@ func TestCrossProcessP7aWorktrees(t *testing.T) {
 			list.Runs[0].StorageSchemaVersion != 8 || list.Runs[0].GraphVersion != "csm-p7c-v1" {
 			t.Fatalf("legacy P7c worktree list: %+v", list)
 		}
-		assertLegacyP7cRejected(t, run, paused.Interrupt.InterruptID)
+		assertLegacyRunRejected(t, run, paused.Interrupt.InterruptID, 8)
 		run.checkFiles(t, before)
 	})
 }
@@ -3503,7 +3551,7 @@ func testWorktreeBuilderGitViolation(t *testing.T, binary string) {
 				!slices.Equal(got.Trace.NodeSequence, []string{"planner", "builder"}) || got.State.CodeCheckpoint != nil {
 				t.Fatalf("Builder Git operation entered the checkpoint chain: %+v", got)
 			}
-			store, err := storage.New(run.stateDir, "csm-m01-v1")
+			store, err := storage.New(run.stateDir, "csm-m01.2-v1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3771,7 +3819,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 		aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort", "--reason=user abandoned")
 		assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
 
-		store, err := storage.New(run.stateDir, "csm-m01-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.2-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3836,7 +3884,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			t.Fatalf("status failed: %+v", status)
 		}
 		spec := status.WorkspaceSpec
-		store, err := storage.New(run.stateDir, "csm-m01-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.2-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4642,7 +4690,7 @@ func initCommandGoRepo(t *testing.T) string {
 
 func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 	t.Helper()
-	store, err := storage.New(run.stateDir, "csm-m01-v1")
+	store, err := storage.New(run.stateDir, "csm-m01.2-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4651,7 +4699,7 @@ func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lock.Close() })
-	snapshot, err := store.ValidateForResume(run.id, "csm-m01-v1")
+	snapshot, err := store.ValidateForResume(run.id, "csm-m01.2-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4714,7 +4762,7 @@ func TestCrossProcessP7cBuilderFaults(t *testing.T) {
 				assertExecutorFileMode(t, attempt.PatchPath, 0600)
 				assertExecutorFileMode(t, filepath.Join(filepath.Dir(attempt.PatchPath), "failed-attempt.json"), 0600)
 				if fmt.Sprintf("%x", sha256.Sum256(patch)) != attempt.PatchSHA256 ||
-					(attempt.WorktreeDirty && (attempt.PatchStatus != "complete" || !bytes.Contains(patch, []byte("half-finished Builder edit")))) ||
+					(attempt.WorktreeDirty && (attempt.PatchStatus != "complete" || !bytes.Contains(patch, []byte("half-finished simulated edit")))) ||
 					(!attempt.WorktreeDirty && attempt.PatchStatus != "empty") {
 					t.Fatalf("unexpected patch: %+v, %q", attempt, patch)
 				}
@@ -4892,7 +4940,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 		}
 		run.checkFiles(t, before)
 		release()
-		store, err := storage.New(run.stateDir, "csm-m01-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.2-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5009,7 +5057,7 @@ func TestP7cRecoveryBoundaryHelper(t *testing.T) {
 		return
 	}
 	id := os.Getenv("CSM_TEST_RECOVERY_RUN_ID")
-	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), "csm-m01-v1")
+	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), "csm-m01.2-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5018,7 +5066,7 @@ func TestP7cRecoveryBoundaryHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if _, err := store.ValidateForResume(id, "csm-m01-v1"); err != nil {
+	if _, err := store.ValidateForResume(id, "csm-m01.2-v1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.MarkRunning(id); err != nil {

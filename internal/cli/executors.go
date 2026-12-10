@@ -17,8 +17,8 @@ import (
 
 func (app application) selectedRegistration(name string) (registry.Registration, error) {
 	reg, ok := app.registry.Lookup(name)
-	if !ok || !slices.Contains(reg.Roles, "builder") {
-		return registry.Registration{}, fmt.Errorf("unsupported builder executor %q", name)
+	if !ok {
+		return registry.Registration{}, fmt.Errorf("unsupported executor %q", name)
 	}
 	return reg, nil
 }
@@ -127,7 +127,6 @@ type executorListItem struct {
 	Name                   string                `json:"name"`
 	Simulated              bool                  `json:"simulated"`
 	Summary                string                `json:"summary"`
-	Roles                  []string              `json:"roles"`
 	Capabilities           executor.Capabilities `json:"capabilities"`
 	DefaultSandboxMode     string                `json:"default_sandbox_mode"`
 	DefaultNetworkIsolated bool                  `json:"default_network_isolated"`
@@ -139,7 +138,6 @@ type executorInspection struct {
 	Name                     string                     `json:"name"`
 	Simulated                bool                       `json:"simulated"`
 	Summary                  string                     `json:"summary"`
-	Roles                    []string                   `json:"roles"`
 	Capabilities             executor.Capabilities      `json:"capabilities"`
 	SecurityBoundaryDefaults executor.SecurityBoundary  `json:"security_boundary_defaults"`
 	Binary                   registry.BinaryInfo        `json:"binary"`
@@ -152,22 +150,23 @@ type executorInspection struct {
 }
 
 func inspectExecutor(reg registry.Registration, cfg runtimeConfig, local registry.LocalInspection) executorInspection {
-	keys := []string{"builder_model", "builder_effort", reg.Name}
+	keys := []string{"default_model", "default_effort", reg.Name}
 	for key := range reg.ConfigSchema {
 		keys = append(keys, reg.Name+"."+key)
 	}
 	slices.Sort(keys)
 	local.AuthPrerequisites.LiveAuthVerified = false
 	effective := runtimeConfig{
-		BuilderModel: cfg.BuilderModel, BuilderEffort: cfg.BuilderEffort,
+		DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort,
 		Executors: map[string]json.RawMessage{reg.Name: local.EffectiveConfig},
 	}
+	flags := mergeFlagSpecs(executorPolicyFlags(""), flagsForExecutor(reg), []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag})
 	return executorInspection{
-		Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Roles: reg.Roles, Capabilities: reg.Capabilities,
+		Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Capabilities: reg.Capabilities,
 		SecurityBoundaryDefaults: reg.SecurityDefaults, Binary: local.Binary, AuthPrerequisites: local.AuthPrerequisites,
 		VersionSupport:  reg.VersionSupport,
 		EffectiveConfig: effective, SupportedConfigKeys: keys, UnsupportedPolicies: reg.UnsupportedPolicies,
-		SupportedFlags: describeFlags(&CommandSpec{Name: reg.Name, Flags: mergeFlagSpecs(builderFlags, flagsForExecutor(reg), []FlagSpec{timeoutFlag, preflightFlag})}),
+		SupportedFlags: describeFlags(&CommandSpec{Name: reg.Name, Flags: flags}),
 	}
 }
 
@@ -191,7 +190,7 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 			}
 			binary := reg.InspectLocal(raw, registry.AuthSelector{}).Binary
 			items = append(items, executorListItem{
-				Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Roles: reg.Roles, Capabilities: reg.Capabilities,
+				Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Capabilities: reg.Capabilities,
 				DefaultSandboxMode: reg.SecurityDefaults.SandboxMode, DefaultNetworkIsolated: reg.SecurityDefaults.NetworkIsolated,
 				BinaryAvailable: binary.Available, BinaryPath: binary.ResolvedPath,
 			})

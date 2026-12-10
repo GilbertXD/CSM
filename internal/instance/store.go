@@ -60,9 +60,6 @@ func (s *Store) Create(def Definition, opts CreateOptions) error {
 	if def.SchemaVersion == 0 {
 		def.SchemaVersion = SchemaVersion
 	}
-	if def.Roles == nil {
-		def.Roles = []string{"builder"}
-	}
 	if def.ExecutorConfig == nil {
 		def.ExecutorConfig = json.RawMessage("{}")
 	}
@@ -206,7 +203,7 @@ func (s *Store) List() ([]ListItem, error) {
 		if err != nil {
 			item.Error = err.Error()
 		} else {
-			item.Executor, item.Description, item.Roles = info.Executor, info.Description, info.Roles
+			item.Executor, item.Description = info.Executor, info.Description
 			item.Error = info.PolicyError
 		}
 		item.Valid = item.Error == ""
@@ -286,6 +283,13 @@ func (s *Store) readDefinition(dir *os.Root, name string) (Definition, registry.
 		return def, registry.Registration{}, err
 	}
 	if err := registry.DecodeConfig(data, &def); err != nil {
+		// Legacy definitions may also contain fields removed from this version.
+		var header struct {
+			SchemaVersion int `json:"schema_version"`
+		}
+		if json.Unmarshal(data, &header) == nil && header.SchemaVersion != 0 && header.SchemaVersion != SchemaVersion {
+			return def, registry.Registration{}, errSchemaVersion
+		}
 		return def, registry.Registration{}, errors.New("invalid instance config.json or unknown field")
 	}
 	reg, err := s.validateDefinition(&def, name)
@@ -350,7 +354,7 @@ func (s *Store) openInstance(root *os.Root, lock *os.File, name string) (*Instan
 
 func (i *Instance) Definition() Definition {
 	def := i.def
-	def.Roles, def.ExecutorConfig = slices.Clone(def.Roles), slices.Clone(def.ExecutorConfig)
+	def.ExecutorConfig = slices.Clone(def.ExecutorConfig)
 	return def
 }
 

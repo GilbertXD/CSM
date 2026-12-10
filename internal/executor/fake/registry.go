@@ -39,8 +39,8 @@ func decodeConfig(raw json.RawMessage) (configDocument, error) {
 
 func Registration() registry.Registration {
 	return registry.Registration{
-		Name: Name, Simulated: true, Summary: "Run a built-in scripted Builder to simulate executor behavior.",
-		Roles: []string{"builder"}, Capabilities: New(Config{}).Capabilities(),
+		Name: Name, Simulated: true, Summary: "Run a built-in scripted agent to simulate executor behavior.",
+		Capabilities:        New(Config{}).Capabilities(),
 		SecurityDefaults:    securityDefaults(),
 		ConfigSchema:        map[string]string{"scenario": "string"},
 		VersionSupport:      versionSupport(),

@@ -3,6 +3,7 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -96,13 +97,18 @@ type ManagedResources struct {
 }
 
 type ExecuteRequest struct {
-	StepID    string
-	Workspace string
-	Prompt    string
-	Dirs      ExecutionDirs
-	Policy    Policy
-	Session   SessionRef
-	Resources ManagedResources
+	StepID            string
+	Workspace         string
+	Prompt            string
+	Dirs              ExecutionDirs
+	Policy            Policy
+	Session           SessionRef
+	Resources         ManagedResources
+	SystemInstruction string
+	// OutputSchema describes the requested output format. Security and sandbox
+	// isolation are enforced independently of this schema.
+	OutputSchema        json.RawMessage
+	RequireOutputSchema bool
 	// OnEvent receives best-effort notifications. Callbacks may outlive
 	// Execute, so access to shared state must be synchronized by the caller.
 	OnEvent func(Event) `json:"-"`
@@ -146,19 +152,15 @@ type ExecuteResult struct {
 	FailureKind    FailureKind
 	FailureMessage string
 	Retryable      bool `json:"retryable,omitempty"`
-	Reported       *ReportedOutcome
+	Output         *AgentOutput
 	Observed       ObservedExecution
 }
 
-// ReportedOutcome is an unverified agent self-report. Its claims are not
-// independent verification evidence.
-type ReportedOutcome struct {
-	Summary      string
-	FilesChanged []string
-	CommandsRun  []string
-	RisksOrNotes []string
-	ErrorType    string
-	ErrorDetail  string
+// AgentOutput is unverified agent output. Callers must independently verify
+// any claims in it, even when Structured conforms to the requested schema.
+type AgentOutput struct {
+	Text       string
+	Structured json.RawMessage
 }
 
 type Artifacts struct {

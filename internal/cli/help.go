@@ -160,7 +160,7 @@ func commandError(stdout, stderr io.Writer, code, message string) int {
 	return 1
 }
 
-const skillProtocolVersion = "m01.1"
+const skillProtocolVersion = "m01.2"
 
 func (app application) versionInfo() any {
 	version, commit, goVersion := "(devel)", "unknown", runtime.Version()
@@ -211,7 +211,7 @@ func (app application) versionInfo() any {
 }
 
 func (app application) configSchema() map[string]string {
-	schema := map[string]string{"builder_model": "string", "builder_effort": "string"}
+	schema := map[string]string{"default_model": "string", "default_effort": "string"}
 	for _, reg := range app.registry.List() {
 		schema[reg.Name] = "object"
 		for key, description := range reg.ConfigSchema {

@@ -24,16 +24,28 @@ import (
 
 func TestStubExecutorContract(t *testing.T) {
 	t.Setenv(authEnv, "stub-contract-local-credential")
-	contracttest.Run(t, contracttest.SuiteConfig{
-		New: func(t *testing.T, scenario contracttest.Scenario) executor.Executor {
-			path := filepath.Join(t.TempDir(), "missing")
-			if scenario != contracttest.MissingBinary {
-				path = fixtureBinary(t, string(scenario), Version)
-			}
-			return fixtureExecutor(t, path, registry.AuthSelector{})
-		},
-		Configure: configureContract,
-	})
+	for _, profile := range []struct {
+		name          string
+		disableSchema bool
+	}{
+		{name: "default"},
+		{name: "unsupported_output_schema", disableSchema: true},
+	} {
+		t.Run(profile.name, func(t *testing.T) {
+			contracttest.Run(t, contracttest.SuiteConfig{
+				New: func(t *testing.T, scenario contracttest.Scenario) executor.Executor {
+					path := filepath.Join(t.TempDir(), "missing")
+					if scenario != contracttest.MissingBinary {
+						path = fixtureBinary(t, string(scenario), Version)
+					}
+					ex := fixtureExecutor(t, path, registry.AuthSelector{}).(*stub)
+					ex.disableOutputSchema = profile.disableSchema
+					return ex
+				},
+				Configure: configureContract,
+			})
+		})
+	}
 }
 
 func configureContract(t *testing.T, scenario contracttest.Scenario, req *executor.ExecuteRequest) contracttest.ScenarioHooks {
@@ -151,7 +163,7 @@ func TestStubStagesVerifiedSkillsAndPrivateAuth(t *testing.T) {
 	}}
 	req.Policy.Env = map[string]string{"STUB_TEST_EXPECTED_ENV": envSecret}
 	got, err := ex.Execute(t.Context(), req)
-	if err != nil || !got.OK || got.Simulated || got.Reported.Summary != "[REDACTED] [REDACTED]" {
+	if err != nil || !got.OK || got.Simulated || got.Output == nil || got.Output.Text != "[REDACTED] [REDACTED]" {
 		t.Fatalf("fixture isolation result = %+v, %v", got, err)
 	}
 	wantUsage := executor.Usage{Known: true, InputTokens: 12, CachedInputTokens: 4, OutputTokens: 3, TotalTokens: 15}
@@ -317,13 +329,12 @@ func TestStubProcess(t *testing.T) {
 	if *sandbox != "workspace-write" || *approval != "never" || *network {
 		t.Fatal("fixture policy arguments are inconsistent")
 	}
-	assertMode(t, *schema, 0o600)
 	prompt, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	token := os.Getenv(contracttest.CredentialEnv)
-	summary := "fixture build complete"
+	text := "fixture analysis complete"
 	switch scenario {
 	case "env_error":
 		fmt.Fprintln(os.Stderr, "fixture failed "+token)
@@ -339,7 +350,7 @@ func TestStubProcess(t *testing.T) {
 			time.Sleep(30 * time.Second)
 		}
 	case "credential_redaction":
-		summary = token
+		text = token
 		fmt.Fprintln(os.Stderr, token)
 	case "isolation":
 		home := os.Getenv("STUB_HOME")
@@ -360,7 +371,7 @@ func TestStubProcess(t *testing.T) {
 		if err != nil || json.Unmarshal(data, &auth) != nil || auth.Tokens["access_token"] == "" {
 			t.Fatal("missing isolated authentication copy")
 		}
-		summary = os.Getenv(authEnv) + " " + auth.Tokens["access_token"]
+		text = os.Getenv(authEnv) + " " + auth.Tokens["access_token"]
 	}
 	if *session == "" {
 		*session = "contract-session"
@@ -370,30 +381,44 @@ func TestStubProcess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		summary += " " + string(data)
+		text += " " + string(data)
 	}
 	writeFixture(t, filepath.Join(os.Getenv("STUB_CONFIG_DIR"), "fixture-config"), nil, 0o600)
 	encoder := json.NewEncoder(os.Stdout)
 	for _, event := range []map[string]any{
 		{"type": "session.started", "session_id": *session},
-		{"type": "output.delta", "message": summary},
+		{"type": "output.delta", "message": text},
 		{"type": "turn.completed", "usage": map[string]int{"input_tokens": 12, "cached_input_tokens": 4, "output_tokens": 3}},
 	} {
 		if err := encoder.Encode(event); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if scenario == "protocol_error" {
-		writeFixture(t, *output, []byte(`{"status":`), 0o600)
-		os.Exit(0)
+	payload := []byte(text)
+	if *schema != "" {
+		assertMode(t, *schema, 0o600)
+		raw, err := os.ReadFile(*schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err = json.Marshal(map[string]string{"verdict": "accept", "notes": text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := executor.ValidateStructuredOutput(raw, payload); err != nil {
+			t.Fatalf("fixture did not receive the caller's review schema: %v", err)
+		}
 	}
-	report, err := json.Marshal(map[string]any{
-		"status": "completed", "summary": summary, "files_changed": []string{}, "commands_run": []string{}, "risks_or_notes": []string{},
-	})
-	if err != nil {
-		t.Fatal(err)
+	switch scenario {
+	case string(contracttest.MalformedOutput):
+		payload = nil
+		if *schema != "" {
+			payload = []byte(`{"verdict":`)
+		}
+	case string(contracttest.SchemaMismatch):
+		payload = []byte(`{"verdict":"accept","notes":42}`)
 	}
-	writeFixture(t, *output, report, 0o600)
+	writeFixture(t, *output, payload, 0o600)
 	os.Exit(0)
 }
 

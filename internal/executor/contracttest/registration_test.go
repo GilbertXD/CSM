@@ -117,7 +117,6 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 	return registry.Registration{
 		Name:             name,
 		Summary:          "Offline registration fixture",
-		Roles:            []string{"builder"},
 		Capabilities:     caps,
 		SecurityDefaults: defaults,
 		ConfigSchema:     map[string]string{"label": "string"},

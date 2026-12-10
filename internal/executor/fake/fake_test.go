@@ -46,6 +46,8 @@ func TestFakeExecutorContract(t *testing.T) {
 	noSessionProfile.InterruptedTurnRecovery = false
 	noPauseProfile := defaultCaps
 	noPauseProfile.PausedLimit = false
+	noSchemaProfile := defaultCaps
+	noSchemaProfile.OutputSchema = false
 	profiles := []struct {
 		name string
 		caps *executor.Capabilities
@@ -54,6 +56,7 @@ func TestFakeExecutorContract(t *testing.T) {
 		{name: "emulated_os_boundary", caps: &osBoundaryProfile},
 		{name: "unsupported_sessions", caps: &noSessionProfile},
 		{name: "unsupported_limit_pause", caps: &noPauseProfile},
+		{name: "unsupported_output_schema", caps: &noSchemaProfile},
 	}
 	for _, profile := range profiles {
 		t.Run(profile.name, func(t *testing.T) {
@@ -255,13 +258,39 @@ func TestFakeExecutorRedactsInheritedCredential(t *testing.T) {
 		},
 	}
 	got, err := New(helperConfig(t, scenarioCredentialEcho)).Execute(t.Context(), req)
-	if err != nil || !got.OK || got.Reported == nil {
+	if err != nil || !got.OK || got.Output == nil {
 		t.Fatalf("fake worker failed: %+v, %v", got, err)
 	}
-	for _, message := range []string{got.Reported.Summary, got.Observed.StderrTail} {
+	for _, message := range []string{got.Output.Text, got.Observed.StderrTail} {
 		if strings.Contains(message, secret) || !strings.Contains(message, "[REDACTED]") {
 			t.Fatal("inherited credential was not redacted")
 		}
+	}
+}
+
+func TestFakeWorkerSamplesStructuredOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, schema string
+		wantMessage  bool
+	}{
+		{"root union", `{"type":["null","string"]}`, true},
+		{"nested array", `{"type":"array","items":{"type":"object","required":["label"],"properties":{"label":{"type":"string"}}}}`, true},
+		{"optional string", `{"type":"object","required":["value"],"properties":{"value":{"type":"number"},"notes":{"type":"string"}}}`, true},
+		{"required additional property", `{"type":"object","required":["note"],"additionalProperties":{"type":"string"}}`, true},
+		{"array with forbidden entries", `{"type":"array","items":false}`, false},
+		{"enum combined with type", `{"type":"object","enum":[5,{"code":1}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := json.RawMessage(tc.schema)
+			const message = `"simulated agent output"`
+			output := sampleJSON(schema, json.RawMessage(message))
+			if err := executor.ValidateStructuredOutput(schema, output); err != nil {
+				t.Fatalf("sample %s: %v", output, err)
+			}
+			if strings.Contains(string(output), message) != tc.wantMessage {
+				t.Fatalf("sample %s, expected message = %v", output, tc.wantMessage)
+			}
+		})
 	}
 }
 

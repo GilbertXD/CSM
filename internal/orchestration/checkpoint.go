@@ -12,7 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-const GraphVersion = "csm-m01-v1"
+const GraphVersion = "csm-m01.2-v1"
 
 var errExternalAbort = errors.New("external agent aborted the run")
 

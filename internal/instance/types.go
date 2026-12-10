@@ -9,14 +9,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
-const SchemaVersion = 1
+const SchemaVersion = 2
+
+var errSchemaVersion = errors.New("unsupported instance schema version")
 
 var ErrInstanceExists = errors.New("instance already exists")
 
@@ -42,7 +43,6 @@ type Definition struct {
 	Name           string                `json:"name"`
 	Executor       string                `json:"executor"`
 	Description    string                `json:"description,omitempty"`
-	Roles          []string              `json:"roles"`
 	Policy         Policy                `json:"policy"`
 	Auth           registry.AuthSelector `json:"auth"`
 	ExecutorConfig json.RawMessage       `json:"executor_config"`
@@ -98,12 +98,11 @@ type Inspection struct {
 }
 
 type ListItem struct {
-	Name        string   `json:"name"`
-	Executor    string   `json:"executor,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Roles       []string `json:"roles,omitempty"`
-	Valid       bool     `json:"valid"`
-	Error       string   `json:"error,omitempty"`
+	Name        string `json:"name"`
+	Executor    string `json:"executor,omitempty"`
+	Description string `json:"description,omitempty"`
+	Valid       bool   `json:"valid"`
+	Error       string `json:"error,omitempty"`
 }
 
 type CreateOptions struct {
@@ -151,7 +150,7 @@ func (def Definition) validatePolicy(reg registry.Registration) error {
 
 func (s *Store) validateDefinition(def *Definition, expectedName string) (registry.Registration, error) {
 	if def.SchemaVersion != SchemaVersion {
-		return registry.Registration{}, errors.New("unsupported instance schema version")
+		return registry.Registration{}, errSchemaVersion
 	}
 	if !registry.ValidName(def.Name) || def.Name != expectedName {
 		return registry.Registration{}, errors.New("instance name must match its directory")
@@ -159,9 +158,6 @@ func (s *Store) validateDefinition(def *Definition, expectedName string) (regist
 	reg, ok := s.registry.Lookup(def.Executor)
 	if !ok {
 		return registry.Registration{}, errors.New("unknown instance executor")
-	}
-	if !slices.Equal(def.Roles, []string{"builder"}) || !slices.Contains(reg.Roles, "builder") {
-		return registry.Registration{}, errors.New("instance requires an executor with the builder role")
 	}
 	if err := def.Auth.Validate(); err != nil {
 		return registry.Registration{}, err

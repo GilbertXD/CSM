@@ -102,8 +102,8 @@ func Registration() registry.Registration {
 		options = append(options, flag.FlagOption)
 	}
 	return registry.Registration{
-		Name: Name, Simulated: false, Summary: "Run a controlled external Builder fixture.",
-		Roles: []string{"builder"}, Capabilities: capabilities(), SecurityDefaults: securityDefaults(),
+		Name: Name, Simulated: false, Summary: "Run a controlled external agent fixture.",
+		Capabilities: capabilities(), SecurityDefaults: securityDefaults(),
 		ConfigSchema: map[string]string{
 			"instance_name": "string", "binary_path": "string", "auth_source": "string", "proxy": "object",
 			"proxy.http_proxy": "string", "proxy.https_proxy": "string", "proxy.all_proxy": "string", "proxy.no_proxy": "string",

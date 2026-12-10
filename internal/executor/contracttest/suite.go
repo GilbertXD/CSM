@@ -5,6 +5,7 @@ package contracttest
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,7 @@ const (
 	HappyPath       Scenario = "happy_path"
 	MissingBinary   Scenario = "missing_binary"
 	MalformedOutput Scenario = "protocol_error"
+	SchemaMismatch  Scenario = "schema_mismatch"
 	ExecutionError  Scenario = "env_error"
 	PausedLimit     Scenario = "paused_limit"
 	NoisyIdle       Scenario = "idle_timeout"
@@ -37,15 +39,26 @@ const (
 const CredentialEnv = "CSM_CONTRACT_TEST_TOKEN"
 
 const (
-	credential  = "csm-contract-fixture-secret-8f29"
-	sessionSeed = "contract fixture session seed"
+	credential   = "csm-contract-fixture-secret-8f29"
+	sessionSeed  = "contract fixture session seed"
+	reviewSchema = `{
+		"type": "object",
+		"required": ["verdict", "notes"],
+		"properties": {
+			"verdict": {"type": "string", "enum": ["accept", "revise"]},
+			"notes": {"type": ["string", "null"]}
+		},
+		"additionalProperties": false
+	}`
 )
 
 // SuiteConfig supplies controlled executors with the same capabilities. The
-// CredentialEcho fixture should echo CredentialEnv in an event and self-report.
+// CredentialEcho fixture should echo CredentialEnv in an event and agent output.
 // ExecutionError should include it in a diagnostic when present. For Continue
-// and RecoverTurn, the fixture's summary should include the lowercase SHA-256
+// and RecoverTurn, the fixture's output should include the lowercase SHA-256
 // hex digest of the initial prompt read from the persisted session.
+// With a requested schema, MalformedOutput and SchemaMismatch must exit normally
+// after emitting invalid JSON and valid but non-conforming JSON, respectively.
 type SuiteConfig struct {
 	New       func(t *testing.T, scenario Scenario) executor.Executor
 	Configure func(t *testing.T, scenario Scenario, req *executor.ExecuteRequest) ScenarioHooks
@@ -91,6 +104,7 @@ func Run(t *testing.T, cfg SuiteConfig) {
 		cfg.Configure(t, HappyPath, &req)
 		got, err := ex.Execute(t.Context(), req)
 		requireSuccess(t, ex, req, got, err)
+		requireTextOutput(t, got)
 	})
 	t.Run("malformed_output", func(t *testing.T) {
 		got, err := executeScenario(t, cfg, MalformedOutput)
@@ -157,7 +171,13 @@ func Run(t *testing.T, cfg SuiteConfig) {
 	})
 
 	runSecurity(t, cfg, caps)
+	t.Run("output_schema", func(t *testing.T) { testOutputSchema(t, cfg, caps) })
 	t.Run("credential_redaction", func(t *testing.T) { testCredentials(t, cfg) })
+	if caps.OutputSchema {
+		t.Run("structured_credential_redaction", func(t *testing.T) {
+			testCredentialOutput(t, cfg, json.RawMessage(reviewSchema))
+		})
+	}
 	t.Run("directory_separation", func(t *testing.T) {
 		ex := newExecutor(t, cfg, HappyPath)
 		req := newRequest(t)
@@ -245,7 +265,8 @@ func grandchildHooks(t *testing.T, cfg SuiteConfig, req *executor.ExecuteRequest
 func requireSuccess(t *testing.T, ex executor.Executor, req executor.ExecuteRequest, got executor.ExecuteResult, err error) {
 	t.Helper()
 	if err != nil || !got.OK || got.Outcome != executor.OutcomeCompleted || got.FailureKind != executor.FailureNone ||
-		got.FailureMessage != "" || got.Executor != ex.Name() || got.Reported == nil || strings.TrimSpace(got.Reported.Summary) == "" {
+		got.FailureMessage != "" || got.Executor != ex.Name() || got.Output == nil ||
+		(strings.TrimSpace(got.Output.Text) == "" && len(got.Output.Structured) == 0) {
 		t.Fatalf("invalid successful result: %+v, error=%v", got, err)
 	}
 	obs := got.Observed
@@ -280,6 +301,65 @@ func requireSuccess(t *testing.T, ex executor.Executor, req executor.ExecuteRequ
 			}
 			assertPrivateFile(t, path)
 		}
+	}
+}
+
+func requireTextOutput(t *testing.T, got executor.ExecuteResult) {
+	t.Helper()
+	if got.Output == nil || strings.TrimSpace(got.Output.Text) == "" || len(got.Output.Structured) != 0 {
+		t.Fatalf("expected text output, got %+v", got.Output)
+	}
+}
+
+func requireStructuredOutput(t *testing.T, got executor.ExecuteResult, schema json.RawMessage) {
+	t.Helper()
+	if got.Output == nil {
+		t.Fatal("missing structured output")
+	}
+	if err := executor.ValidateStructuredOutput(schema, got.Output.Structured); err != nil {
+		t.Fatalf("returned structured output violates the caller's schema: %v", err)
+	}
+}
+
+func testOutputSchema(t *testing.T, cfg SuiteConfig, caps executor.Capabilities) {
+	t.Helper()
+	if !caps.OutputSchema {
+		ex, req := securityRequest(t, cfg)
+		req.OutputSchema = json.RawMessage(reviewSchema)
+		req.RequireOutputSchema = true
+		assertNoLaunch(t, ex, req)
+		req.RequireOutputSchema = false
+		got, err := ex.Execute(t.Context(), req)
+		requireSuccess(t, ex, req, got, err)
+		requireTextOutput(t, got)
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		scenario Scenario
+	}{
+		{"review", HappyPath},
+		{"malformed_json", MalformedOutput},
+		{"schema_mismatch", SchemaMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := newExecutor(t, cfg, tc.scenario)
+			req := newRequest(t)
+			req.Prompt = "Review the supplied analysis and explain your verdict."
+			req.OutputSchema = json.RawMessage(reviewSchema)
+			req.RequireOutputSchema = true
+			cfg.Configure(t, tc.scenario, &req)
+			got, err := ex.Execute(t.Context(), req)
+			if tc.scenario == HappyPath {
+				requireSuccess(t, ex, req, got, err)
+				requireStructuredOutput(t, got, req.OutputSchema)
+				return
+			}
+			requireFailure(t, got, err, executor.OutcomeInvalidResult, executor.FailureProtocolError)
+			if got.Observed.ExitCode != 0 || got.Output != nil {
+				t.Fatalf("expected rejection of agent output after successful subprocess exit: %+v", got)
+			}
+		})
 	}
 }
 
@@ -395,7 +475,24 @@ func entryNames(t *testing.T, dir string) []string {
 
 func testCredentials(t *testing.T, cfg SuiteConfig) {
 	t.Helper()
+	testCredentialOutput(t, cfg, nil)
 	req := newRequest(t)
+	req.Policy.Env = map[string]string{CredentialEnv: credential}
+	ex := newExecutor(t, cfg, ExecutionError)
+	cfg.Configure(t, ExecutionError, &req)
+	got, err := ex.Execute(t.Context(), req)
+	requireFailure(t, got, err, "", executor.FailureEnvError, executor.FailureExecutionError)
+	for _, message := range []string{err.Error(), got.FailureMessage} {
+		if strings.Contains(message, credential) || !strings.Contains(message, "[REDACTED]") {
+			t.Fatal("execution error did not redact the credential")
+		}
+	}
+}
+
+func testCredentialOutput(t *testing.T, cfg SuiteConfig, schema json.RawMessage) {
+	t.Helper()
+	req := newRequest(t)
+	req.OutputSchema, req.RequireOutputSchema = schema, len(schema) > 0
 	req.Policy.Env = map[string]string{CredentialEnv: credential}
 	ex := newExecutor(t, cfg, CredentialEcho)
 	cfg.Configure(t, CredentialEcho, &req)
@@ -408,9 +505,14 @@ func testCredentials(t *testing.T, cfg SuiteConfig) {
 	}
 	got, err := ex.Execute(t.Context(), req)
 	requireSuccess(t, ex, req, got, err)
-	report := fmt.Sprintf("%+v", got.Reported)
-	if strings.Contains(report, credential) || !strings.Contains(report, "[REDACTED]") {
-		t.Fatal("agent self-report did not redact the credential")
+	output := got.Output.Text
+	if len(schema) > 0 {
+		requireStructuredOutput(t, got, schema)
+		output = string(got.Output.Structured)
+	}
+	if strings.Contains(output, credential) || strings.Contains(got.Output.Text, credential) ||
+		!strings.Contains(output, "[REDACTED]") {
+		t.Fatal("agent output did not redact the credential")
 	}
 	if strings.Contains(got.Observed.StderrTail, credential) {
 		t.Fatal("stderr diagnostics exposed the credential")
@@ -428,18 +530,6 @@ func testCredentials(t *testing.T, cfg SuiteConfig) {
 			redactedEvent = redactedEvent || strings.Contains(content, "[REDACTED]")
 		case <-timer.C:
 			t.Fatal("no redacted event received")
-		}
-	}
-
-	req = newRequest(t)
-	req.Policy.Env = map[string]string{CredentialEnv: credential}
-	ex = newExecutor(t, cfg, ExecutionError)
-	cfg.Configure(t, ExecutionError, &req)
-	got, err = ex.Execute(t.Context(), req)
-	requireFailure(t, got, err, "", executor.FailureEnvError, executor.FailureExecutionError)
-	for _, message := range []string{err.Error(), got.FailureMessage} {
-		if strings.Contains(message, credential) || !strings.Contains(message, "[REDACTED]") {
-			t.Fatal("execution error did not redact the credential")
 		}
 	}
 }
@@ -466,10 +556,13 @@ func testSessionContinue(t *testing.T, cfg SuiteConfig) {
 	next := nextStep(t, req, "step-002")
 	next.Session = first.Observed.Session
 	next.Session.Action = executor.SessionActionContinue
+	if ex.Capabilities().OutputSchema {
+		next.OutputSchema, next.RequireOutputSchema = json.RawMessage(reviewSchema), true
+	}
 	cfg.Configure(t, HappyPath, &next)
 	got, err := ex.Execute(t.Context(), next)
 	requireSuccess(t, ex, next, got, err)
-	assertSessionState(t, first.Observed.Session, next.Session.Action, got)
+	assertSessionState(t, first.Observed.Session, next, got)
 	if data, err := os.ReadFile(firstArtifact); err != nil || string(data) != firstContent {
 		t.Fatalf("continuation changed an earlier artifact: %v", err)
 	}
@@ -503,10 +596,13 @@ func testRecovery(t *testing.T, cfg SuiteConfig) {
 
 	correct := nextStep(t, req, "step-004")
 	correct.Session = session
+	if ex.Capabilities().OutputSchema {
+		correct.OutputSchema, correct.RequireOutputSchema = json.RawMessage(reviewSchema), true
+	}
 	cfg.Configure(t, InterruptedTurn, &correct)
 	got, err = ex.Execute(t.Context(), correct)
 	requireSuccess(t, ex, correct, got, err)
-	assertSessionState(t, session, executor.SessionActionRecoverTurn, got)
+	assertSessionState(t, session, correct, got)
 }
 
 func nextStep(t *testing.T, previous executor.ExecuteRequest, step string) executor.ExecuteRequest {
@@ -538,10 +634,15 @@ func snapshotArtifact(t *testing.T, dir string) (string, string) {
 	return "", ""
 }
 
-func assertSessionState(t *testing.T, prior executor.SessionRef, action executor.SessionAction, got executor.ExecuteResult) {
+func assertSessionState(t *testing.T, prior executor.SessionRef, req executor.ExecuteRequest, got executor.ExecuteResult) {
 	t.Helper()
-	if got.Observed.Session.SessionID != prior.SessionID || got.Observed.Session.Action != action ||
-		!strings.Contains(got.Reported.Summary, fmt.Sprintf("%x", sha256.Sum256([]byte(sessionSeed)))) {
-		t.Fatalf("session did not resume the persisted turn: session=%+v report=%+v", got.Observed.Session, got.Reported)
+	output := got.Output.Text
+	if req.RequireOutputSchema {
+		requireStructuredOutput(t, got, req.OutputSchema)
+		output = string(got.Output.Structured)
+	}
+	if got.Observed.Session.SessionID != prior.SessionID || got.Observed.Session.Action != req.Session.Action ||
+		!strings.Contains(output, fmt.Sprintf("%x", sha256.Sum256([]byte(sessionSeed)))) {
+		t.Fatalf("session did not resume the persisted turn: session=%+v output=%+v", got.Observed.Session, got.Output)
 	}
 }

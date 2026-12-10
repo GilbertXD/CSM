@@ -7,7 +7,7 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 ## Verify the installed CLI
 
-Run `csm version` first. This skill expects `skill_protocol_version: "m01.1"`, storage schema `9`, and graph `csm-m01-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+Run `csm version` first. This skill expects `skill_protocol_version: "m01.2"`, storage schema `10`, and graph `csm-m01.2-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
 - The simulated `fake` is the sole built-in executor. Use `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
@@ -16,17 +16,19 @@ Run `csm version` first. This skill expects `skill_protocol_version: "m01.1"`, s
 
 Executor and instance inspection exposes static `version_support` without launching the CLI. Use `csm executors check <executor> --workspace <directory> --preflight=false` or `csm instances check <name> --preflight=false` for local readiness. These commands probe an available binary and report a structured `cli_version` check. Only `verified` passes. Inspect the reason and hint for `unknown`, `incompatible`, or `probe_failed`. With preflight enabled, a verified CLI can also be checked for upstream connectivity. `live_auth_verified: false` leaves authentication, token validity, and quota unverified. Supply credentials through the environment or the source auth file.
 
-## Select a Builder instance
+## Select an executor instance
 
-Use `csm instances list` and `csm instances inspect <name>` to select an existing configuration. Use `csm instances check <name> --workspace <directory> --preflight=false` for offline readiness. For a new instance, use `csm instances create --name <name> --executor <type>` with the requested settings. Instance definitions default to `~/.csm/instances/<name>/`. Use `--instances-dir` when a different root is requested. Use `csm config init` to create a global defaults file when needed. It refuses to overwrite an existing file.
+Use `csm instances list` and `csm instances inspect <name>` to select an existing configuration. Use `csm instances check <name> --workspace <directory> --preflight=false` for offline readiness. For a new instance, use `csm instances create --name <name> --executor <type>` with the requested settings. Policy flags are `--model`, `--effort`, `--idle-timeout`, `--sandbox-mode`, `--approval-mode`, `--network-access`, `--session-action`, `--require-native-sandbox`, and `--require-network-isolation`. Instance definitions default to `~/.csm/instances/<name>/`. Use `--instances-dir` when a different root is requested. The current instance schema is `2`. Schema `1` definitions are listed as invalid and rejected on inspection and use.
+
+Use `csm config init` to create a global defaults file when needed. It refuses to overwrite an existing file. Use `default_model` and `default_effort` in `config.json`. The loader rejects `builder_model` and `builder_effort`. Apply Builder-specific overrides with `csm run --builder-model` and `--builder-effort`. Resume uses the pinned run settings and accepts `--builder-session-action` for the invocation.
 
 Managed skills live under the instance's `skills/<skill-name>/SKILL.md` and are loaded from a run-local snapshot into the isolated executor session home when supported. Store auth selectors as environment variable names or local file references. Read the declared MCP server names and runtime support in `instances inspect` before enabling managed MCP. Use `csm instances remove <name>` with the applicable state root when asked to remove an instance. CSM checks for actively locked runs.
 
 ## Start or find a run
 
-Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Run directories for schemas 1 through 8, including P7c (`csm-p7c-v1`), stay on disk and appear in `runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run for the current protocol.
+Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Run directories for schemas `1` through `9`, including P7c (`csm-p7c-v1`) and M01.1 (`csm-m01-v1`), stay on disk and appear in `runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run for the current protocol.
 
-To use a named Fake Builder instance with `agy` as Planner and Reviewer, select the existing workspace and keep the resulting run ID.
+The workflow has fixed Planner, Builder, Verifier, and Reviewer roles. Antigravity Desktop (`agy`) is the external Planner. To assign a named Fake instance to the Builder and use `agy` for external planning and review, select the existing workspace and keep the resulting run ID.
 
 ```sh
 csm run --task "Implement the requested change" --run-id feature-run \
@@ -41,6 +43,10 @@ Fake and a mock Builder default to `direct`. Fake accepts explicit `--workspace-
 CSM creates `<run_dir>/worktree` on `csm/<run_id>` from the source repository's committed `HEAD`. Worktree mode requires Git and a committed base. CSM warns on stderr about source edits and records `main_repo_dirty_at_start` and `main_repo_dirty_count`. The new checkout contains the committed files. A Git worktree provides a separate checkout and shares Git data. It provides no OS sandbox, and executors with host access can still read and write source and host files.
 
 An executor run requires a verified CLI by default. If the user explicitly authorizes the detected `unknown` version for this run, pass `csm run --allow-unverified-cli`. CSM pins the authorization to the run's observed version, resolved path, and binary SHA-256. `incompatible` and `probe_failed` always block the run. Use `csm-maintain` to diagnose compatibility.
+
+## Interpret executor output
+
+Executors and instances are role-independent. An adapter can request a response format with `ExecuteRequest.OutputSchema`. The Executor returns text or structured JSON in `AgentOutput`. CSM checks JSON format first, checks the caller's schema second, and applies role-specific rules such as Builder status and summary in the role adapter third. The schema governs output format only. Check sandbox and network enforcement separately, and use independent evidence for unverified Builder claims.
 
 ## Select verification commands
 

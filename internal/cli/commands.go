@@ -66,26 +66,15 @@ var (
 	workspaceFlag            = flagSpec("workspace", "", false, "existing workspace directory (required when starting a workflow in executor mode)")
 	timeoutFlag              = flagSpec("timeout", time.Duration(0), false, "command timeout (zero disables the overall deadline)")
 	runIDFlag                = flagSpec("run-id", "", true, "existing run identifier")
-	builderSessionActionFlag = flagSpec("builder-session-action", string(workflow.SessionActionNew), false, "executor session action (new or continue)")
+	builderSessionActionFlag = sessionActionFlag("builder-")
 	instancesDirFlag         = flagSpec("instances-dir", "", false, "instance directory (defaults to ~/.csm/instances)")
 	preflightFlag            = flagSpec("preflight", true, false, "override upstream connectivity preflight")
-	builderPolicyFlags       = []FlagSpec{
-		flagSpec("builder-model", "", false, "Builder model override"),
-		flagSpec("builder-effort", "", false, "Builder reasoning effort override"),
-		flagSpec("builder-idle-timeout", time.Duration(0), false, "executor timeout without effective progress"),
-		flagSpec("require-native-sandbox", false, false, "require the executor to enforce a native sandbox"),
-		flagSpec("require-network-isolation", false, false, "require the executor to isolate the network"),
-		flagSpec("builder-sandbox-mode", "", false, "requested executor sandbox mode"),
-		flagSpec("builder-approval-mode", "", false, "requested executor approval mode"),
-		flagSpec("builder-network-access", false, false, "request network access for executor tools"),
-		builderSessionActionFlag,
-	}
-	builderFlags = slices.Concat([]FlagSpec{
+	builderFlags             = slices.Concat([]FlagSpec{
 		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
 		flagSpec("builder-executor", "", false, "registered Builder executor type"),
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
 		workspaceFlag, instancesDirFlag, configFlag,
-	}, builderPolicyFlags)
+	}, executorPolicyFlags("builder-"))
 	statusFlags = []FlagSpec{stateDirFlag, runIDFlag}
 
 	basicExitCodes    = []ExitCodeSpec{{0, "Success"}, {1, "Invalid arguments or command failed"}}
@@ -98,6 +87,24 @@ var (
 		{130, "Workflow canceled"},
 	}
 )
+
+func executorPolicyFlags(prefix string) []FlagSpec {
+	return []FlagSpec{
+		flagSpec(prefix+"model", "", false, "executor model override"),
+		flagSpec(prefix+"effort", "", false, "executor reasoning effort override"),
+		flagSpec(prefix+"idle-timeout", time.Duration(0), false, "executor timeout without effective progress"),
+		flagSpec("require-native-sandbox", false, false, "require the executor to enforce a native sandbox"),
+		flagSpec("require-network-isolation", false, false, "require the executor to isolate the network"),
+		flagSpec(prefix+"sandbox-mode", "", false, "requested executor sandbox mode"),
+		flagSpec(prefix+"approval-mode", "", false, "requested executor approval mode"),
+		flagSpec(prefix+"network-access", false, false, "request network access for executor tools"),
+		sessionActionFlag(prefix),
+	}
+}
+
+func sessionActionFlag(prefix string) FlagSpec {
+	return flagSpec(prefix+"session-action", string(workflow.SessionActionNew), false, "executor session action (new or continue)")
+}
 
 func runFlags(adapterFlags []FlagSpec) []FlagSpec {
 	limits := workflow.DefaultRunLimits()
@@ -211,7 +218,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 				Aliases: []string{"runs inspect"}, Examples: []string{"csm status --run-id example"},
 			},
 			{
-				Name: "executors", Summary: "Discover registered Builder executors and check readiness.",
+				Name: "executors", Summary: "Discover registered executors and check readiness.",
 				Usage: "csm executors <list|inspect|check> [options]", ExitCodes: basicExitCodes,
 				Examples: []string{"csm executors list"},
 				Subcommands: []CommandSpec{
@@ -234,7 +241,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 				},
 			},
 			{
-				Name: "instances", Summary: "Manage named Builder instances.",
+				Name: "instances", Summary: "Manage named executor instances.",
 				Usage: "csm instances <list|create|inspect|check|remove> [options]", ExitCodes: basicExitCodes,
 				Examples: []string{"csm instances list"},
 				Subcommands: []CommandSpec{
@@ -249,7 +256,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 						Flags: mergeFlagSpecs([]FlagSpec{
 							instancesDirFlag,
 							flagSpec("name", "", true, "new instance name"),
-							flagSpec("executor", "", true, "registered Builder executor type"),
+							flagSpec("executor", "", true, "registered executor type"),
 							flagSpec("description", "", false, "instance description"),
 							flagSpec("executor-config", "", false, "executor configuration JSON object or file"),
 							flagSpec("auth-env-var", "", false, "environment variable name for credentials"),
@@ -258,7 +265,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 							flagSpec("skills-dir", "", false, "directory of skills to copy into the instance"),
 							flagSpec("mcp-enabled", false, false, "request managed MCP execution if supported"),
 							flagSpec("mcp-file", "", false, "MCP declaration file to copy into the instance"),
-						}, builderPolicyFlags, adapterFlags),
+						}, executorPolicyFlags(""), adapterFlags),
 						Examples: []string{"csm instances create --name dev --executor <type>"},
 					},
 					{

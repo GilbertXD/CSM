@@ -14,7 +14,7 @@ import (
 
 func registration(name string) Registration {
 	return Registration{
-		Name: name, Roles: []string{"builder"},
+		Name:                name,
 		SecurityDefaults:    executor.SecurityBoundary{Notes: []string{"sandbox settings"}},
 		ConfigSchema:        map[string]string{"example": "original"},
 		UnsupportedPolicies: []string{"MCP"},
@@ -51,14 +51,13 @@ func TestRegistry(t *testing.T) {
 	if !ok || saved.ConfigSchema["example"] != "original" || saved.VersionSupport.VerifiedVersions[0] != "1.2.3" {
 		t.Fatal("registry retained mutable caller metadata")
 	}
-	saved.Roles[0] = "reviewer"
 	saved.SecurityDefaults.Notes[0] = "changed"
 	saved.UnsupportedPolicies[0] = "changed"
 	saved.Flags[0].Default = false
 	saved.ConfigSchema["example"] = "changed"
 	saved.VersionSupport.IncompatibleVersions[0] = "6.0.0"
 	listed := reg.List()[0]
-	if listed.Roles[0] != "builder" || listed.SecurityDefaults.Notes[0] != "sandbox settings" ||
+	if listed.SecurityDefaults.Notes[0] != "sandbox settings" ||
 		listed.UnsupportedPolicies[0] != "MCP" || listed.Flags[0].Default != time.Second ||
 		listed.ConfigSchema["example"] != "original" || listed.VersionSupport.IncompatibleVersions[0] != "1.0.0" {
 		t.Fatal("registry exposed mutable metadata")

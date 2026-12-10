@@ -143,7 +143,6 @@ type Registration struct {
 	Name                string
 	Simulated           bool
 	Summary             string
-	Roles               []string
 	Capabilities        executor.Capabilities
 	SecurityDefaults    executor.SecurityBoundary
 	ConfigSchema        map[string]string
@@ -254,7 +253,6 @@ func (r *Registry) RunWorker(args []string, stdin io.Reader, stdout, stderr io.W
 }
 
 func cloneRegistration(reg Registration) Registration {
-	reg.Roles = slices.Clone(reg.Roles)
 	reg.SecurityDefaults.Notes = slices.Clone(reg.SecurityDefaults.Notes)
 	reg.ConfigSchema = maps.Clone(reg.ConfigSchema)
 	reg.UnsupportedPolicies = slices.Clone(reg.UnsupportedPolicies)

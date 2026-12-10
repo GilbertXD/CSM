@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"encoding/json"
 	"maps"
 	"slices"
 	"sort"
@@ -62,21 +63,40 @@ func (r Redactor) String(value string) string {
 	return r.replacer.Replace(value)
 }
 
-// Reported sanitizes a copy of the agent's self-report before exposure to callers.
-func (r Redactor) Reported(report ReportedOutcome) ReportedOutcome {
-	report.Summary = r.String(report.Summary)
-	report.ErrorType = r.String(report.ErrorType)
-	report.ErrorDetail = r.String(report.ErrorDetail)
-	report.FilesChanged = r.redactStrings(report.FilesChanged)
-	report.CommandsRun = r.redactStrings(report.CommandsRun)
-	report.RisksOrNotes = r.redactStrings(report.RisksOrNotes)
-	return report
+// AgentOutput redacts text and structured string values before exposing the
+// output to callers. Malformed structured data is discarded.
+func (r Redactor) AgentOutput(output AgentOutput) AgentOutput {
+	result := AgentOutput{Text: r.String(output.Text)}
+	if len(output.Structured) == 0 {
+		return result
+	}
+	if r.replacer == nil {
+		if data, err := ValidateJSONPayload(output.Structured, len(output.Structured)); err == nil {
+			result.Structured = slices.Clone(data)
+		}
+		return result
+	}
+	value, err := decodeJSONValue(output.Structured)
+	if err == nil {
+		// The decoded value consists only of JSON types, with numbers kept as
+		// json.Number so the round trip preserves their precision.
+		result.Structured, _ = json.Marshal(r.redactJSONValue(value))
+	}
+	return result
 }
 
-func (r Redactor) redactStrings(values []string) []string {
-	values = slices.Clone(values)
-	for i, value := range values {
-		values[i] = r.String(value)
+func (r Redactor) redactJSONValue(value any) any {
+	switch value := value.(type) {
+	case string:
+		return r.String(value)
+	case []any:
+		for i, item := range value {
+			value[i] = r.redactJSONValue(item)
+		}
+	case map[string]any:
+		for key, item := range value {
+			value[key] = r.redactJSONValue(item)
+		}
 	}
-	return values
+	return value
 }

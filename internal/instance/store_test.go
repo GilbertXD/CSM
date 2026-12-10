@@ -220,7 +220,7 @@ func TestRejectUnsafeDefinitions(t *testing.T) {
 		{"hidden", func(d *Definition) { d.Name = ".system" }, "safe direct-child"},
 		{"unknown executor", func(d *Definition) { d.Executor = "invalid" }, "unknown instance executor"},
 		{"unknown config key", func(d *Definition) { d.ExecutorConfig = json.RawMessage(`{"token":"secret"}`) }, "invalid stub executor configuration"},
-		{"unsupported role", func(d *Definition) { d.Roles = []string{"planner"} }, "builder role"},
+		{"legacy schema", func(d *Definition) { d.SchemaVersion = 1 }, "unsupported instance schema version"},
 		{"sandbox override", func(d *Definition) { d.Policy.SandboxMode = "danger-full-access" }, "sandbox mode"},
 		{"network override", func(d *Definition) { d.Policy.NetworkAccess = true }, "network isolation"},
 		{"approval override", func(d *Definition) { d.Policy.ApprovalMode = "on-request" }, "approval mode"},
@@ -239,6 +239,37 @@ func TestRejectUnsafeDefinitions(t *testing.T) {
 			}
 			checkAbsent(t, store.Dir())
 		})
+	}
+}
+
+func TestLegacyInstanceDefinitionFailsClosed(t *testing.T) {
+	store := newStore(t)
+	const name = "legacy"
+	const legacy = `{"schema_version":1,"name":"legacy","executor":"fake","roles":["builder"],"policy":{},"auth":{},"executor_config":{},"resources":{}}`
+	dir := filepath.Join(store.Dir(), name)
+	privateDir(t, dir)
+	file := filepath.Join(dir, configFileName)
+	writeFile(t, file, legacy)
+	if _, err := store.Inspect(name); !errors.Is(err, errSchemaVersion) {
+		t.Fatalf("Inspect returned %v for a schema 1 definition", err)
+	}
+	if opened, err := store.Open(name); !errors.Is(err, errSchemaVersion) {
+		if opened != nil {
+			opened.Close()
+		}
+		t.Fatalf("Open returned %v for a schema 1 definition", err)
+	}
+	items, err := store.List()
+	if err != nil || len(items) != 1 || items[0].Name != name || items[0].Valid || items[0].Error != errSchemaVersion.Error() {
+		t.Fatalf("List = %+v, %v", items, err)
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != legacy {
+		t.Fatalf("legacy instance definition changed: %v", err)
+	}
+
+	writeFile(t, file, strings.Replace(legacy, `"schema_version":1`, `"schema_version":2`, 1))
+	if _, err := store.Inspect(name); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("Inspect returned %v for a schema 2 definition with a roles field", err)
 	}
 }
 

@@ -1,8 +1,8 @@
 # CSM
 
-CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. The Fake Executor (`fake`) is the sole built-in executor and exercises a simulated Builder subprocess. CSM ships with zero built-in real executors. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier defaults to mock mode. Command mode runs trusted local commands without a model.
+CSM runs the Planner, Builder, Verifier, and Reviewer roles in a fixed Eino graph. All roles default to mock mode. Antigravity Desktop (`agy`) is the external Planner and can also act as the external Reviewer. The Fake Executor (`fake`) is the sole built-in executor and runs a simulated agent in a subprocess. The Verifier can run trusted local commands in command mode.
 
-CSM M01.1 uses `StorageSchemaVersion = 9`, `GraphVersion = "csm-m01-v1"`, and `SkillProtocolVersion = "m01.1"`. Run directories from schemas `1` through `8`, including P7c (`csm-p7c-v1`), stay on disk and appear in `csm runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run after upgrading from those schemas.
+CSM M01.2 uses `StorageSchemaVersion = 10`, `GraphVersion = "csm-m01.2-v1"`, `SkillProtocolVersion = "m01.2"`, and `instance.SchemaVersion = 2`. Run directories from schemas `1` through `9`, including P7c (`csm-p7c-v1`) and M01.1 (`csm-m01-v1`), stay on disk and appear in `csm runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run after upgrading from those schemas.
 
 ## Install or update
 
@@ -41,7 +41,7 @@ csm help --json
 csm executors inspect fake
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.1"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.2"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -81,7 +81,7 @@ csm
 
 ## Configure executor defaults
 
-CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. A missing default file uses built-in defaults. The file supplies defaults for new runs. Start with `csm config init`, which creates a private template and refuses to replace an existing file. Executor registry entries define their configuration sections and flags. CSM rejects settings for unregistered executors.
+CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. The top-level `default_model` and `default_effort` apply to new runs when the instance and workflow flags leave them unspecified. CSM rejects the old `builder_model` and `builder_effort` keys. A missing default file uses built-in defaults. Start with `csm config init`, which creates a private template and refuses to replace an existing file. Executor registry entries define their configuration sections and flags. CSM rejects settings for unregistered executors.
 
 ```sh
 csm config init
@@ -111,25 +111,31 @@ CSM pins the version output, resolved path, binary SHA-256 for external CLIs, an
 
 The pre-launch check leaves a time-of-check to time-of-use (TOCTOU) window between the probe and `execve`. The binary or other execution inputs can change in that window. The version snapshot does not constitute an immutable execution environment snapshot.
 
-## Manage Builder instances
+## Manage executor instances
 
 Create named instances to save separate configurations for the same executor.
 
 ```sh
-csm instances create --name dev --executor fake
+csm instances create --name dev --executor fake --sandbox-mode none
 csm instances list
 csm instances inspect dev
 csm instances check dev --workspace "$PWD" --preflight=false
 csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"
 ```
 
-Instances live under `~/.csm/instances/<name>/`. Pass `--instances-dir <directory>` to use a different root. Edit the instance's `config.json` to change its settings, then run `instances check`. Store only auth environment variable names or file references in the definition. `instances remove dev` checks the run directory selected by `--state-dir`, `CSM_STATE_DIR`, or the default and refuses to remove an instance referenced by an actively locked run.
+Instances live under `~/.csm/instances/<name>/`. Pass `--instances-dir <directory>` to use a different root. `instances create` accepts `--model`, `--effort`, `--idle-timeout`, `--sandbox-mode`, `--approval-mode`, `--network-access`, `--session-action`, `--require-native-sandbox`, and `--require-network-isolation`. Schema `1` definitions appear in `instances list` as invalid and fail on inspection or use. Create a schema `2` definition to use those settings again. Store only auth environment variable names or file references in the definition. `instances remove dev` checks the run directory selected by `--state-dir`, `CSM_STATE_DIR`, or the default and refuses to remove an instance referenced by an actively locked run.
 
 Managed skills require an executor that supports them. For those executors, `--skills-dir <directory>` imports and enables skills during instance creation. Each skill needs a `SKILL.md` with YAML `name` and `description` frontmatter. CSM snapshots enabled skills into the run directory and verifies their digests. Fake rejects managed skills.
 
 Use `--mcp-file <file>` to attach a schema v1 `mcp.json` declaration. It supports `stdio` and `http` server descriptions and environment variable names in `env_vars`. Credential values and URLs with embedded credentials are rejected. Fake accepts MCP declarations for inspection and rejects requests to enable MCP execution.
 
-When starting a run, mandatory executor security policy takes precedence over explicit CLI settings, the instance definition, global config defaults, and executor defaults in that order. `--builder-instance` selects the executor and implies executor mode. CSM saves the effective configuration, auth references, and SHA-256 resource manifest before starting the graph. Resume reads those run-local snapshots even after the original instance changes or is removed. Integrity failures prevent resume.
+When starting a run, mandatory executor security policy takes precedence over explicit CLI settings, the instance definition, global config defaults, and executor defaults in that order. Workflow commands use role-specific flags such as `--builder-instance`, `--builder-model`, `--builder-effort`, and `--builder-session-action` where supported. `--builder-instance` selects the executor and implies executor mode. CSM saves the effective configuration, auth references, and SHA-256 resource manifest before starting the graph. Resume reads those run-local snapshots even after the original instance changes or is removed. Integrity failures prevent resume.
+
+## Executor output
+
+Executors and instances are role-independent. An adapter can request structured output through `ExecuteRequest.OutputSchema` and read unverified text or JSON from `ExecuteResult.Output` (`AgentOutput`). Layer 1 checks that the output is one bounded JSON value. Layer 2 checks it against the caller's schema. Layer 3 applies role-specific rules in the adapter, such as requiring a non-empty Builder summary and interpreting the Builder's status. Executors without schema support can return text when the caller permits it.
+
+`OutputSchema` governs output format only. Sandbox and network isolation require separate enforcement. Use the Verifier and independent review to substantiate the Builder's claims.
 
 ## Start and resume a run
 

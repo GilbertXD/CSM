@@ -133,8 +133,8 @@ func testRegistrationMetadata(t *testing.T, reg registry.Registration) {
 	if err := r.Register(reg); err == nil {
 		t.Error("duplicate registration was accepted")
 	}
-	if strings.TrimSpace(reg.Summary) == "" || len(reg.Roles) == 0 || reg.ConfigSchema == nil {
-		t.Error("registration requires a summary, at least one role, and a configuration schema")
+	if strings.TrimSpace(reg.Summary) == "" || reg.ConfigSchema == nil {
+		t.Error("registration requires a summary and a configuration schema")
 	}
 }
 

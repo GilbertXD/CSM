@@ -14,6 +14,28 @@ import (
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
+const maxBuilderOutputBytes = 4 << 20
+
+const builderOutputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "files_changed", "commands_run", "risks_or_notes", "error_type", "error_detail"],
+  "properties": {
+    "status": {"type": "string", "enum": ["completed", "failed", "blocked"]},
+    "summary": {"type": "string"},
+    "files_changed": {"type": "array", "items": {"type": "string"}},
+    "commands_run": {"type": "array", "items": {"type": "string"}},
+    "risks_or_notes": {"type": "array", "items": {"type": "string"}},
+    "error_type": {"type": ["string", "null"]},
+    "error_detail": {"type": ["string", "null"]}
+  }
+}`
+
+type builderReport struct {
+	Status executor.OutcomeStatus `json:"status"`
+	workflow.SelfReportedSummary
+}
+
 // StepAllocator reserves private directories and persists an intent before it
 // returns successfully. The caller binds it to the currently locked run.
 type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error)
@@ -119,6 +141,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	result, err := a.Executor.Execute(ctx, executor.ExecuteRequest{
 		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in),
 		Dirs: dirs, Policy: a.Policy, Session: session, Resources: managed,
+		OutputSchema: json.RawMessage(builderOutputSchema), RequireOutputSchema: caps.OutputSchema,
 	})
 	observed := result.Observed
 	diagnostics.ExitCode = observed.ExitCode
@@ -149,6 +172,13 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	if result.Outcome != executor.OutcomeCompleted || result.FailureKind != executor.FailureNone {
 		return fail("protocol_error", errors.New("inconsistent successful builder executor result"))
 	}
+	report, err := decodeBuilderReport(result.Output, caps.OutputSchema, redactor)
+	if err != nil {
+		return fail("protocol_error", err)
+	}
+	if report.Status != executor.OutcomeCompleted {
+		return fail("execution_error", fmt.Errorf("Builder reported %s: %s", report.Status, report.Summary))
+	}
 
 	summary := &workflow.ObservedSummary{
 		StepID: step.StepID, ExitCode: observed.ExitCode, DurationMs: observed.DurationMs,
@@ -162,21 +192,59 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 
 	out := workflow.BuilderOutput{
 		PlanVersion: in.Plan.Version, ExecutionMode: in.ExecutionMode, Feedback: in.Feedback,
-		Summary: "Builder executor completed.", Executor: a.Executor.Name(), Simulated: result.Simulated,
-		Observed: summary,
-	}
-	if result.Reported != nil {
-		report := redactor.Reported(*result.Reported)
-		out.Reported = &workflow.SelfReportedSummary{
-			Unverified: true, Summary: report.Summary, FilesChanged: report.FilesChanged,
-			CommandsRun: report.CommandsRun, RisksOrNotes: report.RisksOrNotes, ErrorType: report.ErrorType, ErrorDetail: report.ErrorDetail,
-		}
-		if report.Summary != "" {
-			out.Summary = report.Summary
-		}
+		Summary: report.Summary, Executor: a.Executor.Name(), Simulated: result.Simulated,
+		Reported: &report.SelfReportedSummary, Observed: summary,
 	}
 	ok = true
 	return out.Clone(), nil
+}
+
+func decodeBuilderReport(output *executor.AgentOutput, requireSchema bool, redactor executor.Redactor) (builderReport, error) {
+	var report builderReport
+	if output == nil {
+		return report, errors.New("missing Builder output")
+	}
+	if !requireSchema && len(output.Structured) == 0 {
+		if strings.TrimSpace(output.Text) == "" {
+			return report, errors.New("Builder text output is empty")
+		}
+		report.Status = executor.OutcomeCompleted
+		report.SelfReportedSummary = workflow.SelfReportedSummary{Unverified: true, Summary: redactor.String(output.Text)}
+		return report, nil
+	}
+	if len(output.Structured) == 0 {
+		return report, errors.New("missing Builder structured output")
+	}
+
+	payload, err := executor.ValidateJSONPayload(output.Structured, maxBuilderOutputBytes)
+	if err != nil {
+		return report, fmt.Errorf("Builder output JSON format: %w", err)
+	}
+	if err := executor.ValidateStructuredOutput(json.RawMessage(builderOutputSchema), payload); err != nil {
+		return report, fmt.Errorf("Builder output schema: %w", err)
+	}
+	if err := json.Unmarshal(payload, &report); err != nil {
+		return report, fmt.Errorf("decode Builder report: %w", err)
+	}
+	if strings.TrimSpace(report.Summary) == "" {
+		return report, errors.New("Builder report requires a non-empty summary")
+	}
+	switch report.Status {
+	case executor.OutcomeCompleted, executor.OutcomeFailed, executor.OutcomeBlocked:
+	default:
+		return report, errors.New("Builder report has an invalid status")
+	}
+
+	report.Unverified = true
+	report.Summary = redactor.String(report.Summary)
+	report.ErrorType = redactor.String(report.ErrorType)
+	report.ErrorDetail = redactor.String(report.ErrorDetail)
+	for _, values := range [][]string{report.FilesChanged, report.CommandsRun, report.RisksOrNotes} {
+		for i, value := range values {
+			values[i] = redactor.String(value)
+		}
+	}
+	return report, nil
 }
 
 func (a *BuilderExecutorAdapter) observedSession(ref executor.SessionRef) *workflow.SessionRef {

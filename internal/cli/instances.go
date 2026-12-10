@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -95,7 +96,7 @@ func (app application) createInstance(store *instance.Store, flags *flag.FlagSet
 	if name == "" || err != nil {
 		return commandError(stdout, stderr, "invalid_arguments", "--name and a registered --executor are required")
 	}
-	policy, err := applyBuilderPolicyFlags(flags, instance.Policy{})
+	policy, err := applyExecutorPolicyFlags(flags, instance.Policy{}, "")
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_arguments", err.Error())
 	}
@@ -179,13 +180,13 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 	return reportReadiness(stdout, stderr, reg.Check(ctx, req))
 }
 
-func applyBuilderPolicyFlags(flags *flag.FlagSet, policy instance.Policy) (instance.Policy, error) {
+func applyExecutorPolicyFlags(flags *flag.FlagSet, policy instance.Policy, prefix string) (instance.Policy, error) {
 	for _, field := range []struct {
 		name   string
 		target *string
 	}{
-		{"builder-model", &policy.Model}, {"builder-effort", &policy.Effort},
-		{"builder-sandbox-mode", &policy.SandboxMode}, {"builder-approval-mode", &policy.ApprovalMode},
+		{prefix + "model", &policy.Model}, {prefix + "effort", &policy.Effort},
+		{prefix + "sandbox-mode", &policy.SandboxMode}, {prefix + "approval-mode", &policy.ApprovalMode},
 	} {
 		if flagWasSet(flags, field.name) {
 			*field.target = flagValue[string](flags, field.name)
@@ -196,23 +197,25 @@ func applyBuilderPolicyFlags(flags *flag.FlagSet, policy instance.Policy) (insta
 		target *bool
 	}{
 		{"require-native-sandbox", &policy.RequireNativeSandbox}, {"require-network-isolation", &policy.RequireNetworkIsolation},
-		{"builder-network-access", &policy.NetworkAccess},
+		{prefix + "network-access", &policy.NetworkAccess},
 	} {
 		if flagWasSet(flags, field.name) {
 			*field.target = flagValue[bool](flags, field.name)
 		}
 	}
-	if flagWasSet(flags, "builder-idle-timeout") {
-		idleTimeout := flagValue[time.Duration](flags, "builder-idle-timeout")
+	idleFlag := prefix + "idle-timeout"
+	if flagWasSet(flags, idleFlag) {
+		idleTimeout := flagValue[time.Duration](flags, idleFlag)
 		if idleTimeout < 0 {
-			return policy, errors.New("builder idle timeout must be non-negative")
+			return policy, fmt.Errorf("--%s must be non-negative", idleFlag)
 		}
 		policy.IdleTimeoutMs = millis(idleTimeout)
 	}
-	if flagWasSet(flags, "builder-session-action") {
-		policy.SessionAction = executor.SessionAction(flagValue[string](flags, "builder-session-action"))
+	sessionFlag := prefix + "session-action"
+	if flagWasSet(flags, sessionFlag) {
+		policy.SessionAction = executor.SessionAction(flagValue[string](flags, sessionFlag))
 		if policy.SessionAction != executor.SessionActionNew && policy.SessionAction != executor.SessionActionContinue {
-			return policy, errors.New("--builder-session-action must be new or continue")
+			return policy, fmt.Errorf("--%s must be new or continue", sessionFlag)
 		}
 	}
 	return policy, nil
@@ -253,12 +256,12 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	}
 	policy := def.Policy
 	if policy.Model == "" {
-		policy.Model = globals.BuilderModel
+		policy.Model = globals.DefaultModel
 	}
 	if policy.Effort == "" {
-		policy.Effort = globals.BuilderEffort
+		policy.Effort = globals.DefaultEffort
 	}
-	policy, err = applyBuilderPolicyFlags(flags, policy)
+	policy, err = applyExecutorPolicyFlags(flags, policy, "builder-")
 	if err != nil {
 		return err
 	}

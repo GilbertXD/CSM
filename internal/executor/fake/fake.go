@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -46,6 +47,7 @@ const (
 	scenarioGrandchild         = "cancel_with_grandchild"
 	scenarioCredentialEcho     = "credential_redaction"
 	scenarioInterrupted        = "interrupted_turn"
+	scenarioSchemaMismatch     = "schema_mismatch"
 
 	workerEnv      = "CSM_FAKE_EXECUTOR_SUBPROCESS"
 	grandchildEnv  = "CSM_FAKE_GRANDCHILD_LOCK"
@@ -175,11 +177,15 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 		return result, typed
 	}
 
+	caps := f.Capabilities()
+	if err := executor.ValidateOutputRequest(caps, req.OutputSchema, req.RequireOutputSchema); err != nil {
+		return fail(err)
+	}
 	binary, err := f.preflight(ctx, executor.PreflightRequest{Workspace: req.Workspace, Policy: req.Policy}, req.Resources)
 	if err != nil {
 		return fail(err)
 	}
-	if err := executor.ValidateSessionRequest(f.Capabilities(), req.Session); err != nil {
+	if err := executor.ValidateSessionRequest(caps, req.Session); err != nil {
 		return fail(err)
 	}
 	if req.Session.Executor != "" && req.Session.Executor != Name {
@@ -201,7 +207,7 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 	if req.Session.Action == "" {
 		req.Session.Action = executor.SessionActionNew
 	}
-	output := filepath.Join(req.Dirs.StepArtifactDir, outputName)
+	outputPath := filepath.Join(req.Dirs.StepArtifactDir, outputName)
 	args := append(slices.Clone(f.config.Args),
 		"-scenario", f.config.Scenario,
 		"-config-dir", req.Dirs.InstanceConfigDir,
@@ -209,8 +215,25 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 		"-session-id", req.Session.SessionID,
 		"-session-action", string(req.Session.Action),
 		"-parent-pid", fmt.Sprint(os.Getpid()),
-		"-o", output,
+		"-o", outputPath,
 	)
+	schema := bytes.TrimSpace(req.OutputSchema)
+	if !caps.OutputSchema {
+		schema = nil
+	}
+	if len(schema) > 0 {
+		if len(schema) > maxOutputBytes {
+			return fail(envFailure("fake executor schema exceeds size limit"))
+		}
+		if err := ensurePrivateDir(req.Dirs.StepArtifactDir); err != nil {
+			return fail(envFailure(fmt.Sprintf("prepare fake executor artifacts: %v", err)))
+		}
+		path := filepath.Join(req.Dirs.StepArtifactDir, "schema.json")
+		if err := writePrivateFile(path, schema); err != nil {
+			return fail(envFailure(fmt.Sprintf("write fake executor schema: %v", err)))
+		}
+		args = append(args, "-schema", path)
+	}
 	env := make(map[string]string, len(req.Policy.Env)+3)
 	for name, value := range req.Policy.Env {
 		env[name] = value
@@ -251,21 +274,39 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 		return fail(err)
 	}
 
-	reply, err := readWorkerReply(output)
+	reply, err := readWorkerReply(outputPath)
 	if err != nil {
 		return fail(protocolFailure(fmt.Sprintf("read fake worker result: %v", err)))
 	}
-	result.Observed.Artifacts.OutputFile = output
+	result.Observed.Artifacts.OutputFile = outputPath
 	if err := validateReply(reply, req.Session); err != nil {
 		return fail(err)
 	}
-	report := redactor.Reported(reply.Reported)
-	result.Reported = &report
 	result.Observed.Session = reply.Session
 	result.Observed.Usage = reply.Usage
 	if reply.Outcome == executor.OutcomePausedLimit {
-		return fail(failure(executor.OutcomePausedLimit, executor.FailurePausedLimit, report.Summary))
+		output := redactor.AgentOutput(executor.AgentOutput{Text: reply.Text})
+		result.Output = &output
+		return fail(failure(executor.OutcomePausedLimit, executor.FailurePausedLimit, reply.Text))
 	}
+	output := executor.AgentOutput{Text: reply.Text}
+	if len(schema) > 0 {
+		data, err := executor.ValidateJSONPayload([]byte(reply.Structured), maxOutputBytes)
+		if err != nil {
+			return fail(protocolFailure("fake worker structured output format: " + err.Error()))
+		}
+		if err := executor.ValidateStructuredOutput(schema, data); err != nil {
+			return fail(protocolFailure("fake worker structured output schema: " + err.Error()))
+		}
+		output = executor.AgentOutput{Structured: data}
+	}
+	clean := redactor.AgentOutput(output)
+	if len(output.Structured) > 0 && !bytes.Equal(output.Structured, clean.Structured) {
+		if err := executor.ValidateStructuredOutput(schema, clean.Structured); err != nil {
+			return fail(protocolFailure("redacted fake worker output schema: " + err.Error()))
+		}
+	}
+	result.Output = &clean
 	result.OK, result.Outcome, result.FailureKind = true, executor.OutcomeCompleted, executor.FailureNone
 	return result, nil
 }
@@ -275,7 +316,7 @@ func validScenario(scenario string) bool {
 	case ScenarioHappyPath, ScenarioProtocolError, ScenarioEnvError, ScenarioPausedLimit, ScenarioIdleTimeout,
 		ScenarioSlow, scenarioGrandchild, scenarioCredentialEcho, scenarioInterrupted,
 		ScenarioTransientThenPass, ScenarioTransientAlways, ScenarioProtocolThenPass, ScenarioProtocolAlways,
-		ScenarioPermanentAuth, ScenarioDirtyFailThenPass, ScenarioDirtyPauseThenPass, ScenarioOrphanCrash:
+		ScenarioPermanentAuth, ScenarioDirtyFailThenPass, ScenarioDirtyPauseThenPass, ScenarioOrphanCrash, scenarioSchemaMismatch:
 		return true
 	default:
 		return false
@@ -334,10 +375,11 @@ func classifyLine(line string) (executor.Event, bool) {
 }
 
 type workerReply struct {
-	Outcome  executor.OutcomeStatus   `json:"outcome"`
-	Reported executor.ReportedOutcome `json:"reported"`
-	Session  executor.SessionRef      `json:"session"`
-	Usage    executor.Usage           `json:"usage"`
+	Outcome    executor.OutcomeStatus `json:"outcome"`
+	Text       string                 `json:"text"`
+	Structured string                 `json:"structured,omitempty"`
+	Session    executor.SessionRef    `json:"session"`
+	Usage      executor.Usage         `json:"usage"`
 }
 
 func readWorkerReply(path string) (workerReply, error) {
@@ -359,8 +401,8 @@ func readWorkerReply(path string) (workerReply, error) {
 
 func validateReply(reply workerReply, expected executor.SessionRef) error {
 	if (reply.Outcome != executor.OutcomeCompleted && reply.Outcome != executor.OutcomePausedLimit) ||
-		strings.TrimSpace(reply.Reported.Summary) == "" {
-		return protocolFailure("fake worker returned an invalid outcome or summary")
+		strings.TrimSpace(reply.Text) == "" {
+		return protocolFailure("fake worker returned an invalid outcome or empty text")
 	}
 	actual := reply.Session
 	if actual.Executor != Name || actual.Action != expected.Action ||
@@ -375,6 +417,124 @@ func validateReply(reply workerReply, expected executor.SessionRef) error {
 		return protocolFailure("fake worker returned an invalid session ID")
 	}
 	return nil
+}
+
+type sampleSchema struct {
+	Type       json.RawMessage            `json:"type"`
+	Properties map[string]json.RawMessage `json:"properties"`
+	Required   []string                   `json:"required"`
+	Additional json.RawMessage            `json:"additionalProperties"`
+	Enum       []json.RawMessage          `json:"enum"`
+	Items      json.RawMessage            `json:"items"`
+}
+
+// sampleJSON generates an example from a validated schema. Where the schema
+// allows it, the example includes the worker's message in a string value.
+func sampleJSON(raw, message json.RawMessage) json.RawMessage {
+	switch string(bytes.TrimSpace(raw)) {
+	case "", "true":
+		return message
+	case "false":
+		return nil
+	}
+	var schema sampleSchema
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return nil
+	}
+	if len(schema.Enum) > 0 {
+		for _, value := range schema.Enum {
+			if executor.ValidateStructuredOutput(raw, value) == nil {
+				return value
+			}
+		}
+		return nil
+	}
+	var types []string
+	if len(schema.Type) == 0 {
+		// Try a useful shape when keywords imply one. Without a type
+		// constraint the message itself is also a valid example.
+		if len(schema.Properties) > 0 || len(schema.Required) > 0 {
+			if value := schema.sampleObject(message); value != nil {
+				return value
+			}
+		}
+		if len(schema.Items) > 0 {
+			return schema.sampleType("array", message)
+		}
+		return message
+	}
+	if json.Unmarshal(schema.Type, &types) != nil {
+		var name string
+		if json.Unmarshal(schema.Type, &name) != nil {
+			return nil
+		}
+		types = []string{name}
+	}
+	var first json.RawMessage
+	for _, name := range types {
+		value := schema.sampleType(name, message)
+		if bytes.Contains(value, message) {
+			return value
+		}
+		if first == nil {
+			first = value
+		}
+	}
+	return first
+}
+
+func (s sampleSchema) sampleType(name string, message json.RawMessage) json.RawMessage {
+	switch name {
+	case "string":
+		return message
+	case "object":
+		return s.sampleObject(message)
+	case "array":
+		item := sampleJSON(s.Items, message)
+		if item == nil {
+			return json.RawMessage("[]")
+		}
+		data, _ := json.Marshal([]json.RawMessage{item})
+		return data
+	case "integer", "number":
+		return json.RawMessage("0")
+	case "boolean":
+		return json.RawMessage("false")
+	case "null":
+		return json.RawMessage("null")
+	default:
+		return nil
+	}
+}
+
+func (s sampleSchema) sampleObject(message json.RawMessage) json.RawMessage {
+	object := make(map[string]json.RawMessage, len(s.Required))
+	hasMessage := false
+	for _, name := range s.Required {
+		property, declared := s.Properties[name]
+		if !declared {
+			property = s.Additional
+		}
+		value := sampleJSON(property, message)
+		if value == nil {
+			return nil
+		}
+		object[name] = value
+		hasMessage = hasMessage || bytes.Contains(value, message)
+	}
+	if !hasMessage {
+		for _, name := range slices.Sorted(maps.Keys(s.Properties)) {
+			if _, required := object[name]; required {
+				continue
+			}
+			if value := sampleJSON(s.Properties[name], message); bytes.Contains(value, message) {
+				object[name] = value
+				break
+			}
+		}
+	}
+	data, _ := json.Marshal(object)
+	return data
 }
 
 // MaybeRunWorker is the hidden helper entry point for an executable hosting the
@@ -394,6 +554,7 @@ func MaybeRunWorker(args []string, stdin io.Reader, stdout, stderr io.Writer) (c
 
 type workerOptions struct {
 	scenario, output, configDir, sessionDir, sessionID, action string
+	schema                                                     string
 	parentPID                                                  int
 }
 
@@ -403,6 +564,7 @@ func runWorker(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	flags.StringVar(&opts.scenario, "scenario", "", "fixture scenario")
 	flags.StringVar(&opts.output, "o", "", "output file")
+	flags.StringVar(&opts.schema, "schema", "", "structured output schema file")
 	flags.StringVar(&opts.configDir, "config-dir", "", "instance configuration directory")
 	flags.StringVar(&opts.sessionDir, "session-dir", "", "session data directory")
 	flags.StringVar(&opts.sessionID, "session-id", "", "session identifier")
@@ -452,7 +614,7 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 	switch opts.scenario {
 	case ScenarioTransientThenPass, ScenarioTransientAlways, ScenarioDirtyFailThenPass,
 		ScenarioProtocolThenPass, ScenarioProtocolAlways, ScenarioDirtyPauseThenPass, ScenarioOrphanCrash:
-		if err := os.WriteFile("failed-edit.txt", []byte("half-finished Builder edit\n"), 0o600); err != nil {
+		if err := os.WriteFile("failed-edit.txt", []byte("half-finished simulated edit\n"), 0o600); err != nil {
 			fmt.Fprintln(stderr, err)
 			return exitEnvironment
 		}
@@ -491,7 +653,7 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 			emit("progress", "fake worker simulated progress")
 		}
 	}
-	if opts.scenario == ScenarioProtocolError {
+	if opts.scenario == ScenarioProtocolError && opts.schema == "" {
 		if err := writePrivateFile(opts.output, []byte("{malformed")); err != nil {
 			fmt.Fprintln(stderr, err)
 			return exitEnvironment
@@ -501,11 +663,7 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 
 	reply := workerReply{
 		Outcome: executor.OutcomeCompleted,
-		Reported: executor.ReportedOutcome{
-			Summary:      "Fake Executor simulated agent work.",
-			FilesChanged: []string{"simulated.txt"},
-			CommandsRun:  []string{"simulated command"},
-		},
+		Text:    "Fake Executor simulated agent work.",
 		Session: executor.SessionRef{Executor: Name, Action: executor.SessionAction(opts.action)},
 		Usage:   executor.Usage{InputTokens: 20, OutputTokens: 10, TotalTokens: 30, Known: true},
 	}
@@ -513,8 +671,7 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 		token := os.Getenv(echoTokenEnv)
 		emit("progress", "fake worker credential: "+token)
 		fmt.Fprintln(stderr, "fake diagnostic:", token)
-		reply.Reported.Summary += " Credential: " + token
-		reply.Reported.RisksOrNotes = []string{token}
+		reply.Text += " Credential: " + token
 	}
 	if opts.scenario != ScenarioPausedLimit || reply.Session.Action != executor.SessionActionNew {
 		code, err := setupWorkerSession(opts, promptDigest, &reply)
@@ -525,7 +682,27 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 	}
 	if opts.scenario == ScenarioPausedLimit {
 		reply.Outcome = executor.OutcomePausedLimit
-		reply.Reported.Summary = "Fake Executor reached a scripted usage limit."
+		reply.Text = "Fake Executor reached a scripted usage limit."
+	}
+	if opts.schema != "" && reply.Outcome == executor.OutcomeCompleted {
+		switch opts.scenario {
+		case ScenarioProtocolError:
+			reply.Structured = "{malformed"
+		case scenarioSchemaMismatch:
+			reply.Structured = "true"
+		default:
+			schema, err := readPrivateFile(opts.schema, maxOutputBytes)
+			if err != nil {
+				fmt.Fprintln(stderr, "read fake worker schema:", err)
+				return exitEnvironment
+			}
+			message, _ := json.Marshal(reply.Text)
+			reply.Structured = string(sampleJSON(schema, message))
+			if reply.Structured == "" {
+				fmt.Fprintln(stderr, "fake worker could not generate output for schema")
+				return exitProtocol
+			}
+		}
 	}
 	if err := writeJSONFile(opts.output, reply); err != nil {
 		fmt.Fprintln(stderr, "write fake worker result:", err)
@@ -560,7 +737,7 @@ func setupWorkerSession(opts workerOptions, promptDigest string, reply *workerRe
 			reply.Session.RecoveryKey = data.RecoveryKey
 			reply.Session.RecoveryKind = "fake_interrupted_turn"
 			reply.Outcome = executor.OutcomePausedLimit
-			reply.Reported.Summary = "Fake Executor paused a simulated turn."
+			reply.Text = "Fake Executor paused a simulated turn."
 		}
 		if err := writeJSONFile(sessionPath(opts.sessionDir, id), data); err != nil {
 			return exitEnvironment, err
@@ -585,7 +762,7 @@ func setupWorkerSession(opts workerOptions, promptDigest string, reply *workerRe
 			}
 		}
 		reply.Session.SessionID = opts.sessionID
-		reply.Reported.Summary += " Persisted prompt SHA-256: " + session.PromptDigest
+		reply.Text += " Persisted prompt SHA-256: " + session.PromptDigest
 	default:
 		return exitProtocol, errors.New("unsupported fake session action")
 	}

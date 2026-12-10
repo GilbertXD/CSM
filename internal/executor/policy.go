@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -44,6 +46,25 @@ func ValidatePolicy(caps Capabilities, policy Policy, resources ...ManagedResour
 		}
 	}
 	return validateRuntimeLimits(policy)
+}
+
+// ValidateOutputRequest checks the requested output format before execution.
+func ValidateOutputRequest(caps Capabilities, schema json.RawMessage, required bool) error {
+	if required && !caps.OutputSchema {
+		return unsupportedPolicy("executor does not support structured output schemas")
+	}
+	if len(bytes.TrimSpace(schema)) == 0 {
+		if required {
+			return environmentError("a structured output schema is required")
+		}
+		return nil
+	}
+	if err := ValidateOutputSchema(schema); err != nil {
+		failure := environmentError(fmt.Sprintf("invalid output schema: %v", err))
+		failure.Cause = err
+		return failure
+	}
+	return nil
 }
 
 // ValidateSecurityDefaults applies the adapter's fixed sandbox boundaries.

@@ -15,8 +15,8 @@ import (
 )
 
 type runtimeConfig struct {
-	BuilderModel  string
-	BuilderEffort string
+	DefaultModel  string
+	DefaultEffort string
 	Executors     map[string]json.RawMessage
 }
 
@@ -25,7 +25,7 @@ func (cfg runtimeConfig) MarshalJSON() ([]byte, error) {
 	for name, raw := range cfg.Executors {
 		fields[name] = raw
 	}
-	fields["builder_model"], fields["builder_effort"] = cfg.BuilderModel, cfg.BuilderEffort
+	fields["default_model"], fields["default_effort"] = cfg.DefaultModel, cfg.DefaultEffort
 	return json.Marshal(fields)
 }
 
@@ -117,7 +117,7 @@ func (app application) decodeRuntimeConfig(data []byte, cfg *runtimeConfig) erro
 	for _, option := range []struct {
 		name   string
 		target *string
-	}{{"builder_model", &cfg.BuilderModel}, {"builder_effort", &cfg.BuilderEffort}} {
+	}{{"default_model", &cfg.DefaultModel}, {"default_effort", &cfg.DefaultEffort}} {
 		if field, ok := fields[option.name]; ok {
 			field = bytes.TrimSpace(field)
 			if len(field) == 0 || field[0] != '"' || json.Unmarshal(field, option.target) != nil {
@@ -204,7 +204,7 @@ func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfi
 }
 
 func (app application) effectiveConfig(cfg runtimeConfig) (runtimeConfig, error) {
-	effective := runtimeConfig{BuilderModel: cfg.BuilderModel, BuilderEffort: cfg.BuilderEffort, Executors: make(map[string]json.RawMessage)}
+	effective := runtimeConfig{DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort, Executors: make(map[string]json.RawMessage)}
 	for _, reg := range app.registry.List() {
 		raw, err := cfg.executorConfig(reg, nil, nil)
 		if err != nil {

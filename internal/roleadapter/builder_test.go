@@ -76,7 +76,7 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 	var calls, usageCalls int
 	var previousDirs executor.ExecutionDirs
 	ex := stubExecutor{
-		caps: executor.Capabilities{SessionResume: true},
+		caps: executor.Capabilities{SessionResume: true, OutputSchema: true},
 		execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
 			index := calls
 			calls++
@@ -116,13 +116,17 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 			if req.Workspace != workspace || req.Policy.Env["API_TOKEN"] != secret || req.Policy.Model != "test-model" || req.Policy.Effort != "high" ||
 				!strings.Contains(req.Prompt, string(modes[index])) || !strings.Contains(req.Prompt, "test feedback") ||
 				!strings.Contains(req.Prompt, "plan step") || !strings.Contains(req.Prompt, "test requirement") ||
-				strings.Contains(req.Prompt, secret) {
+				strings.Contains(req.Prompt, secret) || !req.RequireOutputSchema || string(req.OutputSchema) != builderOutputSchema {
 				t.Fatal("incorrect builder request")
 			}
 			previousDirs = req.Dirs
 			return executor.ExecuteResult{
 				OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone, Executor: "stub", Simulated: true,
-				Reported: &executor.ReportedOutcome{Summary: "implemented", FilesChanged: []string{"tested.go"}, CommandsRun: []string{secret}},
+				Output: &executor.AgentOutput{Structured: json.RawMessage(`{
+					"status":"completed","summary":"implemented","files_changed":["tested.go"],
+					"commands_run":["` + secret + `"],"risks_or_notes":[],
+					"error_type":null,"error_detail":null
+				}`)},
 				Observed: executor.ObservedExecution{
 					StepID: req.StepID, ExitCode: 0, SecurityBoundary: executor.SecurityBoundary{WorkspacePath: workspace},
 					Session: executor.SessionRef{Executor: "stub", SessionID: "session", Action: req.Session.Action},
@@ -154,8 +158,10 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 		in.ExecutionMode = mode
 		out, err := adapter.Build(t.Context(), in)
 		if err != nil || !out.Simulated || out.Executor != "stub" || out.PlanVersion != 2 || out.ExecutionMode != mode ||
-			out.Reported == nil || !out.Reported.Unverified || out.Reported.FilesChanged[0] != "tested.go" ||
-			out.Reported.CommandsRun[0] != "[REDACTED]" || out.Observed == nil || out.Observed.Session == nil ||
+			out.Reported == nil || !out.Reported.Unverified || len(out.Reported.FilesChanged) != 1 ||
+			out.Reported.FilesChanged[0] != "tested.go" || len(out.Reported.CommandsRun) != 1 ||
+			out.Reported.CommandsRun[0] != "[REDACTED]" || out.Reported.ErrorType != "" || out.Reported.ErrorDetail != "" ||
+			out.Observed == nil || out.Observed.Session == nil ||
 			out.Observed.Session.SessionID != "session" || out.Observed.ArtifactDir != previousDirs.StepArtifactDir ||
 			out.Observed.SecurityBoundary.WorkspacePath != workspace || out.Observed.Usage != wantUsage || usageCalls != calls {
 			t.Fatalf("incorrect mapped builder result: %+v, %v", out, err)
@@ -213,6 +219,146 @@ func TestBuilderExecutorAdapterMapsFailures(t *testing.T) {
 	}
 }
 
+func TestBuilderOutputValidationLayers(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, message string
+		capable             bool
+	}{
+		{"invalid JSON", `{"status":`, "Builder output JSON format", true},
+		{"schema violation", `{"status":"completed","summary":false,"files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null,"error_detail":null}`, "Builder output schema", true},
+		{"missing error type", `{"status":"completed","summary":"done","files_changed":[],"commands_run":[],"risks_or_notes":[],"error_detail":null}`, `Builder output schema: $["error_type"] is required`, true},
+		{"missing error detail", `{"status":"completed","summary":"done","files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null}`, `Builder output schema: $["error_detail"] is required`, true},
+		{"empty summary", `{"status":"completed","summary":" \t","files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null,"error_detail":null}`, "Builder report requires a non-empty summary", true},
+		{"invalid status", `{"status":"unknown","summary":"done","files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null,"error_detail":null}`, "Builder output schema", true},
+		{"required structured output missing", "", "missing Builder structured output", true},
+		{"structured output returned without capability", `{}`, "Builder output schema", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace, _, allocate := newAdapterStore(t)
+			adapter := BuilderExecutorAdapter{
+				Workspace: workspace, AllocateStep: allocate,
+				Executor: stubExecutor{
+					caps: executor.Capabilities{OutputSchema: tc.capable},
+					execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+						if req.RequireOutputSchema != tc.capable || string(req.OutputSchema) != builderOutputSchema {
+							t.Fatal("Builder did not supply its output schema for the executor's capability")
+						}
+						return executor.ExecuteResult{
+							OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
+							Output:   &executor.AgentOutput{Text: "fallback text", Structured: json.RawMessage(tc.data)},
+							Observed: executor.ObservedExecution{ExitCode: 0},
+						}, nil
+					},
+				},
+			}
+			out, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+			var failure *builderError
+			if out != (workflow.BuilderOutput{}) || !errors.As(err, &failure) || failure.ErrorCode() != "protocol_error" ||
+				!strings.Contains(failure.Error(), tc.message) || failure.diagnostics.ExitCode != 0 {
+				t.Fatalf("Build = %+v, %v, want a protocol error containing %q", out, err, tc.message)
+			}
+		})
+	}
+}
+
+func TestBuilderStructuredFailureReports(t *testing.T) {
+	const secret = "builder-report-fixture-secret"
+	for _, status := range []string{"blocked", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			workspace, _, allocate := newAdapterStore(t)
+			usageCalled := false
+			output := executor.AgentOutput{Structured: json.RawMessage(`{
+				"status":"` + status + `","summary":"Problem: ` + secret + `",
+				"files_changed":["` + secret + `"],"commands_run":["` + secret + `"],
+				"risks_or_notes":["` + secret + `"],"error_type":"` + secret + `","error_detail":"` + secret + `"
+			}`)}
+			adapter := BuilderExecutorAdapter{
+				Workspace: workspace, AllocateStep: allocate, Policy: executor.Policy{Env: map[string]string{"API_TOKEN": secret}},
+				Executor: stubExecutor{
+					caps: executor.Capabilities{OutputSchema: true},
+					execute: func(context.Context, executor.ExecuteRequest) (executor.ExecuteResult, error) {
+						return executor.ExecuteResult{
+							OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
+							Output:   &output,
+							Observed: executor.ObservedExecution{ExitCode: 0},
+						}, nil
+					},
+				},
+				OnStepUsage: func(_ string, _ string, _ workflow.ExecutionMode, ok bool, _ workflow.TokenUsage) error {
+					usageCalled = true
+					if ok {
+						t.Error("usage recorded a successful step for a Builder failure report")
+					}
+					return nil
+				},
+			}
+			out, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+			want := "Builder reported " + status + ": Problem: [REDACTED]"
+			var failure *builderError
+			if out != (workflow.BuilderOutput{}) || !errors.As(err, &failure) || failure.ErrorCode() != "execution_error" ||
+				failure.Error() != want || failure.FaultCategory() != workflow.FaultNonRetryable ||
+				failure.diagnostics == nil || failure.diagnostics.ExitCode != 0 || !usageCalled {
+				t.Fatalf("Build = %+v, %v, want zero output and non-retryable execution error %q with diagnostics", out, err, want)
+			}
+			report, err := decodeBuilderReport(&output, true, executor.NewRedactor(adapter.Policy.Env))
+			if err != nil || !report.Unverified || report.Summary != "Problem: [REDACTED]" ||
+				report.ErrorType != "[REDACTED]" || report.ErrorDetail != "[REDACTED]" {
+				t.Fatalf("unexpected decoded Builder failure report: %+v, %v", report, err)
+			}
+			for _, values := range [][]string{report.FilesChanged, report.CommandsRun, report.RisksOrNotes} {
+				if len(values) != 1 || values[0] != "[REDACTED]" {
+					t.Fatalf("unexpected redacted report values: %v", values)
+				}
+			}
+		})
+	}
+}
+
+func TestBuilderTextOutputFallback(t *testing.T) {
+	const secret = "builder-text-fixture-secret"
+	for _, tc := range []struct {
+		name   string
+		output *executor.AgentOutput
+		want   string
+	}{
+		{"redacted text", &executor.AgentOutput{Text: "Implemented " + secret}, "Implemented [REDACTED]"},
+		{"empty text", &executor.AgentOutput{Text: " \t\n"}, ""},
+		{"missing output", nil, ""},
+		{"structured output without declared capability", &executor.AgentOutput{
+			Text: "different fallback text", Structured: json.RawMessage(`{
+				"status":"completed","summary":"Structured result",
+				"files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null,"error_detail":null
+			}`),
+		}, "Structured result"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace, _, allocate := newAdapterStore(t)
+			adapter := BuilderExecutorAdapter{
+				Workspace: workspace, AllocateStep: allocate, Policy: executor.Policy{Env: map[string]string{"API_TOKEN": secret}},
+				Executor: stubExecutor{execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+					if req.RequireOutputSchema || string(req.OutputSchema) != builderOutputSchema {
+						t.Fatal("text-only executor must receive an optional Builder output schema")
+					}
+					return executor.ExecuteResult{
+						OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone, Output: tc.output,
+					}, nil
+				}},
+			}
+			out, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+			if tc.want == "" {
+				if out != (workflow.BuilderOutput{}) || errorCode(err, "") != "protocol_error" {
+					t.Fatalf("Build = %+v, %v, want protocol error", out, err)
+				}
+				return
+			}
+			if err != nil || out.Summary != tc.want || out.Reported == nil || !out.Reported.Unverified ||
+				out.Reported.Summary != tc.want || len(out.Reported.FilesChanged) != 0 || len(out.Reported.CommandsRun) != 0 {
+				t.Fatalf("Build = %+v, %v, want unverified summary %q", out, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 	workspace := t.TempDir()
 	adapter := BuilderExecutorAdapter{
@@ -255,7 +401,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 
 func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	t.Helper()
-	store, err := storage.New(t.TempDir(), "csm-m01-v1")
+	store, err := storage.New(t.TempDir(), "roleadapter-test-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +485,10 @@ func TestBuilderExecutorAdapterPassesIsolatedResourceSnapshot(t *testing.T) {
 			}
 			req.Resources.SkillDigests["fixture/SKILL.md"] = "changed"
 			req.Resources.MCPServerNames[0] = "changed"
-			return executor.ExecuteResult{OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone}, nil
+			return executor.ExecuteResult{
+				OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
+				Output: &executor.AgentOutput{Text: "Resources received."},
+			}, nil
 		},
 	}
 	if _, err := builder.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild}); err != nil ||

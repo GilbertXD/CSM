@@ -1,6 +1,7 @@
 package teststub
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,12 +18,18 @@ import (
 type stub struct {
 	config config
 	auth   registry.AuthSelector
+	// Only package tests can emulate a fixture without schema support.
+	disableOutputSchema bool
 }
 
 var _ executor.Executor = (*stub)(nil)
 
-func (*stub) Name() string                        { return Name }
-func (*stub) Capabilities() executor.Capabilities { return capabilities() }
+func (*stub) Name() string { return Name }
+func (s *stub) Capabilities() executor.Capabilities {
+	caps := capabilities()
+	caps.OutputSchema = !s.disableOutputSchema
+	return caps
+}
 
 func capabilities() executor.Capabilities {
 	return executor.Capabilities{
@@ -95,10 +102,14 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 		result.Retryable = failure.Retryable
 		return result, failure
 	}
+	caps := s.Capabilities()
+	if err := executor.ValidateOutputRequest(caps, req.OutputSchema, req.RequireOutputSchema); err != nil {
+		return fail(err)
+	}
 	if err := validatePolicy(req.Policy, req.Resources); err != nil {
 		return fail(err)
 	}
-	if err := executor.ValidateSessionRequest(capabilities(), req.Session); err != nil {
+	if err := executor.ValidateSessionRequest(caps, req.Session); err != nil {
 		return fail(err)
 	}
 	if req.Session.Action == "" {
@@ -143,18 +154,26 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 	if err := stageSkills(req.Resources, filepath.Join(dirs.StepArtifactDir, "home", "skills")); err != nil {
 		return fail(err)
 	}
-	output, schema := filepath.Join(dirs.StepArtifactDir, "output.json"), filepath.Join(dirs.StepArtifactDir, "schema.json")
-	if err := writePrivateFile(schema, []byte(outputSchema)); err != nil {
-		return fail(err)
-	}
+	output := filepath.Join(dirs.StepArtifactDir, "output.json")
 	if err := writePrivateFile(output, nil); err != nil {
 		return fail(err)
 	}
 	args := []string{
-		"--output", output, "--output-schema", schema, "--sandbox", securityDefaults().SandboxMode,
+		"--output", output, "--sandbox", securityDefaults().SandboxMode,
 		"--network-access=false", "--approval", securityDefaults().ApprovalMode,
 		"--project-docs=" + strconv.FormatBool(*s.config.AllowProjectDocs),
 		"--model", req.Policy.Model, "--effort", req.Policy.Effort,
+	}
+	schema := bytes.TrimSpace(req.OutputSchema)
+	if !caps.OutputSchema {
+		schema = nil
+	}
+	if len(schema) > 0 {
+		path := filepath.Join(dirs.StepArtifactDir, "schema.json")
+		if err := writePrivateFile(path, req.OutputSchema); err != nil {
+			return fail(err)
+		}
+		args = append(args, "--output-schema", path)
 	}
 	if req.Session.Action == executor.SessionActionContinue {
 		args = append(args, "--session", req.Session.SessionID)
@@ -199,15 +218,17 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 	if !stream.completed || !validSession {
 		return fail(protocolError("fixture exited without a completed turn and matching session"))
 	}
-	status, report, err := readResult(output)
+	agentOutput, err := readResult(output, schema)
 	if err != nil {
 		return fail(protocolError(err.Error()))
 	}
-	clean := redactor.Reported(report)
-	result.Reported = &clean
-	if status != executor.OutcomeCompleted {
-		return fail(&executor.ExecutionError{Outcome: status, Kind: executor.FailureExecutionError, Message: report.Summary})
+	clean := redactor.AgentOutput(agentOutput)
+	if len(agentOutput.Structured) > 0 && !bytes.Equal(agentOutput.Structured, clean.Structured) {
+		if err := executor.ValidateStructuredOutput(schema, clean.Structured); err != nil {
+			return fail(protocolError("redacted fixture output schema: " + err.Error()))
+		}
 	}
+	result.Output = &clean
 	result.OK, result.Outcome, result.FailureKind = true, executor.OutcomeCompleted, executor.FailureNone
 	return result, nil
 }

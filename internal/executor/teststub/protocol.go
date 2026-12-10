@@ -3,11 +3,12 @@ package teststub
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 // Fixture stdout is JSONL. Usage records are per-step snapshots. A usage
@@ -93,68 +94,26 @@ func (s *eventStream) classify(line string) (executor.Event, bool) {
 	return event, false
 }
 
-const outputSchema = `{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["status", "summary", "files_changed", "commands_run", "risks_or_notes"],
-  "properties": {
-    "status": {"type":"string","enum":["completed","failed","blocked"]},
-    "summary": {"type":"string"},
-    "files_changed": {"type":"array","items":{"type":"string"}},
-    "commands_run": {"type":"array","items":{"type":"string"}},
-    "risks_or_notes": {"type":"array","items":{"type":"string"}},
-    "error_type": {"type":"string"},
-    "error_detail": {"type":"string"}
-  }
-}
-`
-
-func readResult(path string) (executor.OutcomeStatus, executor.ReportedOutcome, error) {
-	var report executor.ReportedOutcome
-	data, err := readPrivateInput(path, 4<<20, true)
+func readResult(path string, schema json.RawMessage) (executor.AgentOutput, error) {
+	const maxOutputBytes = 4 << 20
+	data, err := readPrivateInput(path, maxOutputBytes, true)
 	if err != nil {
-		return "", report, errors.New("fixture output.json must be a bounded, private regular file")
+		return executor.AgentOutput{}, errors.New("fixture output.json must be a bounded, private regular file")
 	}
-	var result struct {
-		Status       executor.OutcomeStatus `json:"status"`
-		Summary      string                 `json:"summary"`
-		FilesChanged []*string              `json:"files_changed"`
-		CommandsRun  []*string              `json:"commands_run"`
-		RisksOrNotes []*string              `json:"risks_or_notes"`
-		ErrorType    string                 `json:"error_type"`
-		ErrorDetail  string                 `json:"error_detail"`
-	}
-	if err := registry.DecodeConfig(data, &result); err != nil {
-		return "", report, errors.New("fixture output.json must contain a single result object")
-	}
-	switch result.Status {
-	case executor.OutcomeCompleted, executor.OutcomeFailed, executor.OutcomeBlocked:
-	default:
-		return "", report, errors.New("fixture output.json has a missing or invalid status")
-	}
-	if strings.TrimSpace(result.Summary) == "" {
-		return "", report, errors.New("fixture output.json requires a summary")
-	}
-	report.Summary, report.ErrorType, report.ErrorDetail = result.Summary, result.ErrorType, result.ErrorDetail
-	for _, field := range []struct {
-		source []*string
-		dest   *[]string
-	}{
-		{result.FilesChanged, &report.FilesChanged},
-		{result.CommandsRun, &report.CommandsRun},
-		{result.RisksOrNotes, &report.RisksOrNotes},
-	} {
-		if field.source == nil {
-			return "", report, errors.New("fixture output.json requires arrays for files_changed, commands_run, and risks_or_notes")
+	if len(schema) == 0 {
+		if !utf8.Valid(data) || strings.TrimSpace(string(data)) == "" {
+			return executor.AgentOutput{}, errors.New("fixture output.json must contain non-empty UTF-8 text")
 		}
-		for _, entry := range field.source {
-			if entry == nil {
-				return "", report, errors.New("fixture output.json result arrays must contain only strings")
-			}
-			*field.dest = append(*field.dest, *entry)
-		}
+		return executor.AgentOutput{Text: string(data)}, nil
 	}
-	return result.Status, report, nil
+	payload, err := executor.ValidateJSONPayload(data, maxOutputBytes)
+	if err != nil {
+		return executor.AgentOutput{}, fmt.Errorf("fixture structured output format: %w", err)
+	}
+	if err := executor.ValidateStructuredOutput(schema, payload); err != nil {
+		return executor.AgentOutput{}, fmt.Errorf("fixture structured output schema: %w", err)
+	}
+	return executor.AgentOutput{Structured: payload}, nil
 }
 
 func protocolError(message string) *executor.ExecutionError {

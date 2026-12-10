@@ -417,11 +417,9 @@ func TestRedactorAndEnvironmentNames(t *testing.T) {
 	}
 	r := NewRedactor(env)
 	const message = "example-long / example"
-	report := ReportedOutcome{Summary: message, CommandsRun: []string{message}, ErrorDetail: message}
-	got := r.Reported(report)
 	const want = "[REDACTED] / [REDACTED]"
-	if got.Summary != want || got.CommandsRun[0] != want || got.ErrorDetail != want || report.CommandsRun[0] != message {
-		t.Fatalf("unexpected sanitized report: %+v", got)
+	if got := r.AgentOutput(AgentOutput{Text: message}); got.Text != want || got.Structured != nil {
+		t.Fatalf("unexpected sanitized output: %+v", got)
 	}
 	if got := strings.Join(NonSensitiveEnvNames(env), ","); got != "HOME,PATH" {
 		t.Fatalf("environment names = %q", got)
