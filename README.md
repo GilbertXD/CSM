@@ -1,8 +1,8 @@
 # CSM
 
-CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. Select the Codex CLI Executor or Daphnis CLI Executor for real Builder work, or the Fake Executor to exercise a simulated Builder subprocess. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier defaults to mock mode. Command mode runs trusted local commands without a model.
+CSM coordinates planning, building, verification, and review through an Eino graph. All roles use mock agents by default. The Fake Executor (`fake`) is the sole built-in executor and exercises a simulated Builder subprocess. CSM ships with zero built-in real executors. Antigravity (`agy`) can act as the external Planner and Reviewer. The Verifier defaults to mock mode. Command mode runs trusted local commands without a model.
 
-CSM P7c uses `StorageSchemaVersion = 8`, `GraphVersion = "csm-p7c-v1"`, and `SkillProtocolVersion = "p7c"`. Runs from schemas `1` through `7` remain visible in `csm runs list` with `compatible: false`. Status, resume, and recovery reject those runs. Start a new run after upgrading from those schemas.
+CSM M01.1 uses `StorageSchemaVersion = 9`, `GraphVersion = "csm-m01-v1"`, and `SkillProtocolVersion = "m01.1"`. Run directories from schemas `1` through `8`, including P7c (`csm-p7c-v1`), stay on disk and appear in `csm runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run after upgrading from those schemas.
 
 ## Install or update
 
@@ -38,10 +38,10 @@ Use the same `PATH` in the shell or environment that launches Antigravity, then 
 command -v csm
 csm version
 csm help --json
-csm executors inspect codex
+csm executors inspect fake
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "p7c"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.1"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -81,24 +81,18 @@ csm
 
 ## Configure executor defaults
 
-CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. A missing default file uses built-in defaults. The file supplies defaults for new runs. Start with `csm config init`, which creates a private template and refuses to replace an existing file. Executor registry entries define each section and its flags, including the legacy `codex` section and `--codex-*` overrides.
+CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. A missing default file uses built-in defaults. The file supplies defaults for new runs. Start with `csm config init`, which creates a private template and refuses to replace an existing file. Executor registry entries define their configuration sections and flags. CSM rejects settings for unregistered executors.
 
 ```sh
 csm config init
 csm config show
 csm config validate
 csm executors list
-csm executors inspect codex
-csm executors check codex --workspace "$PWD" --codex-preflight=false
+csm executors inspect fake
+csm executors check fake --workspace "$PWD"
 ```
 
-Use `config show` to see the resolved paths, sources, and non-sensitive settings. Use `config validate --config <file>` to check JSON, supported fields, executor settings, timeouts, and proxy URLs without embedded credentials. Discover config keys with `csm help --json`. See the [Codex runtime configuration example](docs/architecture.md#runtime-configuration).
-
-Codex resolves from a configured binary path, `PATH`, or the macOS desktop app when available. Supply `OPENAI_API_KEY` in the environment or let Codex use an isolated copy of `~/.codex/auth.json`. Set an alternate source file with `--codex-auth-source` or the `codex.auth_source` config key. Credential contents belong in the environment or auth file.
-
-The config commands use local checks. Readiness can also test upstream connectivity when preflight is enabled. `live_auth_verified: false` means live authentication, token validity, and quota remain unverified. Codex tools run with `workspace-write`, approval mode `never`, and tool network isolation. The Codex CLI itself connects to the model service.
-
-Daphnis resolves from a configured binary path (`--daphnis-bin`), `PATH`, or `~/.local/bin/daphnis`. Supply the active provider's API key via an environment variable (`DEEPSEEK_API_KEY`, `MIMO_API_KEY`, or `--auth-env-var`), or let CSM copy a provider-filtered `0600` subset of `~/.daphnis/.env` (or `--daphnis-auth-source`) into the isolated session home. Unrelated vendor keys are excluded from the copied `.env` and child environment. Daphnis does **not** provide an OS-level filesystem sandbox (`native_sandbox: false`, `sandbox_mode: "none"`) or OS tool network isolation (`network_isolation: false`, `approval_mode: "full"`), and fails closed if a run requires either. Built-in web search/fetch tools are disabled by default (`--no-web`). See [Daphnis CLI Executor](docs/architecture.md#daphnis-cli-executor) for its capability matrix and live-verification status.
+Use `config show` to see the resolved paths, sources, and non-sensitive settings. Use `config validate --config <file>` to check JSON, supported fields, executor settings, timeouts, and proxy URLs without embedded credentials. Discover config keys with `csm help --json`.
 
 ## Builder CLI compatibility
 
@@ -119,12 +113,10 @@ The pre-launch check leaves a time-of-check to time-of-use (TOCTOU) window betwe
 
 ## Manage Builder instances
 
-Create named instances to use separate models, reasoning effort, proxies, auth sources, and skills with the same executor.
+Create named instances to save separate configurations for the same executor.
 
 ```sh
-csm instances create --name dev --executor codex \
-  --builder-model "$CSM_DEV_MODEL" --builder-effort high \
-  --auth-env-var CSM_DEV_API_KEY --codex-https-proxy http://proxy.example:8080
+csm instances create --name dev --executor fake
 csm instances list
 csm instances inspect dev
 csm instances check dev --workspace "$PWD" --preflight=false
@@ -133,19 +125,19 @@ csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"
 
 Instances live under `~/.csm/instances/<name>/`. Pass `--instances-dir <directory>` to use a different root. Edit the instance's `config.json` to change its settings, then run `instances check`. Store only auth environment variable names or file references in the definition. `instances remove dev` checks the run directory selected by `--state-dir`, `CSM_STATE_DIR`, or the default and refuses to remove an instance referenced by an actively locked run.
 
-Use `--skills-dir <directory>` on create to import and enable skills, or enable `resources.skills_enabled` and install them under the instance's `skills/<skill-name>/` directory. Each skill needs a `SKILL.md` with YAML `name` and `description` frontmatter. Use regular files for supporting material. CSM copies and verifies skills from the run snapshot into the isolated Codex session home, so the Builder only receives the selected instance's managed skills and Codex's bundled skills there.
+Managed skills require an executor that supports them. For those executors, `--skills-dir <directory>` imports and enables skills during instance creation. Each skill needs a `SKILL.md` with YAML `name` and `description` frontmatter. CSM snapshots enabled skills into the run directory and verifies their digests. Fake rejects managed skills.
 
-Use `--mcp-file <file>` to attach a schema v1 `mcp.json` declaration. It supports `stdio` and `http` server descriptions and environment variable names in `env_vars`. Credential values and URLs with embedded credentials are rejected. Codex and Fake have `managed_mcp: false` and reject enabling MCP before execution. Daphnis supports `managed_mcp: true` but keeps it disabled by default (`allow_managed_mcp: false`, `mcp_enabled: false`, `--no-mcp`): enabling it requires explicitly setting both `--mcp-enabled` and `--daphnis-allow-managed-mcp` (`allow_managed_mcp: true`), and `http` MCP servers also require `--builder-network-access`. Enabled Daphnis MCP servers execute with host user privileges without OS filesystem sandbox or network isolation.
+Use `--mcp-file <file>` to attach a schema v1 `mcp.json` declaration. It supports `stdio` and `http` server descriptions and environment variable names in `env_vars`. Credential values and URLs with embedded credentials are rejected. Fake accepts MCP declarations for inspection and rejects requests to enable MCP execution.
 
 When starting a run, mandatory executor security policy takes precedence over explicit CLI settings, the instance definition, global config defaults, and executor defaults in that order. `--builder-instance` selects the executor and implies executor mode. CSM saves the effective configuration, auth references, and SHA-256 resource manifest before starting the graph. Resume reads those run-local snapshots even after the original instance changes or is removed. Integrity failures prevent resume.
 
 ## Start and resume a run
 
-Select a workspace with `--workspace`. Real executors default to `worktree` inside a Git repository and require explicit `--workspace-mode direct` for a non-Git directory. Fake and mock Builders default to `direct`. Fake supports explicit `--workspace-mode worktree` on a Git repository with at least one commit. Mock Builders reject worktree mode.
+Select a workspace with `--workspace`. Fake and mock Builders default to `direct`. Fake supports explicit `--workspace-mode worktree` on a Git repository with at least one commit. Mock Builders reject worktree mode.
 
 With Git on `PATH`, CSM creates `<run_dir>/worktree` on branch `csm/<run_id>` from the source repository's committed `HEAD`. CSM leaves the source checkout's files and index alone. If that checkout is dirty, CSM warns on stderr and reports `main_repo_dirty_at_start` and `main_repo_dirty_count`. The new checkout starts with committed content. Worktree creation requires a committed `HEAD`.
 
-Try the mock workflow or simulated Fake Executor before using a real Builder.
+Use the mock workflow to exercise graph behavior or Fake to exercise the Builder subprocess.
 
 ```sh
 csm run --task "Simulate adding a health check" --mock-scenario verify_rework
@@ -161,7 +153,7 @@ csm run --task "Simulate a flaky check" \
 
 Script keys are `planner`, `builder`, `verifier`, and `reviewer`. Each accepts `delay_ms`, `default_outcome`, and ordered `calls`. Each call can set `delay_ms`, `outcome`, or `error`. Planner and Builder success uses `success`. The Verifier uses `pass` and `fail`, and the Reviewer uses `approve`, `revise`, and `replan`.
 
-To use a Codex Builder with external `agy` roles, select the workspace and role modes on the initial run.
+To use a Fake Builder instance with external `agy` roles, select the workspace and role modes on the initial run.
 
 ```sh
 csm run --run-id health-check --task "Add a health check" \
@@ -271,10 +263,8 @@ Structured commands write a single JSON response to stdout. Workflow diagnostics
 
 ```sh
 go test -race -count=1 ./...
-go test -tags codexsmoke -c -o /dev/null ./internal/executor/codex
-go test -tags daphnissmoke -c -o /dev/null ./internal/executor/daphnis
 go vet ./...
 go build ./cmd/csm
 ```
 
-The regular suite uses offline fixtures and a local Git CLI for worktree tests. The tagged commands above compile the optional Codex and Daphnis real smoke tests without running them. [Architecture](docs/architecture.md).
+The regular suite uses offline fixtures and a local Git CLI for worktree tests. The CLI tests inject a non-simulated executor to exercise real subprocess behavior with controlled fixtures. [Architecture](docs/architecture.md).

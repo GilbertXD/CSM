@@ -10,12 +10,12 @@ import (
 func TestBuiltins(t *testing.T) {
 	r := NewRegistry()
 	names := r.Names()
-	if len(names) == 0 || !slices.IsSorted(names) {
-		t.Fatalf("built-in executor names must be non-empty and sorted: %v", names)
+	if want := []string{"fake"}; !slices.Equal(names, want) {
+		t.Fatalf("built-in executor names = %v, want %v", names, want)
 	}
-	for _, required := range []string{"codex", "daphnis", "fake"} {
-		if !slices.Contains(names, required) {
-			t.Fatalf("missing required built-in executor %q in %v", required, names)
+	for _, removed := range []string{"codex", "daphnis"} {
+		if _, ok := r.Lookup(removed); ok {
+			t.Errorf("removed executor %q is registered", removed)
 		}
 	}
 	list := r.List()
@@ -30,6 +30,9 @@ func TestBuiltins(t *testing.T) {
 			t.Fatalf("registry Lookup failed for listed executor %q", reg.Name)
 		}
 		t.Run(reg.Name, func(t *testing.T) {
+			if !reg.Simulated {
+				t.Errorf("built-in executor %q must be simulated", reg.Name)
+			}
 			config, err := reg.ValidateConfig(reg.DefaultConfig())
 			if err != nil {
 				t.Fatal(err)

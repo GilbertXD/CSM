@@ -7,10 +7,10 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 ## Verify the installed CLI
 
-Run `csm version` first. This skill expects `skill_protocol_version: "p7c"`, storage schema `8`, and graph `csm-p7c-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+Run `csm version` first. This skill expects `skill_protocol_version: "m01.1"`, storage schema `9`, and graph `csm-m01-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
-- Use `csm executors inspect codex` or `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
+- The simulated `fake` is the sole built-in executor. Use `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
 - Do not read CSM source or inspect binary strings to guess CLI options. Use the installed CLI's help and inspection responses.
 - Capture stdout, stderr, and exit status separately. Parse structured commands as JSON even when they exit nonzero. Use the error code and diagnostics when available.
 
@@ -24,9 +24,9 @@ Managed skills live under the instance's `skills/<skill-name>/SKILL.md` and are 
 
 ## Start or find a run
 
-Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Schemas 1 through 7 remain visible in `runs list` with `compatible: false`. Start a new run for the current protocol.
+Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Run directories for schemas 1 through 8, including P7c (`csm-p7c-v1`), stay on disk and appear in `runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run for the current protocol.
 
-To start a real Codex Builder with `agy` as Planner and Reviewer, select the existing workspace and keep the resulting run ID.
+To use a named Fake Builder instance with `agy` as Planner and Reviewer, select the existing workspace and keep the resulting run ID.
 
 ```sh
 csm run --task "Implement the requested change" --run-id feature-run \
@@ -36,7 +36,7 @@ csm run --task "Implement the requested change" --run-id feature-run \
 
 Replace `dev` with the selected instance name. Use only the external role modes the user requests. Omitted roles default to mock. Choose `--builder-executor fake` for simulated subprocess work, or use `csm run --task <requirement>` for a wholly mock workflow.
 
-Real executors default to `worktree` when `--workspace` is inside a Git repository. Use explicit `--workspace-mode direct` for a real executor outside Git. Fake and a mock Builder default to `direct`. Fake accepts explicit `--workspace-mode worktree` on a repository with a commit, and a mock Builder rejects it.
+Fake and a mock Builder default to `direct`. Fake accepts explicit `--workspace-mode worktree` on a repository with a commit, and a mock Builder rejects it.
 
 CSM creates `<run_dir>/worktree` on `csm/<run_id>` from the source repository's committed `HEAD`. Worktree mode requires Git and a committed base. CSM warns on stderr about source edits and records `main_repo_dirty_at_start` and `main_repo_dirty_count`. The new checkout contains the committed files. A Git worktree provides a separate checkout and shares Git data. It provides no OS sandbox, and executors with host access can still read and write source and host files.
 

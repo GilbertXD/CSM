@@ -17,6 +17,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/builtins"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/executor/teststub"
 )
 
 const (
@@ -25,9 +26,32 @@ const (
 	mcpText   = `{"schema_version":1,"servers":{"z-local":{"transport":"stdio","command":"fixture","args":["--port","3000"],"env_vars":["SERVICE_API_KEY"]},"a-http":{"transport":"http","url":"https://mcp.example.invalid/v1","env_vars":["MCP_ACCESS_TOKEN"]}}}`
 )
 
+func newTestRegistry(t *testing.T) *registry.Registry {
+	t.Helper()
+	reg := builtins.NewRegistry()
+	if err := reg.Register(teststub.Registration()); err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+func TestProductionRegistryRejectsUnregisteredExecutors(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "instances"), builtins.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"codex", "daphnis", teststub.Name} {
+		err := store.Create(Definition{Name: name, Executor: name}, CreateOptions{})
+		if err == nil || !strings.Contains(err.Error(), "unknown instance executor") {
+			t.Errorf("Create with executor %q returned %v", name, err)
+		}
+	}
+	checkAbsent(t, store.Dir())
+}
+
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	store, err := New(filepath.Join(t.TempDir(), "instances"), builtins.NewRegistry())
+	store, err := New(filepath.Join(t.TempDir(), "instances"), newTestRegistry(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +111,7 @@ func TestCreateAtomicAndInspectReadOnly(t *testing.T) {
 	const secret = "private-auth-material-fixture"
 	t.Setenv("BUILDER_AUTH_TOKEN", secret)
 
-	store, err := New("", builtins.NewRegistry())
+	store, err := New("", newTestRegistry(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +127,7 @@ func TestCreateAtomicAndInspectReadOnly(t *testing.T) {
 	decl := filepath.Join(t.TempDir(), "declaration.json")
 	writeFile(t, decl, mcpText)
 	def := Definition{
-		Name: "dev", Executor: "codex", Description: "Isolated development Builder",
+		Name: "dev", Executor: teststub.Name, Description: "Isolated development Builder",
 		Policy:         Policy{Model: "test-model", Effort: "medium", SandboxMode: "workspace-write", RequireNativeSandbox: true},
 		Auth:           registry.AuthSelector{EnvVar: "BUILDER_AUTH_TOKEN"},
 		ExecutorConfig: json.RawMessage(`{"preflight_enabled":true,"proxy":{"https_proxy":"http://proxy.invalid"}}`),
@@ -195,7 +219,7 @@ func TestRejectUnsafeDefinitions(t *testing.T) {
 		{"traversal", func(d *Definition) { d.Name = "../out" }, "safe direct-child"},
 		{"hidden", func(d *Definition) { d.Name = ".system" }, "safe direct-child"},
 		{"unknown executor", func(d *Definition) { d.Executor = "invalid" }, "unknown instance executor"},
-		{"unknown config key", func(d *Definition) { d.ExecutorConfig = json.RawMessage(`{"token":"secret"}`) }, "invalid codex executor configuration"},
+		{"unknown config key", func(d *Definition) { d.ExecutorConfig = json.RawMessage(`{"token":"secret"}`) }, "invalid stub executor configuration"},
 		{"unsupported role", func(d *Definition) { d.Roles = []string{"planner"} }, "builder role"},
 		{"sandbox override", func(d *Definition) { d.Policy.SandboxMode = "danger-full-access" }, "sandbox mode"},
 		{"network override", func(d *Definition) { d.Policy.NetworkAccess = true }, "network isolation"},
@@ -207,7 +231,7 @@ func TestRejectUnsafeDefinitions(t *testing.T) {
 		{"skills unsupported", func(d *Definition) { d.Executor = "fake"; d.Resources.SkillsEnabled = true }, "managed skills"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			def := Definition{Name: "dev", Executor: "codex"}
+			def := Definition{Name: "dev", Executor: teststub.Name}
 			tc.alter(&def)
 			err := store.Create(def, CreateOptions{})
 			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "secret") {
@@ -256,7 +280,7 @@ func TestEditedMCPEnabledFailsClosed(t *testing.T) {
 	store := newStore(t)
 	decl := filepath.Join(t.TempDir(), "mcp.json")
 	writeFile(t, decl, mcpText)
-	if err := store.Create(Definition{Name: "dev", Executor: "codex"}, CreateOptions{MCPFile: decl}); err != nil {
+	if err := store.Create(Definition{Name: "dev", Executor: teststub.Name}, CreateOptions{MCPFile: decl}); err != nil {
 		t.Fatal(err)
 	}
 	config := filepath.Join(store.Dir(), "dev", configFileName)
@@ -318,7 +342,7 @@ func TestUnsafeSkillsAreRejectedBeforePublication(t *testing.T) {
 			source := t.TempDir()
 			privateDir(t, filepath.Join(source, "example"))
 			tc.build(t, source)
-			err := store.Create(Definition{Name: "invalid", Executor: "codex", Resources: Resources{SkillsEnabled: true}}, CreateOptions{SkillsDir: source})
+			err := store.Create(Definition{Name: "invalid", Executor: teststub.Name, Resources: Resources{SkillsEnabled: true}}, CreateOptions{SkillsDir: source})
 			if err == nil {
 				t.Fatal("unsafe skill source accepted")
 			}
@@ -334,7 +358,7 @@ func TestSnapshotToRunIsIndependentAndVerifiesContents(t *testing.T) {
 	source, files := makeSkillSource(t)
 	decl := filepath.Join(t.TempDir(), "mcp.json")
 	writeFile(t, decl, mcpText)
-	def := Definition{Name: "dev", Executor: "codex", Resources: Resources{SkillsEnabled: true}}
+	def := Definition{Name: "dev", Executor: teststub.Name, Resources: Resources{SkillsEnabled: true}}
 	if err := store.Create(def, CreateOptions{SkillsDir: source, MCPFile: decl}); err != nil {
 		t.Fatal(err)
 	}

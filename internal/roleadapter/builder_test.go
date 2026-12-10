@@ -255,7 +255,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 
 func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	t.Helper()
-	store, err := storage.New(t.TempDir(), "csm-p7c-v1")
+	store, err := storage.New(t.TempDir(), "csm-m01-v1")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 8
+	StorageSchemaVersion = 9
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -692,7 +692,7 @@ func validateMetadataVersion(run RunMetadata, graphVersion string) error {
 		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
 	switch run.GraphVersion {
-	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1", "csm-p7b-v1":
+	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1":
 		return fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
 	}
 	return nil

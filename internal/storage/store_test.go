@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	testGraphVersion = "csm-p7c-v1"
+	testGraphVersion = "csm-m01-v1"
 	testRunID        = "Run_1"
 )
 
@@ -269,7 +269,7 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 8)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 9)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
@@ -277,14 +277,14 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 8)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 8)"},
-		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 8)"},
-		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 8)"},
-		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-p7c-v1")`},
-		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-p7c-v1")`},
-		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-p7c-v1")`},
-		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-p7c-v1")`},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 9)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 9)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 9)"},
+		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 9)"},
+		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-m01-v1")`},
+		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-m01-v1")`},
+		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-m01-v1")`},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-m01-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -340,7 +340,7 @@ func TestTraceSupportsLongEvents(t *testing.T) {
 }
 
 func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
-	for _, version := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p7b-v1"} {
+	for _, version := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p7b-v1", "csm-p7c-v1"} {
 		t.Run(version, func(t *testing.T) {
 			store, _ := createTestRun(t)
 			savePaused(t, store)
@@ -360,25 +360,46 @@ func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
 }
 
 func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
-	for version := 1; version <= 7; version++ {
+	for version := 1; version <= 8; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			store, _ := createTestRun(t)
 			savePaused(t, store)
-			changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = version })(t, store)
+			graph := testGraphVersion
+			if version == 8 {
+				graph = "csm-p7c-v1"
+			}
+			changeMetadata(func(run *RunMetadata) {
+				run.StorageSchemaVersion = version
+				run.GraphVersion = graph
+			})(t, store)
+			before := runFiles(t, store)
 			list, err := store.ListRuns(ListRunsOptions{})
 			if err != nil || len(list.Runs) != 1 {
 				t.Fatalf("legacy run listing = %+v, %v", list, err)
 			}
 			item := list.Runs[0]
-			if item.Compatible || !item.Readable || item.StorageSchemaVersion != version ||
-				!strings.Contains(item.Error, "incompatible storage schema") {
+			want := fmt.Sprintf("incompatible storage schema version %d (expected 9)", version)
+			if item.RunID != testRunID || item.Compatible || !item.Readable || item.StorageSchemaVersion != version ||
+				item.GraphVersion != graph || !strings.Contains(item.Error, want) {
 				t.Fatalf("legacy list entry = %+v", item)
 			}
-			if _, err := store.LoadStatus(testRunID); err == nil {
-				t.Fatal("legacy run returned status")
+			if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("LoadStatus error = %v, want %q", err, want)
 			}
-			if _, err := store.ValidateForResume(testRunID, testGraphVersion); err == nil {
-				t.Fatal("legacy run could resume")
+			if _, err := store.ValidateForResume(testRunID, testGraphVersion); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("ValidateForResume error = %v, want %q", err, want)
+			}
+			if _, _, err := store.AssessRecovery(t.Context(), testRunID); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("AssessRecovery error = %v, want %q", err, want)
+			}
+			if _, err := store.RecoverToPause(testRunID, "test recovery", ""); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("RecoverToPause error = %v, want %q", err, want)
+			}
+			if _, err := store.RecoverAbort(testRunID, "test recovery", nil); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("RecoverAbort error = %v, want %q", err, want)
+			}
+			if after := runFiles(t, store); !reflect.DeepEqual(before, after) {
+				t.Error("listing and rejected operations changed the legacy run")
 			}
 		})
 	}
@@ -391,7 +412,7 @@ func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
 		t.Fatal(err)
 	}
 	paused, err := store.ValidateForResume(testRunID, testGraphVersion)
-	if err != nil || paused.Metadata.StorageSchemaVersion != 8 || paused.CodeCheckpoints == nil ||
+	if err != nil || paused.Metadata.StorageSchemaVersion != 9 || paused.CodeCheckpoints == nil ||
 		paused.CodeCheckpoints.LastActiveCheckpoint() != nil {
 		t.Fatalf("base code checkpoint snapshot = %+v, %v", paused, err)
 	}
@@ -1230,7 +1251,7 @@ func TestVerificationReportAndConfigIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, err := store.LoadStatus(testRunID)
-	if err != nil || snapshot.Metadata.StorageSchemaVersion != 8 || snapshot.Metadata.NextVerifySeq != 2 ||
+	if err != nil || snapshot.Metadata.StorageSchemaVersion != 9 || snapshot.Metadata.NextVerifySeq != 2 ||
 		snapshot.Metadata.LastVerification == nil || *snapshot.Metadata.LastVerification != ref {
 		t.Fatalf("verification state %+v: %v", snapshot.Metadata, err)
 	}

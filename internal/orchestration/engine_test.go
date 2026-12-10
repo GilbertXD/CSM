@@ -6,8 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -279,6 +284,63 @@ func TestEinoImportBoundary(t *testing.T) {
 			if isEino && pkg.ImportPath != module+"orchestration" || (inExecutor || inWorkspace) && isWorkflow {
 				t.Errorf("%s imports %s", pkg.ImportPath, imported)
 			}
+		}
+	}
+}
+
+func TestProductionExecutorDependencyBoundary(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-buildvcs=false", "-deps", "./cmd/csm")
+	cmd.Dir = "../.."
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list -deps ./cmd/csm failed: %v\n%s", err, &stderr)
+	}
+	const executorPrefix = "github.com/GilbertXD/CSM/internal/executor/"
+	for _, path := range strings.Fields(string(output)) {
+		relative, ok := strings.CutPrefix(path, executorPrefix)
+		if !ok {
+			continue
+		}
+		name, _, _ := strings.Cut(relative, "/")
+		switch name {
+		case "codex", "daphnis", "teststub":
+			t.Errorf("cmd/csm depends on %s", path)
+		}
+	}
+}
+
+func TestNoTestSkips(t *testing.T) {
+	for _, dir := range []string{"cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join("..", "..", dir), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() || filepath.Ext(path) != ".go" {
+				return nil
+			}
+			files := token.NewFileSet()
+			source, err := parser.ParseFile(files, path, nil, parser.SkipObjectResolution)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(source, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if ok {
+					if selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+						switch selector.Sel.Name {
+						case "Skip", "Skipf", "SkipNow":
+							t.Errorf("%s calls %s", files.Position(call.Pos()), selector.Sel.Name)
+						}
+					}
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
 }
