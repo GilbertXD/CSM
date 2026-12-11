@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 )
@@ -18,12 +17,10 @@ func registration(name string) Registration {
 		SecurityDefaults:    executor.SecurityBoundary{Notes: []string{"sandbox settings"}},
 		ConfigSchema:        map[string]string{"example": "original"},
 		UnsupportedPolicies: []string{"MCP"},
-		Flags:               []FlagOption{{Name: "example-timeout", Default: time.Second}},
 		VersionSupport:      VersionSupport{VerifiedVersions: []string{"1.2.3"}, IncompatibleVersions: []string{"1.0.0"}},
 		ProbeVersion:        func(context.Context, json.RawMessage) CLIVersionReport { return CLIVersionReport{} },
 		DefaultConfig:       func() json.RawMessage { return json.RawMessage(`{}`) },
 		ValidateConfig:      func(raw json.RawMessage) (json.RawMessage, error) { return raw, nil },
-		ApplyFlagOverrides:  func(raw json.RawMessage, _ map[string]any) (json.RawMessage, error) { return raw, nil },
 		InspectLocal:        func(json.RawMessage, AuthSelector) LocalInspection { return LocalInspection{} },
 		Check:               func(context.Context, CheckRequest) ReadinessReport { return ReadinessReport{} },
 		Build:               func(json.RawMessage, BuildOptions) (executor.Executor, error) { return nil, nil },
@@ -33,6 +30,8 @@ func registration(name string) Registration {
 func TestRegistry(t *testing.T) {
 	var reg Registry
 	alpha := registration("alpha")
+	alpha.Source = "plugin"
+	alpha.Plugin = &PluginMetadata{PluginVersion: "1.0.0"}
 	if err := reg.Register(registration("zeta")); err != nil {
 		t.Fatal(err)
 	}
@@ -45,20 +44,22 @@ func TestRegistry(t *testing.T) {
 	if items := reg.List(); len(items) != 2 || items[0].Name != "alpha" || items[1].Name != "zeta" {
 		t.Fatalf("unexpected registry listing: %+v", items)
 	}
+	alpha.Plugin.PluginVersion = "9.0.0"
 	alpha.ConfigSchema["example"] = "mutated"
 	alpha.VersionSupport.VerifiedVersions[0] = "8.0.0"
 	saved, ok := reg.Lookup("alpha")
-	if !ok || saved.ConfigSchema["example"] != "original" || saved.VersionSupport.VerifiedVersions[0] != "1.2.3" {
+	if !ok || saved.Source != "plugin" || saved.Plugin == nil || saved.Plugin.PluginVersion != "1.0.0" ||
+		saved.ConfigSchema["example"] != "original" || saved.VersionSupport.VerifiedVersions[0] != "1.2.3" {
 		t.Fatal("registry retained mutable caller metadata")
 	}
 	saved.SecurityDefaults.Notes[0] = "changed"
 	saved.UnsupportedPolicies[0] = "changed"
-	saved.Flags[0].Default = false
+	saved.Plugin.PluginVersion = "2.0.0"
 	saved.ConfigSchema["example"] = "changed"
 	saved.VersionSupport.IncompatibleVersions[0] = "6.0.0"
 	listed := reg.List()[0]
 	if listed.SecurityDefaults.Notes[0] != "sandbox settings" ||
-		listed.UnsupportedPolicies[0] != "MCP" || listed.Flags[0].Default != time.Second ||
+		listed.UnsupportedPolicies[0] != "MCP" || listed.Plugin.PluginVersion != "1.0.0" ||
 		listed.ConfigSchema["example"] != "original" || listed.VersionSupport.IncompatibleVersions[0] != "1.0.0" {
 		t.Fatal("registry exposed mutable metadata")
 	}
@@ -79,7 +80,6 @@ func TestRejectInvalidRegistration(t *testing.T) {
 	for _, omit := range []func(*Registration){
 		func(r *Registration) { r.DefaultConfig = nil },
 		func(r *Registration) { r.ValidateConfig = nil },
-		func(r *Registration) { r.ApplyFlagOverrides = nil },
 		func(r *Registration) { r.InspectLocal = nil },
 		func(r *Registration) { r.Check = nil },
 		func(r *Registration) { r.Build = nil },
@@ -129,6 +129,27 @@ func TestDecodeConfig(t *testing.T) {
 	for _, input := range []string{"", "null", "[]", `{} {}`, `{"Value":"secret"}`, `{"value":"secret","value":"duplicate"}`} {
 		if err := DecodeConfig(json.RawMessage(input), &cfg); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Errorf("invalid input accepted or leaked: %q (%v)", input, err)
+		}
+	}
+}
+
+func TestValidateStaticConfig(t *testing.T) {
+	reg := Registration{ConfigSchema: map[string]string{"options.limit": "int64", "value": "number", "description": "descriptive hint"}}
+	for _, tc := range []struct {
+		json  string
+		valid bool
+	}{
+		{`{"options":{"limit":9007199254740993},"value":1e999999,"description":true}`, true},
+		{`{}`, true},
+		{`{"options":{"limit":"secret-value"}}`, false},
+		{`{"options":{"limit":4.5}}`, false},
+		{`{"options":[1]}`, false},
+		{`{"options":{"limit":1,"limit":2}}`, false},
+		{`null`, false},
+	} {
+		err := reg.ValidateStaticConfig(json.RawMessage(tc.json))
+		if (err == nil) != tc.valid || (err != nil && strings.Contains(err.Error(), "secret-value")) {
+			t.Errorf("ValidateStaticConfig = %v, valid = %t", err, tc.valid)
 		}
 	}
 }

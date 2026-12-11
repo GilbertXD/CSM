@@ -2,13 +2,10 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -74,13 +71,16 @@ func (app application) runInstances(ctx context.Context, action string, flags *f
 			return commandError(stdout, stderr, "instance_remove", err.Error())
 		}
 		return reportJSON(stdout, stderr, map[string]string{"removed": name})
+	case "check":
+		inspection, err := store.InspectStatic(name)
+		if err != nil {
+			return commandError(stdout, stderr, "instance_inspect", err.Error())
+		}
+		return app.checkInstance(ctx, inspection, flags, stdout, stderr)
 	default:
 		inspection, err := store.Inspect(name)
 		if err != nil {
 			return commandError(stdout, stderr, "instance_inspect", err.Error())
-		}
-		if action == "check" {
-			return app.checkInstance(ctx, inspection, flags, stdout, stderr)
 		}
 		reg, ok := app.registry.Lookup(inspection.Executor)
 		if !ok {
@@ -100,12 +100,9 @@ func (app application) createInstance(store *instance.Store, flags *flag.FlagSet
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_arguments", err.Error())
 	}
-	config, err := instanceConfigInput(flagValue[string](flags, "executor-config"))
+	config, err := executorConfigInput(flagValue[string](flags, "executor-config"))
 	if err == nil {
 		config, err = reg.ValidateConfig(config)
-	}
-	if explicit := executorFlagValues(reg, flags); err == nil && len(explicit) != 0 {
-		config, err = reg.ApplyFlagOverrides(config, explicit)
 	}
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_config", err.Error())
@@ -135,21 +132,6 @@ func (app application) createInstance(store *instance.Store, flags *flag.FlagSet
 	return reportJSON(stdout, stderr, map[string]string{"name": name, "executor": reg.Name})
 }
 
-func instanceConfigInput(source string) (json.RawMessage, error) {
-	source = strings.TrimSpace(source)
-	if source == "" {
-		return json.RawMessage("{}"), nil
-	}
-	if strings.HasPrefix(source, "{") || json.Valid([]byte(source)) {
-		return json.RawMessage(source), nil
-	}
-	data, err := os.ReadFile(source)
-	if err != nil {
-		return nil, errors.New("cannot read --executor-config as a JSON object or file")
-	}
-	return data, nil
-}
-
 func (app application) checkInstance(ctx context.Context, inspection instance.Inspection, flags *flag.FlagSet, stdout, stderr io.Writer) int {
 	reg, err := app.selectedRegistration(inspection.Executor)
 	if err != nil {
@@ -163,7 +145,7 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 		cfg, _, err := app.loadRuntimeConfig(flags)
 		req.ConfigError = err
 		if err == nil {
-			req.Config, req.ConfigError = cfg.executorConfig(reg, inspection.ExecutorConfig, executorFlagValues(reg, flags))
+			req.Config, req.ConfigError = cfg.executorConfig(reg, inspection.ExecutorConfig, flags)
 		}
 	}
 	if req.ConfigError != nil {
@@ -249,8 +231,7 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	if err != nil {
 		return err
 	}
-	explicit := executorFlagValues(reg, flags)
-	raw, err := globals.executorConfig(reg, def.ExecutorConfig, explicit)
+	raw, err := globals.executorConfig(reg, def.ExecutorConfig, flags)
 	if err != nil {
 		return err
 	}
@@ -293,7 +274,7 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		Config: raw, BuildOptions: registry.BuildOptions{InstanceName: req.ExecutorSelection.BuilderInstance, Auth: def.Auth},
 	}
 	if reg.PrepareRun != nil {
-		pinned, err = reg.PrepareRun(pinned, explicit)
+		pinned, err = reg.PrepareRun(ctx, pinned)
 		if err != nil {
 			if executorErrorCode(err, "") == string(executor.FailureBinaryNotFound) {
 				return executorVersionError{"executor_version_probe_failed", err.Error()}
@@ -318,5 +299,8 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	req.ExecutorSelection.BuilderInstance = pinned.InstanceName
 	req.BuilderConfig, req.BuilderAuth, req.BuilderPolicy = pinned.Config, pinned.Auth, workflowPolicy(policy)
 	req.BuilderCLIVersion = version
+	if reg.Plugin != nil {
+		req.BuilderPlugin = pluginSnapshot(reg.Name, *reg.Plugin)
+	}
 	return nil
 }

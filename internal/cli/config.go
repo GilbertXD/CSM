@@ -9,7 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
@@ -128,13 +128,16 @@ func (app application) decodeRuntimeConfig(data []byte, cfg *runtimeConfig) erro
 	}
 	for _, reg := range app.registry.List() {
 		if raw, ok := fields[reg.Name]; ok {
-			normalized, err := reg.ValidateConfig(raw)
-			if err != nil {
-				return fmt.Errorf("invalid %s configuration: %w", reg.Name, err)
+			if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+				return fmt.Errorf("%s executor configuration must be a JSON object", reg.Name)
 			}
-			cfg.Executors[reg.Name] = normalized
+			cfg.Executors[reg.Name] = raw
 			delete(fields, reg.Name)
 		}
+	}
+	for _, diagnostic := range app.pluginDiagnostics {
+		// Keep other executors usable when a configured plugin fails discovery.
+		delete(fields, diagnostic.Name)
 	}
 	if len(fields) != 0 {
 		return errors.New("invalid CSM configuration JSON or unknown field")
@@ -177,28 +180,40 @@ func overlayConfig(base, overrides json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(dst)
 }
 
-func executorFlagValues(reg registry.Registration, flags *flag.FlagSet) map[string]any {
-	values := make(map[string]any)
-	if flags != nil {
-		flags.Visit(func(f *flag.Flag) {
-			if slices.ContainsFunc(reg.Flags, func(option registry.FlagOption) bool { return option.Name == f.Name }) {
-				values[f.Name] = f.Value.(flag.Getter).Get()
-			}
-		})
+func executorConfigInput(source string) (json.RawMessage, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return json.RawMessage("{}"), nil
 	}
-	return values
+	if strings.HasPrefix(source, "{") || json.Valid([]byte(source)) {
+		return json.RawMessage(source), nil
+	}
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return nil, errors.New("cannot read --executor-config as a JSON object or file")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("--executor-config file must contain a JSON object")
+	}
+	return data, nil
 }
 
-func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfig json.RawMessage, explicit map[string]any) (json.RawMessage, error) {
-	raw, err := overlayConfig(reg.DefaultConfig(), cfg.Executors[reg.Name])
-	if err == nil {
-		raw, err = overlayConfig(raw, instanceConfig)
+func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfig json.RawMessage, flags *flag.FlagSet) (json.RawMessage, error) {
+	var explicit json.RawMessage
+	if flags != nil && flagWasSet(flags, "executor-config") {
+		var err error
+		explicit, err = executorConfigInput(flagValue[string](flags, "executor-config"))
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err == nil && len(explicit) != 0 {
-		raw, err = reg.ApplyFlagOverrides(raw, explicit)
-	}
-	if err != nil {
-		return nil, err
+	raw := reg.DefaultConfig()
+	for _, layer := range []json.RawMessage{cfg.Executors[reg.Name], instanceConfig, explicit} {
+		var err error
+		raw, err = overlayConfig(raw, layer)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return reg.ValidateConfig(raw)
 }
@@ -208,7 +223,7 @@ func (app application) effectiveConfig(cfg runtimeConfig) (runtimeConfig, error)
 	for _, reg := range app.registry.List() {
 		raw, err := cfg.executorConfig(reg, nil, nil)
 		if err != nil {
-			return runtimeConfig{}, err
+			return runtimeConfig{}, fmt.Errorf("invalid %s configuration: %w", reg.Name, err)
 		}
 		effective.Executors[reg.Name] = raw
 	}
@@ -226,12 +241,11 @@ func (app application) runConfig(action string, flags *flag.FlagSet, args []stri
 			err = errors.New("cannot resolve the default configuration path")
 		}
 		if err == nil {
-			cfg, configErr := app.effectiveConfig(runtimeConfig{})
-			if configErr == nil {
-				err = initializeConfig(location.ConfigPath, cfg)
-			} else {
-				err = configErr
+			cfg := runtimeConfig{Executors: make(map[string]json.RawMessage)}
+			for _, reg := range app.registry.List() {
+				cfg.Executors[reg.Name] = reg.DefaultConfig()
 			}
+			err = initializeConfig(location.ConfigPath, cfg)
 		}
 		if err != nil {
 			return commandError(stdout, stderr, "config_init", err.Error())

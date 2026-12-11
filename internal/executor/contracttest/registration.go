@@ -24,21 +24,11 @@ type InvalidConfigCase struct {
 	ForbiddenSubstrings []string
 }
 
-// InvalidFlagCase supplies rejected overrides and any values errors must redact.
-type InvalidFlagCase struct {
-	Name                string
-	Values              map[string]any
-	ForbiddenSubstrings []string
-}
-
 // RegistrationSuiteConfig supplies a registration and optional offline fixtures.
 type RegistrationSuiteConfig struct {
-	Registration func(t *testing.T) registry.Registration
-	// ValidConfig also serves as the base for flag overrides when provided.
-	ValidConfig          json.RawMessage
-	InvalidConfigs       []InvalidConfigCase
-	ValidFlagOverrides   map[string]any
-	InvalidFlagOverrides []InvalidFlagCase
+	Registration   func(t *testing.T) registry.Registration
+	ValidConfig    json.RawMessage
+	InvalidConfigs []InvalidConfigCase
 	// OfflineCheckRequest supplies a verified version fixture and a complete
 	// request that cannot contact an upstream service.
 	OfflineCheckRequest func(t *testing.T) registry.CheckRequest
@@ -96,13 +86,6 @@ func RunRegistration(t *testing.T, cfg RegistrationSuiteConfig) {
 		return
 	}
 
-	t.Run("flag_overrides", func(t *testing.T) {
-		base := defaultConfig
-		if validConfig != nil {
-			base = validConfig
-		}
-		testRegistrationFlagOverrides(t, reg, cfg, base)
-	})
 	t.Run("build_agreement", func(t *testing.T) {
 		testRegistrationBuild(t, reg, cfg, defaultConfig, validConfig, invalidJSON)
 	})
@@ -126,7 +109,7 @@ func testRegistrationMetadata(t *testing.T, reg registry.Registration) {
 		t.Fatal("external executors must declare a verified version")
 	}
 	r := registry.New()
-	// Register also checks the name, all required hooks, and flag names and types.
+	// Register also checks the name, all required hooks, and supported versions.
 	if err := r.Register(reg); err != nil {
 		t.Fatalf("register executor: %v", err)
 	}
@@ -164,50 +147,6 @@ func requireRegistrationRejection(t *testing.T, err error, forbidden []string) {
 		if value != "" && strings.Contains(err.Error(), value) {
 			t.Error("rejection error exposed a forbidden value")
 		}
-	}
-}
-
-func testRegistrationFlagOverrides(t *testing.T, reg registry.Registration, cfg RegistrationSuiteConfig, base json.RawMessage) {
-	t.Helper()
-	apply := func(t *testing.T, values map[string]any) (json.RawMessage, error) {
-		t.Helper()
-		input := bytes.Clone(base)
-		raw, err := reg.ApplyFlagOverrides(input, values)
-		if !bytes.Equal(input, base) {
-			t.Error("ApplyFlagOverrides mutated the base configuration")
-		}
-		return raw, err
-	}
-	t.Run("empty", func(t *testing.T) {
-		got, err := apply(t, map[string]any{})
-		if err != nil {
-			t.Fatal("empty flag overrides were rejected")
-		}
-		if !reflect.DeepEqual(decodeRegistrationJSON(t, base), decodeRegistrationJSON(t, got)) {
-			t.Error("empty flag overrides changed the configuration")
-		}
-	})
-	if cfg.ValidFlagOverrides != nil {
-		t.Run("provided", func(t *testing.T) {
-			got, err := apply(t, cfg.ValidFlagOverrides)
-			if err != nil {
-				t.Fatal("valid flag overrides were rejected")
-			}
-			requireJSONObject(t, got)
-			validatedRegistrationConfig(t, reg, got)
-		})
-	}
-	for _, flag := range reg.Flags {
-		t.Run("wrong_type/"+flag.Name, func(t *testing.T) {
-			_, err := apply(t, map[string]any{flag.Name: 1})
-			requireRegistrationRejection(t, err, nil)
-		})
-	}
-	for _, tc := range cfg.InvalidFlagOverrides {
-		t.Run(tc.Name, func(t *testing.T) {
-			_, err := apply(t, tc.Values)
-			requireRegistrationRejection(t, err, tc.ForbiddenSubstrings)
-		})
 	}
 }
 

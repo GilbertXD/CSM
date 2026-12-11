@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 func sensitiveEnvName(name string) bool {
@@ -38,14 +39,26 @@ type Redactor struct {
 }
 
 func NewRedactor(env map[string]string) Redactor {
-	values := make(map[string]struct{})
+	var secrets []string
 	for name, value := range env {
-		if value != "" && sensitiveEnvName(name) {
+		if sensitiveEnvName(name) {
+			secrets = append(secrets, value)
+		}
+	}
+	return NewRedactorForValues(secrets)
+}
+
+// NewRedactorForValues treats every supplied value as sensitive, regardless of
+// how it was named in the launch environment.
+func NewRedactorForValues(secrets []string) Redactor {
+	values := make(map[string]struct{})
+	for _, value := range secrets {
+		if value != "" {
 			values[value] = struct{}{}
 		}
 	}
-	secrets := slices.Collect(maps.Keys(values))
-	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	secrets = slices.Sorted(maps.Keys(values))
+	sort.SliceStable(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
 	var pairs []string
 	for _, secret := range secrets {
 		pairs = append(pairs, secret, "[REDACTED]")
@@ -63,8 +76,8 @@ func (r Redactor) String(value string) string {
 	return r.replacer.Replace(value)
 }
 
-// AgentOutput redacts text and structured string values before exposing the
-// output to callers. Malformed structured data is discarded.
+// AgentOutput redacts text and structured keys and string values before exposing
+// the output to callers. Malformed or ambiguous structured data is discarded.
 func (r Redactor) AgentOutput(output AgentOutput) AgentOutput {
 	result := AgentOutput{Text: r.String(output.Text)}
 	if len(output.Structured) == 0 {
@@ -77,26 +90,43 @@ func (r Redactor) AgentOutput(output AgentOutput) AgentOutput {
 		return result
 	}
 	value, err := decodeJSONValue(output.Structured)
-	if err == nil {
-		// The decoded value consists only of JSON types, with numbers kept as
-		// json.Number so the round trip preserves their precision.
-		result.Structured, _ = json.Marshal(r.redactJSONValue(value))
+	if err != nil {
+		return result
+	}
+	if redacted, ok := r.redactJSONValue(value); ok {
+		result.Structured, _ = json.Marshal(redacted)
 	}
 	return result
 }
 
-func (r Redactor) redactJSONValue(value any) any {
+func (r Redactor) redactJSONValue(value any) (any, bool) {
 	switch value := value.(type) {
 	case string:
-		return r.String(value)
+		return r.String(value), true
 	case []any:
 		for i, item := range value {
-			value[i] = r.redactJSONValue(item)
+			redacted, ok := r.redactJSONValue(item)
+			if !ok {
+				return nil, false
+			}
+			value[i] = redacted
 		}
+		return value, true
 	case map[string]any:
-		for key, item := range value {
-			value[key] = r.redactJSONValue(item)
+		object := make(map[string]any, len(value))
+		for _, key := range slices.Sorted(maps.Keys(value)) {
+			redactedKey := r.String(key)
+			if _, exists := object[redactedKey]; exists || !utf8.ValidString(redactedKey) {
+				return nil, false
+			}
+			redacted, ok := r.redactJSONValue(value[key])
+			if !ok {
+				return nil, false
+			}
+			object[redactedKey] = redacted
 		}
+		return object, true
+	default:
+		return value, true
 	}
-	return value
 }

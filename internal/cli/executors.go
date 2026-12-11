@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
@@ -74,7 +75,7 @@ func probeBuilderVersion(ctx context.Context, reg registry.Registration, config 
 		}
 		return report, executorVersionError{"executor_version_incompatible", reason}
 	case registry.CompatibilityVerified, registry.CompatibilityUnknown:
-		if reg.Simulated || report.BinarySHA256 != "" {
+		if (reg.Simulated && reg.Plugin == nil) || report.BinarySHA256 != "" {
 			return report, nil
 		}
 		return report, executorVersionError{"executor_version_probe_failed", "Builder CLI version probe omitted the binary SHA-256."}
@@ -104,6 +105,9 @@ func pinBuilderVersion(ctx context.Context, reg registry.Registration, config js
 }
 
 func (app application) verifyBuilderVersion(ctx context.Context, req workflow.RunRequest) error {
+	if err := app.verifyBuilderPlugin(ctx, req); err != nil {
+		return err
+	}
 	reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
 	if err != nil {
 		return executorVersionError{"executor_version_probe_failed", err.Error()}
@@ -124,14 +128,18 @@ func (app application) verifyBuilderVersion(ctx context.Context, req workflow.Ru
 }
 
 type executorListItem struct {
-	Name                   string                `json:"name"`
-	Simulated              bool                  `json:"simulated"`
-	Summary                string                `json:"summary"`
-	Capabilities           executor.Capabilities `json:"capabilities"`
-	DefaultSandboxMode     string                `json:"default_sandbox_mode"`
-	DefaultNetworkIsolated bool                  `json:"default_network_isolated"`
-	BinaryAvailable        bool                  `json:"binary_available"`
-	BinaryPath             string                `json:"binary_path,omitempty"`
+	Name                   string                   `json:"name"`
+	Source                 string                   `json:"source,omitempty"`
+	Plugin                 *registry.PluginMetadata `json:"plugin,omitempty"`
+	Manifest               *pluginhost.Manifest     `json:"manifest,omitempty"`
+	EntryVerified          bool                     `json:"entry_verified,omitempty"`
+	Simulated              bool                     `json:"simulated"`
+	Summary                string                   `json:"summary"`
+	Capabilities           executor.Capabilities    `json:"capabilities"`
+	DefaultSandboxMode     string                   `json:"default_sandbox_mode"`
+	DefaultNetworkIsolated bool                     `json:"default_network_isolated"`
+	BinaryAvailable        bool                     `json:"binary_available"`
+	BinaryPath             string                   `json:"binary_path,omitempty"`
 }
 
 type executorInspection struct {
@@ -160,7 +168,7 @@ func inspectExecutor(reg registry.Registration, cfg runtimeConfig, local registr
 		DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort,
 		Executors: map[string]json.RawMessage{reg.Name: local.EffectiveConfig},
 	}
-	flags := mergeFlagSpecs(executorPolicyFlags(""), flagsForExecutor(reg), []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag})
+	flags := slices.Concat(executorPolicyFlags(""), executorCheckFlags)
 	return executorInspection{
 		Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Capabilities: reg.Capabilities,
 		SecurityBoundaryDefaults: reg.SecurityDefaults, Binary: local.Binary, AuthPrerequisites: local.AuthPrerequisites,
@@ -184,22 +192,32 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		}
 		items := make([]executorListItem, 0)
 		for _, reg := range app.registry.List() {
-			raw, err := cfg.executorConfig(reg, nil, nil)
-			if err != nil {
-				return commandError(stdout, stderr, "invalid_config", err.Error())
-			}
-			binary := reg.InspectLocal(raw, registry.AuthSelector{}).Binary
-			items = append(items, executorListItem{
-				Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Capabilities: reg.Capabilities,
+			item := executorListItem{
+				Name: reg.Name, Source: reg.Source, Plugin: reg.Plugin, Simulated: reg.Simulated, Summary: reg.Summary, Capabilities: reg.Capabilities,
 				DefaultSandboxMode: reg.SecurityDefaults.SandboxMode, DefaultNetworkIsolated: reg.SecurityDefaults.NetworkIsolated,
-				BinaryAvailable: binary.Available, BinaryPath: binary.ResolvedPath,
-			})
+			}
+			if reg.Plugin != nil {
+				item.EntryVerified = true
+				if record, ok := app.pluginRecords[reg.Name]; ok {
+					item.Manifest = &record.Manifest
+				}
+			} else {
+				raw, err := cfg.executorConfig(reg, nil, nil)
+				if err != nil {
+					return commandError(stdout, stderr, "invalid_config", err.Error())
+				}
+				binary := reg.InspectLocal(raw, registry.AuthSelector{}).Binary
+				item.BinaryAvailable, item.BinaryPath = binary.Available, binary.ResolvedPath
+			}
+			items = append(items, item)
 		}
 		return reportJSON(stdout, stderr, struct {
-			Executors        []executorListItem `json:"executors"`
-			LiveAuthVerified bool               `json:"live_auth_verified"`
-			Note             string             `json:"note"`
-		}{Executors: items, Note: "Binary availability and credential presence are checked locally."})
+			Executors         []executorListItem      `json:"executors"`
+			LiveAuthVerified  bool                    `json:"live_auth_verified"`
+			PluginDiagnostics []pluginhost.Diagnostic `json:"plugin_diagnostics,omitempty"`
+			Note              string                  `json:"note"`
+		}{Executors: items, PluginDiagnostics: app.pluginDiagnostics,
+			Note: "Plugin entries are verified statically. Use executors check to assess runtime readiness."})
 	}
 
 	name, err := parseNamedCommand(flags, args)
@@ -213,7 +231,7 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 	cfg, _, err := app.loadRuntimeConfig(flags)
 	var raw json.RawMessage
 	if err == nil {
-		raw, err = cfg.executorConfig(reg, nil, executorFlagValues(reg, flags))
+		raw, err = cfg.executorConfig(reg, nil, flags)
 	}
 	if action == "check" {
 		req := readinessRequest(flags)

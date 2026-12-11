@@ -264,6 +264,18 @@ type CLIVersionSnapshot struct {
 	UnverifiedAllowed bool                         `json:"unverified_allowed"`
 }
 
+// PluginSnapshot pins the installed CEPP manifest and entry executable.
+type PluginSnapshot struct {
+	Name            string `json:"name"`
+	PluginVersion   string `json:"plugin_version"`
+	ProtocolVersion string `json:"protocol_version"`
+	ManifestSHA256  string `json:"manifest_sha256"`
+	BinaryPath      string `json:"binary_path"`
+	BinarySHA256    string `json:"binary_sha256"`
+}
+
+func (p PluginSnapshot) IsZero() bool { return p == (PluginSnapshot{}) }
+
 // ResourceSnapshot pins the managed resources copied into the run directory.
 type ResourceSnapshot struct {
 	SkillsDir      string            `json:"skills_dir,omitempty"`
@@ -523,6 +535,7 @@ type RunRequest struct {
 	BuilderConfig json.RawMessage `json:"builder_config,omitempty"`
 	// CLI executor runs pin a version. In-process builders may omit the snapshot.
 	BuilderCLIVersion CLIVersionSnapshot `json:"builder_cli_version,omitzero"`
+	BuilderPlugin     PluginSnapshot     `json:"builder_plugin,omitzero"`
 	BuilderAuth       AuthSelector       `json:"builder_auth,omitzero"`
 	BuilderResources  ResourceSnapshot   `json:"builder_resources,omitzero"`
 }

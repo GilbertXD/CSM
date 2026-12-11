@@ -191,8 +191,10 @@ func (u Usage) UncachedInputTokens() (int64, bool) {
 // ObservedExecution describes execution facts collected by the framework.
 // ExitCode is -1 when no numeric exit code was observed.
 type ObservedExecution struct {
-	StepID                 string
-	ExitCode               int
+	StepID   string
+	ExitCode int
+	// ReportedTargetExitCode is supplied by an external plugin for its own CLI.
+	ReportedTargetExitCode *int64
 	DurationMs             int64
 	TimedOut               bool
 	IdleTimedOut           bool

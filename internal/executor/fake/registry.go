@@ -12,7 +12,6 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
-const scenarioFlag = "fake-executor-scenario"
 const cliVersion = "1.0.0"
 
 type configDocument struct {
@@ -39,13 +38,12 @@ func decodeConfig(raw json.RawMessage) (configDocument, error) {
 
 func Registration() registry.Registration {
 	return registry.Registration{
-		Name: Name, Simulated: true, Summary: "Run a built-in scripted agent to simulate executor behavior.",
+		Name: Name, Source: "builtin", Simulated: true, Summary: "Run a built-in scripted agent to simulate executor behavior.",
 		Capabilities:        New(Config{}).Capabilities(),
 		SecurityDefaults:    securityDefaults(),
 		ConfigSchema:        map[string]string{"scenario": "string"},
 		VersionSupport:      versionSupport(),
 		UnsupportedPolicies: []string{"native sandbox enforcement", "network isolation enforcement", "approval enforcement", "managed skills", "managed MCP runtime execution"},
-		Flags:               []registry.FlagOption{{Name: scenarioFlag, Default: ScenarioHappyPath, Description: "scripted scenario for the Fake Executor"}},
 		DefaultConfig:       func() json.RawMessage { return json.RawMessage(`{"scenario":"` + ScenarioHappyPath + `"}`) },
 		ValidateConfig: func(raw json.RawMessage) (json.RawMessage, error) {
 			doc, err := decodeConfig(raw)
@@ -54,28 +52,11 @@ func Registration() registry.Registration {
 			}
 			return json.Marshal(doc)
 		},
-		ApplyFlagOverrides: func(raw json.RawMessage, values map[string]any) (json.RawMessage, error) {
-			doc, err := decodeConfig(raw)
-			if err != nil {
-				return nil, err
-			}
-			if value, ok := values[scenarioFlag]; ok {
-				scenario, ok := value.(string)
-				if !ok || (scenario != "" && !validScenario(scenario)) {
-					return nil, errors.New("unknown fake executor scenario")
-				}
-				if scenario == "" {
-					scenario = ScenarioHappyPath
-				}
-				doc.Scenario = &scenario
-			}
-			return json.Marshal(doc)
-		},
 		InspectLocal: inspectLocal,
 		Check:        checkReadiness,
 		ProbeVersion: probeVersion,
 		RunWorker:    MaybeRunWorker,
-		PrepareRun: func(config registry.RunConfig, _ map[string]any) (registry.RunConfig, error) {
+		PrepareRun: func(_ context.Context, config registry.RunConfig) (registry.RunConfig, error) {
 			doc, err := decodeConfig(config.Config)
 			if err == nil && doc.Scenario != nil && *doc.Scenario == ScenarioIdleTimeout {
 				config.DefaultIdleTimeout = 500 * time.Millisecond

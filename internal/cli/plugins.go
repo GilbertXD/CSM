@@ -1,0 +1,208 @@
+package cli
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"flag"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/workflow"
+)
+
+// scanPluginsDir uses the static flag definitions to skip other option values.
+// It leaves argument parsing and its command-specific diagnostics to dispatch.
+func scanPluginsDir(flags *flag.FlagSet, args []string) (string, error) {
+	var dir string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name, value, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+		option := flags.Lookup(name)
+		if option == nil {
+			continue
+		}
+		if _, boolean := option.Value.(interface{ IsBoolFlag() bool }); boolean {
+			continue
+		}
+		if !inline && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if name == "plugins-dir" {
+			if value == "" {
+				return "", errors.New("--plugins-dir must name a directory")
+			}
+			dir = value
+		}
+	}
+	return dir, nil
+}
+
+func (app *application) discoverPlugins(ctx context.Context, dir string) {
+	var err error
+	app.plugins, err = pluginhost.New(dir, app.registry.Names()...)
+	if err != nil {
+		app.pluginStoreError = err
+		return
+	}
+	records, diagnostics, err := app.plugins.Discover(ctx)
+	app.pluginDiagnostics, app.pluginStoreError = diagnostics, err
+	if err != nil || len(records) == 0 {
+		return
+	}
+	merged := registry.New()
+	for _, registration := range app.registry.List() {
+		if err := merged.Register(registration); err != nil {
+			app.pluginStoreError = err
+			return
+		}
+	}
+	app.pluginRecords = make(map[string]pluginhost.PluginRecord, len(records))
+	for _, record := range records {
+		name := record.Manifest.Name
+		if err := merged.Register(app.plugins.Registration(record)); err != nil {
+			app.pluginDiagnostics = append(app.pluginDiagnostics, pluginhost.Diagnostic{Name: name, Error: err.Error()})
+			continue
+		}
+		app.pluginRecords[name] = record
+	}
+	app.registry = merged
+}
+
+type pluginInfo struct {
+	Name  string `json:"name"`
+	Valid bool   `json:"valid"`
+	Error string `json:"error,omitempty"`
+	*pluginhost.PluginRecord
+}
+
+func (app application) runPlugins(ctx context.Context, action string, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
+	var name string
+	var err error
+	switch action {
+	case "list", "install":
+		err = flags.Parse(args)
+		if err == nil && flags.NArg() != 0 {
+			err = errors.New("unexpected positional argument")
+		}
+	default:
+		name, err = parseNamedCommand(flags, args)
+	}
+	if err != nil {
+		return commandError(stdout, stderr, "invalid_arguments", err.Error())
+	}
+	if app.pluginStoreError != nil {
+		return commandError(stdout, stderr, "plugins_dir", app.pluginStoreError.Error())
+	}
+
+	switch action {
+	case "list":
+		items := make([]pluginInfo, 0, len(app.pluginRecords)+len(app.pluginDiagnostics))
+		for name, record := range app.pluginRecords {
+			items = append(items, pluginInfo{Name: name, Valid: true, PluginRecord: &record})
+		}
+		for _, diagnostic := range app.pluginDiagnostics {
+			items = append(items, pluginInfo{Name: diagnostic.Name, Error: diagnostic.Error})
+		}
+		slices.SortFunc(items, func(a, b pluginInfo) int { return cmp.Compare(a.Name, b.Name) })
+		return reportJSON(stdout, stderr, struct {
+			PluginsDir string       `json:"plugins_dir"`
+			Plugins    []pluginInfo `json:"plugins"`
+		}{app.plugins.Dir(), items})
+	case "inspect", "verify":
+		inspect := app.plugins.Inspect
+		if action == "verify" {
+			inspect = app.plugins.Verify
+		}
+		record, err := inspect(ctx, name)
+		if err != nil {
+			info := pluginInfo{Name: name, Error: err.Error()}
+			if record.Manifest.Name != "" {
+				info.PluginRecord = &record
+			}
+			writeJSON(stdout, stderr, info)
+			return 1
+		}
+		return reportJSON(stdout, stderr, pluginInfo{Name: name, Valid: true, PluginRecord: &record})
+	case "install":
+		record, err := app.installPlugin(ctx, flags)
+		if err != nil {
+			return pluginCommandError(stdout, stderr, "plugin_install", err)
+		}
+		return reportJSON(stdout, stderr, pluginInfo{Name: record.Manifest.Name, Valid: true, PluginRecord: &record})
+	case "remove":
+		store, err := openStore(flags)
+		if err == nil {
+			err = app.plugins.Remove(ctx, name, store.HasActiveLockedRunForExecutor)
+		}
+		if err != nil {
+			return pluginCommandError(stdout, stderr, "plugin_remove", err)
+		}
+		return reportJSON(stdout, stderr, map[string]string{"removed": name})
+	}
+	return commandError(stdout, stderr, "invalid_arguments", "unknown plugin command")
+}
+
+func (app application) installPlugin(ctx context.Context, flags *flag.FlagSet) (pluginhost.PluginRecord, error) {
+	source := flagValue[string](flags, "from")
+	if source == "" {
+		return pluginhost.PluginRecord{}, errors.New("--from must name a plugin source directory")
+	}
+	if !flagValue[bool](flags, "upgrade") {
+		return app.plugins.Install(ctx, source)
+	}
+	store, err := openStore(flags)
+	if err != nil {
+		return pluginhost.PluginRecord{}, err
+	}
+	return app.plugins.Upgrade(ctx, source, store.HasActiveLockedRunForExecutor)
+}
+
+func pluginCommandError(stdout, stderr io.Writer, code string, err error) int {
+	var inUse *pluginhost.ErrPluginInUse
+	switch {
+	case errors.As(err, &inUse):
+		code = "plugin_in_use"
+	case errors.Is(err, pluginhost.ErrPluginExists):
+		code = "plugin_exists"
+	}
+	return commandError(stdout, stderr, code, err.Error())
+}
+
+func pluginSnapshot(name string, plugin registry.PluginMetadata) workflow.PluginSnapshot {
+	return workflow.PluginSnapshot{
+		Name: name, PluginVersion: plugin.PluginVersion, ProtocolVersion: plugin.ProtocolVersion,
+		ManifestSHA256: plugin.ManifestSHA256, BinaryPath: plugin.EntryPath, BinarySHA256: plugin.EntrySHA256,
+	}
+}
+
+func (app application) verifyBuilderPlugin(ctx context.Context, req workflow.RunRequest) error {
+	pin := req.BuilderPlugin
+	if pin.IsZero() {
+		if reg, ok := app.registry.Lookup(req.ExecutorSelection.Builder); ok && reg.Plugin != nil {
+			return executorVersionError{"executor_plugin_changed", "Run has no pinned Builder plugin identity."}
+		}
+		return nil
+	}
+	if app.plugins != nil {
+		record, err := app.plugins.Inspect(ctx, pin.Name)
+		if err == nil && app.pluginRecords[pin.Name].ManifestSHA256 == record.ManifestSHA256 &&
+			pluginSnapshot(pin.Name, registry.PluginMetadata{
+				PluginVersion: record.Manifest.PluginVersion, ProtocolVersion: record.Manifest.ProtocolVersion,
+				ManifestSHA256: record.ManifestSHA256, EntryPath: record.EntryPath, EntrySHA256: record.Manifest.EntrySHA256,
+			}) == pin {
+			return nil
+		}
+	}
+	return executorVersionError{"executor_plugin_changed", "Builder plugin manifest or executable changed or is unavailable."}
+}

@@ -3,14 +3,17 @@ package executor
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"slices"
 	"strings"
-	"unicode/utf8"
 )
+
+var errInvalidJSONPayload = errors.New("payload must contain a single valid UTF-8 JSON value with unique object keys")
 
 // ValidateJSONPayload performs Layer 1 validation. The byte limit includes
 // whitespace. The returned slice is a trimmed view of a single JSON value.
@@ -21,8 +24,8 @@ func ValidateJSONPayload(data []byte, maxBytes int) (json.RawMessage, error) {
 	if len(data) > maxBytes {
 		return nil, fmt.Errorf("JSON payload exceeds %d bytes", maxBytes)
 	}
-	if !utf8.Valid(data) || !json.Valid(data) {
-		return nil, errors.New("payload must contain a single valid UTF-8 JSON value")
+	if !jsontext.Value(data).IsValid() {
+		return nil, errInvalidJSONPayload
 	}
 	return bytes.Trim(data, " \t\n\r"), nil
 }
@@ -49,15 +52,62 @@ func ValidateStructuredOutput(schema, payload json.RawMessage) error {
 }
 
 func decodeJSONValue(data []byte) (any, error) {
-	raw, err := ValidateJSONPayload(data, len(data))
+	decoder := jsontext.NewDecoder(bytes.NewReader(data))
+	value, err := readJSONValue(decoder)
+	if err != nil {
+		return nil, errInvalidJSONPayload
+	}
+	if _, err := decoder.ReadToken(); err != io.EOF {
+		return nil, errInvalidJSONPayload
+	}
+	return value, nil
+}
+
+func readJSONValue(decoder *jsontext.Decoder) (any, error) {
+	token, err := decoder.ReadToken()
 	if err != nil {
 		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var value any
-	err = decoder.Decode(&value)
-	return value, err
+	switch token.Kind() {
+	case 'n':
+		return nil, nil
+	case 't', 'f':
+		return token.Bool(), nil
+	case '"':
+		return token.String(), nil
+	case '0':
+		return json.Number(token.String()), nil
+	case '[':
+		items := []any{}
+		for decoder.PeekKind() != ']' {
+			item, err := readJSONValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, item)
+		}
+		_, err := decoder.ReadToken()
+		return items, err
+	case '{':
+		object := make(map[string]any)
+		for {
+			key, err := decoder.ReadToken()
+			if err != nil {
+				return nil, err
+			}
+			if key.Kind() == '}' {
+				return object, nil
+			}
+			name := key.String()
+			item, err := readJSONValue(decoder)
+			if err != nil {
+				return nil, err
+			}
+			object[name] = item
+		}
+	default:
+		return nil, errInvalidJSONPayload
+	}
 }
 
 type outputSchema struct {

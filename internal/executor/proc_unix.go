@@ -12,12 +12,13 @@ import (
 	"time"
 )
 
-func configureProcessGroup(cmd *exec.Cmd) {
+// ConfigureProcessGroup gives the child a process group for lifecycle cleanup.
+func ConfigureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// terminateProcessGroup is lifecycle cleanup, not an OS security sandbox.
-func terminateProcessGroup(pgid int) error {
+// TerminateProcessGroup is lifecycle cleanup, not an OS security sandbox.
+func TerminateProcessGroup(pgid int) error {
 	err := syscall.Kill(-pgid, syscall.SIGINT)
 	if errors.Is(err, syscall.ESRCH) {
 		return nil
@@ -30,7 +31,8 @@ func terminateProcessGroup(pgid int) error {
 	return errors.Join(err, killErr)
 }
 
-func createStepProcessLock(path string) (*os.File, error) {
+// CreateStepProcessLock reserves a new lock that a child can inherit.
+func CreateStepProcessLock(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err

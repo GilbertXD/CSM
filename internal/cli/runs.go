@@ -65,6 +65,7 @@ type statusResult struct {
 	BuilderPolicy     *workflow.BuilderPolicy         `json:"builder_policy,omitempty"`
 	BuilderConfig     json.RawMessage                 `json:"builder_config,omitempty"`
 	BuilderCLIVersion workflow.CLIVersionSnapshot     `json:"builder_cli_version,omitzero"`
+	BuilderPlugin     workflow.PluginSnapshot         `json:"builder_plugin,omitzero"`
 	BuilderAuth       workflow.AuthSelector           `json:"builder_auth,omitzero"`
 	BuilderResources  workflow.ResourceSnapshot       `json:"builder_resources,omitzero"`
 	NextStepSeq       int                             `json:"next_step_seq,omitempty"`
@@ -122,6 +123,7 @@ func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) sta
 		result.ExecutorSelection, result.Workspace, result.BuilderPolicy = meta.ExecutorSelection, meta.Workspace, &meta.BuilderPolicy
 		result.BuilderConfig, result.BuilderAuth, result.BuilderResources = meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources
 		result.BuilderCLIVersion = meta.BuilderCLIVersion.Clone()
+		result.BuilderPlugin = meta.BuilderPlugin
 		result.NextStepSeq, result.LastStepID, result.BuilderSession = meta.NextStepSeq, meta.LastStepID, meta.BuilderSession
 	}
 	return result

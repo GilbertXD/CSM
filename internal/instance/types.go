@@ -148,7 +148,7 @@ func (def Definition) validatePolicy(reg registry.Registration) error {
 	return nil
 }
 
-func (s *Store) validateDefinition(def *Definition, expectedName string) (registry.Registration, error) {
+func (s *Store) validateDefinition(def *Definition, expectedName string, live bool) (registry.Registration, error) {
 	if def.SchemaVersion != SchemaVersion {
 		return registry.Registration{}, errSchemaVersion
 	}
@@ -161,6 +161,12 @@ func (s *Store) validateDefinition(def *Definition, expectedName string) (regist
 	}
 	if err := def.Auth.Validate(); err != nil {
 		return registry.Registration{}, err
+	}
+	if reg.Plugin != nil && !live {
+		if err := reg.ValidateStaticConfig(def.ExecutorConfig); err != nil {
+			return registry.Registration{}, fmt.Errorf("invalid %s executor configuration: %w", reg.Name, err)
+		}
+		return reg, nil
 	}
 	raw, err := reg.ValidateConfig(def.ExecutorConfig)
 	if err != nil {

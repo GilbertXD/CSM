@@ -22,13 +22,49 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 10
+	StorageSchemaVersion = 11
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
 )
 
 var ErrRunExists = errors.New("run already exists")
+
+// HasActiveLockedRunForExecutor is used under the exclusive plugin store lock.
+func (s *Store) HasActiveLockedRunForExecutor(name string) (string, bool, error) {
+	if !registry.ValidName(name) {
+		return "", false, errors.New("invalid executor name")
+	}
+	entries, err := os.ReadDir(s.root)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || workflow.ValidateRunID(entry.Name()) != nil {
+			continue
+		}
+		runID := entry.Name()
+		dir := filepath.Join(s.root, runID)
+		meta, metadataErr := readMetadata(dir)
+		if errors.Is(metadataErr, os.ErrNotExist) || metadataErr == nil && meta.ExecutorSelection.Builder != name {
+			continue
+		}
+		active, err := probeRunLock(dir, runID)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", false, err
+		}
+		if active {
+			if metadataErr != nil || meta.RunID != runID {
+				return "", false, fmt.Errorf("cannot determine executor for locked run %q", runID)
+			}
+			return runID, true, nil
+		}
+	}
+	return "", false, nil
+}
 
 func (*ErrRunLocked) ErrorCode() string { return "lock_conflict" }
 
@@ -57,6 +93,7 @@ type RunMetadata struct {
 	BuilderPolicy         workflow.BuilderPolicy      `json:"builder_policy,omitzero"`
 	BuilderConfig         json.RawMessage             `json:"builder_config,omitempty"`
 	BuilderCLIVersion     workflow.CLIVersionSnapshot `json:"builder_cli_version,omitzero"`
+	BuilderPlugin         workflow.PluginSnapshot     `json:"builder_plugin,omitzero"`
 	BuilderAuth           workflow.AuthSelector       `json:"builder_auth,omitzero"`
 	BuilderResources      workflow.ResourceSnapshot   `json:"builder_resources,omitzero"`
 	BuilderSnapshotSHA256 string                      `json:"builder_snapshot_sha256,omitempty"`
@@ -692,7 +729,7 @@ func validateMetadataVersion(run RunMetadata, graphVersion string) error {
 		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
 	switch run.GraphVersion {
-	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1":
+	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1", "csm-m01.2-v1":
 		return fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
 	}
 	return nil
@@ -737,7 +774,7 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		return "", err
 	}
 	if run.RoleModes.Builder != workflow.RoleModeExecutor {
-		if run.ExecutorSelection != (workflow.ExecutorSelection{}) || len(run.BuilderConfig) != 0 || !run.BuilderCLIVersion.IsZero() ||
+		if run.ExecutorSelection != (workflow.ExecutorSelection{}) || len(run.BuilderConfig) != 0 || !run.BuilderCLIVersion.IsZero() || !run.BuilderPlugin.IsZero() ||
 			run.BuilderAuth != (workflow.AuthSelector{}) || !run.BuilderResources.IsZero() ||
 			run.WorkspaceSpec.Mode == workflow.WorkspaceModeWorktree {
 			return "", errors.New("builder snapshot requires executor mode")
@@ -770,6 +807,14 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 			return "", err
 		}
 	}
+	if !run.BuilderPlugin.IsZero() {
+		if err := run.BuilderPlugin.Validate(); err != nil {
+			return "", err
+		}
+		if run.BuilderPlugin.Name != run.ExecutorSelection.Builder || run.BuilderCLIVersion.BinarySHA256 == "" {
+			return "", errors.New("builder plugin requires a matching executor and pinned target CLI SHA-256")
+		}
+	}
 	if err := run.BuilderAuth.Validate(); err != nil {
 		return "", err
 	}
@@ -790,10 +835,11 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		Auth           workflow.AuthSelector
 		Resources      workflow.ResourceSnapshot
 		CLIVersion     workflow.CLIVersionSnapshot `json:",omitzero"`
+		Plugin         workflow.PluginSnapshot     `json:",omitzero"`
 	}{
 		Verifier: run.RoleModes.WithDefaults().Verifier, VerifierConfig: run.VerifierConfig,
 		Selection: run.ExecutorSelection, Workspace: run.Workspace, WorkspaceSpec: run.WorkspaceSpec, Policy: run.BuilderPolicy,
-		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion,
+		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion, Plugin: run.BuilderPlugin,
 	})
 	if err != nil {
 		return "", err

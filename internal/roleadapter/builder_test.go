@@ -48,7 +48,7 @@ func TestBuilderRejectsVersionFailureBeforePreflightAndAllocation(t *testing.T) 
 						return executor.ExecuteResult{}, nil
 					},
 				},
-				VerifyVersion: func(context.Context) error {
+				VerifyBinaries: func(context.Context) error {
 					calls++
 					return rejection
 				},
@@ -354,6 +354,30 @@ func TestBuilderTextOutputFallback(t *testing.T) {
 			if err != nil || out.Summary != tc.want || out.Reported == nil || !out.Reported.Unverified ||
 				out.Reported.Summary != tc.want || len(out.Reported.FilesChanged) != 0 || len(out.Reported.CommandsRun) != 0 {
 				t.Fatalf("Build = %+v, %v, want unverified summary %q", out, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuilderTextOutputFallbackBounds(t *testing.T) {
+	atLimit := strings.Repeat("é", maxBuilderOutputBytes/len("é"))
+	for _, tc := range []struct {
+		name, text, wantError string
+	}{
+		{"at byte limit", atLimit, ""},
+		{"over byte limit", atLimit + "x", "exceeds 4194304 bytes"},
+		{"invalid UTF-8", "implemented\xff", "valid UTF-8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := decodeBuilderReport(&executor.AgentOutput{Text: tc.text}, false, executor.Redactor{})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("decodeBuilderReport error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil || report.Summary != tc.text || !report.Unverified {
+				t.Fatalf("decodeBuilderReport returned %d bytes, unverified = %t, error = %v", len(report.Summary), report.Unverified, err)
 			}
 		})
 	}

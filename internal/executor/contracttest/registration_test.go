@@ -25,22 +25,15 @@ func TestRunRegistration(t *testing.T) {
 		const invalidLabel = "private-invalid-fixture-label"
 		RunRegistration(t, RegistrationSuiteConfig{
 			Registration: func(t *testing.T) registry.Registration {
-				reg := registrationFixture(t, "sandboxed", executor.Capabilities{
+				return registrationFixture(t, "sandboxed", executor.Capabilities{
 					NativeSandbox: true, NetworkIsolation: true, ManagedSkills: true, ManagedMCP: true,
 				}, executor.SecurityBoundary{
 					NativeSandboxEnforced: true, SandboxMode: "workspace", NetworkIsolated: true, ApprovalMode: "prompt",
 				})
-				reg.Flags = []registry.FlagOption{{Name: "label", Default: "", Description: "Fixture label"}}
-				return reg
 			},
 			ValidConfig: json.RawMessage(`{"label":"provided"}`),
 			InvalidConfigs: []InvalidConfigCase{{
 				Name: "invalid_label", Raw: json.RawMessage(`{"label":"` + invalidLabel + `"}`),
-				ForbiddenSubstrings: []string{invalidLabel},
-			}},
-			ValidFlagOverrides: map[string]any{"label": "overridden"},
-			InvalidFlagOverrides: []InvalidFlagCase{{
-				Name: "invalid_label", Values: map[string]any{"label": invalidLabel},
 				ForbiddenSubstrings: []string{invalidLabel},
 			}},
 			OfflineCheckRequest: func(t *testing.T) registry.CheckRequest {
@@ -75,7 +68,7 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 	}
 	encode := func(doc config) (json.RawMessage, error) {
 		switch doc.Label {
-		case "", "provided", "overridden", "readiness", "unknown_version", "incompatible_version", "failed_probe":
+		case "", "provided", "readiness", "unknown_version", "incompatible_version", "failed_probe":
 			return json.Marshal(doc)
 		default:
 			return nil, errors.New("invalid fixture label")
@@ -124,20 +117,6 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 		ProbeVersion:     probe,
 		DefaultConfig:    func() json.RawMessage { return json.RawMessage(`{}`) },
 		ValidateConfig:   validate,
-		ApplyFlagOverrides: func(raw json.RawMessage, values map[string]any) (json.RawMessage, error) {
-			var doc config
-			if err := registry.DecodeConfig(raw, &doc); err != nil {
-				return nil, err
-			}
-			if value, exists := values["label"]; exists {
-				label, ok := value.(string)
-				if !ok {
-					return nil, errors.New("label must be a string")
-				}
-				doc.Label = label
-			}
-			return encode(doc)
-		},
 		Build: func(raw json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
 			if _, err := validate(raw); err != nil {
 				return nil, err

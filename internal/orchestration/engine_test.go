@@ -299,13 +299,16 @@ func TestProductionExecutorDependencyBoundary(t *testing.T) {
 	}
 	const executorPrefix = "github.com/GilbertXD/CSM/internal/executor/"
 	for _, path := range strings.Fields(string(output)) {
+		if path == "cepp-store-test-plugin" || strings.Contains(path, "/testplugin/") {
+			t.Errorf("cmd/csm depends on %s", path)
+		}
 		relative, ok := strings.CutPrefix(path, executorPrefix)
 		if !ok {
 			continue
 		}
 		name, _, _ := strings.Cut(relative, "/")
 		switch name {
-		case "codex", "daphnis", "teststub":
+		case "codex", "daphnis", "teststub", "testplugin":
 			t.Errorf("cmd/csm depends on %s", path)
 		}
 	}

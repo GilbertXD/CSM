@@ -101,7 +101,7 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 		defer pipe.write.Close()
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write
-	configureProcessGroup(cmd)
+	ConfigureProcessGroup(cmd)
 	if ctx.Err() != nil {
 		return observed, contextFailure(ctx.Err())
 	}
@@ -111,7 +111,7 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 		if req.ProcessLockPath != filepath.Join(req.Dirs.StepArtifactDir, "exec.lock") {
 			return observed, environmentError("process lock must be inside the step artifact directory")
 		}
-		lock, err := createStepProcessLock(req.ProcessLockPath)
+		lock, err := CreateStepProcessLock(req.ProcessLockPath)
 		if err != nil {
 			return observed, &ExecutionError{Outcome: OutcomeFailed, Kind: FailureLockConflict, Message: err.Error()}
 		}
@@ -121,8 +121,8 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 		if startErr != nil {
 			return observed, startFailure(startErr)
 		}
-		if err := recordProcess(req.Dirs.StepArtifactDir, cmd.Process.Pid, start); err != nil {
-			_ = terminateProcessGroup(cmd.Process.Pid)
+		if err := RecordProcess(req.Dirs.StepArtifactDir, cmd.Process.Pid, start); err != nil {
+			_ = TerminateProcessGroup(cmd.Process.Pid)
 			_ = cmd.Wait()
 			return observed, environmentError(fmt.Sprintf("record subprocess identity: %v", err))
 		}
@@ -133,7 +133,7 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 	stdout.write.Close()
 	stderr.write.Close()
 
-	emit, finishEvents := dispatchEvents(req.OnEvent, redactor)
+	emit, finishEvents := DispatchEvents(req.OnEvent, redactor)
 	defer finishEvents()
 	emit(Event{Timestamp: start, Kind: EventStarted})
 	defer func() { emit(Event{Timestamp: time.Now(), Kind: EventCompleted}) }()
@@ -193,7 +193,8 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 	return observed, nil
 }
 
-func recordProcess(dir string, pid int, started time.Time) error {
+// RecordProcess writes the identity of a dedicated process group leader.
+func RecordProcess(dir string, pid int, started time.Time) error {
 	file, err := os.OpenFile(filepath.Join(dir, "process.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -313,7 +314,7 @@ func awaitProcess(ctx context.Context, cmd *exec.Cmd, policy Policy, start time.
 
 	stdin.Close()
 	// Also tear down descendants when the group leader exits normally.
-	teardownErr := terminateProcessGroup(cmd.Process.Pid)
+	teardownErr := TerminateProcessGroup(cmd.Process.Pid)
 	if waitDone != nil {
 		waitErr = <-waitDone
 	}
@@ -440,7 +441,7 @@ func collectStderr(pipe io.Reader, log io.Writer, limit int, onLine func(string)
 			result.bytes += int64(n)
 			result.logCount += int64(bytes.Count(chunk, []byte("\n")))
 			partialLine = chunk[n-1] != '\n'
-			result.tail = appendTail(result.tail, chunk, limit)
+			result.tail = AppendTail(result.tail, chunk, limit)
 			if onLine != nil {
 				for pending := chunk; len(pending) > 0; {
 					part, rest, newline := bytes.Cut(pending, []byte("\n"))
@@ -472,7 +473,8 @@ func collectStderr(pipe io.Reader, log io.Writer, limit int, onLine func(string)
 	return result
 }
 
-func appendTail(tail, chunk []byte, limit int) []byte {
+// AppendTail retains the last limit bytes of an existing tail and a new chunk.
+func AppendTail(tail, chunk []byte, limit int) []byte {
 	if len(chunk) >= limit {
 		return append(tail[:0], chunk[len(chunk)-limit:]...)
 	}
@@ -482,9 +484,9 @@ func appendTail(tail, chunk []byte, limit int) []byte {
 	return append(tail, chunk...)
 }
 
-// Dispatch through a bounded queue so caller code cannot interfere with the
+// DispatchEvents uses a bounded queue so caller code cannot interfere with the
 // child process. Delivery may be lossy and callbacks run serially.
-func dispatchEvents(callback func(Event), redactor Redactor) (emit func(Event), finish func()) {
+func DispatchEvents(callback func(Event), redactor Redactor) (emit func(Event), finish func()) {
 	if callback == nil {
 		return func(Event) {}, func() {}
 	}

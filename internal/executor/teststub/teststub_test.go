@@ -129,14 +129,6 @@ func TestStubRegistrationContract(t *testing.T) {
 				ForbiddenSubstrings: []string{"secret-fixture"}},
 			{Name: "zero_timeout", Raw: json.RawMessage(`{"preflight_timeout_ms":0}`)},
 		},
-		ValidFlagOverrides: map[string]any{
-			"stub-bin": fixtureBinary(t, "happy_path", Version), "stub-https-proxy": "",
-			"stub-preflight": false, "stub-preflight-timeout": 500 * time.Millisecond, "stub-disable-project-docs": true,
-		},
-		InvalidFlagOverrides: []contracttest.InvalidFlagCase{
-			{Name: "credential_proxy", Values: map[string]any{"stub-https-proxy": "http://secret-fixture@proxy.invalid"},
-				ForbiddenSubstrings: []string{"secret-fixture"}},
-		},
 		OfflineCheckRequest: func(t *testing.T) registry.CheckRequest { return check(t, Version) },
 		AuthSelector:        func(*testing.T) registry.AuthSelector { return registry.AuthSelector{EnvVar: selector} },
 		VersionFixtures: map[registry.CompatibilityStatus]func(t *testing.T) registry.CheckRequest{
@@ -188,9 +180,7 @@ func TestStubOptionalPreflight(t *testing.T) {
 	t.Setenv(authEnv, "preflight-credential-fixture")
 	path := fixtureBinary(t, "happy_path", Version)
 	reg := Registration()
-	raw, err := reg.ApplyFlagOverrides(fixtureConfig(t, path), map[string]any{
-		"stub-preflight": false, "stub-preflight-timeout": 250 * time.Millisecond,
-	})
+	raw, err := json.Marshal(config{BinaryPath: &path, PreflightEnabled: new(false), PreflightTimeoutMs: new(int64(250))})
 	if err != nil {
 		t.Fatal(err)
 	}

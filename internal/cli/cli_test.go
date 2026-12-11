@@ -25,6 +25,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/builtins"
+	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/executor/teststub"
 	"github.com/GilbertXD/CSM/internal/instance"
@@ -127,7 +128,7 @@ func TestCLIHelp(t *testing.T) {
 			if _, duration := value.(time.Duration); duration {
 				wantType = "duration"
 			}
-			required := slices.Contains([]string{"interrupt-id", "task", "name", "executor"}, f.Name) ||
+			required := slices.Contains([]string{"interrupt-id", "task", "name", "executor"}, f.Name) || (f.Name == "from" && spec.Name == "install") ||
 				(f.Name == "run-id" && spec.Name != "run")
 			if !ok || option.Type != wantType || fmt.Sprint(option.Default) != f.DefValue ||
 				option.Description != f.Usage || option.Required != required {
@@ -144,7 +145,7 @@ func TestCLIHelp(t *testing.T) {
 			})
 		}
 	}
-	root := commandTree(builtins.NewRegistry())
+	root := commandTree()
 	checkCommand(t, &root, nil)
 
 	for _, args := range [][]string{
@@ -206,8 +207,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 10 ||
-		version.GraphVersion != "csm-m01.2-v1" || version.SkillProtocolVersion != "m01.2" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 11 ||
+		version.GraphVersion != "csm-m01.3-v1" || version.SkillProtocolVersion != "m01.3" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -323,6 +324,242 @@ func buildCSM(t *testing.T) string {
 		t.Fatalf("build csm: %v\n%s", err, output)
 	}
 	return binary
+}
+
+func buildCEPPPackage(t *testing.T) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "fixture")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const entry = "bin/test-plugin"
+	path := filepath.Join(root, entry)
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", path, ".")
+	build.Dir = "../executor/pluginhost/testdata/testplugin"
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build standalone CEPP plugin: %v\n%s", err, output)
+	}
+	command := exec.CommandContext(t.Context(), path, "--metadata")
+	raw, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("read fixture metadata: %v\n%s", err, raw)
+	}
+	manifest := pluginhost.Manifest{SchemaVersion: 1, Entry: entry}
+	if err := json.Unmarshal(raw, &manifest.PluginMetadata); err != nil {
+		t.Fatal(err)
+	}
+	manifest.EntrySHA256 = fmt.Sprintf("%x", sha256.Sum256(readExecutorFile(t, path)))
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorktreeFixtureFile(t, filepath.Join(root, "plugin.json"), string(data))
+	return root
+}
+
+func TestCEPPProductionWorkflow(t *testing.T) {
+	binary := buildCSM(t)
+	source := buildCEPPPackage(t)
+	useEmptyCLIConfig(t)
+	t.Setenv("HOME", t.TempDir())
+	plugins := filepath.Join(t.TempDir(), "plugins")
+	instances := filepath.Join(t.TempDir(), "instances")
+	t.Setenv("CSM_PLUGINS_DIR", filepath.Join(t.TempDir(), "unused"))
+	var installed pluginInfo
+	runProcessDiscovery(t, binary, 0, &installed, "plugins", "install", "--from", source, "--plugins-dir", plugins)
+	if !installed.Valid || installed.PluginRecord == nil || installed.Name != "test-plugin" {
+		t.Fatalf("install result: %+v", installed)
+	}
+	t.Setenv("CSM_PLUGINS_DIR", plugins)
+	marker := filepath.Join(filepath.Dir(installed.EntryPath), ".fixture-launched")
+	var verified pluginInfo
+	runProcessDiscovery(t, binary, 0, &verified, "plugins", "verify", installed.Name)
+	if !verified.Valid || verified.ManifestSHA256 != installed.ManifestSHA256 {
+		t.Fatalf("verify result: %+v", verified)
+	}
+	var ready registry.ReadinessReport
+	runProcessDiscovery(t, binary, 0, &ready, "executors", "check", installed.Name, "--preflight=false")
+	if !ready.OK || ready.CLIVersion == nil || !ready.CLIVersion.ProbeOK {
+		t.Fatalf("readiness: %+v", ready)
+	}
+	target := writeResponseFile(t, "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runProcessDiscovery(t, binary, 0, new(map[string]any), "instances", "create", "--name", "external", "--executor", installed.Name,
+		"--instances-dir", instances, executorConfigArg(t, map[string]string{"scenario": "worktree_edit", "target_binary": target}))
+	runProcessDiscovery(t, binary, 0, &ready, "instances", "check", "external", "--instances-dir", instances, "--preflight=false")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+
+	brokenDir := filepath.Join(plugins, "broken")
+	if err := os.Mkdir(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeWorktreeFixtureFile(t, filepath.Join(brokenDir, "plugin.json"), "{")
+	var version struct {
+		DefaultPluginsDir     string   `json:"default_plugins_dir"`
+		PluginProtocolVersion string   `json:"plugin_protocol_version"`
+		Executors             []string `json:"executors"`
+	}
+	runProcessDiscovery(t, binary, 0, &version, "version")
+	if version.PluginProtocolVersion != "cepp/v1" || version.DefaultPluginsDir != filepath.Join(os.Getenv("HOME"), ".csm", "plugins") ||
+		!slices.Equal(version.Executors, []string{"fake", installed.Name}) {
+		t.Fatalf("version discovery: %+v", version)
+	}
+	var help struct {
+		ConfigSchema map[string]string `json:"config_schema"`
+	}
+	runProcessDiscovery(t, binary, 0, &help, "help", "--json")
+	if help.ConfigSchema[installed.Name+".scenario"] != "string" {
+		t.Fatalf("help omitted manifest schema: %+v", help)
+	}
+	var listed struct {
+		Plugins []pluginInfo `json:"plugins"`
+	}
+	runProcessDiscovery(t, binary, 0, &listed, "plugins", "list")
+	if len(listed.Plugins) != 2 || listed.Plugins[0].Name != "broken" || listed.Plugins[0].Valid || listed.Plugins[0].Error == "" ||
+		listed.Plugins[1].Name != installed.Name || !listed.Plugins[1].Valid {
+		t.Fatalf("plugin list did not isolate bad entry: %+v", listed)
+	}
+	runProcessDiscovery(t, binary, 0, new(pluginInfo), "plugins", "inspect", installed.Name)
+	var executors struct{ Executors []executorListItem }
+	runProcessDiscovery(t, binary, 0, &executors, "executors", "list")
+	if len(executors.Executors) != 2 || executors.Executors[1].Source != "plugin" || !executors.Executors[1].EntryVerified || executors.Executors[1].Manifest == nil {
+		t.Fatalf("executor list omitted static plugin information: %+v", executors)
+	}
+	var instancesList struct{ Instances []instance.ListItem }
+	runProcessDiscovery(t, binary, 0, &instancesList, "instances", "list", "--instances-dir", instances)
+	if len(instancesList.Instances) != 1 || !instancesList.Instances[0].Valid {
+		t.Fatalf("instance list: %+v", instancesList)
+	}
+	instanceFile := filepath.Join(instances, "external", "config.json")
+	definition := readExecutorFile(t, instanceFile)
+	var changed instance.Definition
+	if err := json.Unmarshal(definition, &changed); err != nil {
+		t.Fatal(err)
+	}
+	changed.ExecutorConfig = json.RawMessage(`{"scenario":4}`)
+	invalidDefinition, err := json.Marshal(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorktreeFixtureFile(t, instanceFile, string(invalidDefinition))
+	runProcessDiscovery(t, binary, 0, &instancesList, "instances", "list", "--instances-dir", instances)
+	if len(instancesList.Instances) != 1 || instancesList.Instances[0].Valid || !strings.Contains(instancesList.Instances[0].Error, "wrong JSON type") {
+		t.Fatalf("static instance validation accepted wrong config type: %+v", instancesList)
+	}
+	writeWorktreeFixtureFile(t, instanceFile, string(definition))
+	template := filepath.Join(t.TempDir(), "config.json")
+	runProcessDiscovery(t, binary, 0, new(map[string]any), "config", "init", "--config", template)
+	if data := readExecutorFile(t, template); !bytes.Contains(data, []byte(`"test-plugin"`)) {
+		t.Fatalf("generated config omitted plugin defaults: %s", data)
+	}
+	assertWorktreeFixtureAbsent(t, marker)
+
+	t.Run("dual pins and worktree resume", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		repo, base := initWorktreeFixtureRepo(t)
+		paused := run.pauseAtPlanner(t, "--builder-instance", "external", "--instances-dir", instances, "--workspace", repo, "--workspace-mode=worktree")
+		var status statusResult
+		runProcessDiscovery(t, binary, 0, &status, "runs", "inspect", "--run-id", run.id)
+		if status.BuilderPlugin.Name != installed.Name || status.BuilderPlugin.ManifestSHA256 != installed.ManifestSHA256 ||
+			status.BuilderPlugin.BinarySHA256 != installed.Manifest.EntrySHA256 || status.BuilderCLIVersion.BinarySHA256 == "" ||
+			status.BuilderCLIVersion.BinaryPath == status.BuilderPlugin.BinaryPath {
+			t.Fatalf("independent plugin and CLI pins missing: %+v", status)
+		}
+		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := store.LockRun(run.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		for _, args := range [][]string{{"plugins", "remove", installed.Name}, {"plugins", "install", "--from", source, "--upgrade"}} {
+			var failure struct{ Error workflow.ErrorInfo }
+			runProcessDiscovery(t, binary, 1, &failure, args...)
+			if failure.Error.Code != "plugin_in_use" {
+				t.Fatalf("active plugin was not protected: %+v", failure)
+			}
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(marker); err != nil {
+			t.Fatal(err)
+		}
+		before := run.files(t)
+		manifestPath := filepath.Join(plugins, installed.Name, "plugin.json")
+		for _, path := range []string{manifestPath, installed.EntryPath, target} {
+			original := readExecutorFile(t, path)
+			if err := os.WriteFile(path, append(slices.Clone(original), '\n'), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			result, code := run.resume(t, paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+			if path == target {
+				assertRejectedRun(t, result, code, "executor_version_changed")
+			} else {
+				assertRejectedRun(t, result, code, "executor_plugin_changed")
+				assertWorktreeFixtureAbsent(t, marker)
+			}
+			run.checkFiles(t, before)
+			if err := os.WriteFile(path, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		result, code := run.resume(t, paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+		assertProcessTerminal(t, result, code, 0, workflow.StatusCompleted)
+		if result.State.BuildResult == nil || result.State.BuildResult.Executor != installed.Name || result.State.CodeCheckpoint == nil || result.State.CodeCheckpoint.CommitSHA == base {
+			t.Fatalf("plugin did not produce a worktree checkpoint: %+v", result.State)
+		}
+		worktree := filepath.Join(run.stateDir, run.id, "worktree")
+		if file := readExecutorFile(t, filepath.Join(worktree, "fixture-result.txt")); len(file) == 0 {
+			t.Fatal("fixture file is empty")
+		}
+		assertWorktreeFixtureAbsent(t, filepath.Join(repo, "fixture-result.txt"))
+	})
+
+	t.Run("recover detects a detached lock holder", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		repo, _ := initWorktreeFixtureRepo(t)
+		paused := run.pauseAtPlanner(t, "--builder-executor", installed.Name, "--workspace", repo, "--workspace-mode=worktree",
+			`--executor-config={"scenario":"orphan_host_crash"}`)
+		dir := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-test-plugin")
+		barrier := filepath.Join(dir, "helper.pid")
+		cmd := exec.CommandContext(t.Context(), binary, run.resumeArgs(paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
+		killRecoveryFixture(t, cmd, barrier)
+		pid, err := strconv.Atoi(strings.TrimSpace(string(readExecutorFile(t, barrier))))
+		if err != nil || pid <= 0 {
+			t.Fatalf("invalid detached helper PID: %d, %v", pid, err)
+		}
+		defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+		var assessment storage.RecoveryAssessment
+		args := []string{"runs", "recover", "--run-id", run.id}
+		runProcessDiscovery(t, binary, 0, &assessment, args...)
+		if !assessment.ResidualProcessActive || assessment.CanAbort || !slices.Equal(assessment.ResidualProcessSteps, []string{"step-001-test-plugin"}) {
+			t.Fatalf("runs recover missed the CEPP orphan: %+v", assessment)
+		}
+		runProcessDiscovery(t, binary, 1, &assessment, append(slices.Clone(args), "--abort")...)
+		if assessment.Error == nil || assessment.Error.Code != "residual_process_running" {
+			t.Fatalf("orphan did not block recovery: %+v", assessment)
+		}
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		waitForExecutorCondition(t, "orphan lock release", func() bool {
+			held, err := executor.ProbeStepProcessLock(dir)
+			return err == nil && !held
+		})
+		assessment = storage.RecoveryAssessment{}
+		runProcessDiscovery(t, binary, 0, &assessment, append(slices.Clone(args), "--abort")...)
+		if !assessment.CrashAborted || assessment.Status != workflow.StatusAborted {
+			t.Fatalf("recovery after orphan exit: %+v", assessment)
+		}
+	})
+	runProcessDiscovery(t, binary, 0, new(map[string]string), "plugins", "remove", installed.Name)
 }
 
 func newTestCLIRegistry(t *testing.T) *registry.Registry {
@@ -448,8 +685,8 @@ func TestCleanCoreProductionBinary(t *testing.T) {
 		Executors            []string `json:"executors"`
 	}
 	runProcessDiscovery(t, binary, 0, &version, "version")
-	if version.StorageSchemaVersion != 10 || version.GraphVersion != "csm-m01.2-v1" ||
-		version.SkillProtocolVersion != "m01.2" || !slices.Equal(version.Executors, []string{"fake"}) {
+	if version.StorageSchemaVersion != 11 || version.GraphVersion != "csm-m01.3-v1" ||
+		version.SkillProtocolVersion != "m01.3" || !slices.Equal(version.Executors, []string{"fake"}) {
 		t.Fatalf("unexpected production version: %+v", version)
 	}
 	var listed struct {
@@ -460,7 +697,7 @@ func TestCleanCoreProductionBinary(t *testing.T) {
 		t.Fatalf("unexpected production executor list: %+v", listed)
 	}
 
-	removed := []string{"codex", "daphnis", "stub", "teststub"}
+	removed := []string{"codex", "daphnis", "stub", "teststub", "testplugin"}
 	checkClean := func(label string, data []byte) {
 		t.Helper()
 		if !json.Valid(data) {
@@ -751,20 +988,23 @@ func TestCrossProcessP2(t *testing.T) {
 	})
 
 	t.Run("corruption and version checks", func(t *testing.T) {
+		currentSchema := fmt.Sprintf(`"storage_schema_version": %d`, storage.StorageSchemaVersion)
+		nextSchema := fmt.Sprintf(`"storage_schema_version": %d`, storage.StorageSchemaVersion+1)
 		for _, tc := range []struct {
 			name, file, before, after, message string
 		}{
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
-			{"storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 11`, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-m01.2-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 1`, "storage schema version 1 (expected 10)"},
-			{"P3 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 2`, "storage schema version 2 (expected 10)"},
-			{"P4 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 3`, "storage schema version 3 (expected 10)"},
-			{"P5 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 4`, "storage schema version 4 (expected 10)"},
-			{"P6.5 storage schema", "run.json", `"storage_schema_version": 10`, `"storage_schema_version": 5`, "storage schema version 5 (expected 10)"},
-			{"P3 graph version", "run.json", `"graph_version": "csm-m01.2-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-m01.2-v1")`},
-			{"P2 graph version", "run.json", `"graph_version": "csm-m01.2-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-m01.2-v1")`},
+			{"storage schema", "run.json", currentSchema, nextSchema, "storage schema version"},
+			{"graph version", "run.json", `"graph_version": "csm-m01.3-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", currentSchema, `"storage_schema_version": 1`, "storage schema version 1 (expected 11)"},
+			{"P3 storage schema", "run.json", currentSchema, `"storage_schema_version": 2`, "storage schema version 2 (expected 11)"},
+			{"P4 storage schema", "run.json", currentSchema, `"storage_schema_version": 3`, "storage schema version 3 (expected 11)"},
+			{"P5 storage schema", "run.json", currentSchema, `"storage_schema_version": 4`, "storage schema version 4 (expected 11)"},
+			{"P6.5 storage schema", "run.json", currentSchema, `"storage_schema_version": 5`, "storage schema version 5 (expected 11)"},
+			{"M01.2 storage schema", "run.json", currentSchema, `"storage_schema_version": 10`, "storage schema version 10 (expected 11)"},
+			{"P3 graph version", "run.json", `"graph_version": "csm-m01.3-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-m01.3-v1")`},
+			{"P2 graph version", "run.json", `"graph_version": "csm-m01.3-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-m01.3-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -1192,7 +1432,7 @@ func TestCrossProcessP3(t *testing.T) {
 		const secret = "p3-inherited-fixture-credential-a063"
 		t.Setenv("CSM_FAKE_TEST_TOKEN", secret)
 
-		start := pauseForExecutor(t, run, workspace, "--fake-executor-scenario=credential_redaction",
+		start := pauseForExecutor(t, run, workspace, `--executor-config={"scenario":"credential_redaction"}`,
 			"--builder-idle-timeout=2s", "--builder-approval-mode=never")
 		pendingStatus, code := run.status(t)
 		assertExecutorStatus(t, pendingStatus, code, workspace, 1, "")
@@ -1287,7 +1527,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 10 || metadata.GraphVersion != "csm-m01.2-v1" {
+			metadata.StorageSchemaVersion != 11 || metadata.GraphVersion != "csm-m01.3-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1313,7 +1553,7 @@ func TestCrossProcessP3(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
 				workspace := t.TempDir()
-				start := pauseForExecutor(t, run, workspace, append([]string{"--fake-executor-scenario", tc.scenario}, tc.flags...)...)
+				start := pauseForExecutor(t, run, workspace, append([]string{executorConfigArg(t, map[string]string{"scenario": tc.scenario})}, tc.flags...)...)
 				got, code := run.resume(t, start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
 				if tc.status == workflow.StatusPausedLimit {
 					if code != tc.exit || got.Status != tc.status || got.Interrupt == nil ||
@@ -1357,7 +1597,7 @@ func TestCrossProcessP3(t *testing.T) {
 	t.Run("SIGKILL preserves intent and prevents resume", func(t *testing.T) {
 		run := newProcessRun(t, binary)
 		workspace := t.TempDir()
-		start := pauseForExecutor(t, run, workspace, "--fake-executor-scenario=cancel_with_grandchild")
+		start := pauseForExecutor(t, run, workspace, `--executor-config={"scenario":"cancel_with_grandchild"}`)
 		active := startAtBuilder(t, binary, run.resumeArgs(start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
 		artifact := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-fake")
 		waitForExecutorCondition(t, "fake grandchild to start", func() bool {
@@ -1654,7 +1894,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 10 || meta.GraphVersion != "csm-m01.2-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 11 || meta.GraphVersion != "csm-m01.3-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Stub metadata or leaked credentials")
 			}
@@ -1734,6 +1974,20 @@ func TestCLIControlledStubProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+func executorConfigArg(t *testing.T, config any) string {
+	t.Helper()
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "--executor-config=" + string(raw)
+}
+
+func stubRunConfigArg(t *testing.T, binary string) string {
+	t.Helper()
+	return executorConfigArg(t, map[string]any{"binary_path": binary, "preflight_enabled": false})
+}
+
 type stubConfigFixture struct {
 	InstanceName       string               `json:"instance_name,omitempty"`
 	BinaryPath         string               `json:"binary_path,omitempty"`
@@ -1755,7 +2009,7 @@ func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
 	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"default_model":"env-model","stub":{"preflight_enabled":false}}`))
 	explicit := writeResponseFile(t, `{"default_model":"explicit-model","stub":{"proxy":{"https_proxy":"http://explicit.invalid"},"preflight_timeout_ms":350}}`)
 	app := application{registry: newTestCLIRegistry(t)}
-	root := commandTree(app.registry)
+	root := commandTree()
 	reg, _ := app.registry.Lookup("stub")
 	effective := func(args ...string) (stubConfigFixture, instance.Policy) {
 		t.Helper()
@@ -1767,7 +2021,7 @@ func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := cfg.executorConfig(reg, nil, executorFlagValues(reg, flags))
+		raw, err := cfg.executorConfig(reg, nil, flags)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1781,7 +2035,7 @@ func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
 		}
 		return doc, policy
 	}
-	cfg, policy := effective("--config", explicit, "--builder-model=flag-model", "--stub-preflight=false", "--stub-disable-project-docs")
+	cfg, policy := effective("--config", explicit, "--builder-model=flag-model", "--executor-config", writeResponseFile(t, `{"preflight_enabled":false,"allow_project_docs":false}`))
 	if policy.Model != "flag-model" || cfg.Proxy.HTTPSProxy != "http://explicit.invalid" ||
 		cfg.PreflightEnabled || cfg.AllowProjectDocs || cfg.PreflightTimeoutMs != 350 {
 		t.Fatalf("configuration precedence: %+v, %+v", cfg, policy)
@@ -1793,8 +2047,11 @@ func TestRuntimeConfigPrecedenceAndRejection(t *testing.T) {
 	for _, data := range []string{`{"stub":`, `{"stub":{"proxy":{"https_proxy":"http://user:password-fixture@proxy.invalid"}}}`,
 		`{"stub":{"api_key":"password-fixture"}}`} {
 		t.Setenv("CSM_CONFIG", writeResponseFile(t, data))
-		if _, _, err := app.loadRuntimeConfig(root.child("run").newFlagSet()); err == nil ||
-			strings.Contains(err.Error(), "password-fixture") {
+		cfg, _, err := app.loadRuntimeConfig(root.child("run").newFlagSet())
+		if err == nil {
+			_, err = cfg.executorConfig(reg, nil, nil)
+		}
+		if err == nil || strings.Contains(err.Error(), "password-fixture") {
 			t.Fatalf("invalid config exposed credentials or was accepted: %v", err)
 		}
 	}
@@ -1871,7 +2128,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 		auth.LiveAuthVerified || !strings.Contains(auth.Note, "token validity") ||
 		stubInfo.SecurityBoundaryDefaults.ApprovalMode != "never" ||
 		!slices.Contains(stubInfo.SupportedConfigKeys, "stub.proxy.https_proxy") ||
-		!slices.ContainsFunc(stubInfo.SupportedFlags, func(spec FlagSpec) bool { return spec.Name == "stub-bin" }) ||
+		!slices.ContainsFunc(stubInfo.SupportedFlags, func(spec FlagSpec) bool { return spec.Name == "executor-config" }) ||
 		len(stubInfo.UnsupportedPolicies) == 0 {
 		t.Fatalf("Stub inspect response: %+v", stubInfo)
 	}
@@ -1887,7 +2144,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	readDiscoveryWithRegistry(t, reg, 0, &fakeInfo, "executors", "inspect", "--config", config, "fake")
 	if !fakeInfo.Simulated || fakeInfo.Binary.Source != "built_in" || !fakeInfo.AuthPrerequisites.LocalPrerequisitesMet || fakeInfo.Roles != nil ||
 		fakeInfo.AuthPrerequisites.LiveAuthVerified || !slices.Contains(fakeInfo.SupportedConfigKeys, "fake.scenario") ||
-		slices.ContainsFunc(fakeInfo.SupportedFlags, func(spec FlagSpec) bool { return spec.Name == "stub-bin" }) {
+		!slices.Equal(fakeInfo.SupportedFlags, stubInfo.SupportedFlags) {
 		t.Fatalf("Fake inspect response: %+v", fakeInfo)
 	}
 	var unknown struct {
@@ -1899,7 +2156,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	}
 	instances := filepath.Join(t.TempDir(), "instances")
 	readDiscoveryWithRegistry(t, reg, 0, new(map[string]any), "instances", "create", "--name", "fixture", "--executor", "stub",
-		"--stub-bin", binary, "--instances-dir", instances)
+		executorConfigArg(t, map[string]string{"binary_path": binary}), "--instances-dir", instances)
 	var instanceInfo struct {
 		instanceInspection
 		Roles json.RawMessage `json:"roles"`
@@ -1930,7 +2187,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	}
 	t.Setenv("CSM_STATE_DIR", t.TempDir())
 	paused, code := runWithTestRegistry(t, reg, "run", "--run-id", "inspect-fixture", "--task", "Fixture",
-		"--planner-mode=external", "--builder-executor", "stub", "--stub-bin", binary, "--workspace", workspace, "--workspace-mode=direct")
+		"--planner-mode=external", "--builder-executor", "stub", executorConfigArg(t, map[string]string{"binary_path": binary}), "--workspace", workspace, "--workspace-mode=direct")
 	assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
 	if err := os.WriteFile(binary, sentinel, 0o700); err != nil {
 		t.Fatal(err)
@@ -1969,10 +2226,13 @@ func TestCLIExecutorReadiness(t *testing.T) {
 		workspace bool
 	}{
 		{
-			name: "stub", args: []string{"stub", "--workspace", workspace, "--timeout", "2s", "--stub-bin", binary,
-				"--stub-auth-source", authFile, "--stub-preflight=false", "--stub-preflight-timeout", "500ms",
-				"--stub-http-proxy", "http://proxy.invalid", "--stub-https-proxy", "http://proxy.invalid",
-				"--stub-all-proxy", "socks5://proxy.invalid", "--stub-no-proxy", "localhost"},
+			name: "stub", args: []string{"stub", "--workspace", workspace, "--timeout", "2s", executorConfigArg(t, map[string]any{
+				"binary_path": binary, "auth_source": authFile, "preflight_enabled": false, "preflight_timeout_ms": 500,
+				"proxy": executor.ProxyConfig{
+					HTTPProxy: "http://proxy.invalid", HTTPSProxy: "http://proxy.invalid",
+					ALLProxy: "socks5://proxy.invalid", NOProxy: "localhost",
+				},
+			})},
 			skipped: []string{"preflight"}, workspace: true,
 		},
 		{
@@ -1981,7 +2241,7 @@ func TestCLIExecutorReadiness(t *testing.T) {
 		},
 		{
 			name: "missing_binary_and_credentials", code: 1,
-			args:   []string{"stub", "--stub-bin", binary + ".missing", "--stub-preflight=false"},
+			args:   []string{"stub", stubRunConfigArg(t, binary+".missing")},
 			failed: []string{"binary", "auth_prerequisites"}, skipped: []string{"cli_version", "preflight"},
 		},
 		{
@@ -1991,17 +2251,17 @@ func TestCLIExecutorReadiness(t *testing.T) {
 		},
 		{
 			name: "bad_proxy", code: 1,
-			args:   []string{"stub", "--stub-https-proxy", "https://secret:discovery-proxy-secret@proxy.invalid"},
+			args:   []string{"stub", `--executor-config={"proxy":{"https_proxy":"https://secret:discovery-proxy-secret@proxy.invalid"}}`},
 			failed: []string{"config", "proxy"}, skipped: []string{"binary", "cli_version", "auth_prerequisites", "preflight"},
 		},
 		{
 			name: "unusable_workspace", code: 1,
-			args:   []string{"stub", "--workspace", "/", "--stub-bin", binary, "--stub-auth-source", authFile, "--stub-preflight=false"},
+			args:   []string{"stub", "--workspace", "/", executorConfigArg(t, map[string]any{"binary_path": binary, "auth_source": authFile, "preflight_enabled": false})},
 			failed: []string{"workspace"}, skipped: []string{"preflight"}, workspace: true,
 		},
 		{
 			name: "explicit_preflight", code: 1,
-			args:   []string{"stub", "--stub-bin", binary, "--stub-auth-source", authFile, "--stub-preflight=true", "--workspace", workspace},
+			args:   []string{"stub", executorConfigArg(t, map[string]any{"binary_path": binary, "auth_source": authFile, "preflight_enabled": true}), "--workspace", workspace},
 			failed: []string{"preflight"}, workspace: true,
 		},
 	} {
@@ -2128,7 +2388,7 @@ func TestCLIRunVersionGate(t *testing.T) {
 				reg = stubRegistryWithIncompatibleVersion(t)
 			}
 			base := []string{"run", "--task", "Fixture", "--planner-mode=external", "--builder-executor", tc.adapter,
-				"--" + tc.adapter + "-bin", path, "--" + tc.adapter + "-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct"}
+				stubRunConfigArg(t, path), "--workspace", t.TempDir(), "--workspace-mode=direct"}
 			args := append(slices.Clone(base), "--run-id", run.id)
 			if tc.allow {
 				args = append(args, "--allow-unverified-cli")
@@ -2189,7 +2449,7 @@ func TestCLIBuilderResumeRejectsChangedVersionBeforeMarkRunning(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "stub")
 			writeVersionFixture(t, path, "stub "+tc.initialVersion, 0, successfulStubVersionFixtureBuild)
 			args := []string{"run", "--task", "Fixture", "--run-id", run.id, "--builder-executor", "stub",
-				"--stub-bin", path, "--stub-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct"}
+				stubRunConfigArg(t, path), "--workspace", t.TempDir(), "--workspace-mode=direct"}
 			kind, reply := workflow.InterruptPlanRequired, []string{"--plan-json", externalPlanJSON}
 			if tc.decision == "" {
 				args = append(args, "--planner-mode=external")
@@ -2240,7 +2500,7 @@ func TestCLIApproveAndAbortResumeWithoutVersionProbe(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "stub")
 			writeVersionFixture(t, path, "stub 1.0.0", 0, successfulStubVersionFixtureBuild)
 			args := []string{"run", "--task", "Fixture", "--run-id", run.id, "--builder-executor", "stub",
-				"--stub-bin", path, "--stub-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct"}
+				stubRunConfigArg(t, path), "--workspace", t.TempDir(), "--workspace-mode=direct"}
 			kind, reply, status, wantExit := workflow.InterruptPlanRequired, []string{"--abort"}, workflow.StatusAborted, 2
 			if tc.approve {
 				args = append(args, "--reviewer-mode=external")
@@ -2279,7 +2539,7 @@ func TestCLIBuilderPreLaunchGuardRejectsMidRunDrift(t *testing.T) {
 				"/bin/mv \"$0.next\" \"$0\"\n"+successfulStubVersionFixtureBuild)
 			result, code := runWithTestRegistry(t, reg, "run", "--task", "Fixture",
 				"--run-id", run.id, "--mock-scenario=verify_rework", "--builder-executor=stub",
-				"--stub-bin", path, "--stub-preflight=false", "--workspace", t.TempDir(), "--workspace-mode=direct")
+				stubRunConfigArg(t, path), "--workspace", t.TempDir(), "--workspace-mode=direct")
 			assertProcessTerminal(t, result, code, 1, workflow.StatusFailed)
 			if result.Error == nil || result.Error.Code != "executor_version_changed" || result.Error.Node != "builder" {
 				t.Fatalf("unexpected pre-launch guard failure: %+v", result.Error)
@@ -2406,7 +2666,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	t.Setenv("CSM_CONFIG", "")
 	root := t.TempDir()
 	t.Setenv("CSM_STATE_DIR", root)
-	store, err := storage.New(root, "csm-m01.2-v1")
+	store, err := storage.New(root, "csm-m01.3-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2462,7 +2722,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(corrupt, "run.json"), []byte(`{"storage_schema_version":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for version, graph := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p5-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1"} {
+	for version, graph := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p5-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1", "csm-m01.2-v1"} {
 		version++
 		id := fmt.Sprintf("legacy-%d", version)
 		path := filepath.Join(root, id)
@@ -2491,7 +2751,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	var list storage.RunListResult
 	readDiscovery(t, 0, &list, "runs", "list", "--state-dir", root)
-	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6", "legacy-7", "legacy-8", "legacy-9", "corrupt", "uncommitted"}
+	wantOrder := []string{"pending", "active", "crashed", "healthy-a", "healthy-b", "broken-trace", "missing-trace", "legacy-1", "legacy-10", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6", "legacy-7", "legacy-8", "legacy-9", "corrupt", "uncommitted"}
 	if list.StateDir != root || list.Total != len(wantOrder) || len(list.Runs) != len(wantOrder) {
 		t.Fatalf("list: %+v", list)
 	}
@@ -2504,7 +2764,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 10 || item.GraphVersion != "csm-m01.2-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 11 || item.GraphVersion != "csm-m01.3-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -2520,7 +2780,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 			t.Errorf("trace error item %s: %+v", id, item)
 		}
 	}
-	for i := 1; i <= 9; i++ {
+	for i := 1; i <= 10; i++ {
 		id := fmt.Sprintf("legacy-%d", i)
 		item := items[id]
 		if item.Compatible || !item.Readable || item.StorageSchemaVersion != i || !strings.Contains(item.Error, "incompatible") {
@@ -2535,6 +2795,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	assertLegacyRunRejected(t, processRun{id: "legacy-8", stateDir: root}, "legacy-interrupt", 8)
 	assertLegacyRunRejected(t, processRun{id: "legacy-9", stateDir: root}, "legacy-interrupt", 9)
+	assertLegacyRunRejected(t, processRun{id: "legacy-10", stateDir: root}, "legacy-interrupt", 10)
 	if items["corrupt"].Readable || items["corrupt"].Error == "" || !items["uncommitted"].ActiveLock ||
 		items["uncommitted"].Readable || items["uncommitted"].Error == "" {
 		t.Fatalf("corrupt or uncommitted run details: %+v %+v", items["corrupt"], items["uncommitted"])
@@ -2569,7 +2830,7 @@ func assertLegacyRunRejected(t *testing.T, run processRun, interruptID string, s
 			runProcessDiscovery(t, run.binary, 1, &failure, args...)
 		}
 		if failure.Error == nil || failure.Error.Code != "invalid_run_state" ||
-			!strings.Contains(failure.Error.Message, fmt.Sprintf("storage schema version %d (expected 10)", schema)) {
+			!strings.Contains(failure.Error.Message, fmt.Sprintf("storage schema version %d (expected 11)", schema)) {
 			t.Fatalf("csm %v returned %+v", args, failure.Error)
 		}
 	}
@@ -2688,17 +2949,10 @@ func dummyRegistration(t *testing.T) registry.Registration {
 	return registry.Registration{
 		Name: "dummy", Simulated: true, Summary: "Runs a test agent.",
 		ConfigSchema:   map[string]string{"label": "fixture label"},
-		Flags:          []registry.FlagOption{{Name: "dummy-label", Default: "", Description: "Set a fixture label"}},
 		DefaultConfig:  func() json.RawMessage { return json.RawMessage(`{"label":"default"}`) },
 		ValidateConfig: validate,
 		VersionSupport: support,
 		ProbeVersion:   probe,
-		ApplyFlagOverrides: func(raw json.RawMessage, values map[string]any) (json.RawMessage, error) {
-			if value, ok := values["dummy-label"]; ok {
-				return json.Marshal(configuration{Label: value.(string)})
-			}
-			return validate(raw)
-		},
 		InspectLocal: func(raw json.RawMessage, _ registry.AuthSelector) registry.LocalInspection {
 			return registry.LocalInspection{
 				Binary:            registry.BinaryInfo{Available: true, Source: "built_in"},
@@ -2708,8 +2962,13 @@ func dummyRegistration(t *testing.T) registry.Registration {
 		},
 		Check: func(ctx context.Context, req registry.CheckRequest) registry.ReadinessReport {
 			report := registry.ReadinessReport{OK: true, Executor: "dummy"}
-			report.Validate("fixture", req.ConfigError, "Dummy is ready.", "Check fixture settings.")
-			if req.ConfigError == nil {
+			var doc configuration
+			err := req.ConfigError
+			if err == nil {
+				err = registry.DecodeConfig(req.Config, &doc)
+			}
+			report.Validate("fixture", err, doc.Label, "Check fixture settings.")
+			if err == nil {
 				report.AddCLIVersion(probe(ctx, req.Config))
 			}
 			return report
@@ -2757,7 +3016,10 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 		ConfigSchema map[string]string `json:"config_schema"`
 	}
 	call(0, &help, "help", "--json", "run")
-	if help.ConfigSchema["dummy.label"] == "" || !slices.ContainsFunc(help.Flags, func(spec FlagSpec) bool { return spec.Name == "dummy-label" }) {
+	var builtinHelp CommandSpec
+	readDiscovery(t, 0, &builtinHelp, "help", "--json", "run")
+	if help.ConfigSchema["dummy.label"] == "" || !reflect.DeepEqual(help.CommandSpec, builtinHelp) ||
+		!slices.ContainsFunc(help.Flags, func(spec FlagSpec) bool { return spec.Name == "executor-config" }) {
 		t.Fatalf("custom metadata not advertised: %+v", help)
 	}
 	var executors struct{ Executors []executorListItem }
@@ -2772,13 +3034,18 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 	}
 	var readiness registry.ReadinessReport
 	call(0, &readiness, "executors", "check", "dummy")
-	if !readiness.OK || len(readiness.Checks) != 2 || readiness.Checks[0].Name != "fixture" || readiness.CLIVersion == nil {
+	if !readiness.OK || len(readiness.Checks) != 2 || readiness.Checks[0].Name != "fixture" ||
+		readiness.Checks[0].Message != "global" || readiness.CLIVersion == nil {
 		t.Fatalf("custom readiness hook was ignored: %+v", readiness)
+	}
+	call(0, &readiness, "executors", "check", "dummy", "--executor-config", `{"label":"executor check"}`)
+	if readiness.Checks[0].Message != "executor check" {
+		t.Fatalf("executor check did not receive the override: %+v", readiness)
 	}
 
 	var created map[string]string
 	call(0, &created, "instances", "create", "--name", "fixture", "--executor", "dummy", "--model", "instance-model",
-		"--auth-env-var", "CSM_FIXTURE_AUTH", "--dummy-label", "instance")
+		"--auth-env-var", "CSM_FIXTURE_AUTH", "--executor-config", `{"label":"instance"}`)
 	if created["name"] != "fixture" {
 		t.Fatalf("incorrect create result: %v", created)
 	}
@@ -2793,13 +3060,17 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 		t.Fatalf("custom instance inspection: %+v", inspected)
 	}
 	call(0, &readiness, "instances", "check", "--preflight=false", "fixture")
-	if !readiness.OK || readiness.Checks[0].Name != "fixture" {
+	if !readiness.OK || readiness.Checks[0].Name != "fixture" || readiness.Checks[0].Message != "instance" {
 		t.Fatalf("custom instance readiness: %+v", readiness)
+	}
+	call(0, &readiness, "instances", "check", "fixture", "--executor-config", writeResponseFile(t, `{"label":"instance check"}`))
+	if readiness.Checks[0].Message != "instance check" {
+		t.Fatalf("instance check did not receive the override: %+v", readiness)
 	}
 
 	var paused workflow.RunResult
 	call(10, &paused, "run", "--task", "Implement fixture", "--run-id", "fixture-run", "--planner-mode", "external",
-		"--builder-instance", "fixture", "--workspace", t.TempDir(), "--workspace-mode=direct", "--dummy-label", "cli")
+		"--builder-instance", "fixture", "--workspace", t.TempDir(), "--workspace-mode=direct", "--executor-config", `{"label":"cli"}`)
 	assertProcessPause(t, paused, 10, workflow.InterruptPlanRequired, 1, 0)
 	var done workflow.RunResult
 	call(0, &done, "resume", "--run-id", "fixture-run", "--interrupt-id", paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
@@ -2927,7 +3198,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runs, err := storage.New(state, "csm-m01.2-v1")
+	runs, err := storage.New(state, "csm-m01.3-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3084,13 +3355,16 @@ func createManagedStubInstance(t *testing.T, cli, name, variant string) {
 	binary, skills := newManagedStubFixture(t, variant)
 	auth, https, model := "ALPHA_AUTH_VAR", "", "alpha-model"
 	args := []string{"instances", "create", "--name", name, "--executor", "stub",
-		"--skills-dir", skills, "--stub-bin", binary, "--stub-preflight=false", "--stub-http-proxy", "http://" + variant + ".invalid"}
+		"--skills-dir", skills}
 	if variant == "alpha" {
 		args = append(args, "--effort", "high")
 	} else {
 		auth, https, model = "BETA_AUTH_VAR", "http://beta.invalid", "beta-model"
 	}
-	args = append(args, "--auth-env-var", auth, "--model", model, "--stub-https-proxy="+https)
+	args = append(args, "--auth-env-var", auth, "--model", model, executorConfigArg(t, map[string]any{
+		"binary_path": binary, "preflight_enabled": false,
+		"proxy": map[string]string{"http_proxy": "http://" + variant + ".invalid", "https_proxy": https},
+	}))
 	var created map[string]string
 	runProcessDiscovery(t, cli, 0, &created, args...)
 	if created["name"] != name || created["executor"] != "stub" {
@@ -3126,7 +3400,7 @@ func TestCrossProcessP5InstanceSnapshotAndIsolation(t *testing.T) {
 		alphaWorkspace, betaWorkspace := t.TempDir(), t.TempDir()
 		paused, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", "run", "--run-id", run.id, "--task", "Alpha fixture",
 			"--builder-instance", "dev-a", "--workspace", alphaWorkspace, "--workspace-mode=direct", "--planner-mode", "external",
-			"--builder-model", "alpha-override", "--stub-all-proxy", "socks5://alpha-override.invalid")
+			"--builder-model", "alpha-override", `--executor-config={"proxy":{"all_proxy":"socks5://alpha-override.invalid"}}`)
 		assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
 		beta, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", "run", "--run-id", "beta-run", "--task", "Beta fixture",
 			"--builder-instance", "dev-b", "--workspace", betaWorkspace, "--workspace-mode=direct")
@@ -3256,7 +3530,7 @@ func TestCLIWorkspaceModeDefaults(t *testing.T) {
 			if tc.executor == "stub" {
 				fixture = filepath.Join(t.TempDir(), "stub")
 				writeVersionFixture(t, fixture, "stub 1.0.0", 0, successfulStubVersionFixtureBuild)
-				args = append(args, "--stub-bin", fixture, "--stub-preflight=false")
+				args = append(args, stubRunConfigArg(t, fixture))
 			}
 			result, code := runWithTestRegistry(t, reg, args...)
 			if tc.wantError != "" {
@@ -3317,7 +3591,7 @@ func TestCrossProcessP7aWorktrees(t *testing.T) {
 	t.Run("legacy P7c worktree stays listed and fails closed", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, "printf 'legacy edit\n' > legacy.txt\n"+successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external")
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--reviewer-mode=external")
 		paused, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
 		path := filepath.Join(run.stateDir, run.id, "run.json")
@@ -3357,7 +3631,7 @@ fi
 	writeWorktreeFixtureFile(t, filepath.Join(repo, "source.txt"), "local edit\n")
 	writeWorktreeFixtureFile(t, filepath.Join(repo, "local.txt"), "untracked\n")
 	mainBefore := worktreeFixtureGit(t, repo, "status", "--porcelain")
-	args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external")
+	args := append(worktreeRunArgs(t, run, repo, fixture), "--reviewer-mode=external")
 	var stdout, stderr bytes.Buffer
 	process := exec.CommandContext(t.Context(), binary, args...)
 	process.Stdout, process.Stderr = &stdout, &stderr
@@ -3453,7 +3727,7 @@ func testWorktreeRollback(t *testing.T, binary string) {
 		t.Run(target, func(t *testing.T) {
 			run, fixture := newWorktreeFixtureRun(t, binary, "printf 'agent edit\n' >> changes.txt\n"+successfulStubVersionFixtureBuild)
 			repo, base := initWorktreeFixtureRepo(t)
-			args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
+			args := append(worktreeRunArgs(t, run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
 			plan, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 			assertProcessPause(t, plan, code, workflow.InterruptPlanRequired, 1, 0)
 			first, code := run.resumeWorktree(t, plan, "--plan-json", externalPlanJSON)
@@ -3545,13 +3819,13 @@ func testWorktreeBuilderGitViolation(t *testing.T, binary string) {
 		t.Run(tc.name, func(t *testing.T) {
 			run, fixture := newWorktreeFixtureRun(t, binary, tc.script)
 			repo, base := initWorktreeFixtureRepo(t)
-			got, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(run, repo, fixture)...)
+			got, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(t, run, repo, fixture)...)
 			assertProcessTerminal(t, got, code, 1, workflow.StatusFailed)
 			if got.Error == nil || got.Error.Code != "git_state_violation" || got.Error.Node != "builder" ||
 				!slices.Equal(got.Trace.NodeSequence, []string{"planner", "builder"}) || got.State.CodeCheckpoint != nil {
 				t.Fatalf("Builder Git operation entered the checkpoint chain: %+v", got)
 			}
-			store, err := storage.New(run.stateDir, "csm-m01.2-v1")
+			store, err := storage.New(run.stateDir, "csm-m01.3-v1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3591,7 +3865,7 @@ printf 'fixture Builder failed\n' >&2
 exit 42
 `)
 			repo, base := initWorktreeFixtureRepo(t)
-			args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external")
+			args := append(worktreeRunArgs(t, run, repo, fixture), "--reviewer-mode=external")
 			first, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 			assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 0)
 			checkpoint := first.State.CodeCheckpoint
@@ -3819,7 +4093,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 		aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort", "--reason=user abandoned")
 		assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
 
-		store, err := storage.New(run.stateDir, "csm-m01.2-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3884,7 +4158,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			t.Fatalf("status failed: %+v", status)
 		}
 		spec := status.WorkspaceSpec
-		store, err := storage.New(run.stateDir, "csm-m01.2-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4004,9 +4278,9 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			{"review_rework_budget_exhausted", []string{"--mock-scenario=review_budget_exhausted"}, 2, workflow.StatusReviewReworkBudgetExhausted},
 			{"replan_budget_exhausted", []string{"--mock-scenario=replan_budget_exhausted"}, 2, workflow.StatusReplanBudgetExhausted},
 			{"max_steps_exceeded", []string{"--max-steps=2"}, 2, workflow.StatusMaxStepsExceeded},
-			{"failed", []string{"--fake-executor-scenario=env_error"}, 1, workflow.StatusFailed},
-			{"timed_out", []string{"--fake-executor-scenario=idle_timeout", "--builder-idle-timeout=300ms", "--max-env-retries=0"}, 124, workflow.StatusTimedOut},
-			{"paused_limit", []string{"--fake-executor-scenario=paused_limit"}, 10, workflow.StatusPausedLimit},
+			{"failed", []string{`--executor-config={"scenario":"env_error"}`}, 1, workflow.StatusFailed},
+			{"timed_out", []string{`--executor-config={"scenario":"idle_timeout"}`, "--builder-idle-timeout=300ms", "--max-env-retries=0"}, 124, workflow.StatusTimedOut},
+			{"paused_limit", []string{`--executor-config={"scenario":"paused_limit"}`}, 10, workflow.StatusPausedLimit},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -4051,7 +4325,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			repo, base := initWorktreeFixtureRepo(t)
 			active := startAtBuilder(t, binary, "run", "--state-dir", run.stateDir, "--run-id", run.id,
 				"--task", "Cancel worktree fixture", "--builder-executor=fake", "--workspace", repo,
-				"--workspace-mode=worktree", "--fake-executor-scenario=cancel_with_grandchild")
+				"--workspace-mode=worktree", `--executor-config={"scenario":"cancel_with_grandchild"}`)
 			artifact := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-fake")
 			waitForExecutorCondition(t, "fake grandchild to start in worktree", func() bool {
 				data, err := os.ReadFile(filepath.Join(artifact, "stdout.log"))
@@ -4093,7 +4367,7 @@ elif [ "$(cat "$0.step")" = "1" ]; then
 fi
 `+successfulStubVersionFixtureBuild)
 		repo, base := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
 		plan1, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPause(t, plan1, code, workflow.InterruptPlanRequired, 1, 0)
 		rev1, code := run.resumeWorktree(t, plan1, "--plan-json", externalPlanJSON)
@@ -4166,7 +4440,7 @@ fi
 			t.Run(tc.name, func(t *testing.T) {
 				run, fixture := newWorktreeFixtureRun(t, binary, "printf 'code\\n' > a.txt\n"+successfulStubVersionFixtureBuild)
 				repo, base := initWorktreeFixtureRepo(t)
-				args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external")
+				args := append(worktreeRunArgs(t, run, repo, fixture), "--reviewer-mode=external")
 				paused, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 				assertProcessPause(t, paused, code, workflow.InterruptReviewRequired, 1, 0)
 				cp1SHA := paused.State.CodeCheckpoint.CommitSHA
@@ -4198,7 +4472,7 @@ else
 fi
 `+successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external")
 		plan1, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPause(t, plan1, code, workflow.InterruptPlanRequired, 1, 0)
 		rev1, code := run.resumeWorktree(t, plan1, "--plan-json", externalPlanJSON)
@@ -4266,9 +4540,9 @@ func newWorktreeFixtureRun(t *testing.T, binary, script string) (processRun, str
 	return run, fixture
 }
 
-func worktreeRunArgs(run processRun, repo, fixture string) []string {
+func worktreeRunArgs(t *testing.T, run processRun, repo, fixture string) []string {
 	return []string{"run", "--run-id", run.id, "--task", "Worktree fixture", "--builder-executor=stub",
-		"--stub-bin", fixture, "--stub-preflight=false", "--workspace", repo}
+		stubRunConfigArg(t, fixture), "--workspace", repo}
 }
 
 func (run processRun) resumeWorktree(t *testing.T, prior workflow.RunResult, flags ...string) (workflow.RunResult, int) {
@@ -4327,7 +4601,7 @@ func TestCrossProcessP7bCommandVerification(t *testing.T) {
 		repo, _ := initWorktreeFixtureRepo(t)
 		specPath := filepath.Join(t.TempDir(), "verify.json")
 		writeWorktreeFixtureFile(t, specPath, `[{"id":"implemented","kind":"custom","argv":["test","-f","implementation.txt"]}]`)
-		args := append(worktreeRunArgs(run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external",
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--planner-mode=external", "--reviewer-mode=external",
 			"--verifier-mode=command", "--verify-spec", specPath, "--verify-cmd=true", "--verify-cmd=true", "--verify-timeout=10s")
 		plan, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPauseSimulation(t, plan, code, workflow.InterruptPlanRequired, 1, 0, false)
@@ -4365,7 +4639,7 @@ else
 fi
 `+successfulStubVersionFixtureBuild)
 			repo, _ := initWorktreeFixtureRepo(t)
-			args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command",
+			args := append(worktreeRunArgs(t, run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command",
 				"--verify-cmd=grep -q 'passes verification' implementation.txt")
 			if action == "continue" {
 				args = append(args, "--verify-repair-session-action=continue")
@@ -4401,7 +4675,7 @@ fi
 	t.Run("verification rework budget exhausted", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command", "--verify-cmd=false", "--max-verify-reworks=1")
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command", "--verify-cmd=false", "--max-verify-reworks=1")
 		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessTerminal(t, done, code, 2, workflow.StatusVerifyReworkBudgetExhausted)
 		if done.State.Quotas.VerifyReworkCount != 1 || done.Error.Code != string(workflow.StatusVerifyReworkBudgetExhausted) {
@@ -4429,7 +4703,7 @@ fi
 			if err != nil {
 				t.Fatal(err)
 			}
-			args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command", "--verify-spec", string(spec), "--max-verify-reworks=1")
+			args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command", "--verify-spec", string(spec), "--max-verify-reworks=1")
 			done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 			attempts := 1
 			if scenario.failure != "" {
@@ -4455,7 +4729,7 @@ fi
 	t.Run("tampered report blocks status listing resume and final delivery", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command", "--verify-cmd=true")
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command", "--verify-cmd=true")
 		pause, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPause(t, pause, code, workflow.InterruptReviewRequired, 1, 0)
 		path := verificationFixtureReportPath(run, "verify-001")
@@ -4486,7 +4760,7 @@ fi
 	t.Run("worktree mutation stops verification and preserves the evidence", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command",
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command",
 			"--verify-cmd=touch mutated.txt", "--verify-cmd=touch later.txt")
 		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessTerminal(t, done, code, 1, workflow.StatusFailed)
@@ -4511,7 +4785,7 @@ fi
 	t.Run("index mutation is preserved and fails closed", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command",
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command",
 			"--verify-cmd=git update-index --assume-unchanged source.txt")
 		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessTerminal(t, done, code, 1, workflow.StatusFailed)
@@ -4542,7 +4816,7 @@ else
 fi
 `+successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--verifier-mode=command", "--verify-cmd=test -f source.txt",
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command", "--verify-cmd=test -f source.txt",
 			"--planner-mode=external", "--reviewer-mode=external")
 		plan1, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPauseSimulation(t, plan1, code, workflow.InterruptPlanRequired, 1, 0, false)
@@ -4573,7 +4847,7 @@ fi
 	t.Run("validly hashed evidence for another commit cannot deliver", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, "printf 'commit\n' > changed.txt\n"+successfulStubVersionFixtureBuild)
 		repo, base := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command", "--verify-cmd=true")
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--reviewer-mode=external", "--verifier-mode=command", "--verify-cmd=true")
 		pause, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
 		assertProcessPause(t, pause, code, workflow.InterruptReviewRequired, 1, 0)
 		manager := startP7bDelivery(t, run)
@@ -4635,7 +4909,7 @@ fi
 	t.Run("mock verifier never reports verified code", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(run, repo, fixture)...)
+		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(t, run, repo, fixture)...)
 		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
 		if done.Delivery == nil || done.Delivery.CodeVerified || done.Delivery.GitCommitBound ||
 			done.Delivery.VerifiedCommit != "" || !done.Simulated {
@@ -4690,7 +4964,7 @@ func initCommandGoRepo(t *testing.T) string {
 
 func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 	t.Helper()
-	store, err := storage.New(run.stateDir, "csm-m01.2-v1")
+	store, err := storage.New(run.stateDir, "csm-m01.3-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4699,7 +4973,7 @@ func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lock.Close() })
-	snapshot, err := store.ValidateForResume(run.id, "csm-m01.2-v1")
+	snapshot, err := store.ValidateForResume(run.id, "csm-m01.3-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4733,7 +5007,7 @@ func TestCrossProcessP7cBuilderFaults(t *testing.T) {
 			run := newProcessRun(t, binary)
 			repo, base := initWorktreeFixtureRepo(t)
 			got, code := run.run(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree",
-				"--fake-executor-scenario="+tc.scenario, "--retry-backoff=0s",
+				executorConfigArg(t, map[string]string{"scenario": tc.scenario}), "--retry-backoff=0s",
 				"--verifier-mode=command", "--verify-cmd=test ! -e failed-edit.txt")
 			assertProcessTerminal(t, got, code, tc.exit, tc.status)
 			q := got.State.Quotas
@@ -4802,7 +5076,7 @@ printf '%s\n' '{"type":"turn.failed","message":"upstream TLS handshake timeout"}
 exit 1
 `)
 		repo, _ := initWorktreeFixtureRepo(t)
-		got, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(run, repo, fixture)...)
+		got, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", worktreeRunArgs(t, run, repo, fixture)...)
 		assertProcessTerminal(t, got, code, 1, workflow.StatusFailed)
 		if got.Error.Code != "failed_attempt_capture_failed" || got.State.Quotas.EnvRetryCount != 0 ||
 			got.Error.Diagnostics == nil || got.Error.Diagnostics.FailedAttempt == nil {
@@ -4825,7 +5099,7 @@ exit 1
 
 	t.Run("direct mode has no retries", func(t *testing.T) {
 		run := newProcessRun(t, binary)
-		args := []string{"--builder-executor=fake", "--workspace", t.TempDir(), "--workspace-mode=direct", "--fake-executor-scenario=transient_tls_always"}
+		args := []string{"--builder-executor=fake", "--workspace", t.TempDir(), "--workspace-mode=direct", `--executor-config={"scenario":"transient_tls_always"}`}
 		rejected, code := run.run(t, append(slices.Clone(args), "--max-env-retries=1")...)
 		if code != 1 || rejected.Error == nil || rejected.Error.Code != "invalid_request" {
 			t.Fatalf("accepted direct-mode retry budget: %+v", rejected)
@@ -4855,7 +5129,7 @@ func TestCrossProcessP7cUsageLimit(t *testing.T) {
 			run := newProcessRun(t, binary)
 			repo, base := initWorktreeFixtureRepo(t)
 			pause, code := run.run(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree",
-				"--max-steps="+strconv.Itoa(tc.maxSteps), "--fake-executor-scenario=dirty_paused_limit_then_pass")
+				"--max-steps="+strconv.Itoa(tc.maxSteps), `--executor-config={"scenario":"dirty_paused_limit_then_pass"}`)
 			if code != 10 || pause.Status != workflow.StatusPausedLimit || pause.Interrupt == nil ||
 				pause.Interrupt.Kind != workflow.InterruptBuilderPausedLimit || pause.Interrupt.PausedLimit == nil {
 				t.Fatalf("unexpected usage-limit pause with exit %d: %+v", code, pause)
@@ -4910,7 +5184,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 	t.Run("live inherited lock then post-allocation abort", func(t *testing.T) {
 		run := newProcessRun(t, binary)
 		repo, _ := initWorktreeFixtureRepo(t)
-		pause := run.pauseAtPlanner(t, "--builder-executor=fake", "--fake-executor-scenario=orphan_grandchild_crash",
+		pause := run.pauseAtPlanner(t, "--builder-executor=fake", `--executor-config={"scenario":"orphan_grandchild_crash"}`,
 			"--workspace", repo, "--workspace-mode=worktree")
 		dir := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-fake")
 		release := func() { _ = os.WriteFile(filepath.Join(dir, "orphan-release"), nil, 0o600) }
@@ -4940,7 +5214,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 		}
 		run.checkFiles(t, before)
 		release()
-		store, err := storage.New(run.stateDir, "csm-m01.2-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5057,7 +5331,7 @@ func TestP7cRecoveryBoundaryHelper(t *testing.T) {
 		return
 	}
 	id := os.Getenv("CSM_TEST_RECOVERY_RUN_ID")
-	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), "csm-m01.2-v1")
+	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), "csm-m01.3-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5066,7 +5340,7 @@ func TestP7cRecoveryBoundaryHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if _, err := store.ValidateForResume(id, "csm-m01.2-v1"); err != nil {
+	if _, err := store.ValidateForResume(id, "csm-m01.3-v1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.MarkRunning(id); err != nil {

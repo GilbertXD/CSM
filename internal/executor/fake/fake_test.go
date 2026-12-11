@@ -327,11 +327,6 @@ func TestFakeRegistrationContract(t *testing.T) {
 				ForbiddenSubstrings: []string{unknownValue},
 			},
 		},
-		ValidFlagOverrides: map[string]any{scenarioFlag: ScenarioIdleTimeout},
-		InvalidFlagOverrides: []contracttest.InvalidFlagCase{{
-			Name: "unknown_scenario", Values: map[string]any{scenarioFlag: invalidScenario},
-			ForbiddenSubstrings: []string{invalidScenario},
-		}},
 		OfflineCheckRequest: func(t *testing.T) registry.CheckRequest {
 			return registry.CheckRequest{Config: valid, Workspace: t.TempDir(), Preflight: new(false)}
 		},
@@ -356,13 +351,13 @@ func TestFakeRegistryScenario(t *testing.T) {
 			t.Fatalf("accepted invalid configuration %s", raw)
 		}
 	}
-	got, err := reg.ApplyFlagOverrides(reg.DefaultConfig(), map[string]any{scenarioFlag: ScenarioSlow})
+	got, err := reg.ValidateConfig(json.RawMessage(`{"scenario":"` + ScenarioSlow + `"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ex, err := reg.Build(got, registry.BuildOptions{})
 	if err != nil || ex.(*Executor).config.Scenario != ScenarioSlow {
-		t.Fatalf("scenario override failed: %s, %v", got, err)
+		t.Fatalf("configured scenario failed: %s, %v", got, err)
 	}
 }
 

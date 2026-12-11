@@ -26,6 +26,9 @@ func TestValidateJSONPayload(t *testing.T) {
 		{name: "trailing garbage", data: "{}oops", limit: 10},
 		{name: "non-JSON whitespace", data: "\u00a0{}", limit: 10},
 		{name: "invalid UTF-8", data: "\"\xff\"", limit: 10},
+		{name: "duplicate root keys", data: `{"x":1,"x":2}`, limit: 32},
+		{name: "duplicate nested keys", data: `[{"x":1,"\u0078":2}]`, limit: 32},
+		{name: "same key in distinct objects", data: `[{"x":1},{"x":2}]`, want: `[{"x":1},{"x":2}]`, limit: 32},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ValidateJSONPayload([]byte(tc.data), tc.limit)
@@ -56,6 +59,9 @@ func TestValidateOutputSchema(t *testing.T) {
 		{"duplicate union members", `{"type":["string","string"]}`, false},
 		{"null properties", `{"properties":null}`, false},
 		{"nested malformed schema", `{"properties":{"x":{"items":5}}}`, false},
+		{"duplicate root keywords", `{"type":"number","type":"string"}`, false},
+		{"duplicate nested keywords", `{"properties":{"x":{"type":"number","type":"string"}}}`, false},
+		{"duplicate keys in metadata", `{"examples":[{"x":1,"x":2}]}`, false},
 		{"invalid required", `{"required":[true]}`, false},
 		{"duplicate required", `{"required":["x","x"]}`, false},
 		{"invalid additionalProperties", `{"additionalProperties":"false"}`, false},
@@ -98,6 +104,7 @@ func TestValidateStructuredOutput(t *testing.T) {
 		{"fraction in integer field", `{"verdict":"accept","notes":null,"findings":[{"line":2e-1,"resolved":true}]}`, `$["findings"][0]["line"] must have type integer`},
 		{"additional property", `{"verdict":"accept","notes":null,"findings":[],"extra":42}`, "$[additional property] is disallowed"},
 		{"invalid syntax", `{"verdict":`, "single valid UTF-8 JSON value"},
+		{"duplicate nested payload keys", `{"verdict":"accept","notes":null,"findings":[{"line":2,"line":3,"resolved":true}]}`, "unique object keys"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateStructuredOutput(schema, json.RawMessage(tc.payload))
@@ -111,6 +118,23 @@ func TestValidateStructuredOutput(t *testing.T) {
 				t.Fatalf("ValidateStructuredOutput = %v, want %q", err, tc.errorText)
 			}
 		})
+	}
+}
+
+func TestDecodeJSONValuePreservesNumberTokens(t *testing.T) {
+	const raw = `[9007199254740993,1e999999,1.25e2,-2e-99999999999999999999]`
+	value, err := decodeJSONValue([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	numbers, ok := value.([]any)
+	if !ok || len(numbers) != 4 {
+		t.Fatalf("decodeJSONValue = %#v, want four numbers", value)
+	}
+	for i, want := range []json.Number{"9007199254740993", "1e999999", "1.25e2", "-2e-99999999999999999999"} {
+		if got, ok := numbers[i].(json.Number); !ok || got != want {
+			t.Errorf("number %d = %#v, want %q", i, numbers[i], want)
+		}
 	}
 }
 
@@ -173,13 +197,13 @@ func TestValidateOutputRequest(t *testing.T) {
 func TestRedactorAgentOutput(t *testing.T) {
 	const secret = "secret \"quoted\"\n\\value"
 	r := NewRedactor(map[string]string{"API_TOKEN": secret})
-	const raw = `{"notes":["prefix secret \"quoted\"\n\\value suffix",{"nested":"secret \"quoted\"\n\\value"}],"text":"keep \"quotes\"\n","count":9007199254740993,"flag":true,"optional":null}`
+	const raw = `{"notes":["prefix secret \"quoted\"\n\\value suffix",{"nested secret \"quoted\"\n\\value":"secret \"quoted\"\n\\value"}],"text":"keep \"quotes\"\n","count":9007199254740993,"flag":true,"optional":null}`
 	output := AgentOutput{Text: secret, Structured: json.RawMessage(raw)}
 	got := r.AgentOutput(output)
 	if got.Text != "[REDACTED]" || output.Text != secret || string(output.Structured) != raw {
 		t.Fatalf("unexpected text or mutated input: %+v, %+v", got, output)
 	}
-	const want = `{"count":9007199254740993,"flag":true,"notes":["prefix [REDACTED] suffix",{"nested":"[REDACTED]"}],"optional":null,"text":"keep \"quotes\"\n"}`
+	const want = `{"count":9007199254740993,"flag":true,"notes":["prefix [REDACTED] suffix",{"nested [REDACTED]":"[REDACTED]"}],"optional":null,"text":"keep \"quotes\"\n"}`
 	if !json.Valid(got.Structured) || string(got.Structured) != want {
 		t.Fatalf("structured = %s, want %s", got.Structured, want)
 	}
@@ -187,10 +211,29 @@ func TestRedactorAgentOutput(t *testing.T) {
 	if string(got.Structured) != `"[REDACTED]"` {
 		t.Fatalf("root string = %q", got.Structured)
 	}
-	for _, redactor := range []Redactor{{}, r} {
-		got := redactor.AgentOutput(AgentOutput{Structured: json.RawMessage("{ malformed")})
-		if got.Structured != nil {
-			t.Fatalf("exposed invalid structured output: %s", got.Structured)
+	for _, raw := range []string{"{ malformed", `{"repeat":1,"repeat":2}`} {
+		for _, redactor := range []Redactor{{}, r} {
+			got := redactor.AgentOutput(AgentOutput{Structured: json.RawMessage(raw)})
+			if got.Structured != nil {
+				t.Fatalf("exposed invalid structured output: %s", got.Structured)
+			}
 		}
+	}
+}
+
+func TestRedactorAgentOutputDiscardsCollidingKeys(t *testing.T) {
+	redactor := NewRedactor(map[string]string{"FIRST_TOKEN": "alpha", "SECOND_TOKEN": "beta"})
+	for _, tc := range []struct {
+		name, raw string
+	}{
+		{"redacted and unchanged key", `{"alpha":null,"[REDACTED]":1}`},
+		{"two redacted keys in a nested object", `{"items":[{"prefix alpha":1,"prefix beta":2}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactor.AgentOutput(AgentOutput{Text: "token alpha", Structured: json.RawMessage(tc.raw)})
+			if got.Structured != nil || got.Text != "token [REDACTED]" {
+				t.Fatalf("AgentOutput = %+v, want redacted text and nil structured output", got)
+			}
+		})
 	}
 }

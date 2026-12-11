@@ -56,51 +56,7 @@ func valueOr[T any](value *T, fallback T) T {
 	return *value
 }
 
-type configFlag struct {
-	registry.FlagOption
-	apply func(*config, any) bool
-}
-
-func bindFlag[T string | bool | time.Duration](name string, value T, description string, apply func(*config, T)) configFlag {
-	return configFlag{
-		FlagOption: registry.FlagOption{Name: "stub-" + name, Default: value, Description: description},
-		apply: func(cfg *config, value any) bool {
-			typed, ok := value.(T)
-			if ok {
-				apply(cfg, typed)
-			}
-			return ok
-		},
-	}
-}
-
-var flags = []configFlag{
-	bindFlag("bin", "", "fixture executable path", func(c *config, v string) { c.BinaryPath = &v }),
-	bindFlag("auth-source", "", "source file for the private auth copy", func(c *config, v string) { c.AuthSource = &v }),
-	bindFlag("http-proxy", "", "fixture HTTP proxy URL", func(c *config, v string) { c.Proxy.HTTP = &v }),
-	bindFlag("https-proxy", "", "fixture HTTPS proxy URL", func(c *config, v string) { c.Proxy.HTTPS = &v }),
-	bindFlag("all-proxy", "", "fixture fallback proxy URL", func(c *config, v string) { c.Proxy.All = &v }),
-	bindFlag("no-proxy", "", "fixture proxy bypass list", func(c *config, v string) { c.Proxy.No = &v }),
-	bindFlag("preflight", true, "run the fixture's offline preflight command", func(c *config, v bool) {
-		c.PreflightEnabled = &v
-	}),
-	bindFlag("preflight-timeout", defaultPreflightTimeout, "fixture preflight timeout", func(c *config, v time.Duration) {
-		ms := v.Milliseconds()
-		if v > 0 {
-			ms = max(1, ms)
-		}
-		c.PreflightTimeoutMs = &ms
-	}),
-	bindFlag("disable-project-docs", false, "disable fixture project documentation", func(c *config, v bool) {
-		c.AllowProjectDocs = new(!v)
-	}),
-}
-
 func Registration() registry.Registration {
-	options := make([]registry.FlagOption, 0, len(flags))
-	for _, flag := range flags {
-		options = append(options, flag.FlagOption)
-	}
 	return registry.Registration{
 		Name: Name, Simulated: false, Summary: "Run a controlled external agent fixture.",
 		Capabilities: capabilities(), SecurityDefaults: securityDefaults(),
@@ -110,18 +66,16 @@ func Registration() registry.Registration {
 			"preflight_enabled": "bool", "preflight_timeout_ms": "int64", "allow_project_docs": "bool",
 		},
 		UnsupportedPolicies: []string{"managed MCP runtime execution", "interrupted-turn recovery", "tool network access"},
-		Flags:               options,
 		VersionSupport:      versionSupport(),
 		DefaultConfig: func() json.RawMessage {
 			raw, _ := json.Marshal(config{}.withDefaults())
 			return raw
 		},
-		ValidateConfig:     validateConfig,
-		ApplyFlagOverrides: applyFlags,
-		InspectLocal:       inspectLocal,
-		Check:              checkReadiness,
-		ProbeVersion:       probeVersion,
-		PrepareRun:         prepareRun,
+		ValidateConfig: validateConfig,
+		InspectLocal:   inspectLocal,
+		Check:          checkReadiness,
+		ProbeVersion:   probeVersion,
+		PrepareRun:     prepareRun,
 		Build: func(raw json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
 			return build(raw, opts.Auth)
 		},
@@ -190,20 +144,7 @@ func validateConfig(raw json.RawMessage) (json.RawMessage, error) {
 	return encodeConfig(cfg)
 }
 
-func applyFlags(raw json.RawMessage, values map[string]any) (json.RawMessage, error) {
-	cfg, err := decodeConfig(raw)
-	if err != nil {
-		return nil, err
-	}
-	for _, flag := range flags {
-		if value, ok := values[flag.Name]; ok && !flag.apply(&cfg, value) {
-			return nil, errors.New("invalid value for --" + flag.Name)
-		}
-	}
-	return encodeConfig(cfg)
-}
-
-func prepareRun(run registry.RunConfig, overrides map[string]any) (registry.RunConfig, error) {
+func prepareRun(_ context.Context, run registry.RunConfig) (registry.RunConfig, error) {
 	cfg, err := decodeConfig(run.Config)
 	if err != nil {
 		return run, err
@@ -218,7 +159,7 @@ func prepareRun(run registry.RunConfig, overrides map[string]any) (registry.RunC
 		run.InstanceName = cfg.InstanceName
 	}
 	cfg.InstanceName = run.InstanceName
-	if _, explicit := overrides["stub-auth-source"]; explicit || run.Auth.AuthSource == "" {
+	if run.Auth.AuthSource == "" {
 		run.Auth.AuthSource = valueOr(cfg.AuthSource, "")
 	}
 	cfg.AuthSource = nil
@@ -256,7 +197,7 @@ func resolveBinary(path string) (string, error) {
 	}
 	return "", &executor.ExecutionError{
 		Outcome: executor.OutcomeFailed, Kind: executor.FailureBinaryNotFound,
-		Message: "stub fixture executable is unavailable. Set --stub-bin to an executable file.",
+		Message: "stub fixture executable is unavailable. Set binary_path in the executor configuration.",
 	}
 }
 
@@ -332,7 +273,7 @@ func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.Rea
 	if err == nil && req.Timeout < 0 {
 		err = errors.New("timeout must be non-negative")
 	}
-	report.Validate("config", err, "Fixture configuration is valid.", "Check the stub configuration and flags.")
+	report.Validate("config", err, "Fixture configuration is valid.", "Check the stub executor configuration.")
 	if err != nil {
 		for _, name := range []string{"binary", "cli_version", "auth_prerequisites"} {
 			report.AddSkipped(name, "Resolve the configuration error first.")
@@ -349,7 +290,7 @@ func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.Rea
 		if !local.Binary.Available {
 			binaryErr = errors.New("fixture executable is unavailable")
 		}
-		report.Validate("binary", binaryErr, "Fixture executable is available.", "Set --stub-bin to a controlled executable.")
+		report.Validate("binary", binaryErr, "Fixture executable is available.", "Set binary_path to a controlled executable.")
 		if binaryErr == nil {
 			report.AddCLIVersion(probeResolved(ctx, local.Binary.ResolvedPath))
 		} else {

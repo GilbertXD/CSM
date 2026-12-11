@@ -63,7 +63,7 @@ func (s *Store) Create(def Definition, opts CreateOptions) error {
 	if def.ExecutorConfig == nil {
 		def.ExecutorConfig = json.RawMessage("{}")
 	}
-	reg, err := s.validateDefinition(&def, def.Name)
+	reg, err := s.validateDefinition(&def, def.Name, true)
 	if err != nil {
 		return err
 	}
@@ -213,6 +213,14 @@ func (s *Store) List() ([]ListItem, error) {
 }
 
 func (s *Store) Inspect(name string) (Inspection, error) {
+	return s.inspectNamed(name, true)
+}
+
+func (s *Store) InspectStatic(name string) (Inspection, error) {
+	return s.inspectNamed(name, false)
+}
+
+func (s *Store) inspectNamed(name string, local bool) (Inspection, error) {
 	if err := s.validateName(name); err != nil {
 		return Inspection{}, err
 	}
@@ -222,7 +230,7 @@ func (s *Store) Inspect(name string) (Inspection, error) {
 	}
 	defer root.Close()
 	defer lock.Close()
-	return s.inspect(root, name, true)
+	return s.inspect(root, name, local)
 }
 
 func (s *Store) inspect(root *os.Root, name string, local bool) (Inspection, error) {
@@ -231,7 +239,7 @@ func (s *Store) inspect(root *os.Root, name string, local bool) (Inspection, err
 		return Inspection{}, err
 	}
 	defer dir.Close()
-	def, reg, err := s.readDefinition(dir, name)
+	def, reg, err := s.readDefinition(dir, name, local)
 	if err != nil {
 		return Inspection{}, err
 	}
@@ -276,7 +284,7 @@ func (s *Store) openInstanceDir(root *os.Root, name string) (*os.Root, error) {
 	return openDirectory(root, name, true)
 }
 
-func (s *Store) readDefinition(dir *os.Root, name string) (Definition, registry.Registration, error) {
+func (s *Store) readDefinition(dir *os.Root, name string, live bool) (Definition, registry.Registration, error) {
 	var def Definition
 	data, err := readJSONFile(dir, configFileName, true)
 	if err != nil {
@@ -292,7 +300,7 @@ func (s *Store) readDefinition(dir *os.Root, name string) (Definition, registry.
 		}
 		return def, registry.Registration{}, errors.New("invalid instance config.json or unknown field")
 	}
-	reg, err := s.validateDefinition(&def, name)
+	reg, err := s.validateDefinition(&def, name, live)
 	if err != nil {
 		return def, registry.Registration{}, err
 	}
@@ -334,7 +342,7 @@ func (s *Store) openInstance(root *os.Root, lock *os.File, name string) (*Instan
 	if err != nil {
 		return nil, err
 	}
-	def, reg, err := s.readDefinition(dir, name)
+	def, reg, err := s.readDefinition(dir, name, false)
 	if err == nil {
 		err = def.validatePolicy(reg)
 	}

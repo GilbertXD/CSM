@@ -9,14 +9,16 @@
 | `internal/executor` | Role-independent contract, policy and session validation, JSON format and schema checks, subprocess lifetime and streams, and redaction |
 | `internal/executor/fake` | Scripted Fake Executor and built-in subprocess worker |
 | `internal/executor/teststub` | Non-simulated executor for offline tests |
+| `internal/executor/cepp` | CEPP v1 wire types, strict JSON-RPC decoding, and bounded NDJSON framing |
+| `internal/executor/pluginhost` | Locked plugin store, static discovery, live RPC adapters, and process supervision |
 | `internal/executor/registry` and `internal/executor/builtins` | Executor metadata, version probing and compatibility, adapter hooks, and registration of compiled-in types |
 | `internal/instance` | Private instance definitions, skill and MCP validation, and run-local resource copies |
 | `internal/executor/contracttest` | Shared conformance tests using controlled adapter fixtures |
-| `internal/roleadapter` | Builder prompts and report schema, business validation, pre-launch version verification, step allocation, and translation to workflow state |
+| `internal/roleadapter` | Builder prompts and report schema, business validation, pre-launch verification of plugin and target CLI identities, step allocation, and translation to workflow state |
 | `internal/orchestration` | Eino graph compilation, LocalState, routing, callbacks, interrupt handling, and checkpoint resume |
 | `internal/workspace` | Git repository inspection, managed worktree identity checks, code commits, diffs, rollback, and cleanup |
 | `internal/storage` | Run directories, atomic writes, workflow snapshots, code manifests, process locks, run listing, and step usage |
-| `internal/cli` and `cmd/csm` | Registry-backed command specs, discovery, worktree lifecycle, instance management, workflow commands, signal handling, and JSON output |
+| `internal/cli` and `cmd/csm` | Static command specs, plugin discovery, worktree lifecycle, instance management, workflow commands, signal handling, and JSON output |
 
 Eino imports live in `internal/orchestration`. The executor core uses the Go standard library. Its subpackages build on that contract independently of workflow and Eino. The workspace package uses the Go standard library and the local Git CLI. A package import test checks these boundaries.
 
@@ -24,15 +26,17 @@ Eino imports live in `internal/orchestration`. The executor core uses the Go sta
 
 `CommandSpec` defines the command tree, aliases, usage, exit codes, and examples. Its `FlagSpec` entries build the real Go `FlagSet` for each command. Text help and deterministic `help --json` read those same flag registrations for names, types, defaults, and descriptions. JSON help also publishes required flags and dotted `config_schema` keys derived from executor registrations. Help exits before dispatch, so asking for help on a workflow command requires no workspace, config, or run state.
 
-`csm version` uses Go build metadata for the version, revision, and toolchain. It reports `StorageSchemaVersion = 10`, `GraphVersion = "csm-m01.2-v1"`, `SkillProtocolVersion = "m01.2"`, default paths including `default_instances_dir`, and registered executor names. Sync the binary and Antigravity plugin from the same revision. Install all three skill directories, including `csm-expand/references` and `csm-maintain/references`. Use `csm` for workflow operation, `csm-expand` for adapter development, and `csm-maintain` for compatibility diagnosis and authorized repair. Start a fresh `agy` session after syncing and check the protocol and available capabilities in that environment. [CLI and plugin installation](../README.md#install-or-update)
+M01.3 uses storage schema `11`, graph `csm-m01.3-v1`, skill protocol `m01.3`, and plugin protocol `cepp/v1`. `csm version` reports these versions alongside its build revision, executor names, and default state, instance, config, and plugin paths. Version and help derive executor metadata from static discovery.
 
-The compiled-in registry collects `Registration` values from the adapter packages. Each registration describes capabilities, security defaults, config schema, flags, and `VersionSupport` and is looked up by executor name. Hooks validate and apply configuration, inspect local prerequisites, probe versions, check readiness, and build executors. Optional run preparation pins local runtime references before the run starts. The CLI and instance store consume the same role-independent registry. The production registry contains only the simulated `fake` executor. CLI tests inject a non-simulated executor for controlled subprocess runs. A dependency test checks that the production binary excludes this harness and the removed vendor adapters.
+The Registry combines the built-in `fake` executor with independently installed CEPP plugins. Discovery verifies each manifest and entry digest and records failures per entry. The command tree and flag parser are independent of installed executors. Use `--executor-config <json-or-file>` on `run`, `executors check`, `instances create`, and `instances check`. For a run or check, configuration layers apply from lowest to highest precedence as executor defaults, `config.json`, named instance configuration when applicable, and `--executor-config`. The command merges objects recursively and validates the effective configuration with the selected executor.
 
-`executors list`, `executors inspect`, `instances list`, `instances inspect`, `runs list`, `version`, and `help` launch no subprocesses. `status` and its alias `runs inspect` use local Git to check attached worktrees and skip executor probes. Executor and instance inspection report static `version_support`. `config init` exclusively publishes a private template, and `config show` and `config validate` use the same loader as new runs. Readiness and inspection leave live authentication, token validity, and quota unverified.
+The plugin directory comes from `--plugins-dir`, `CSM_PLUGINS_DIR`, or `~/.csm/plugins` in order. `csm plugins list` reports healthy and invalid entries, `inspect` reads the static manifest and checks integrity, and `verify` also checks the live CEPP handshake. Use `csm plugins install --from <dir>` to install and add `--upgrade` to replace an existing plugin. Install and upgrade publish a verified staging directory under the store lock. `csm plugins remove <name>` and upgrades consult active run locks in the selected `--state-dir`. [CEPP v1 specification](cepp-v1.md)
+
+`version`, `help --json`, `plugins list`, `plugins inspect`, `executors list`, `instances list`, and `config init` launch zero plugin processes. `executors list` reports installed entry integrity and manifest declarations for plugins. Use `executors check` or `instances check` for live readiness evidence. `instances list` validates saved JSON, recognized configuration types from the manifest, and instance policy statically. `config init` writes manifest defaults into a private template. `executors inspect` and `instances inspect` can call live plugin inspection. `status` and `runs inspect` use local Git to check attached worktrees.
 
 ### Executor CLI compatibility
 
-`ProbeVersion` resolves the executable path and applies the adapter's rules to the controlled probe. The registry streams the executable through SHA-256 and reports it as `binary_sha256` (`BinarySHA256`). It invokes the fixed version command in a dedicated process group and kills the group on timeout or cancellation. The deadline is at most three seconds. The child receives private `0700` HOME and TMPDIR directories and a minimal environment without credentials, personal config paths, or proxy settings. The probe rejects stdout larger than 8 KiB and caps sanitized raw output at 256 bytes. Built-in simulated executors can report their embedded version directly.
+For external executors, `version/probe` returns the target CLI's path, digest and version evidence from a dedicated short-lived plugin process. The Host hashes the resolved CLI file independently and applies the manifest's compatibility rules. Built-in simulated executors can report their embedded version directly. Readiness checks leave authentication and quota claims subject to the checks actually performed.
 
 | State | Rule |
 | --- | --- |
@@ -44,6 +48,8 @@ The compiled-in registry collects `Registration` values from the adapter package
 The minimum uses SemVer 2.0.0 precedence, including numeric ordering within prereleases and prerelease ordering before the corresponding release. Explicit lists match full parsed versions, including prerelease and build metadata. Record new verified entries only after isolated real smoke tests for the exact resolved binary. [Maintenance skill](../skills/csm-maintain/SKILL.md).
 
 `executors check` and `instances check` probe after the binary availability check, include a structured `cli_version` diagnostic, and require `verified`. When other readiness checks pass, preflight may also test upstream connectivity. `csm run` requires a verified CLI by default. A new run can explicitly authorize an `unknown` version with `--allow-unverified-cli`, and stores that authorization with the exact version, path, and digest. `incompatible` and `probe_failed` always reject the run.
+
+A plugin-backed run stores both `builder_plugin` and `builder_cli_version` in its integrity-checked snapshot. The first pins the manifest and plugin entry. The second pins the target CLI version, path and binary SHA-256. Resume and each Builder step verify both identities. `csm status` and `csm runs inspect` expose both pins. Schema versions `1` through `10` remain readable in `runs list` with `compatible: false`. Resume and recovery require the current storage schema and graph.
 
 ## Executor instances
 
@@ -65,9 +71,9 @@ Mock roles exercise graph behavior through in-process scripts. The Fake Executor
 
 `ExecuteResult.Output` is an optional `*AgentOutput` carrying unverified `Text` or `Structured` JSON. Structured output passes through three layers.
 
-1. `ValidateJSONPayload` enforces the byte limit and checks for a single UTF-8 JSON value without trailing tokens.
+1. `ValidateJSONPayload` enforces the byte limit and checks for a single UTF-8 JSON value with unique object keys, preserving exact integer and exponent tokens.
 2. `ValidateOutputSchema` checks the caller's schema before launch. `ValidateStructuredOutput` checks the payload against the supported JSON Schema keywords, including types and nullable unions, properties, required fields, additional properties, enum values, and nested array items.
-3. The role adapter interprets the result. `BuilderExecutorAdapter` owns the Builder schema and report fields. It requires a non-blank summary, handles `completed`, `blocked`, and `failed`, and marks the redacted report `unverified: true`. An executor without schema capability can supply a non-blank text summary.
+3. The role adapter interprets the result. `BuilderExecutorAdapter` owns the Builder schema and report fields. It requires a non-blank summary, handles `completed`, `blocked`, and `failed`, and marks the redacted report `unverified: true`. An executor without schema capability can supply a non-blank UTF-8 text summary within the 4 MiB limit.
 
 `OutputSchema` governs output format only. Native sandbox and network isolation require independent enforcement, and the Verifier uses independent evidence for Builder claims.
 
@@ -81,11 +87,9 @@ The Unix subprocess runtime streams bounded stdout lines and retains a bounded s
 
 ### Add an executor
 
-1. Implement `internal/executor/<name>/<name>.go`. Implement the four contract methods, validate policy, output format, and session requests before launch, and return role-neutral agent output with the matching execution result and error. Reuse `executor.RunProcess` for local binaries. Report capabilities and enforcement based on the adapter's actual behavior.
-2. Add `internal/executor/<name>/<name>_test.go`. Run `contracttest.Run` with a factory and controlled scenario hooks. The suite exercises text output, a caller-specified review schema, preflight, result and error agreement, timeout, idle progress, process cleanup, credential redaction, and directory isolation. Each capability branch tests support or fail-closed behavior.
-3. Implement the registry hooks, including `VersionSupport` and `ProbeVersion`, and add the evidence-backed registration to `internal/executor/builtins`. Run `contracttest.RunRegistration` with valid and rejected config and flag fixtures and controlled offline version and readiness requests. The suite checks metadata, config and flag behavior, Build agreement, local inspection, policy support, deterministic and cancelable version probes, and fail-closed readiness.
-
-The Eino graph uses the same Builder interface for each adapter. The [`csm-expand` skill](../skills/csm-expand/SKILL.md) guides `agy` through CLI discovery, adapter implementation, both frozen contract suites, and acceptance with an experimental binary, an isolated Instance, and a controlled real smoke test.
+1. Implement the CEPP v1 methods using the language and target CLI of your choice. Declare the supported capabilities, security defaults, and verified CLI versions in `plugin.json`.
+2. Build an independent executable or supply an executable script, compute its entry SHA-256, and package it under `bin/` with the manifest.
+3. Install with `csm plugins install`, confirm the live handshake with `csm plugins verify`, and check the target CLI with `csm executors check` before running a workflow. The repository exercises this path with a standalone Go fixture and a Python fixture. [CEPP v1 specification](cepp-v1.md)
 
 ## Graph and state
 
@@ -214,7 +218,7 @@ Each executed attempt has a private `artifacts/verify-NNN` directory with `0600`
 
 Under the run lock, the store creates the step directory exclusively, writes its `intent.json`, and publishes the next sequence and last step ID in `run.json` before launch. The intent contains the run and step IDs, sequence, executor, workspace, execution mode, session action, and timestamp. A process crash can leave the intent and partial logs for inspection. A later run uses its own run ID and artifact history.
 
-Run and executor directories use `0700`, and framework files use `0600`. Before invoking the graph, CSM persists the selected executor and instance, workspace, non-sensitive Builder policy, adapter-validated `builder_config`, `builder_auth` references, `builder_resources` manifest, and `builder_cli_version`. The CLI version pin includes the resolved path, binary SHA-256 when recorded, raw and normalized versions, compatibility status, declared verified versions, and any per-run authorization. The store includes it in `builder_snapshot_sha256`, validates the digest and resource copies on resume, and rejects changes to committed Builder settings. Status and run inspection read the stored snapshot. The source instance and global config may change or disappear between segments. The session reference and step cursor track execution progress separately.
+Run and executor directories use `0700`, and framework files use `0600`. Before invoking the graph, CSM persists the selected executor and instance, workspace, non-sensitive Builder policy, adapter-validated `builder_config`, `builder_auth` references, `builder_resources` manifest, and the binary pins. The `builder_cli_version` pin includes the resolved path, binary SHA-256 when recorded, raw and normalized versions, compatibility status, declared verified versions, and any per-run authorization. Plugin-backed runs also store `builder_plugin` with the plugin and protocol versions and both installed digests. The store includes both pins in `builder_snapshot_sha256`, validates the digest and resource copies on resume, and rejects changes to committed Builder settings. The source instance and global config may change or disappear between segments. The session reference and step cursor track execution progress separately.
 
 `BuilderExecutorAdapter` verifies the pin again at the start of each Builder step before preflight, step allocation, and subprocess launch. The remaining time-of-check to time-of-use (TOCTOU) window spans the probe through `execve`. The binary and other execution inputs can change in that interval, so the version pin does not constitute an immutable execution environment snapshot.
 

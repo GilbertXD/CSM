@@ -1,0 +1,206 @@
+package pluginhost
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"syscall"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/cepp"
+)
+
+const controlTimeout = 3 * time.Second
+
+func (s *Store) handshake(ctx context.Context, record PluginRecord) error {
+	var actual cepp.PluginMetadata
+	err := callControl(ctx, record.EntryPath, "", cepp.MethodHandshake, cepp.HandshakeParams{ProtocolVersion: cepp.ProtocolVersion}, &actual,
+		func(_ context.Context, cmd *exec.Cmd) error { return cmd.Start() })
+	if err != nil {
+		return fmt.Errorf("plugin handshake: %w", err)
+	}
+	if !matchesMetadata(record.Manifest.PluginMetadata, actual) {
+		return errors.New("plugin handshake metadata disagrees with plugin.json")
+	}
+	return nil
+}
+
+func matchesMetadata(want, actual cepp.PluginMetadata) bool {
+	// Compare config objects independently so JSON formatting and member order
+	// are immaterial and numeric tokens remain exact.
+	decode := func(raw json.RawMessage) (map[string]any, error) {
+		var object map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		err := decoder.Decode(&object)
+		return object, err
+	}
+	wantConfig, wantErr := decode(want.DefaultConfig)
+	actualConfig, actualErr := decode(actual.DefaultConfig)
+	if wantErr != nil || actualErr != nil || actualConfig == nil || !reflect.DeepEqual(wantConfig, actualConfig) {
+		return false
+	}
+	want.DefaultConfig, actual.DefaultConfig = nil, nil
+	return reflect.DeepEqual(want, actual)
+}
+
+func minimalEnv() []string {
+	env := []string{}
+	for _, name := range []string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"} {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
+}
+
+// callControl handles a single request to an entry verified by the caller.
+func callControl(ctx context.Context, path, authEnv string, method cepp.Method, params, result any, start func(context.Context, *exec.Cmd) error) error {
+	request, err := cepp.EncodeRequest(1, method, params)
+	if err != nil {
+		return err
+	}
+	_, hasDeadline := ctx.Deadline()
+	if !hasDeadline || (method != cepp.MethodCheckReadiness && method != cepp.MethodPreflight) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, controlTimeout)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stdinRead, stdinWrite, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer stdinRead.Close()
+	defer stdinWrite.Close()
+	stdoutRead, stdoutWrite, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer stdoutRead.Close()
+	defer stdoutWrite.Close()
+
+	cmd := exec.Command(path)
+	cmd.Dir = filepath.Dir(path)
+	cmd.Env = minimalEnv()
+	if authEnv != "" {
+		if value, ok := os.LookupEnv(authEnv); ok {
+			cmd.Env = append(cmd.Env, authEnv+"="+value)
+		}
+	}
+	cmd.Stdin, cmd.Stdout = stdinRead, stdoutWrite
+	executor.ConfigureProcessGroup(cmd)
+	if err := start(ctx, cmd); err != nil {
+		return fmt.Errorf("start plugin process: %w", err)
+	}
+	stdinRead.Close()
+	stdoutWrite.Close()
+
+	finished := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(finished)
+		killGroup(cmd.Process.Pid)
+		stdinWrite.Close()
+		stdoutRead.Close()
+	})
+	replyErr := exchangeControl(stdinWrite, stdoutRead, request, method, result)
+	if replyErr != nil {
+		killGroup(cmd.Process.Pid)
+	}
+	waitErr := cmd.Wait()
+	if !stop() {
+		<-finished
+	} else {
+		// Clean up helpers that outlived the group leader and closed stdout.
+		killGroup(cmd.Process.Pid)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if replyErr != nil {
+		return replyErr
+	}
+	if waitErr != nil {
+		return fmt.Errorf("plugin process exited unsuccessfully: %w", waitErr)
+	}
+	return nil
+}
+
+func killGroup(pgid int) {
+	for {
+		if err := syscall.Kill(-pgid, syscall.SIGKILL); !errors.Is(err, syscall.EINTR) {
+			return
+		}
+	}
+}
+
+func exchangeControl(stdin *os.File, stdout io.Reader, request []byte, method cepp.Method, result any) error {
+	_, err := stdin.Write(request)
+	stdin.Close()
+	if err != nil {
+		return errors.New("write plugin control request")
+	}
+	reader := cepp.NewReader(stdout)
+	reply, err := reader.Read(method)
+	if err != nil {
+		return fmt.Errorf("read control response: %w", err)
+	}
+	if reply.ID != 1 || reply.Method != "" {
+		return errors.New("unexpected plugin control response")
+	}
+	if reply.Error != nil {
+		return fmt.Errorf("plugin returned RPC error %d", reply.Error.Code)
+	}
+	if err := cepp.DecodeObject(reply.Result, result); err != nil {
+		return err
+	}
+	if err := validateControlMembers(method, reply.Result); err != nil {
+		return err
+	}
+	if _, err := reader.Read(method); err != io.EOF {
+		return errors.New("unexpected data after plugin control response")
+	}
+	return nil
+}
+
+func validateControlMembers(method cepp.Method, raw json.RawMessage) error {
+	if method == cepp.MethodHandshake {
+		_, err := validateMetadataMembers(raw)
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := cepp.DecodeObject(raw, &fields); err != nil {
+		return err
+	}
+	var nonNull, nullable []string
+	switch method {
+	case cepp.MethodValidateConfig:
+		nullable = []string{"config", "error"}
+	case cepp.MethodInspectLocal:
+		nonNull, nullable = []string{"binary", "auth_prerequisites"}, []string{"effective_config", "error"}
+	case cepp.MethodProbeVersion:
+		nonNull = []string{"probe_ok"}
+	case cepp.MethodCheckReadiness:
+		nonNull = []string{"ok", "live_auth_verified", "checks"}
+	case cepp.MethodPrepareRun:
+		nonNull, nullable = []string{"auth", "default_idle_timeout_ms"}, []string{"config", "error"}
+	case cepp.MethodPreflight:
+		nullable = []string{"error"}
+	}
+	for _, key := range nullable {
+		if fields[key] == nil {
+			return cepp.ErrInvalidBody
+		}
+	}
+	return requireMembers(fields, nonNull)
+}

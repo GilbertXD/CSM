@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -19,15 +20,62 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 )
 
-type FlagOption struct {
-	Name        string
-	Default     any // string, bool, or time.Duration
-	Description string
-}
-
 type AuthSelector struct {
 	EnvVar     string `json:"env_var,omitempty"`
 	AuthSource string `json:"auth_source,omitempty"`
+}
+
+// ValidateStaticConfig checks the envelope and recognizable types declared in
+// the manifest's configuration descriptions. Live validation owns semantics.
+func (reg Registration) ValidateStaticConfig(raw json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if err := DecodeConfig(raw, &fields); err != nil {
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(reg.ConfigSchema)) {
+		value, err := configValue(fields, key)
+		if err != nil || (value != nil && !matchesConfigType(value, reg.ConfigSchema[key])) {
+			return fmt.Errorf("executor configuration field %q has the wrong JSON type", key)
+		}
+	}
+	return nil
+}
+
+func configValue(fields map[string]json.RawMessage, key string) (json.RawMessage, error) {
+	if value := fields[key]; value != nil {
+		return value, nil
+	}
+	parent, rest, nested := strings.Cut(key, ".")
+	if !nested || fields[parent] == nil {
+		return nil, nil
+	}
+	var children map[string]json.RawMessage
+	if err := DecodeConfig(fields[parent], &children); err != nil {
+		return nil, err
+	}
+	return configValue(children, rest)
+}
+
+func matchesConfigType(value json.RawMessage, name string) bool {
+	kind := jsontext.Value(value).Kind()
+	switch name {
+	case "string":
+		return kind == '"'
+	case "bool", "boolean":
+		return kind == 't' || kind == 'f'
+	case "int", "int64", "integer":
+		return kind == '0' && bytes.IndexAny(value, ".eE") < 0
+	case "number", "float64":
+		return kind == '0'
+	case "object":
+		return kind == '{'
+	case "array":
+		return kind == '['
+	case "null":
+		return kind == 'n'
+	default:
+		return true
+	}
 }
 
 var envVarPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -139,27 +187,35 @@ func (r *ReadinessReport) AddCLIVersion(report CLIVersionReport) {
 	r.Validate("cli_version", errors.New(reason), "", hint)
 }
 
+type PluginMetadata struct {
+	PluginVersion   string `json:"plugin_version"`
+	ProtocolVersion string `json:"protocol_version"`
+	ManifestSHA256  string `json:"manifest_sha256"`
+	EntryPath       string `json:"entry_path"`
+	EntrySHA256     string `json:"entry_sha256"`
+}
+
 type Registration struct {
 	Name                string
+	Source              string // "builtin" or "plugin" when declared
+	Plugin              *PluginMetadata
 	Simulated           bool
 	Summary             string
 	Capabilities        executor.Capabilities
 	SecurityDefaults    executor.SecurityBoundary
 	ConfigSchema        map[string]string
 	UnsupportedPolicies []string
-	Flags               []FlagOption
 	VersionSupport      VersionSupport
 
-	DefaultConfig      func() json.RawMessage
-	ValidateConfig     func(json.RawMessage) (json.RawMessage, error)
-	ApplyFlagOverrides func(base json.RawMessage, flagValues map[string]any) (json.RawMessage, error)
-	InspectLocal       func(json.RawMessage, AuthSelector) LocalInspection
-	Check              func(context.Context, CheckRequest) ReadinessReport
-	ProbeVersion       func(context.Context, json.RawMessage) CLIVersionReport
-	Build              func(json.RawMessage, BuildOptions) (executor.Executor, error)
+	DefaultConfig  func() json.RawMessage
+	ValidateConfig func(json.RawMessage) (json.RawMessage, error)
+	InspectLocal   func(json.RawMessage, AuthSelector) LocalInspection
+	Check          func(context.Context, CheckRequest) ReadinessReport
+	ProbeVersion   func(context.Context, json.RawMessage) CLIVersionReport
+	Build          func(json.RawMessage, BuildOptions) (executor.Executor, error)
 	// PrepareRun optionally resolves local runtime references for a new run.
 	// Resume uses the pinned values directly through Build.
-	PrepareRun func(RunConfig, map[string]any) (RunConfig, error)
+	PrepareRun func(context.Context, RunConfig) (RunConfig, error)
 	RunWorker  func([]string, io.Reader, io.Writer, io.Writer) (int, bool)
 }
 
@@ -189,7 +245,7 @@ func (r *Registry) Register(reg Registration) error {
 	if _, duplicate := r.entries[reg.Name]; duplicate {
 		return fmt.Errorf("executor %q is already registered", reg.Name)
 	}
-	if reg.DefaultConfig == nil || reg.ValidateConfig == nil || reg.ApplyFlagOverrides == nil ||
+	if reg.DefaultConfig == nil || reg.ValidateConfig == nil ||
 		reg.InspectLocal == nil || reg.Check == nil || reg.ProbeVersion == nil || reg.Build == nil {
 		return fmt.Errorf("executor %q has an incomplete set of hooks", reg.Name)
 	}
@@ -202,18 +258,6 @@ func (r *Registry) Register(reg Registration) error {
 	}
 	if reg.Simulated && len(support.VerifiedVersions) == 0 && len(support.IncompatibleVersions) == 0 && support.MinVersion == "" {
 		return fmt.Errorf("executor %q must declare version support", reg.Name)
-	}
-	flags := make(map[string]bool, len(reg.Flags))
-	for _, option := range reg.Flags {
-		if !ValidName(option.Name) || flags[option.Name] {
-			return fmt.Errorf("executor %q has an invalid or duplicate flag name", reg.Name)
-		}
-		switch option.Default.(type) {
-		case string, bool, time.Duration:
-		default:
-			return fmt.Errorf("executor %q has an unsupported default type for flag %q", reg.Name, option.Name)
-		}
-		flags[option.Name] = true
 	}
 	if r.entries == nil {
 		r.entries = make(map[string]Registration)
@@ -256,7 +300,9 @@ func cloneRegistration(reg Registration) Registration {
 	reg.SecurityDefaults.Notes = slices.Clone(reg.SecurityDefaults.Notes)
 	reg.ConfigSchema = maps.Clone(reg.ConfigSchema)
 	reg.UnsupportedPolicies = slices.Clone(reg.UnsupportedPolicies)
-	reg.Flags = slices.Clone(reg.Flags)
+	if reg.Plugin != nil {
+		reg.Plugin = new(*reg.Plugin)
+	}
 	reg.VersionSupport.VerifiedVersions = slices.Clone(reg.VersionSupport.VerifiedVersions)
 	reg.VersionSupport.IncompatibleVersions = slices.Clone(reg.VersionSupport.IncompatibleVersions)
 	return reg

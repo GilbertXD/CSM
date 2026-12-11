@@ -18,6 +18,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/verifier"
 )
@@ -127,6 +128,17 @@ func (req RunRequest) Validate() error {
 		}
 		if err := req.BuilderCLIVersion.Validate(); err != nil {
 			return err
+		}
+	}
+	if !req.BuilderPlugin.IsZero() {
+		if req.RoleModes.Builder != RoleModeExecutor || req.BuilderPlugin.Name != req.ExecutorSelection.Builder {
+			return errors.New("builder plugin requires a matching executor selection")
+		}
+		if err := req.BuilderPlugin.Validate(); err != nil {
+			return err
+		}
+		if req.BuilderCLIVersion.BinarySHA256 == "" {
+			return errors.New("builder plugin requires a pinned target CLI SHA-256")
 		}
 	}
 	if err := req.BuilderAuth.Validate(); err != nil {
@@ -254,6 +266,22 @@ func (v CLIVersionSnapshot) Validate() error {
 		return errors.New("invalid raw builder CLI version")
 	}
 	return (registry.VersionSupport{VerifiedVersions: v.VerifiedVersions}).Validate()
+}
+
+func (p PluginSnapshot) Validate() error {
+	if !registry.ValidName(p.Name) || p.ProtocolVersion != cepp.ProtocolVersion {
+		return errors.New("invalid builder plugin name or protocol version")
+	}
+	if _, err := registry.ParseSemVer(p.PluginVersion); err != nil {
+		return errors.New("builder plugin version must be a valid semantic version")
+	}
+	if !filepath.IsAbs(p.BinaryPath) || filepath.Clean(p.BinaryPath) != p.BinaryPath || strings.ContainsAny(p.BinaryPath, "\x00\r\n") {
+		return errors.New("builder plugin binary path must be absolute and clean")
+	}
+	if !validSHA256(p.ManifestSHA256) || !validSHA256(p.BinarySHA256) {
+		return errors.New("invalid builder plugin manifest or binary SHA-256")
+	}
+	return nil
 }
 
 // ValidateBuilderConfig checks the storage envelope. The registered adapter

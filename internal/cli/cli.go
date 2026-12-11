@@ -18,6 +18,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/builtins"
+	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/mockagent"
@@ -30,7 +31,11 @@ import (
 )
 
 type application struct {
-	registry *registry.Registry
+	registry          *registry.Registry
+	plugins           *pluginhost.Store
+	pluginRecords     map[string]pluginhost.PluginRecord
+	pluginDiagnostics []pluginhost.Diagnostic
+	pluginStoreError  error
 }
 
 // Run executes a CLI command with explicit streams and returns its exit code.
@@ -51,7 +56,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		return ping(stdout, stderr)
 	}
 
-	rootCommand := commandTree(reg)
+	rootCommand := commandTree()
 	cmd := &rootCommand
 	depth := 0
 	for depth < len(args) && len(cmd.Subcommands) > 0 && !strings.HasPrefix(args[depth], "-") {
@@ -69,6 +74,13 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	}
 	remaining := args[depth:]
 	flags := cmd.newFlagSet()
+	if flags.Lookup("plugins-dir") != nil {
+		dir, err := scanPluginsDir(flags, remaining)
+		if err != nil {
+			return commandError(stdout, stderr, "invalid_arguments", err.Error())
+		}
+		app.discoverPlugins(ctx, dir)
+	}
 	if helpRequested(flags, remaining) {
 		return app.showHelp(cmd, false, stdout, stderr)
 	}
@@ -125,6 +137,8 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		return app.runInstances(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "config init", "config show", "config validate":
 		return app.runConfig(cmd.Name, flags, remaining, stdout, stderr)
+	case "plugins list", "plugins inspect", "plugins verify", "plugins install", "plugins remove":
+		return app.runPlugins(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	default:
 		return unknownCommand(stdout, stderr, args[:depth])
 	}
@@ -233,6 +247,9 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	if builderInstance == "" && flagWasSet(flags, "builder-instance") {
 		return app.cliFailure(req, "invalid_arguments", errors.New("--builder-instance must name an instance"), stderr)
+	}
+	if req.RoleModes.Builder != workflow.RoleModeExecutor && flagWasSet(flags, "executor-config") {
+		return app.cliFailure(req, "invalid_arguments", errors.New("--executor-config requires an executor Builder"), stderr)
 	}
 	if flagValue[time.Duration](flags, "builder-idle-timeout") < 0 {
 		return app.cliFailure(req, "invalid_arguments", errors.New("builder idle timeout must be non-negative"), stderr)
@@ -391,12 +408,22 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		meta.ExecutorSelection, meta.Workspace, meta.BuilderPolicy = req.ExecutorSelection, req.Workspace, req.BuilderPolicy
 		meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources = req.BuilderConfig, req.BuilderAuth, req.BuilderResources
 		meta.BuilderCLIVersion = req.BuilderCLIVersion.Clone()
+		meta.BuilderPlugin = req.BuilderPlugin
 		components.Builder = app.executorBuilder(req, ex, store, false)
 		if components.CodeManager == nil {
 			components.FailedBuildHandler = directFailedBuildHandler{store, req.RunID}
 		}
 	}
-	if err := store.Commit(meta, workflow.ExecutionTrace{StartedAt: time.Now()}); err != nil {
+	commit := func() error { return store.Commit(meta, workflow.ExecutionTrace{StartedAt: time.Now()}) }
+	if req.BuilderPlugin.IsZero() {
+		err = commit()
+	} else {
+		err = app.plugins.WithPinned(ctx, app.pluginRecords[req.BuilderPlugin.Name], commit)
+	}
+	if err != nil {
+		if errors.Is(err, pluginhost.ErrPluginChanged) {
+			return app.cliFailure(req, "executor_plugin_changed", err, stderr)
+		}
 		return app.cliFailure(req, "storage_error", err, stderr)
 	}
 	if selected != nil {
@@ -478,6 +505,7 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		ExecutorSelection: meta.ExecutorSelection, Workspace: meta.Workspace, BuilderPolicy: meta.BuilderPolicy,
 		BuilderConfig: meta.BuilderConfig, BuilderAuth: meta.BuilderAuth, BuilderResources: meta.BuilderResources,
 		BuilderCLIVersion: meta.BuilderCLIVersion.Clone(),
+		BuilderPlugin:     meta.BuilderPlugin,
 		WorkspaceMode:     meta.WorkspaceSpec.Mode, WorkspaceSpec: meta.WorkspaceSpec,
 		VerifierConfig: meta.VerifierConfig.Clone(),
 	}
@@ -519,10 +547,12 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 	nonBuilder := payload.Abort || (meta.PendingInterrupt.Kind == workflow.InterruptReviewRequired &&
 		payload.ReviewOutput != nil && payload.ReviewOutput.Decision == workflow.ReviewDecisionApprove)
 	var ex executor.Executor
-	if req.RoleModes.Builder == workflow.RoleModeExecutor && !nonBuilder {
+	if req.RoleModes.Builder == workflow.RoleModeExecutor && (!nonBuilder || !req.BuilderPlugin.IsZero()) {
 		if err := app.verifyBuilderVersion(ctx, req); err != nil {
 			return failure(executorErrorCode(err, "executor_version_probe_failed"), err)
 		}
+	}
+	if req.RoleModes.Builder == workflow.RoleModeExecutor && !nonBuilder {
 		ex, err = app.selectedBuilder(req)
 		if err != nil {
 			return failure("invalid_run_state", err)
@@ -745,7 +775,7 @@ func (app application) executorBuilder(req workflow.RunRequest, ex executor.Exec
 		Policy: executionPolicy(req.BuilderPolicy), Simulated: !app.realBuilder(req),
 		VerifyRepairSessionAction: req.VerifierConfig.VerifyRepairSessionAction,
 		ResumeSessionOverride:     resumeOverride,
-		VerifyVersion: func(ctx context.Context) error {
+		VerifyBinaries: func(ctx context.Context) error {
 			return app.verifyBuilderVersion(ctx, req)
 		},
 		AllocateStep: func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {

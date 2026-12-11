@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -62,6 +61,8 @@ var (
 		flagSpec("h", false, false, "short form of --help"),
 	}
 	configFlag               = flagSpec("config", "", false, "configuration file (overrides CSM_CONFIG and ~/.csm/config.json)")
+	pluginsDirFlag           = flagSpec("plugins-dir", "", false, "plugin directory (overrides CSM_PLUGINS_DIR and ~/.csm/plugins)")
+	executorConfigFlag       = flagSpec("executor-config", "", false, "executor configuration override as a JSON object or file")
 	stateDirFlag             = flagSpec("state-dir", "", false, "run state directory (overrides CSM_STATE_DIR and ~/.csm/runs)")
 	workspaceFlag            = flagSpec("workspace", "", false, "existing workspace directory (required when starting a workflow in executor mode)")
 	timeoutFlag              = flagSpec("timeout", time.Duration(0), false, "command timeout (zero disables the overall deadline)")
@@ -69,11 +70,12 @@ var (
 	builderSessionActionFlag = sessionActionFlag("builder-")
 	instancesDirFlag         = flagSpec("instances-dir", "", false, "instance directory (defaults to ~/.csm/instances)")
 	preflightFlag            = flagSpec("preflight", true, false, "override upstream connectivity preflight")
+	executorCheckFlags       = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag}
 	builderFlags             = slices.Concat([]FlagSpec{
 		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
 		flagSpec("builder-executor", "", false, "registered Builder executor type"),
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
-		workspaceFlag, instancesDirFlag, configFlag,
+		workspaceFlag, instancesDirFlag, configFlag, executorConfigFlag, pluginsDirFlag,
 	}, executorPolicyFlags("builder-"))
 	statusFlags = []FlagSpec{stateDirFlag, runIDFlag}
 
@@ -106,9 +108,9 @@ func sessionActionFlag(prefix string) FlagSpec {
 	return flagSpec(prefix+"session-action", string(workflow.SessionActionNew), false, "executor session action (new or continue)")
 }
 
-func runFlags(adapterFlags []FlagSpec) []FlagSpec {
+func runFlags() []FlagSpec {
 	limits := workflow.DefaultRunLimits()
-	base := slices.Concat([]FlagSpec{
+	return slices.Concat([]FlagSpec{
 		flagSpec("task", "", true, "task requirement"),
 		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
 		flagSpec("run-id", "", false, "new run identifier (generated if omitted)"),
@@ -135,36 +137,9 @@ func runFlags(adapterFlags []FlagSpec) []FlagSpec {
 		flagSpec("mock-scenario", "happy_path", false, "named mock scenario"),
 		flagSpec("mock-config", "", false, "mock configuration JSON or file path"),
 	})
-	return mergeFlagSpecs(base, adapterFlags)
 }
 
-func flagsForExecutor(reg registry.Registration) []FlagSpec {
-	out := make([]FlagSpec, 0, len(reg.Flags))
-	for _, option := range reg.Flags {
-		out = append(out, flagSpec(option.Name, option.Default, false, option.Description))
-	}
-	return out
-}
-
-func mergeFlagSpecs(groups ...[]FlagSpec) []FlagSpec {
-	var out []FlagSpec
-	seen := map[string]bool{"help": true, "h": true}
-	for _, group := range groups {
-		for _, spec := range group {
-			if !seen[spec.Name] {
-				out = append(out, spec)
-				seen[spec.Name] = true
-			}
-		}
-	}
-	return out
-}
-
-func commandTree(reg *registry.Registry) CommandSpec {
-	var adapterFlags []FlagSpec
-	for _, registration := range reg.List() {
-		adapterFlags = append(adapterFlags, flagsForExecutor(registration)...)
-	}
+func commandTree() CommandSpec {
 	return CommandSpec{
 		Name: "csm", Summary: "Orchestrate software development with mock or external roles and Builder executors.",
 		Usage: "csm [command] [options]", ExitCodes: basicExitCodes,
@@ -176,17 +151,17 @@ func commandTree(reg *registry.Registry) CommandSpec {
 			},
 			{
 				Name: "version", Summary: "Report build information, protocol versions, default paths, and registered executors.",
-				Usage: "csm version", ExitCodes: basicExitCodes, Examples: []string{"csm version"},
+				Usage: "csm version [options]", Flags: []FlagSpec{pluginsDirFlag}, ExitCodes: basicExitCodes, Examples: []string{"csm version"},
 			},
 			{
 				Name: "help", Summary: "Describe the CLI or a specific command.",
 				Usage: "csm help [--json] [command [subcommand]]", ExitCodes: basicExitCodes,
-				Flags:    []FlagSpec{flagSpec("json", false, false, "emit deterministic JSON instead of text")},
+				Flags:    []FlagSpec{flagSpec("json", false, false, "emit deterministic JSON instead of text"), pluginsDirFlag},
 				Examples: []string{"csm help", "csm help --json", "csm help --json executors inspect"},
 			},
 			{
 				Name: "run", Summary: "Start a new workflow run.",
-				Usage: "csm run --task <requirement> [options]", Flags: runFlags(adapterFlags), ExitCodes: workflowExitCodes,
+				Usage: "csm run --task <requirement> [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
 				Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
 			},
 			{
@@ -196,6 +171,7 @@ func commandTree(reg *registry.Registry) CommandSpec {
 					runIDFlag,
 					flagSpec("interrupt-id", "", true, "pending interrupt identifier"),
 					stateDirFlag,
+					pluginsDirFlag,
 					timeoutFlag,
 					builderSessionActionFlag,
 					flagSpec("plan-json", "", false, "inline Planner output JSON"),
@@ -224,17 +200,17 @@ func commandTree(reg *registry.Registry) CommandSpec {
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List registered executors and local binary availability.",
-						Usage: "csm executors list [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm executors list [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm executors list"},
 					},
 					{
 						Name: "inspect", Summary: "Report an executor's capabilities, configuration, and local prerequisites.",
-						Usage: "csm executors inspect <name> [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm executors inspect <name> [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm executors inspect <name>"},
 					},
 					{
 						Name: "check", Summary: "Check executor readiness, including upstream connectivity when enabled.",
-						Usage: "csm executors check <name> [options]", Flags: mergeFlagSpecs([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag}, adapterFlags),
+						Usage: "csm executors check <name> [options]", Flags: executorCheckFlags,
 						ExitCodes: []ExitCodeSpec{{0, "All active readiness checks passed"}, {1, "A readiness check failed or arguments were invalid"}},
 						Examples:  []string{"csm executors check <name> --preflight=false"},
 					},
@@ -247,41 +223,42 @@ func commandTree(reg *registry.Registry) CommandSpec {
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List instance definitions and per-entry validation errors.",
-						Usage: "csm instances list [--instances-dir <directory>]", Flags: []FlagSpec{instancesDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm instances list [options]", Flags: []FlagSpec{instancesDirFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm instances list"},
 					},
 					{
 						Name: "create", Summary: "Create a private instance definition.",
 						Usage: "csm instances create --name <name> --executor <type> [options]", ExitCodes: basicExitCodes,
-						Flags: mergeFlagSpecs([]FlagSpec{
+						Flags: slices.Concat([]FlagSpec{
 							instancesDirFlag,
+							pluginsDirFlag,
 							flagSpec("name", "", true, "new instance name"),
 							flagSpec("executor", "", true, "registered executor type"),
 							flagSpec("description", "", false, "instance description"),
-							flagSpec("executor-config", "", false, "executor configuration JSON object or file"),
+							executorConfigFlag,
 							flagSpec("auth-env-var", "", false, "environment variable name for credentials"),
 							flagSpec("auth-source", "", false, "local file reference for credentials"),
 							flagSpec("skills-enabled", false, false, "enable instance-managed skills"),
 							flagSpec("skills-dir", "", false, "directory of skills to copy into the instance"),
 							flagSpec("mcp-enabled", false, false, "request managed MCP execution if supported"),
 							flagSpec("mcp-file", "", false, "MCP declaration file to copy into the instance"),
-						}, executorPolicyFlags(""), adapterFlags),
+						}, executorPolicyFlags("")),
 						Examples: []string{"csm instances create --name dev --executor <type>"},
 					},
 					{
 						Name: "inspect", Summary: "Read an instance's configuration, resources, and local prerequisites.",
-						Usage: "csm instances inspect <name> [options]", Flags: []FlagSpec{instancesDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm instances inspect <name> [options]", Flags: []FlagSpec{instancesDirFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm instances inspect dev"},
 					},
 					{
 						Name: "check", Summary: "Check an instance's executor, resource policy, and readiness.",
 						Usage: "csm instances check <name> [options]", ExitCodes: basicExitCodes,
-						Flags:    mergeFlagSpecs([]FlagSpec{instancesDirFlag, configFlag, workspaceFlag, timeoutFlag, preflightFlag}, adapterFlags),
+						Flags:    slices.Concat([]FlagSpec{instancesDirFlag}, executorCheckFlags),
 						Examples: []string{"csm instances check dev --preflight=false"},
 					},
 					{
 						Name: "remove", Summary: "Remove an instance after checking for active runs.",
-						Usage: "csm instances remove <name> [options]", Flags: []FlagSpec{instancesDirFlag, stateDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm instances remove <name> [options]", Flags: []FlagSpec{instancesDirFlag, stateDirFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm instances remove dev"},
 					},
 				},
@@ -292,19 +269,53 @@ func commandTree(reg *registry.Registry) CommandSpec {
 				Subcommands: []CommandSpec{
 					{
 						Name: "init", Summary: "Create a private configuration template.",
-						Usage: "csm config init [--config <file>]", Flags: []FlagSpec{configFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm config init [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm config init"},
 					},
 					{
 						Name: "show", Summary: "Show effective non-sensitive configuration and its sources.",
-						Usage: "csm config show [options]", Flags: []FlagSpec{configFlag, stateDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm config show [options]", Flags: []FlagSpec{configFlag, stateDirFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm config show --config config.json"},
 					},
 					{
 						Name: "validate", Summary: "Validate the configuration file and report errors.",
-						Usage: "csm config validate [--config <file>]", Flags: []FlagSpec{configFlag},
+						Usage: "csm config validate [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag},
 						ExitCodes: []ExitCodeSpec{{0, "Configuration is valid"}, {1, "Configuration or arguments were invalid"}},
 						Examples:  []string{"csm config validate --config config.json"},
+					},
+				},
+			},
+			{
+				Name: "plugins", Summary: "Discover, verify, and manage installed CEPP executors.",
+				Usage: "csm plugins <list|inspect|verify|install|remove> [options]", ExitCodes: basicExitCodes,
+				Examples: []string{"csm plugins list"},
+				Subcommands: []CommandSpec{
+					{
+						Name: "list", Summary: "List plugin entries and integrity diagnostics without launching plugins.",
+						Usage: "csm plugins list [options]", Flags: []FlagSpec{pluginsDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm plugins list"},
+					},
+					{
+						Name: "inspect", Summary: "Read a plugin manifest and verify its installed entry statically.",
+						Usage: "csm plugins inspect <name> [options]", Flags: []FlagSpec{pluginsDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm plugins inspect example"},
+					},
+					{
+						Name: "verify", Summary: "Verify installed files and live handshake agreement.",
+						Usage: "csm plugins verify <name> [options]", Flags: []FlagSpec{pluginsDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm plugins verify example"},
+					},
+					{
+						Name: "install", Summary: "Validate and atomically install or upgrade a plugin from a local directory.",
+						Usage: "csm plugins install --from <dir> [--upgrade] [options]", ExitCodes: basicExitCodes,
+						Flags: []FlagSpec{pluginsDirFlag, stateDirFlag, flagSpec("from", "", true, "plugin source directory"),
+							flagSpec("upgrade", false, false, "allow replacing an installed plugin when no run holds an active lock for it")},
+						Examples: []string{"csm plugins install --from ./example"},
+					},
+					{
+						Name: "remove", Summary: "Remove an installed plugin after checking active run locks.",
+						Usage: "csm plugins remove <name> [options]", Flags: []FlagSpec{pluginsDirFlag, stateDirFlag}, ExitCodes: basicExitCodes,
+						Examples: []string{"csm plugins remove example"},
 					},
 				},
 			},

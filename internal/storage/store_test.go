@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	testGraphVersion = "csm-m01.2-v1"
+	testGraphVersion = "csm-m01.3-v1"
 	testRunID        = "Run_1"
 )
 
@@ -269,7 +269,7 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 10)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 11)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
@@ -277,14 +277,14 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 10)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 10)"},
-		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 10)"},
-		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 10)"},
-		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-m01.2-v1")`},
-		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-m01.2-v1")`},
-		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-m01.2-v1")`},
-		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-m01.2-v1")`},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 11)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 11)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 11)"},
+		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 11)"},
+		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-m01.3-v1")`},
+		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-m01.3-v1")`},
+		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-m01.3-v1")`},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-m01.3-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -340,7 +340,7 @@ func TestTraceSupportsLongEvents(t *testing.T) {
 }
 
 func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
-	for _, version := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1"} {
+	for _, version := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1", "csm-m01.2-v1"} {
 		t.Run(version, func(t *testing.T) {
 			store, _ := createTestRun(t)
 			savePaused(t, store)
@@ -360,7 +360,7 @@ func TestLegacyGraphRejectedEvenWhenRequested(t *testing.T) {
 }
 
 func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
-	for index, graph := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p5-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1"} {
+	for index, graph := range []string{"csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p5-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1", "csm-m01.2-v1"} {
 		version := index + 1
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			store, _ := createTestRun(t)
@@ -375,7 +375,7 @@ func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
 				t.Fatalf("legacy run listing = %+v, %v", list, err)
 			}
 			item := list.Runs[0]
-			want := fmt.Sprintf("incompatible storage schema version %d (expected 10)", version)
+			want := fmt.Sprintf("incompatible storage schema version %d (expected 11)", version)
 			if item.RunID != testRunID || item.Compatible || !item.Readable || item.StorageSchemaVersion != version ||
 				item.GraphVersion != graph || !strings.Contains(item.Error, want) {
 				t.Fatalf("legacy list entry = %+v", item)
@@ -409,7 +409,7 @@ func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
 		t.Fatal(err)
 	}
 	paused, err := store.ValidateForResume(testRunID, testGraphVersion)
-	if err != nil || paused.Metadata.StorageSchemaVersion != 10 || paused.CodeCheckpoints == nil ||
+	if err != nil || paused.Metadata.StorageSchemaVersion != 11 || paused.CodeCheckpoints == nil ||
 		paused.CodeCheckpoints.LastActiveCheckpoint() != nil {
 		t.Fatalf("base code checkpoint snapshot = %+v, %v", paused, err)
 	}
@@ -1100,6 +1100,10 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 		Raw: "executor 1.1.0", Normalized: "1.1.0", Status: registry.CompatibilityUnknown,
 		VerifiedVersions: []string{"1.0.0"}, UnverifiedAllowed: true,
 	}
+	run.BuilderPlugin = workflow.PluginSnapshot{
+		Name: executorName, PluginVersion: "1.0.0", ProtocolVersion: "cepp/v1", BinaryPath: filepath.Join(t.TempDir(), "plugin"),
+		ManifestSHA256: strings.Repeat("c", 64), BinarySHA256: strings.Repeat("d", 64),
+	}
 	run.BuilderAuth.EnvVar = "CSM_STORE_TEST_AUTH"
 	run.BuilderResources = workflow.ResourceSnapshot{
 		SkillsDir: skillsDir, SkillDigests: map[string]string{relativeSkill: digest(skill)},
@@ -1114,6 +1118,7 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 	if err != nil || snapshot.Metadata.ExecutorSelection != run.ExecutorSelection ||
 		snapshot.Metadata.BuilderAuth != run.BuilderAuth || snapshot.Metadata.BuilderSnapshotSHA256 == "" ||
 		!reflect.DeepEqual(snapshot.Metadata.BuilderCLIVersion, run.BuilderCLIVersion) ||
+		snapshot.Metadata.BuilderPlugin != run.BuilderPlugin ||
 		!reflect.DeepEqual(snapshot.Metadata.BuilderResources, run.BuilderResources) {
 		t.Fatalf("snapshot did not round-trip: %+v, %v", snapshot.Metadata, err)
 	}
@@ -1122,6 +1127,9 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 	}
 	if _, ok := store.HasActiveLockedRunForInstance(executorName); ok {
 		t.Fatal("executor type matched an instance lock")
+	}
+	if id, ok, err := store.HasActiveLockedRunForExecutor(executorName); err != nil || !ok || id != testRunID {
+		t.Fatalf("locked executor lookup = %q, %t, %v", id, ok, err)
 	}
 	list, err := store.ListRuns(ListRunsOptions{})
 	if err != nil || list.Total != 1 || !list.Runs[0].ActiveLock || !list.Runs[0].Readable ||
@@ -1147,7 +1155,12 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 
 	for _, edit := range []func(*RunMetadata){
 		func(meta *RunMetadata) { meta.BuilderCLIVersion.BinarySHA256 = strings.Repeat("b", 64) },
-		func(meta *RunMetadata) { meta.BuilderCLIVersion = workflow.CLIVersionSnapshot{} },
+		func(meta *RunMetadata) {
+			meta.BuilderCLIVersion, meta.BuilderPlugin = workflow.CLIVersionSnapshot{}, workflow.PluginSnapshot{}
+		},
+		func(meta *RunMetadata) { meta.BuilderPlugin.ManifestSHA256 = strings.Repeat("e", 64) },
+		func(meta *RunMetadata) { meta.BuilderPlugin.BinarySHA256 = strings.Repeat("f", 64) },
+		func(meta *RunMetadata) { meta.BuilderPlugin = workflow.PluginSnapshot{} },
 	} {
 		changeMetadata(edit)(t, store)
 		if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), "builder snapshot SHA-256") {
@@ -1248,7 +1261,7 @@ func TestVerificationReportAndConfigIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, err := store.LoadStatus(testRunID)
-	if err != nil || snapshot.Metadata.StorageSchemaVersion != 10 || snapshot.Metadata.NextVerifySeq != 2 ||
+	if err != nil || snapshot.Metadata.StorageSchemaVersion != 11 || snapshot.Metadata.NextVerifySeq != 2 ||
 		snapshot.Metadata.LastVerification == nil || *snapshot.Metadata.LastVerification != ref {
 		t.Fatalf("verification state %+v: %v", snapshot.Metadata, err)
 	}

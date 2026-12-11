@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/workflow"
@@ -49,11 +50,11 @@ type BuilderExecutorAdapter struct {
 	SessionAction             workflow.SessionAction
 	ResumeSessionOverride     bool
 	VerifyRepairSessionAction workflow.SessionAction
-	// VerifyVersion checks the pinned binary before starting a step. The
-	// executable can still change between verification and execve.
-	VerifyVersion func(context.Context) error
-	AllocateStep  StepAllocator
-	OnStepUsage   func(stepID, executorName string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) error
+	// VerifyBinaries checks the pinned target CLI and any CEPP plugin identity
+	// before starting a step.
+	VerifyBinaries func(context.Context) error
+	AllocateStep   StepAllocator
+	OnStepUsage    func(stepID, executorName string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) error
 }
 
 var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
@@ -103,8 +104,8 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		}
 		return fail(errorCode(err, "policy_unsupported"), err)
 	}
-	if a.VerifyVersion != nil {
-		if err := a.VerifyVersion(ctx); err != nil {
+	if a.VerifyBinaries != nil {
+		if err := a.VerifyBinaries(ctx); err != nil {
 			return fail(errorCode(err, "executor_version_probe_failed"), err)
 		}
 	}
@@ -205,6 +206,12 @@ func decodeBuilderReport(output *executor.AgentOutput, requireSchema bool, redac
 		return report, errors.New("missing Builder output")
 	}
 	if !requireSchema && len(output.Structured) == 0 {
+		if len(output.Text) > maxBuilderOutputBytes {
+			return report, fmt.Errorf("Builder text output exceeds %d bytes", maxBuilderOutputBytes)
+		}
+		if !utf8.ValidString(output.Text) {
+			return report, errors.New("Builder text output must be valid UTF-8")
+		}
 		if strings.TrimSpace(output.Text) == "" {
 			return report, errors.New("Builder text output is empty")
 		}
