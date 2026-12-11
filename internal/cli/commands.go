@@ -275,7 +275,7 @@ func commandTree() CommandSpec {
 					},
 					{
 						Name: "inspect", Summary: "Read an instance's configuration, resources, and local prerequisites.",
-						Usage: "csm instances inspect <name> [options]", Flags: []FlagSpec{instancesDirFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm instances inspect <name> [options]", Flags: []FlagSpec{instancesDirFlag, configFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm instances inspect dev"},
 					},
 					{
@@ -440,7 +440,15 @@ func (cmd *CommandSpec) newFlagSet() *flag.FlagSet {
 }
 
 func flagValue[T any](flags *flag.FlagSet, name string) T {
-	return flags.Lookup(name).Value.(flag.Getter).Get().(T)
+	var zero T
+	if flags == nil {
+		return zero
+	}
+	option := flags.Lookup(name)
+	if option == nil {
+		return zero
+	}
+	return option.Value.(flag.Getter).Get().(T)
 }
 
 type repeatableStrings []string

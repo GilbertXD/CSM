@@ -945,6 +945,9 @@ func (app application) diagnosticWriter(stderr io.Writer, req workflow.RunReques
 }
 
 func flagWasSet(flags *flag.FlagSet, name string) bool {
+	if flags == nil {
+		return false
+	}
 	found := false
 	flags.Visit(func(option *flag.Flag) {
 		if option.Name == name {
