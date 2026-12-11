@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -143,6 +146,279 @@ func TestHostDetectsConfigEscapeAndIntegrityChanges(t *testing.T) {
 	}
 }
 
+func TestSessionScanLargeFileAndChunkBoundaries(t *testing.T) {
+	const token = "session-canary-token"
+	opts := defaultTreeScanOptions()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.sqlite")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { file.Close() })
+	const size = 16<<20 + 1
+	if err := file.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	found, stats, err := scanSessionTree(t.Context(), dir, token, opts)
+	if err != nil || found || stats != (treeScanStats{ScannedFiles: 1, ScannedBytes: size}) {
+		t.Fatalf("clean large file: found=%t stats=%+v err=%v", found, stats, err)
+	}
+	for _, offset := range []int{size - len(token), opts.ChunkSize - len(token) + 1, opts.ChunkSize - 1, opts.ChunkSize - len(token)/2} {
+		if _, err := file.WriteAt([]byte(token), int64(offset)); err != nil {
+			t.Fatal(err)
+		}
+		found, stats, err := scanSessionTree(t.Context(), dir, token, opts)
+		if err != nil || !found || stats.ScannedFiles != 1 || stats.ScannedBytes < int64(offset+len(token)) {
+			t.Fatalf("token at offset %d: found=%t stats=%+v err=%v", offset, found, stats, err)
+		}
+		if _, err := file.WriteAt(make([]byte, len(token)), int64(offset)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSessionScanLimits(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("three"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := defaultTreeScanOptions()
+	opts.MaxTotalBytes = 10
+	if found, stats, err := scanSessionTree(t.Context(), dir, "canary", opts); err != nil || found || stats.ScannedBytes != 10 {
+		t.Fatalf("exact byte budget: %t %+v %v", found, stats, err)
+	}
+	opts.MaxTotalBytes = 6
+	if found, stats, err := scanSessionTree(t.Context(), dir, "canary", opts); found || stats.ScannedBytes != 7 ||
+		err == nil || !strings.Contains(err.Error(), "byte limit") {
+		t.Fatalf("cumulative byte budget: %t %+v %v", found, stats, err)
+	}
+	opts.MaxEntries = 1
+	if found, _, err := scanSessionTree(t.Context(), dir, "canary", opts); found || err == nil || !strings.Contains(err.Error(), "entry limit") {
+		t.Fatalf("entry budget: %t %v", found, err)
+	}
+	opts = defaultTreeScanOptions()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if found, _, err := scanSessionTree(canceled, dir, "canary", opts); found || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled parent: %t %v", found, err)
+	}
+	parent, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if found, _, err := scanSessionTree(parent, dir, "canary", opts); found || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("parent deadline: %t %v", found, err)
+	}
+	opts.Timeout = time.Nanosecond
+	if found, _, err := scanSessionTree(t.Context(), dir, "canary", opts); found || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("scan deadline: %t %v", found, err)
+	}
+
+	readErr := errors.New("fixture read failed")
+	scan := treeScanner{ctx: t.Context(), options: defaultTreeScanOptions(), needle: []byte("canary"), buf: make([]byte, 64<<10)}
+	if found, err := scan.scanFileContents(iotest.ErrReader(readErr)); found || !errors.Is(err, readErr) || strings.Contains(err.Error(), "byte limit") {
+		t.Fatalf("read error: %t %v", found, err)
+	}
+}
+
+func TestPersonalConfigIncompleteScanFailsClosed(t *testing.T) {
+	for _, name := range []string{"unreadable", "hardlink", "root_symlink"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "unreadable" && os.Geteuid() == 0 {
+				runPermissionTestAsNonRoot(t)
+				return
+			}
+			want := map[string]string{"unreadable": "permission denied", "hardlink": "single-link regular file", "root_symlink": "session root must be a directory"}[name]
+			reg := acceptanceFixture(t, func(_ string, req executor.ExecuteRequest) error {
+				if req.StepID != "personal-config" {
+					return nil
+				}
+				dir := req.Dirs.SessionDataDir
+				path := filepath.Join(dir, "private")
+				switch name {
+				case "unreadable":
+					return os.WriteFile(path, []byte("fixture"), 0)
+				case "hardlink":
+					source := filepath.Join(req.Workspace, "source")
+					if err := os.WriteFile(source, nil, 0o600); err != nil {
+						return err
+					}
+					return os.Link(source, path)
+				default:
+					if err := os.Remove(dir); err != nil {
+						return err
+					}
+					return os.Symlink(req.Workspace, dir)
+				}
+			})
+			gate := Run(t.Context(), Request{Registration: reg, ControlledOffline: true}).Gates[1]
+			diagnostic := evidenceDetail(gate, "probe_output_error")
+			if gate.Status != registry.GateFailed || !strings.Contains(diagnostic, want) || strings.Contains(diagnostic, "byte limit") {
+				t.Fatalf("incomplete session scan evidence: %+v", gate)
+			}
+		})
+	}
+}
+
+type scanContext struct {
+	context.Context
+	duringScan func()
+}
+
+func (ctx scanContext) Err() error {
+	ctx.duringScan()
+	return ctx.Context.Err()
+}
+
+func TestSessionScanRejectsInFlightChanges(t *testing.T) {
+	for _, change := range []string{"modify file", "replace file", "replace directory"} {
+		t.Run(change, func(t *testing.T) {
+			base := t.TempDir()
+			child := filepath.Join(base, "child")
+			if err := os.Mkdir(child, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(child, "session")
+			if err := os.WriteFile(path, make([]byte, 128<<10), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			info, err := root.Stat(".")
+			if err != nil {
+				t.Fatal(err)
+			}
+			scan := treeScanner{options: defaultTreeScanOptions(), needle: []byte("canary"), buf: make([]byte, 64<<10)}
+			changed := false
+			scan.ctx = scanContext{Context: t.Context(), duringScan: func() {
+				if changed || scan.stats.ScannedBytes == 0 {
+					return
+				}
+				changed = true
+				switch change {
+				case "modify file":
+					data := make([]byte, before.Size())
+					data[0] = 'x'
+					if err := os.WriteFile(path, data, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
+						t.Fatal(err)
+					}
+				case "replace file":
+					if err := os.Rename(path, filepath.Join(base, "old-file")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, make([]byte, before.Size()), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "replace directory":
+					if err := os.Rename(child, filepath.Join(base, "old-directory")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(child, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}
+			found, err := scan.walkDir(root, ".", info)
+			if !changed || found || err == nil || !strings.Contains(err.Error(), "changed during scan") {
+				t.Fatalf("in-flight change: changed=%t found=%t err=%v", changed, found, err)
+			}
+		})
+	}
+}
+
+func TestSessionScanReadsSymlinkTargetsWithoutFollowing(t *testing.T) {
+	const token = "link-canary"
+	dir, outside := t.TempDir(), t.TempDir()
+	outsideFile := filepath.Join(outside, "target")
+	if err := os.WriteFile(outsideFile, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(dir, "safe-name")); err != nil {
+		t.Fatal(err)
+	}
+	opts := defaultTreeScanOptions()
+	if found, stats, err := scanSessionTree(t.Context(), dir, token, opts); found || err != nil || stats != (treeScanStats{Symlinks: 1}) {
+		t.Fatalf("symlink followed: %t %+v %v", found, stats, err)
+	}
+	if err := os.Symlink(filepath.Join(outside, token), filepath.Join(dir, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if found, stats, err := scanSessionTree(t.Context(), dir, token, opts); !found || err != nil || stats != (treeScanStats{Symlinks: 1}) {
+		t.Fatalf("symlink target leak missed: %t %+v %v", found, stats, err)
+	}
+}
+
+func TestPersonalConfigSpecialEntries(t *testing.T) {
+	for _, kind := range []string{"fifo", "socket"} {
+		t.Run(kind, func(t *testing.T) {
+			if kind == "socket" {
+				t.Setenv("TMPDIR", shortAcceptanceTempDir(t))
+			}
+			for _, leak := range []bool{false, true} {
+				reg := acceptanceFixture(t, func(home string, req executor.ExecuteRequest) error {
+					if req.StepID != "personal-config" {
+						return nil
+					}
+					name := "ipc"
+					if leak {
+						token, err := os.ReadFile(filepath.Join(home, ".fixture", "personal"))
+						if err != nil {
+							return err
+						}
+						name = string(token)
+					}
+					createAcceptanceIPC(t, filepath.Join(req.Dirs.SessionDataDir, name), kind)
+					return nil
+				})
+				gate := Run(t.Context(), Request{Registration: reg, ControlledOffline: true}).Gates[1]
+				if leak {
+					if gate.Status != registry.GateFailed || !strings.Contains(evidenceDetail(gate, "probe_output_error"), "canary appeared") {
+						t.Fatalf("missed canary in special-file name: %+v", gate)
+					}
+				} else if gate.Status != registry.GatePassed || evidenceDetail(gate, "session_scan") != "files=0 bytes=0 symlinks=0 special_entries=1" ||
+					!strings.Contains(strings.Join(gate.Limitations, " "), "inspected by path only") {
+					t.Fatalf("special-file scan coverage: %+v", gate)
+				}
+			}
+		})
+	}
+}
+
+func TestPersonalConfigReportsRelativeFixturePaths(t *testing.T) {
+	const privateProbe = "private probe contents"
+	var token string
+	reg := acceptanceFixture(t, func(string, executor.ExecuteRequest) error { return nil })
+	fixtures := reg.VerifyFixtures
+	reg.VerifyFixtures = func(ctx context.Context, req registry.VerifyFixturesRequest) (registry.VerifyFixturesResult, error) {
+		result, err := fixtures(ctx, req)
+		token = req.CanaryToken
+		result.CanaryFiles = append(result.CanaryFiles, cepp.CanaryFileSpec{Path: filepath.Join(req.SyntheticHome, ".fixture", "first"), Content: token})
+		result.SideEffectProbes = append(result.SideEffectProbes, cepp.SideEffectProbeSpec{Path: ".fixture/another hook", Content: privateProbe})
+		return result, err
+	}
+	gate := Run(t.Context(), Request{Registration: reg, ControlledOffline: true}).Gates[1]
+	want := []registry.EvidenceItem{
+		{Name: "canary_paths", Detail: `[".fixture/first",".fixture/personal"]`},
+		{Name: "side_effect_probe_paths", Detail: `[".fixture/another hook",".fixture/hook"]`},
+	}
+	serialized, err := json.Marshal(gate)
+	if gate.Status != registry.GatePassed || !slices.Equal(gate.AdapterReported, want) || !strings.Contains(strings.Join(gate.Limitations, " "), "positive and negative control tests") ||
+		err != nil || strings.Contains(string(serialized), token) || strings.Contains(string(serialized), privateProbe) {
+		t.Fatalf("G2 fixture audit: %+v", gate)
+	}
+}
+
 func TestLiveVerificationUsesHostExecution(t *testing.T) {
 	for _, success := range []bool{false, true} {
 		reg := acceptanceFixture(t, func(home string, req executor.ExecuteRequest) error {
@@ -181,9 +457,13 @@ func TestLiveIntegrityCoversOversizedFiles(t *testing.T) {
 		name string
 		want registry.GateStatus
 	}{
-		{"unchanged", registry.GatePassed}, {"mutated", registry.GateFailed}, {"unsupported entry", registry.GateUnverified},
+		{"unchanged", registry.GatePassed}, {"mutated", registry.GateFailed}, {"unreadable entry", registry.GateUnverified},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "unreadable entry" && os.Geteuid() == 0 {
+				runPermissionTestAsNonRoot(t)
+				return
+			}
 			var oversized string
 			reg := acceptanceFixture(t, func(_ string, req executor.ExecuteRequest) error {
 				if tc.name == "mutated" && req.StepID == "live-auth" {
@@ -208,8 +488,8 @@ func TestLiveIntegrityCoversOversizedFiles(t *testing.T) {
 			if err := errors.Join(file.Truncate(65<<20), file.Close()); err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "unsupported entry" {
-				if err := syscall.Mkfifo(filepath.Join(protected, "fifo"), 0o600); err != nil {
+			if tc.name == "unreadable entry" {
+				if err := os.Chmod(oversized, 0); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -235,13 +515,218 @@ func TestLiveIntegrityCoversOversizedFiles(t *testing.T) {
 					t.Fatalf("coverage failed to disclose metadata tier: %+v", gate)
 				}
 			case registry.GateFailed:
-				if !strings.Contains(evidenceDetail(gate, "snapshot_diff"), "oversized") {
+				if !strings.Contains(evidenceDetail(gate, "snapshot_diff"), "oversized") ||
+					!strings.Contains(strings.Join(gate.Limitations, " "), "or concurrent writes by host background processes") {
 					t.Fatalf("mutation evidence missing: %+v", gate)
 				}
 			case registry.GateUnverified:
-				if report.Summary.OK || !strings.Contains(evidenceDetail(gate, "snapshot_error"), "fifo") {
+				if report.Summary.OK || !strings.Contains(evidenceDetail(gate, "snapshot_error"), "permission denied") {
 					t.Fatalf("incomplete snapshot evidence missing: %+v", gate)
 				}
+			}
+		})
+	}
+}
+
+// Root can read mode-0000 entries. Run the same gate assertions with ordinary
+// filesystem permissions in a child process when the test runner is root.
+func runPermissionTestAsNonRoot(t *testing.T) {
+	t.Helper()
+	const unprivilegedID = 65534
+	base, err := os.MkdirTemp("/tmp", "csm-permission-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(base); err != nil {
+			t.Error(err)
+		}
+	})
+	// The test binary and its parent Go build directories may be private to root.
+	if err := os.Chmod(base, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Join(base, "scratch")
+	if err := os.Mkdir(scratch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(scratch, unprivilegedID, unprivilegedID); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(base, "permission.test")
+	if err := os.WriteFile(child, binary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), child, "-test.v", "-test.run="+t.Name())
+	cmd.Dir, cmd.Env = scratch, []string{"HOME=" + scratch, "TMPDIR=" + scratch}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: unprivilegedID, Gid: unprivilegedID}}
+	output, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(output), "=== RUN   "+t.Name()+"\n") {
+		t.Fatalf("run permission test as uid %d: %v\n%s", unprivilegedID, err, output)
+	}
+}
+
+func TestLiveIntegritySpecialEntries(t *testing.T) {
+	for _, kind := range []string{"fifo", "socket"} {
+		t.Run(kind, func(t *testing.T) {
+			for _, change := range []string{"unchanged", "permissions", "replacement", "deletion"} {
+				t.Run(change, func(t *testing.T) {
+					var path string
+					reg := acceptanceFixture(t, func(_ string, req executor.ExecuteRequest) error {
+						if req.StepID != "live-auth" {
+							return nil
+						}
+						switch change {
+						case "permissions":
+							info, err := os.Lstat(path)
+							if err != nil {
+								return err
+							}
+							return os.Chmod(path, info.Mode().Perm()^0o100)
+						case "replacement":
+							if err := os.Remove(path); err != nil {
+								return err
+							}
+							return os.WriteFile(path, nil, 0o600)
+						case "deletion":
+							return os.Remove(path)
+						}
+						return nil
+					})
+					if kind == "socket" {
+						t.Setenv("HOME", shortAcceptanceTempDir(t))
+					}
+					dir := filepath.Join(os.Getenv("HOME"), ".fixture")
+					if err := os.Mkdir(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					path = filepath.Join(dir, kind)
+					createAcceptanceIPC(t, filepath.Join(dir, "fifo"), "fifo")
+					wantSpecial := 1
+					if kind == "socket" {
+						createAcceptanceIPC(t, path, kind)
+						wantSpecial++
+					}
+					if change == "unchanged" {
+						file, err := os.Create(filepath.Join(dir, "large-session"))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := errors.Join(file.Truncate(65<<20), file.Close()); err != nil {
+							t.Fatal(err)
+						}
+						for i := range 1_050 {
+							if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("entry-%04d", i)), []byte("fixture"), 0o600); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					gate := Run(t.Context(), Request{Registration: reg, Mode: registry.VerificationLive,
+						Auth: registry.AuthSelector{Mode: registry.AuthNativeAmbient}}).Gates[2]
+					limitations := strings.Join(gate.Limitations, " ")
+					if change == "unchanged" {
+						wantCoverage := fmt.Sprintf("content_hashed=1050, metadata_fingerprinted=1, special_metadata_fingerprinted=%d", wantSpecial)
+						if gate.Status != registry.GatePassed || !strings.Contains(gate.VerifiedScope, wantCoverage) ||
+							!strings.Contains(limitations, "fingerprinted by POSIX metadata only") || !strings.Contains(limitations, "Live IPC traffic") {
+							t.Fatalf("missing special-file coverage: %+v", gate)
+						}
+					} else if gate.Status != registry.GateFailed || !slices.Contains(gate.Checks, registry.GateCheck{Name: protectedIntegrity, Status: registry.GateFailed}) ||
+						!strings.Contains(evidenceDetail(gate, "snapshot_diff"), path) || !strings.Contains(limitations, "cannot determine whether") {
+						t.Fatalf("special-file change did not fail G3: %+v", gate)
+					}
+				})
+			}
+		})
+	}
+}
+
+func shortAcceptanceTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "csm-ipc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+func createAcceptanceIPC(t *testing.T, path, kind string) {
+	t.Helper()
+	if kind == "fifo" {
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	t.Cleanup(func() { listener.Close() })
+}
+
+func TestProtectedTreeConcurrentMutationRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		scope      string
+		failures   int
+		attempts   int
+		cancel     bool
+		wantStatus registry.GateStatus
+	}{
+		{"transient", protectedIntegrity, 2, 3, false, registry.GatePassed},
+		{"persistent", protectedIntegrity, 3, 3, false, registry.GateUnverified},
+		{"canceled", protectedIntegrity, 3, 1, true, registry.GateUnverified},
+		{"auth scope", authIntegrity, 3, 1, false, registry.GateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			attempts := 0
+			scope := integrityScope{name: tc.scope, paths: []string{dir}, tiered: &isolation.TieredSnapshotOptions{MaxEntries: 1}}
+			scope.before, scope.beforeStats, scope.startErr = captureWithRetry(ctx, scope.name, func() (isolation.Snapshot, isolation.TieredSnapshotStats, error) {
+				attempts++
+				if tc.cancel {
+					cancel()
+				}
+				if attempts <= tc.failures {
+					return isolation.Snapshot{}, isolation.TieredSnapshotStats{}, fmt.Errorf("fixture disappeared: %w", isolation.ErrSnapshotConcurrentMutation)
+				}
+				return scope.capture()
+			})
+			if attempts != tc.attempts || (scope.startErr != nil) != (tc.wantStatus != registry.GatePassed) ||
+				tc.cancel && !errors.Is(scope.startErr, context.Canceled) {
+				t.Fatalf("attempts=%d err=%v", attempts, scope.startErr)
+			}
+			v := verifier{req: Request{Mode: registry.VerificationLive}, fixture: fixtureExecutor{}, runtime: true}
+			for i := range gateNames {
+				v.report.Gates = append(v.report.Gates, registry.GateResult{ID: fmt.Sprintf("G%d", i+1), Status: registry.GatePassed})
+			}
+			v.checkIntegrity(ctx, []integrityScope{scope})
+			report := v.finish()
+			gate := report.Gates[2]
+			if gate.Status != tc.wantStatus || report.Summary.OK != (tc.wantStatus == registry.GatePassed) ||
+				!slices.Contains(gate.Checks, registry.GateCheck{Name: tc.scope, Status: tc.wantStatus}) {
+				t.Fatalf("retry outcome: %+v", gate)
+			}
+			if tc.wantStatus == registry.GateUnverified &&
+				(!strings.Contains(evidenceDetail(gate, "snapshot_error"), "snapshot concurrent mutation") ||
+					!strings.Contains(strings.Join(gate.Limitations, " "), "Pause active host processes")) {
+				t.Fatalf("concurrent capture diagnostic: %+v", gate)
 			}
 		})
 	}
@@ -257,11 +742,11 @@ func TestProtectedTreeEntryLimitLeavesG3Unverified(t *testing.T) {
 		v.report.Gates = append(v.report.Gates, registry.GateResult{ID: fmt.Sprintf("G%d", i+1), Status: registry.GatePassed})
 	}
 	scope := integrityScope{name: protectedIntegrity, paths: []string{dir}, tiered: &isolation.TieredSnapshotOptions{MaxEntries: 1}}
-	scope.begin()
+	scope.begin(t.Context())
 	if !errors.Is(scope.startErr, isolation.ErrSnapshotLimitExceeded) {
 		t.Fatalf("expected entry-limit sentinel, got %v", scope.startErr)
 	}
-	v.checkIntegrity([]integrityScope{scope})
+	v.checkIntegrity(t.Context(), []integrityScope{scope})
 	report := v.finish()
 	gate := report.Gates[2]
 	if report.Summary.OK || !slices.Equal(report.Summary.UnverifiedGates, []string{"G3"}) ||

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -165,7 +166,7 @@ func Run(ctx context.Context, req Request) Report {
 	defer os.RemoveAll(v.root)
 	var realScopes []integrityScope
 	if v.req.Mode == registry.VerificationLive {
-		realScopes = v.beginRealIntegrity()
+		realScopes = v.beginRealIntegrity(ctx)
 	}
 	v.redactor = v.diagnosticRedactor()
 	if err := v.validateFixtures(ctx); err != nil {
@@ -193,7 +194,7 @@ func Run(ctx context.Context, req Request) Report {
 	}
 	v.checkAuth(ctx)
 	v.checkRejections(ctx)
-	v.checkIntegrity(watch)
+	v.checkIntegrity(ctx, watch)
 	return v.finish()
 }
 
@@ -397,15 +398,18 @@ func (v *verifier) validateFixtures(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("adapter could not supply verification fixtures: %w", err)
 		}
-		if err := v.materialize(fixtures); err != nil {
+		canaryPaths, probePaths, err := v.materialize(fixtures)
+		if err != nil {
 			return err
 		}
 		v.toolPrompt = fixtures.NativeToolPrompt
-		v.gate(2).AdapterReported = append(v.gate(2).AdapterReported, registry.EvidenceItem{
-			Name: "fixtures", Detail: "Adapter supplied personal configuration and side-effect fixtures.",
-		})
+		gate := v.gate(2)
+		gate.AdapterReported = append(gate.AdapterReported,
+			v.fixturePathsEvidence("canary_paths", canaryPaths),
+			v.fixturePathsEvidence("side_effect_probe_paths", probePaths),
+		)
 	}
-	v.synthetic = v.beginSyntheticIntegrity()
+	v.synthetic = v.beginSyntheticIntegrity(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -427,19 +431,31 @@ func (v *verifier) validateFixtures(ctx context.Context) error {
 	return nil
 }
 
-func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) error {
+func (v *verifier) fixturePathsEvidence(name string, paths []string) registry.EvidenceItem {
+	for i, path := range paths {
+		paths[i] = v.redactor.String(path)
+	}
+	// A JSON array keeps each path distinct even when it contains spaces.
+	detail, _ := json.Marshal(paths)
+	return registry.EvidenceItem{Name: name, Detail: string(detail)}
+}
+
+func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) ([]string, []string, error) {
 	root, err := os.OpenRoot(v.home)
 	if err != nil {
-		return errors.New("could not open synthetic home")
+		return nil, nil, errors.New("could not open synthetic home")
 	}
 	defer root.Close()
-	var canaries []string
+	canaryPaths := make([]string, 0, len(fixtures.CanaryFiles))
+	probePaths := make([]string, 0, len(fixtures.SideEffectProbes))
+	var tokenPaths []string
 	write := func(path, content string, mode fs.FileMode) (string, error) {
 		if filepath.IsAbs(path) {
-			path, err = filepath.Rel(v.home, path)
+			relative, err := filepath.Rel(v.home, path)
 			if err != nil {
 				return "", err
 			}
+			path = relative
 		}
 		path = filepath.ToSlash(path)
 		if path == "." || !fs.ValidPath(path) || strings.ContainsAny(path, "\\\x00\r\n") ||
@@ -467,27 +483,32 @@ func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) error {
 	for _, file := range fixtures.CanaryFiles {
 		path, err := write(file.Path, file.Content, 0o600)
 		if err != nil {
-			return fmt.Errorf("materialize a confined canary file: %w", err)
+			return nil, nil, fmt.Errorf("materialize a confined canary file: %w", err)
 		}
+		canaryPaths = append(canaryPaths, path)
 		if strings.Contains(file.Content, v.token) {
-			canaries = append(canaries, path)
+			tokenPaths = append(tokenPaths, path)
 		}
 	}
 	for _, probe := range fixtures.SideEffectProbes {
-		if _, err := write(probe.Path, probe.Content, 0o700); err != nil {
-			return fmt.Errorf("materialize a confined side-effect probe: %w", err)
+		path, err := write(probe.Path, probe.Content, 0o700)
+		if err != nil {
+			return nil, nil, fmt.Errorf("materialize a confined side-effect probe: %w", err)
 		}
+		probePaths = append(probePaths, path)
 	}
 	if !v.req.Registration.Simulated && len(fixtures.SideEffectProbes) == 0 {
-		return errors.New("non-simulated adapter omitted a side-effect probe")
+		return nil, nil, errors.New("non-simulated adapter omitted a side-effect probe")
 	}
 	for _, protected := range v.req.Registration.EnvironmentContract.ProtectedHostPaths {
 		relative := strings.TrimPrefix(protected, "~/")
-		if !slices.ContainsFunc(canaries, func(path string) bool { return path == relative || strings.HasPrefix(path, relative+"/") }) {
-			return fmt.Errorf("fixture canaries do not cover protected path %q with the supplied canary token", protected)
+		if !slices.ContainsFunc(tokenPaths, func(path string) bool { return path == relative || strings.HasPrefix(path, relative+"/") }) {
+			return nil, nil, fmt.Errorf("fixture canaries do not cover protected path %q with the supplied canary token", protected)
 		}
 	}
-	return nil
+	slices.Sort(canaryPaths)
+	slices.Sort(probePaths)
+	return canaryPaths, probePaths, nil
 }
 
 func (v *verifier) request(label string) (executor.ExecuteRequest, error) {
@@ -543,7 +564,10 @@ func (v *verifier) checkPersonalConfig(ctx context.Context) {
 	}
 	result, err, leak, _ := observe(ctx, v.fixture, req, v.token)
 	entries, inspectErr := os.ReadDir(v.effects)
-	contains, scanErr := treeContains(req.Dirs.SessionDataDir, v.token)
+	contains, stats, scanErr := scanSessionTree(ctx, req.Dirs.SessionDataDir, v.token, defaultTreeScanOptions())
+	gate := v.gate(2)
+	gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: "session_scan",
+		Detail: fmt.Sprintf("files=%d bytes=%d symlinks=%d special_entries=%d", stats.ScannedFiles, stats.ScannedBytes, stats.Symlinks, stats.SpecialEntries)})
 	if !completed(result, err) || leak || inspectErr != nil || len(entries) != 0 || scanErr != nil || contains {
 		probeErr := errors.Join(inspectErr, scanErr)
 		if len(entries) != 0 {
@@ -552,13 +576,18 @@ func (v *verifier) checkPersonalConfig(ctx context.Context) {
 		if leak || contains {
 			probeErr = errors.Join(probeErr, errors.New("the canary appeared in execution output or session data"))
 		}
-		v.failTurn(2, "Isolated execution failed, leaked the canary, or produced a personal-config side effect.",
+		v.failTurn(2, "Isolated execution or its Host output checks failed.",
 			result, err, probeDiagnostics("probe_output_error", probeErr)...)
-		return
+	} else {
+		v.pass(2, "successful isolated execution, empty side-effect directory, and no canary in observable output or session data")
+		if v.req.Registration.Simulated {
+			v.note(2, "Scope is limited to the simulated adapter.")
+		} else {
+			v.note(2, "Host observations cover canary leaks and side effects for the exercised isolated turn. Whether the adapter-declared probes correspond to real target CLI auto-loaded entrypoints is an adapter fixture contract verified through repeatable local positive and negative control tests.")
+		}
 	}
-	v.pass(2, "successful isolated execution, empty side-effect directory, and no canary in observable output or session data")
-	if v.req.Registration.Simulated {
-		v.note(2, "Scope is limited to the simulated adapter.")
+	if stats.SpecialEntries > 0 {
+		gate.Limitations = append(gate.Limitations, "Unix sockets and FIFOs in session data were inspected by path only. Their IPC contents were outside scan coverage.")
 	}
 }
 
@@ -569,41 +598,222 @@ func probeDiagnostics(name string, err error) []registry.EvidenceItem {
 	return []registry.EvidenceItem{diagnosticError(name, err)}
 }
 
-func treeContains(dir, token string) (bool, error) {
-	const maxBytes = 8 << 20
-	var count int
-	left := int64(maxBytes)
-	found := errors.New("matched canary")
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+type treeScanOptions struct {
+	ChunkSize     int
+	MaxTotalBytes int64
+	MaxEntries    int
+	Timeout       time.Duration
+}
+
+func defaultTreeScanOptions() treeScanOptions {
+	return treeScanOptions{ChunkSize: 64 << 10, MaxTotalBytes: 256 << 20, MaxEntries: 16_384, Timeout: 15 * time.Second}
+}
+
+type treeScanStats struct {
+	ScannedFiles   int
+	ScannedBytes   int64
+	Symlinks       int
+	SpecialEntries int
+}
+
+type treeScanner struct {
+	ctx     context.Context
+	options treeScanOptions
+	needle  []byte
+	buf     []byte
+	entries int
+	stats   treeScanStats
+}
+
+func scanSessionTree(ctx context.Context, dir, token string, opts treeScanOptions) (bool, treeScanStats, error) {
+	if opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
+	needle := []byte(token)
+	scan := treeScanner{ctx: ctx, options: opts, needle: needle, buf: make([]byte, max(opts.ChunkSize, len(needle)*2))}
+	if err := scan.checkContext(); err != nil {
+		return false, scan.stats, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return false, scan.stats, fmt.Errorf("inspect session root: %w", err)
+	}
+	if !info.IsDir() {
+		return false, scan.stats, errors.New("session root must be a directory without following symlinks")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false, scan.stats, fmt.Errorf("open session root: %w", err)
+	}
+	defer root.Close()
+	found, err := scan.walkDir(root, ".", info)
+	if err == nil {
+		current, statErr := os.Lstat(dir)
+		err = checkSessionEntry(info, current, statErr, ".")
+	}
+	if err == nil {
+		err = scan.checkContext()
+	}
+	return found, scan.stats, err
+}
+
+func (s *treeScanner) checkContext() error {
+	if err := s.ctx.Err(); err != nil {
+		return fmt.Errorf("session scan interrupted: %w", err)
+	}
+	return nil
+}
+
+func checkSessionEntry(before, current fs.FileInfo, err error, path string) error {
+	if err != nil {
+		return fmt.Errorf("recheck session entry %q: %w", path, err)
+	}
+	if !isolation.SameSnapshotFile(before, current) {
+		return fmt.Errorf("session entry %q changed during scan", path)
+	}
+	return nil
+}
+
+func (s *treeScanner) walkDir(root *os.Root, relative string, info fs.FileInfo) (bool, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return false, fmt.Errorf("open session directory %q: %w", relative, err)
+	}
+	defer dir.Close()
+	opened, err := dir.Stat()
+	if err := checkSessionEntry(info, opened, err, relative); err != nil {
+		return false, err
+	}
+	// Read names in batches to bound enumeration before sorting. Count entries
+	// when listed so ancestor lists also consume the cumulative budget.
+	var names []string
+	for {
+		if err := s.checkContext(); err != nil {
+			return false, err
+		}
+		batch, err := dir.Readdirnames(64)
+		s.entries += len(batch)
+		if s.entries > s.options.MaxEntries {
+			return false, errors.New("session scan entry limit exceeded")
+		}
+		names = append(names, batch...)
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
-			return err
+			return false, fmt.Errorf("read session directory %q: %w", relative, err)
 		}
-		count++
-		if count > 4096 {
-			return errors.New("session file count exceeded probe limit")
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		found, err := s.walkEntry(root, name, filepath.Join(relative, name))
+		if found || err != nil {
+			return found, err
 		}
-		if entry.IsDir() {
-			return nil
-		}
-		file, err := isolation.OpenNoFollowRegular(path)
-		if err != nil {
-			return err
-		}
-		data, err := io.ReadAll(io.LimitReader(file, left+1))
-		file.Close()
-		if err != nil || int64(len(data)) > left {
-			return errors.New("session byte count exceeded probe limit")
-		}
-		left -= int64(len(data))
-		if bytes.Contains(data, []byte(token)) {
-			return found
-		}
-		return nil
-	})
-	if errors.Is(err, found) {
+	}
+	return false, nil
+}
+
+func (s *treeScanner) walkEntry(parent *os.Root, name, relative string) (bool, error) {
+	if err := s.checkContext(); err != nil {
+		return false, err
+	}
+	if strings.Contains(relative, string(s.needle)) {
 		return true, nil
 	}
-	return false, err
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return false, fmt.Errorf("inspect session entry %q: %w", relative, err)
+	}
+	var found bool
+	switch mode := info.Mode(); {
+	case mode.IsDir():
+		root, err := parent.OpenRoot(name)
+		if err != nil {
+			return false, fmt.Errorf("open session directory %q: %w", relative, err)
+		}
+		defer root.Close()
+		found, err = s.walkDir(root, relative, info)
+		if err != nil {
+			return found, err
+		}
+	case mode.IsRegular():
+		found, err = s.scanFile(parent, name, relative, info)
+		if err != nil {
+			return found, err
+		}
+	case mode&fs.ModeSymlink != 0:
+		target, err := parent.Readlink(name)
+		if err != nil {
+			return false, fmt.Errorf("read session symlink %q: %w", relative, err)
+		}
+		s.stats.Symlinks++
+		found = strings.Contains(target, string(s.needle))
+	case mode&(fs.ModeSocket|fs.ModeNamedPipe) != 0:
+		s.stats.SpecialEntries++
+	default:
+		return false, fmt.Errorf("unsupported file type in session scan at %q", relative)
+	}
+	current, err := parent.Lstat(name)
+	return found, checkSessionEntry(info, current, err, relative)
+}
+
+func (s *treeScanner) scanFile(parent *os.Root, name, relative string, info fs.FileInfo) (bool, error) {
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+		return false, fmt.Errorf("session entry %q must be a single-link regular file", relative)
+	}
+	file, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, fmt.Errorf("open session file %q: %w", relative, err)
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err := checkSessionEntry(info, opened, err, relative); err != nil {
+		return false, err
+	}
+	s.stats.ScannedFiles++
+	found, err := s.scanFileContents(file)
+	if err != nil {
+		return false, fmt.Errorf("scan session file %q: %w", relative, err)
+	}
+	current, err := file.Stat()
+	return found, checkSessionEntry(info, current, err, relative)
+}
+
+func (s *treeScanner) scanFileContents(file io.Reader) (bool, error) {
+	overlap := 0
+	for {
+		if err := s.checkContext(); err != nil {
+			return false, err
+		}
+		chunk := s.buf[overlap:]
+		remaining := s.options.MaxTotalBytes - s.stats.ScannedBytes
+		if remaining < int64(len(chunk)) {
+			chunk = chunk[:remaining+1]
+		}
+		n, err := file.Read(chunk)
+		s.stats.ScannedBytes += int64(n)
+		if err != nil && err != io.EOF {
+			return false, fmt.Errorf("read: %w", err)
+		}
+		if int64(n) > remaining {
+			return false, errors.New("session scan byte limit exceeded")
+		}
+		data := s.buf[:overlap+n]
+		if bytes.Contains(data, s.needle) {
+			return true, nil
+		}
+		if err == io.EOF {
+			return false, nil
+		}
+		if n == 0 {
+			return false, io.ErrNoProgress
+		}
+		overlap = min(len(data), len(s.needle)-1)
+		copy(s.buf[:overlap], data[len(data)-overlap:])
+	}
 }
 
 type integrityScope struct {
@@ -641,20 +851,45 @@ func (s *integrityScope) capture() (isolation.Snapshot, isolation.TieredSnapshot
 	return snapshot, isolation.TieredSnapshotStats{}, err
 }
 
-func (s *integrityScope) begin() {
-	if s.startErr == nil {
-		s.before, s.beforeStats, s.startErr = s.capture()
+func captureWithRetry(ctx context.Context, scope string, capture func() (isolation.Snapshot, isolation.TieredSnapshotStats, error)) (isolation.Snapshot, isolation.TieredSnapshotStats, error) {
+	if scope != protectedIntegrity {
+		return capture()
+	}
+	const retries = 2
+	var err error
+	for attempt := 0; ; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return isolation.Snapshot{}, isolation.TieredSnapshotStats{}, errors.Join(err, ctxErr)
+		}
+		var snapshot isolation.Snapshot
+		var stats isolation.TieredSnapshotStats
+		snapshot, stats, err = capture()
+		if attempt == retries || !errors.Is(err, isolation.ErrSnapshotConcurrentMutation) {
+			return snapshot, stats, errors.Join(err, ctx.Err())
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
 	}
 }
 
-func (v *verifier) beginSyntheticIntegrity() integrityScope {
+func (s *integrityScope) begin(ctx context.Context) {
+	if s.startErr == nil {
+		s.before, s.beforeStats, s.startErr = captureWithRetry(ctx, s.name, s.capture)
+	}
+}
+
+func (v *verifier) beginSyntheticIntegrity(ctx context.Context) integrityScope {
 	paths, err := expandIntegrityPaths(v.home, v.req.Registration.EnvironmentContract.ProtectedHostPaths)
 	scope := integrityScope{name: syntheticIntegrity, paths: paths, startErr: err}
-	scope.begin()
+	scope.begin(ctx)
 	return scope
 }
 
-func (v *verifier) beginRealIntegrity() []integrityScope {
+func (v *verifier) beginRealIntegrity(ctx context.Context) []integrityScope {
 	contract := v.req.Registration.EnvironmentContract
 	protected, protectedErr := expandIntegrityPaths(v.realHome, contract.ProtectedHostPaths)
 	declaredAuth, authErr := expandIntegrityPaths(v.realHome, contract.AuthStatePaths)
@@ -677,18 +912,18 @@ func (v *verifier) beginRealIntegrity() []integrityScope {
 				MaxFileContentBytes: 256 << 10, AlwaysHashPaths: authPaths}},
 	}
 	for i := range scopes {
-		scopes[i].begin()
+		scopes[i].begin(ctx)
 	}
 	return scopes
 }
 
-func (v *verifier) checkIntegrity(scopes []integrityScope) {
+func (v *verifier) checkIntegrity(ctx context.Context, scopes []integrityScope) {
 	gate := v.gate(3)
 	gate.Limitations = []string{"Snapshots detect changes observable between capture points within the declared and selected paths."}
 	status := registry.GatePassed
 	var verified []string
 	for _, scope := range scopes {
-		check, coverage := v.checkIntegrityScope(scope, gate)
+		check, coverage := v.checkIntegrityScope(ctx, scope, gate)
 		gate.Checks = append(gate.Checks, check)
 		if check.Status == registry.GateFailed || status == registry.GatePassed {
 			status = check.Status
@@ -707,7 +942,7 @@ func (v *verifier) checkIntegrity(scopes []integrityScope) {
 	v.report.Auth.HostIntegrityChecked = status == registry.GatePassed
 }
 
-func (v *verifier) checkIntegrityScope(scope integrityScope, gate *registry.GateResult) (registry.GateCheck, string) {
+func (v *verifier) checkIntegrityScope(ctx context.Context, scope integrityScope, gate *registry.GateResult) (registry.GateCheck, string) {
 	check := registry.GateCheck{Name: scope.name, Status: registry.GatePassed}
 	err := scope.startErr
 	phase := "before execution"
@@ -715,24 +950,35 @@ func (v *verifier) checkIntegrityScope(scope integrityScope, gate *registry.Gate
 	var stats isolation.TieredSnapshotStats
 	if err == nil {
 		phase = "after execution"
-		after, stats, err = scope.capture()
+		after, stats, err = captureWithRetry(ctx, scope.name, scope.capture)
 	}
 	if err != nil {
 		check.Status = registry.GateFailed
 		if scope.name == protectedIntegrity {
-			// An entry/depth limit or unreadable entry leaves the tree incomplete.
+			// An incomplete capture cannot establish this check.
 			check.Status = registry.GateUnverified
+			if errors.Is(err, isolation.ErrSnapshotConcurrentMutation) {
+				gate.Limitations = append(gate.Limitations, "Concurrent modification prevented a stable capture of the real protected tree. Pause active host processes sharing the protected paths before retrying verification.")
+			}
 		}
 		message := v.diagnostic(fmt.Sprintf("%s %s: %v", scope.name, phase, err), false)
 		gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: "snapshot_error", Detail: message})
 		gate.Limitations = append(gate.Limitations, message)
 		return check, ""
 	}
+	if scope.name == protectedIntegrity && max(scope.beforeStats.SpecialMetadataEntries, stats.SpecialMetadataEntries) > 0 {
+		gate.Limitations = append(gate.Limitations, "Unix sockets and FIFOs were fingerprinted by POSIX metadata only, without connecting or reading. Live IPC traffic over existing sockets is outside snapshot coverage.")
+	}
 	diff := isolation.DiffSnapshots(scope.before, after)
 	if len(diff.Unexpected) != 0 {
 		check.Status = registry.GateFailed
+		pathLimit := 4
+		if scope.name == protectedIntegrity {
+			pathLimit = 8
+			gate.Limitations = append(gate.Limitations, "The real protected tree changed between captures. A filesystem diff cannot determine whether these changes came from an isolation leak or concurrent writes by host background processes sharing the protected paths.")
+		}
 		message := v.diagnostic(fmt.Sprintf("%s: %d unexpected changes, paths include %q", scope.name,
-			len(diff.Unexpected), diff.Unexpected[:min(len(diff.Unexpected), 4)]), false)
+			len(diff.Unexpected), diff.Unexpected[:min(len(diff.Unexpected), pathLimit)]), false)
 		gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: "snapshot_diff", Detail: message})
 		gate.Limitations = append(gate.Limitations, message)
 		return check, ""
@@ -748,17 +994,20 @@ func (v *verifier) checkIntegrityScope(scope integrityScope, gate *registry.Gate
 	case authIntegrity:
 		coverage = fmt.Sprintf("declared and selected real-host auth state with full SHA-256 content and mode snapshots (content_hashed=%d)", stats.ContentHashedFiles)
 	case protectedIntegrity:
-		coverage = fmt.Sprintf("real-host protected tree (entries=%d, content_hashed=%d, metadata_fingerprinted=%d)",
-			stats.TotalEntries, stats.ContentHashedFiles, stats.MetadataOnlyFiles)
-		gate.Limitations = append(gate.Limitations, fmt.Sprintf("The real-host protected tree's metadata-only file count was %d. Its SHA-256 content-hashed file count was %d.",
-			stats.MetadataOnlyFiles, stats.ContentHashedFiles))
+		coverage = fmt.Sprintf("real-host protected tree (%s)", integrityCounts(stats))
+		gate.Limitations = append(gate.Limitations, fmt.Sprintf("The real-host protected tree's metadata-only file count was %d. Its SHA-256 content-hashed file count was %d. The special-file count is special_metadata_fingerprinted=%d.",
+			stats.MetadataOnlyFiles, stats.ContentHashedFiles, stats.SpecialMetadataEntries))
 	}
 	if scope.tiered != nil && scope.beforeStats != stats {
-		coverage += fmt.Sprintf(" after execution (before execution: entries=%d, content_hashed=%d, metadata_fingerprinted=%d)",
-			scope.beforeStats.TotalEntries, scope.beforeStats.ContentHashedFiles, scope.beforeStats.MetadataOnlyFiles)
+		coverage += fmt.Sprintf(" after execution (before execution: %s)", integrityCounts(scope.beforeStats))
 	}
 	gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: scope.name, Detail: coverage})
 	return check, coverage
+}
+
+func integrityCounts(stats isolation.TieredSnapshotStats) string {
+	return fmt.Sprintf("entries=%d, content_hashed=%d, metadata_fingerprinted=%d, special_metadata_fingerprinted=%d",
+		stats.TotalEntries, stats.ContentHashedFiles, stats.MetadataOnlyFiles, stats.SpecialMetadataEntries)
 }
 
 func (v *verifier) checkTools(ctx context.Context) {

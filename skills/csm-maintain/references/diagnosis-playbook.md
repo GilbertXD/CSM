@@ -4,12 +4,15 @@
 
 | `cli_version.status` | `verification_status` | Diagnosis and action |
 | --- | --- | --- |
-| `verified` | active/valid | Check plugin and instance readiness; avoid disturbing a valid record during scratch candidate proof. |
+| `verified` | `status=valid && ok=true` | Check plugin and instance readiness. Preserve the accepted record during scratch candidate proof. |
+| `verified` | `status=valid && ok=false` | The binding matches and acceptance failed or is incomplete. Inspect gate evidence before proposing an authorized retry. |
 | `verified` | stale | Offline diagnose and regression test; authorized formal upgrade then one live verify. |
 | not `verified` | any | Fail closed; identify CLI drift and inspect exact probe reason before proposing repair. |
 | any | missing/failed | Treat as unaccepted; offline checks first, then only authorized live acceptance. |
 
 `VerifiedVersions` is a plugin-side compatibility declaration. Host acceptance is stored separately in a `VerificationRecord`; offline verify cannot turn runtime gates into accepted gates for a non-simulated plugin.
+
+`csm run --allow-unverified-env` is a user-only, single-run override recorded in `run.json`. It is mutually exclusive with `--require-live-verified`, leaves `.verifications/<name>.json` untouched, and grants no approval to later default runs. Maintain must never use it to bypass acceptance or claim verification.
 
 ## CLI drift checklist
 
@@ -24,14 +27,18 @@
 
 Inspect `failed_gates`, `unverified_gates`, `host_observed`, and `limitations`. Offline G2 validates fixture confinement, token coverage, and non-simulated side-effect probes before runtime. Runtime failures can include `failure_kind`, `exit_code`, `timed_out`, `idle_timed_out`, a bounded redacted `stderr_tail`, and `probe_output_error`. G3 records `snapshot_error` when a snapshot cannot complete.
 
-G3 checks `synthetic_home_full` and adds `real_host_auth_state` and `real_host_protected_tree` in live mode. Synthetic protected paths and real auth state use full regular-file SHA-256 and mode checks. The real protected tree hashes files up to `256 KiB` within a `64 MiB` content budget and checks larger or over-budget files by mode, inode, size, `mtime_ns`, `ctime_ns`, and link count. Required auth content is hashed regardless of the budget. Symlinks record their link targets. A protected-tree traversal limit or unreadable entry leaves the check unverified and blocks `summary.ok`. Review the content-hashed and metadata-only counts and the before-and-after snapshot window in the report. If a separate integrity check fails, G3 fails.
+When CLI discovery or adapter isolation changes, rerun repeatable local controls for the declared probes in fresh disposable synthetic environments with no real config, auth, or model quota. The positive control invokes the CLI without adapter isolation within the disposable environment and requires the expected marker. The negative control exercises the equivalent isolated invocation and requires successful execution with an empty marker directory. Keep those adapter self-test results separate from the Host's G2 evidence. `adapter_reported` lists fixture paths, while `host_observed` documents the exercised isolated turn and root-confined session scan. The scan inspects Unix sockets and FIFOs by path only.
+
+G3 checks `synthetic_home_full` and adds `real_host_auth_state` and `real_host_protected_tree` in live mode. Synthetic protected paths and real auth state use full regular-file SHA-256 and mode checks. The real protected tree hashes files up to `256 KiB` within a `64 MiB` content budget and checks larger or over-budget files by mode, inode, size, `mtime_ns`, `ctime_ns`, and link count. Required auth content is hashed regardless of the budget. Symlinks record their link targets. `special_metadata_fingerprinted` counts Unix sockets and FIFOs fingerprinted by POSIX metadata. CSM leaves sockets unconnected and FIFOs unopened. Live IPC traffic is outside the snapshot scope.
+
+A protected-tree traversal limit or unreadable entry leaves the check unverified and blocks `summary.ok`. CSM retries `isolation.ErrSnapshotConcurrentMutation` during real protected-tree capture up to twice. Persistent instability also leaves the check unverified. A `snapshot_diff` between completed captures records unexpected changes and fails G3. A filesystem diff alone cannot determine whether they came from an isolation leak or a concurrent host background process. Users may pause processes sharing the protected paths before retrying. CSM leaves them running and preserves the protected scope. Review coverage counts and the observation window along with the other integrity checks.
 
 One authorized `csm executors verify <name> --mode live` run can execute multiple real model turns at G2, G4, G5, G6, and G7. Set `--timeout` for the entire verification or `--step-timeout` for each turn (`90s` live and `15s` offline by default). Check the adapter idle timeout separately when output stops.
 
 ## Rollback and rebinding checklist
 
 1. Stage candidates with `cepp.StagePackage` for a `0700` package directory, `bin` directory, and entry binary, and a `0600` manifest. Before formal upgrade, preserve the current clean package in private scratch storage.
-2. If acceptance fails after upgrade, restore through `csm plugins install --from "$backup_pkg" --upgrade`.
+2. If acceptance fails after upgrade, first save the redacted JSON report in private storage. Restore through `csm plugins install --from "$backup_pkg" --upgrade`. Never remove the existing plugin as part of a failed upgrade.
 3. Run `csm plugins verify <name>`, then `csm executors inspect <name>` and `csm executors check <name>`.
 4. Failed verify intentionally replaces `.verifications/<name>.json`; never copy that directory by hand. Re-run formal live verification if formal runs need an accepted record.
 

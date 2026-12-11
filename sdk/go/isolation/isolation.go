@@ -561,9 +561,13 @@ const (
 // ErrSnapshotLimitExceeded indicates a snapshot could not cover the entire scope.
 var ErrSnapshotLimitExceeded = errors.New("snapshot limit exceeded")
 
+// ErrSnapshotConcurrentMutation indicates an entry changed during a snapshot.
+var ErrSnapshotConcurrentMutation = errors.New("snapshot concurrent mutation")
+
 // TieredSnapshotOptions bounds tree coverage and content reads. AlwaysHashPaths
 // selects absolute paths and descendants whose content is hashed independently
-// of the content budget. The entry and depth limits still apply to those paths.
+// of the content budget. Those paths cannot contain sockets or FIFOs. The entry
+// and depth limits still apply to those paths.
 type TieredSnapshotOptions struct {
 	MaxEntries          int
 	MaxContentBytes     int64
@@ -573,14 +577,16 @@ type TieredSnapshotOptions struct {
 
 // TieredSnapshotStats describes the coverage of a successful tiered snapshot.
 type TieredSnapshotStats struct {
-	TotalEntries       int
-	ContentHashedFiles int
-	MetadataOnlyFiles  int
+	TotalEntries           int
+	ContentHashedFiles     int
+	MetadataOnlyFiles      int
+	SpecialMetadataEntries int
 }
 
 // SnapshotPathsTiered records SHA-256 and metadata for regular files within
 // the supplied content limits and metadata alone for other regular files.
 // Directories record their mode and symlinks record metadata and link text.
+// Unix sockets and FIFOs outside AlwaysHashPaths record Lstat metadata only.
 // A limit or read error invalidates the snapshot. The returned stats on error
 // count only the entries recorded before the failure.
 func SnapshotPathsTiered(paths, exempt []string, opts TieredSnapshotOptions) (Snapshot, TieredSnapshotStats, error) {
@@ -700,31 +706,41 @@ func (w *snapshotWalker) walk(parent *os.Root, name, path string, depth int) err
 		return w.add(path, fingerprint{})
 	}
 	if err != nil {
-		return err
+		return snapshotEntryError(path, err)
 	}
 	entry := fingerprint{mode: info.Mode()}
 	switch {
 	case info.Mode().IsRegular():
 		if w.tiered == nil {
-			entry.digest, err = w.hashFile(parent, name, info)
+			entry.digest, err = w.hashFile(parent, name, path, info)
 		} else {
 			err = w.tierFile(parent, name, path, info, &entry)
 		}
 	case info.Mode()&fs.ModeSymlink != 0:
 		var target string
 		target, err = parent.Readlink(name)
-		entry.digest = sha256.Sum256([]byte(target))
-		if err == nil && w.tiered != nil {
-			entry.stat = snapshotStat(info)
-			if current, statErr := parent.Lstat(name); statErr != nil || !sameTieredSnapshotFile(info, current) {
-				err = fmt.Errorf("symlink %q changed during snapshot", path)
-			}
+		if err != nil {
+			return snapshotOpenError(parent, name, path, info, err)
 		}
+		entry.digest = sha256.Sum256([]byte(target))
+		if w.tiered != nil {
+			entry.stat = snapshotStat(info)
+		}
+		err = checkSnapshotPath(parent, name, path, "symlink", info)
 	case info.IsDir():
 		if err := w.add(path, entry); err != nil {
 			return err
 		}
 		return w.walkDir(parent, name, path, info, depth)
+	case w.tiered != nil && info.Mode()&(fs.ModeSocket|fs.ModeNamedPipe) != 0:
+		if w.alwaysHash(path) {
+			return fmt.Errorf("unsupported file type in required content-hashed path at %q", path)
+		}
+		entry.stat = snapshotStat(info)
+		if err := checkSnapshotPath(parent, name, path, "special entry", info); err != nil {
+			return err
+		}
+		w.stats.SpecialMetadataEntries++
 	default:
 		return fmt.Errorf("unsupported file type in snapshot at %q", path)
 	}
@@ -734,20 +750,70 @@ func (w *snapshotWalker) walk(parent *os.Root, name, path string, depth int) err
 	return w.add(path, entry)
 }
 
+func (w *snapshotWalker) alwaysHash(path string) bool {
+	return slices.ContainsFunc(w.tiered.AlwaysHashPaths, func(prefix string) bool {
+		return pathContains(prefix, path, equalSpelling)
+	})
+}
+
+// Once a name has been observed, a later lookup reporting it absent means
+// the tree changed. Preserve the underlying error for callers as well.
+func snapshotEntryError(path string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: entry %q disappeared during snapshot: %w", ErrSnapshotConcurrentMutation, path, err)
+	}
+	return err
+}
+
+func snapshotOpenError(parent *os.Root, name, path string, info fs.FileInfo, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return snapshotEntryError(path, err)
+	}
+	// A replacement may cause the operation to fail before returning a
+	// descriptor or link target. Keep the original error if the entry is stable.
+	current, statErr := parent.Lstat(name)
+	if errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !SameSnapshotFile(info, current)) {
+		return fmt.Errorf("%w: entry %q changed while opening: %w", ErrSnapshotConcurrentMutation, path, err)
+	}
+	return err
+}
+
+func checkSnapshotPath(parent *os.Root, name, path, kind string, info fs.FileInfo) error {
+	current, err := parent.Lstat(name)
+	if err != nil {
+		return snapshotEntryError(path, err)
+	}
+	if !SameSnapshotFile(info, current) {
+		return fmt.Errorf("%w: %s %q changed during snapshot", ErrSnapshotConcurrentMutation, kind, path)
+	}
+	return nil
+}
+
+func openSnapshotFile(parent *os.Root, name, path string, info fs.FileInfo) (*os.File, error) {
+	file, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, snapshotOpenError(parent, name, path, info, err)
+	}
+	opened, err := file.Stat()
+	if err == nil && !SameSnapshotFile(info, opened) {
+		err = fmt.Errorf("%w: file %q changed while opening", ErrSnapshotConcurrentMutation, path)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 func (w *snapshotWalker) tierFile(parent *os.Root, name, path string, info fs.FileInfo, entry *fingerprint) error {
 	// Open even large files so unreadable entries invalidate the snapshot.
-	file, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := openSnapshotFile(parent, name, path, info)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	if opened, err := file.Stat(); err != nil || !sameTieredSnapshotFile(info, opened) {
-		return fmt.Errorf("file %q changed while opening", path)
-	}
 	entry.stat = snapshotStat(info)
-	alwaysHash := slices.ContainsFunc(w.tiered.AlwaysHashPaths, func(prefix string) bool {
-		return pathContains(prefix, path, equalSpelling)
-	})
+	alwaysHash := w.alwaysHash(path)
 	size := info.Size()
 	hashContent := alwaysHash || (size <= w.tiered.MaxFileContentBytes && size <= w.bytesLeft)
 	if hashContent {
@@ -760,13 +826,16 @@ func (w *snapshotWalker) tierFile(parent *os.Root, name, path string, info fs.Fi
 		if err != nil {
 			return err
 		}
-		if after, err := file.Stat(); err != nil || !sameTieredSnapshotFile(info, after) || read != size {
-			return fmt.Errorf("file %q changed during snapshot", path)
+		if read != size {
+			return fmt.Errorf("%w: file %q changed during snapshot", ErrSnapshotConcurrentMutation, path)
 		}
 		copy(entry.digest[:], hash.Sum(nil))
 	}
-	if current, err := parent.Lstat(name); err != nil || !sameTieredSnapshotFile(info, current) {
-		return fmt.Errorf("file %q changed during snapshot", path)
+	if err := checkSnapshotFile(file, path, info); err != nil {
+		return err
+	}
+	if err := checkSnapshotPath(parent, name, path, "file", info); err != nil {
+		return err
 	}
 	if hashContent {
 		w.stats.ContentHashedFiles++
@@ -779,9 +848,23 @@ func (w *snapshotWalker) tierFile(parent *os.Root, name, path string, info fs.Fi
 	return nil
 }
 
-func (w *snapshotWalker) hashFile(parent *os.Root, name string, info fs.FileInfo) ([sha256.Size]byte, error) {
+func checkSnapshotFile(file *os.File, path string, info fs.FileInfo) error {
+	after, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !SameSnapshotFile(info, after) {
+		return fmt.Errorf("%w: file %q changed during snapshot", ErrSnapshotConcurrentMutation, path)
+	}
+	return nil
+}
+
+func (w *snapshotWalker) hashFile(parent *os.Root, name, path string, info fs.FileInfo) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
-	file, err := openRegular(name, parent.Lstat, parent.OpenFile)
+	if !singleLinkRegular(info) {
+		return digest, fmt.Errorf("%q must be a single-link regular file", path)
+	}
+	file, err := openSnapshotFile(parent, name, path, info)
 	if err != nil {
 		return digest, err
 	}
@@ -794,14 +877,14 @@ func (w *snapshotWalker) hashFile(parent *os.Root, name string, info fs.FileInfo
 	if err != nil {
 		return digest, err
 	}
-	if read > w.bytesLeft {
-		return digest, errors.New("snapshot exceeds byte limit")
+	if read != info.Size() {
+		return digest, fmt.Errorf("%w: file %q changed during snapshot", ErrSnapshotConcurrentMutation, path)
 	}
-	if after, err := file.Stat(); err != nil || !sameSnapshotFile(info, after) || !singleLinkRegular(after) || read != info.Size() {
-		return digest, fmt.Errorf("file %q changed during snapshot", name)
+	if err := checkSnapshotFile(file, path, info); err != nil {
+		return digest, err
 	}
-	if current, err := parent.Lstat(name); err != nil || !sameSnapshotFile(info, current) {
-		return digest, fmt.Errorf("file %q changed during snapshot", name)
+	if err := checkSnapshotPath(parent, name, path, "file", info); err != nil {
+		return digest, err
 	}
 	w.bytesLeft -= read
 	copy(digest[:], hash.Sum(nil))
@@ -811,7 +894,7 @@ func (w *snapshotWalker) hashFile(parent *os.Root, name string, info fs.FileInfo
 func (w *snapshotWalker) walkDir(parent *os.Root, name, path string, info fs.FileInfo, depth int) error {
 	root, err := parent.OpenRoot(name)
 	if err != nil {
-		return err
+		return snapshotOpenError(parent, name, path, info, err)
 	}
 	defer root.Close()
 	dir, err := root.Open(".")
@@ -819,12 +902,12 @@ func (w *snapshotWalker) walkDir(parent *os.Root, name, path string, info fs.Fil
 		return err
 	}
 	defer dir.Close()
-	same := sameSnapshotFile
-	if w.tiered != nil {
-		same = sameTieredSnapshotFile
+	opened, err := dir.Stat()
+	if err != nil {
+		return err
 	}
-	if opened, err := dir.Stat(); err != nil || !same(info, opened) {
-		return fmt.Errorf("directory %q changed during snapshot", path)
+	if !SameSnapshotFile(info, opened) {
+		return fmt.Errorf("%w: directory %q changed while opening", ErrSnapshotConcurrentMutation, path)
 	}
 	var names []string
 	for {
@@ -855,19 +938,13 @@ func (w *snapshotWalker) walkDir(parent *os.Root, name, path string, info fs.Fil
 			return err
 		}
 	}
-	if after, err := parent.Lstat(name); err != nil || !same(info, after) {
-		return fmt.Errorf("directory %q changed during snapshot", path)
-	}
-	return nil
+	return checkSnapshotPath(parent, name, path, "directory", info)
 }
 
-func sameTieredSnapshotFile(before, after fs.FileInfo) bool {
-	return before.Mode() == after.Mode() && snapshotStat(before) == snapshotStat(after)
-}
-
-func sameSnapshotFile(before, after fs.FileInfo) bool {
-	return os.SameFile(before, after) && before.Mode() == after.Mode() &&
-		before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+// SameSnapshotFile compares identity, mode, size, link count, modification time,
+// and POSIX change time for two observations of a filesystem entry.
+func SameSnapshotFile(before, after fs.FileInfo) bool {
+	return os.SameFile(before, after) && before.Mode() == after.Mode() && snapshotStat(before) == snapshotStat(after)
 }
 
 // DiffSnapshots treats a change as exempt only when its path is exempt in both

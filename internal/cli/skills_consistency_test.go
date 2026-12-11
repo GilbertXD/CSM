@@ -473,6 +473,7 @@ func TestSkillSDKReferencesExist(t *testing.T) {
 		"plugin.Serve", "plugin.RunCLI", "plugin.ProbeBinaryVersion", "resources.LoadSnapshot", "resources.StageToSession", "resources.WriteStable",
 		"auth.InspectPrerequisites", "auth.RedactingWriter", "cepp.BuildManifest", "cepp.WriteManifest", "cepp.StagePackage",
 		"isolation.ExtractSecretValuesWithOptions", "isolation.SnapshotPathsTiered", "isolation.ValidateSafeProxyEnvValue",
+		"isolation.ErrSnapshotConcurrentMutation",
 		"plugintest.Harness", "plugintest.FakeCLI", "plugintest.CheckBasics",
 	} {
 		cmd := exec.Command("go", "doc", "github.com/GilbertXD/CSM/sdk/go/"+symbol)

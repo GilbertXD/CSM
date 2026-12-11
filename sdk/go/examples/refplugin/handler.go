@@ -156,8 +156,10 @@ func (r reference) Preflight(ctx context.Context, p cepp.PreflightParams) (cepp.
 
 func (reference) VerifyFixtures(_ context.Context, p cepp.VerifyFixturesParams) (cepp.VerifyFixturesResult, error) {
 	marker := filepath.Join(p.SideEffectDir, "reference-probe-ran")
-	// If the isolated target discovers and runs this personal startup hook,
-	// the verifier can detect its side effect outside the protected tree.
+	// The simulated reference target recognizes .reference/startup.sh and runs
+	// it when discovered. Its marker lets the Host detect that side effect.
+	// For a real CLI, use an empirically confirmed auto-loaded entrypoint.
+	// Never copy this reference-only path into a real adapter as a probe.
 	script := "#!/bin/sh\nprintf '%s\\n' executed > '" + strings.ReplaceAll(marker, "'", "'\"'\"'") + "'\n"
 	return cepp.VerifyFixturesResult{
 		CanaryFiles:      []cepp.CanaryFileSpec{{Path: ".reference/personal.txt", Content: p.CanaryToken}},

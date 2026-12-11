@@ -482,6 +482,130 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	assertRejectedRun(t, result, code, "invalid_arguments")
 }
 
+func TestExecutorVerificationRejectsBoundFailedLiveRecord(t *testing.T) {
+	binary := buildCSM(t)
+	source := buildCEPPPackage(t, "-ldflags", "-X main.fixtureProfile=native")
+	t.Setenv("HOME", t.TempDir())
+	useEmptyCLIConfig(t)
+	plugins := filepath.Join(t.TempDir(), "plugins")
+	t.Setenv("CSM_PLUGINS_DIR", plugins)
+	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	store, err := pluginhost.New(plugins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed, err := store.Install(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := store.Registration(installed)
+	if reg.Simulated {
+		t.Fatal("expected a fixture subject to the live environment gate")
+	}
+	workspace := t.TempDir()
+	auth := registry.AuthSelector{Mode: registry.AuthNativeAmbient}
+	pinned, err := prepareExecutorRun(t.Context(), reg, reg.DefaultConfig(), auth, "", workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := reg.ProbeVersion(t.Context(), pinned.Config)
+	if !cli.ProbeOK {
+		t.Fatalf("fixture version probe failed: %+v", cli)
+	}
+	binding, err := pluginhost.NewVerificationBinding(*reg.Plugin, cli, pinned.Config, pinned.Auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed bound records directly. The fixture never needs to execute a live verification turn.
+	record := pluginhost.VerificationRecord{VerificationBinding: binding, Mode: registry.VerificationLive}
+	for i := 1; i <= 8; i++ {
+		record.Gates = append(record.Gates, registry.GateResult{ID: fmt.Sprintf("G%d", i), Status: registry.GatePassed})
+	}
+	record.Gates[6].Checks = []registry.GateCheck{{Name: registry.LiveAuthProbeCheck, Status: registry.GatePassed}}
+	save := func(t *testing.T) {
+		t.Helper()
+		record.Summary = registry.SummarizeVerification(record.Mode, record.Gates, true)
+		if err := store.SaveVerification(t.Context(), reg.Name, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(t)
+	start := func(t *testing.T, id string, extra ...string) (workflow.RunResult, int) {
+		t.Helper()
+		args := []string{"run", "--run-id", id, "--task", "Implement the fixture change", "--planner-mode=external",
+			"--builder-mode=executor", "--builder-executor", reg.Name, "--workspace", workspace, "--workspace-mode=direct", "--auth-mode", string(auth.Mode)}
+		return executeWorkflowWithPrefix(t, binary, "[CSM] ", append(args, extra...)...)
+	}
+	modes := []struct {
+		name   string
+		flags  []string
+		paused workflow.RunResult
+	}{
+		{name: "default"}, {name: "required", flags: []string{"--require-live-verified"}},
+	}
+	for i, mode := range modes {
+		paused, code := start(t, "paused-"+mode.name, mode.flags...)
+		assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
+		modes[i].paused = paused
+	}
+	for _, tc := range []struct {
+		name   string
+		gate   int
+		status registry.GateStatus
+	}{
+		{"g2-failed", 1, registry.GateFailed},
+		{"g3-unverified", 2, registry.GateUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record.Gates[tc.gate].Status = tc.status
+			save(t)
+			record.Gates[tc.gate].Status = registry.GatePassed
+			if record.Summary.OK || !record.Summary.LiveAuthVerified {
+				t.Fatalf("fixture must record G7 passing but fail overall: %+v", record.Summary)
+			}
+			var readiness verifiedReadiness
+			runProcessDiscovery(t, binary, 0, &readiness, "executors", "check", reg.Name, "--auth-mode", string(auth.Mode))
+			status := readiness.VerificationStatus
+			if status.Status != "valid" || status.Mode != registry.VerificationLive || status.OK || status.LiveAuthVerified {
+				t.Fatalf("failed bound record was not reported accurately: %+v", status)
+			}
+			for _, mode := range modes {
+				result, code := start(t, tc.name+"-"+mode.name, mode.flags...)
+				assertRejectedRun(t, result, code, "executor_unverified_environment")
+				result, code = executeWorkflowWithPrefix(t, binary, "[CSM] ", "resume", "--run-id", mode.paused.RunID,
+					"--interrupt-id", mode.paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+				assertRejected(t, result, code, "executor_unverified_environment")
+			}
+		})
+	}
+
+	recordPath := filepath.Join(plugins, ".verifications", reg.Name+".json")
+	before := readExecutorFile(t, recordPath)
+	beforeInfo, err := os.Lstat(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, code := start(t, "conflicting-flags", "--allow-unverified-env", "--require-live-verified")
+	assertRejectedRun(t, result, code, "invalid_request")
+	if !strings.Contains(result.Error.Message, "conflicts with requiring live verification") {
+		t.Fatalf("unexpected flag conflict diagnostic: %+v", result.Error)
+	}
+	overridden, code := start(t, "explicit-override", "--allow-unverified-env")
+	assertProcessPause(t, overridden, code, workflow.InterruptPlanRequired, 1, 0)
+	var meta storage.RunMetadata
+	metaPath := filepath.Join(os.Getenv("CSM_STATE_DIR"), overridden.RunID, "run.json")
+	if err := json.Unmarshal(readExecutorFile(t, metaPath), &meta); err != nil || !meta.BuilderEnvironment.AllowUnverified || meta.BuilderEnvironment.RequireLiveVerified {
+		t.Fatalf("override was not pinned in run.json: %+v, %v", meta.BuilderEnvironment, err)
+	}
+	result, code = start(t, "after-override")
+	assertRejectedRun(t, result, code, "executor_unverified_environment")
+	afterInfo, err := os.Lstat(recordPath)
+	if err != nil || !os.SameFile(beforeInfo, afterInfo) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) ||
+		!bytes.Equal(before, readExecutorFile(t, recordPath)) {
+		t.Fatalf("override changed the saved verification record: %v", err)
+	}
+}
+
 func TestExecutorVerificationOfflineReportsMissingSideEffectProbe(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	useEmptyCLIConfig(t)
