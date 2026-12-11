@@ -141,14 +141,14 @@ func (req RunRequest) Validate() error {
 			return errors.New("builder plugin requires a pinned target CLI SHA-256")
 		}
 	}
+	if err := req.BuilderEnvironment.Validate(req.RoleModes.Builder); err != nil {
+		return err
+	}
 	if err := req.BuilderAuth.Validate(); err != nil {
 		return err
 	}
 	if err := req.BuilderResources.Validate(); err != nil {
 		return err
-	}
-	if req.ExecutorSelection.BuilderInstance == "" && !req.BuilderResources.IsZero() {
-		return errors.New("builder resources require an instance selection")
 	}
 	if req.WorkspaceMode == WorkspaceModeDirect || req.WorkspaceSpec.Mode == WorkspaceModeDirect {
 		if req.Limits.MaxEnvRetries > 0 || req.Limits.MaxProtocolRetries > 0 {
@@ -156,6 +156,16 @@ func (req RunRequest) Validate() error {
 		}
 	}
 	return req.Limits.Validate()
+}
+
+func (v EnvironmentVerification) Validate(mode RoleMode) error {
+	if v.AllowUnverified && v.RequireLiveVerified {
+		return errors.New("the environment verification override conflicts with requiring live verification")
+	}
+	if v != (EnvironmentVerification{}) && mode != RoleModeExecutor {
+		return errors.New("environment verification options require an executor Builder")
+	}
+	return nil
 }
 
 func (s WorkspaceSnapshot) Validate(runID string) error {
@@ -294,30 +304,82 @@ func ValidateBuilderConfig(raw json.RawMessage) error {
 	return nil
 }
 
-func (r ResourceSnapshot) Validate() error {
-	if r.SkillsDir == "" {
-		if len(r.SkillDigests) != 0 {
-			return errors.New("skill digests require a run-local skills directory")
-		}
-	} else if !filepath.IsAbs(r.SkillsDir) || filepath.Clean(r.SkillsDir) != r.SkillsDir || strings.ContainsRune(r.SkillsDir, 0) {
-		return errors.New("skill snapshot directory must be an absolute, clean path")
+func ParseSessionEnvID(id string) (int, bool) {
+	digits, ok := strings.CutPrefix(id, "env-")
+	seq, err := strconv.Atoi(digits)
+	return seq, ok && err == nil && seq > 0 && fmt.Sprintf("%03d", seq) == digits
+}
+
+// Validate checks the Host session binding stored in a run or checkpoint.
+func (ref SessionRef) Validate() error {
+	if _, ok := ParseSessionEnvID(ref.EnvID); !ok || !registry.ValidName(ref.Executor) || strings.TrimSpace(ref.SessionID) == "" {
+		return errors.New("session requires an executor, native session ID, and valid environment ID")
 	}
-	for name, digest := range r.SkillDigests {
-		if !fs.ValidPath(name) || !strings.Contains(name, "/") || strings.ContainsAny(name, "\\\x00\r\n") || !validSHA256(digest) {
-			return errors.New("invalid skill snapshot path or SHA-256 digest")
+	switch ref.Action {
+	case SessionActionNew, SessionActionContinue, SessionActionRecoverTurn:
+		return nil
+	default:
+		return errors.New("invalid persisted session action")
+	}
+}
+
+func (r ResourceSnapshot) Validate() error {
+	if r.IsZero() {
+		return nil
+	}
+	if !validSHA256(r.AssemblyDigest) {
+		return errors.New("resource snapshot requires a valid assembly SHA-256 digest")
+	}
+	var configDir string
+	for _, entry := range []struct{ path, name string }{
+		{r.InstructionsFile, "instructions.md"}, {r.RulesDir, "rules"},
+		{r.SkillsDir, "skills"}, {r.MCPFile, "mcp.json"},
+	} {
+		if entry.path == "" {
+			continue
 		}
-		for part := range strings.SplitSeq(name, "/") {
-			if strings.HasPrefix(part, ".") {
-				return errors.New("skill snapshot paths cannot contain hidden names")
+		parent := filepath.Dir(entry.path)
+		if !filepath.IsAbs(entry.path) || filepath.Clean(entry.path) != entry.path ||
+			strings.ContainsAny(entry.path, "\x00\r\n") || filepath.Base(entry.path) != entry.name ||
+			filepath.Base(parent) != "config" || configDir != "" && configDir != parent {
+			return errors.New("snapshot resources must share the run-local config directory")
+		}
+		configDir = parent
+	}
+	if (r.InstructionsFile != "") != (r.InstructionsDigest != "") ||
+		r.InstructionsDigest != "" && !validSHA256(r.InstructionsDigest) {
+		return errors.New("invalid instruction snapshot path or SHA-256 digest")
+	}
+	for _, tree := range []struct {
+		dir     string
+		digests map[string]string
+		skills  bool
+	}{{r.RulesDir, r.RuleDigests, false}, {r.SkillsDir, r.SkillDigests, true}} {
+		if tree.dir == "" && len(tree.digests) != 0 {
+			return errors.New("resource digests require a run-local snapshot directory")
+		}
+		for name, digest := range tree.digests {
+			if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00\r\n") || !validSHA256(digest) {
+				return errors.New("invalid resource snapshot path or SHA-256 digest")
+			}
+			if tree.skills {
+				if !strings.Contains(name, "/") {
+					return errors.New("skill snapshot files require a skill directory")
+				}
+			} else if ext := strings.ToLower(filepath.Ext(name)); ext != ".md" && ext != ".txt" {
+				return errors.New("rule snapshot files must use .md or .txt")
+			}
+			for part := range strings.SplitSeq(name, "/") {
+				if strings.HasPrefix(part, ".") {
+					return errors.New("resource snapshot paths cannot contain hidden names")
+				}
 			}
 		}
 	}
-	if r.MCPDigest == "" {
-		if r.MCPEnabled || len(r.MCPServerNames) != 0 {
-			return errors.New("managed MCP snapshot requires a declaration digest")
-		}
-	} else if !validSHA256(r.MCPDigest) {
-		return errors.New("invalid MCP snapshot SHA-256 digest")
+	if (r.MCPFile != "") != (r.MCPDigest != "") ||
+		r.MCPDigest == "" && (r.MCPEnabled || len(r.MCPServerNames) != 0) ||
+		r.MCPDigest != "" && !validSHA256(r.MCPDigest) {
+		return errors.New("invalid MCP snapshot path or SHA-256 digest")
 	}
 	if !slices.IsSorted(r.MCPServerNames) {
 		return errors.New("MCP snapshot server names must be sorted")

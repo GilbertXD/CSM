@@ -47,7 +47,7 @@ func TestRunRegistration(t *testing.T) {
 				registry.CompatibilityProbeFailed:  readinessVersionFixture("failed_probe"),
 			},
 			AuthSelector: func(t *testing.T) registry.AuthSelector {
-				return registry.AuthSelector{AuthSource: filepath.Join(t.TempDir(), "local-auth.json")}
+				return registry.AuthSelector{Mode: registry.AuthFile, AuthSource: filepath.Join(t.TempDir(), "local-auth.json")}
 			},
 		})
 	})
@@ -107,7 +107,11 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 		}
 		return registry.EvaluateCompatibility(support, report)
 	}
+	authContract := registry.AuthContract{SupportedModes: []registry.AuthMode{registry.AuthNone, registry.AuthFile}}
+	envContract := registry.EnvironmentContract{StandardProfile: registry.StandardEnvironmentProfile,
+		Mechanism: registry.IsolationHomeOverride, PreservesNativeTools: true, ProtectedHostPaths: []string{"~/.registration-fixture"}}
 	return registry.Registration{
+		AuthContract: authContract, EnvironmentContract: envContract,
 		Name:             name,
 		Summary:          "Offline registration fixture",
 		Capabilities:     caps,
@@ -121,7 +125,10 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 			if _, err := validate(raw); err != nil {
 				return nil, err
 			}
-			if err := opts.Auth.Validate(); err != nil {
+			if opts.Auth.Mode == "" {
+				opts.Auth.Mode = registry.AuthNone
+			}
+			if err := opts.Auth.ValidateAgainst(authContract, "", envContract); err != nil {
 				return nil, err
 			}
 			return registrationFixtureExecutor{name: name, caps: caps}, nil
@@ -131,10 +138,14 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 			if err != nil || auth.Validate() != nil {
 				return registry.LocalInspection{}
 			}
+			if auth.Mode == "" {
+				auth.Mode = registry.AuthNone
+			}
 			return registry.LocalInspection{
 				EffectiveConfig: effective,
 				Binary:          registry.BinaryInfo{Available: true, Source: "fixture"},
 				AuthPrerequisites: registry.AuthPrerequisites{
+					ResolvedMode: auth.Mode, SupportedModes: authContract.SupportedModes, IsolationCompatible: true,
 					EnvAPIKeySet: os.Getenv(auth.EnvVar) != "",
 					AuthFilePath: auth.AuthSource,
 				},
@@ -144,7 +155,7 @@ func registrationFixture(t *testing.T, name string, caps executor.Capabilities, 
 			if req.Preflight == nil || *req.Preflight || req.Workspace == "" {
 				t.Error("fixture requires explicitly offline readiness and a workspace")
 			}
-			report := registry.ReadinessReport{OK: true, Executor: name}
+			report := registry.ReadinessReport{OK: true, Executor: name, AuthVerification: registry.AuthVerification{Level: registry.AuthVerifyLocalOnly}}
 			err := req.ConfigError
 			if err == nil {
 				_, err = validate(req.Config)

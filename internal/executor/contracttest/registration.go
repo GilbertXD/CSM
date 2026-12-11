@@ -9,6 +9,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -88,6 +89,25 @@ func RunRegistration(t *testing.T, cfg RegistrationSuiteConfig) {
 
 	t.Run("build_agreement", func(t *testing.T) {
 		testRegistrationBuild(t, reg, cfg, defaultConfig, validConfig, invalidJSON)
+	})
+	t.Run("auth_contract", func(t *testing.T) {
+		for _, selection := range []registry.AuthSelector{
+			{Mode: "unsupported-contract-mode"},
+			{Mode: registry.AuthNone, AllowNativeAuthRefresh: true},
+		} {
+			_, err := reg.Build(bytes.Clone(defaultConfig), registry.BuildOptions{Auth: selection})
+			requireRegistrationRejection(t, err, nil)
+		}
+		for _, mode := range reg.AuthContract.SupportedModes {
+			if mode == registry.AuthNativeAmbient {
+				_, err := reg.Build(bytes.Clone(defaultConfig), registry.BuildOptions{
+					Auth: registry.AuthSelector{Mode: mode, AllowNativeAuthRefresh: true},
+				})
+				if (err == nil) != reg.AuthContract.SupportsNativeAuthRefresh {
+					t.Error("native auth refresh capability and authorization were handled inconsistently")
+				}
+			}
+		}
 	})
 	t.Run("inspect_local", func(t *testing.T) {
 		testRegistrationInspect(t, reg, defaultConfig, registrationAuth(t, cfg))
@@ -223,9 +243,17 @@ func testRegistrationBuild(t *testing.T, reg registry.Registration, cfg Registra
 func testRegistrationInspect(t *testing.T, reg registry.Registration, raw json.RawMessage, auth registry.AuthSelector) {
 	t.Helper()
 	const secret = "csm-contract-inspection-fixture-secret"
-	auth.EnvVar = "CSM_CONTRACT_INSPECT_SECRET"
-	t.Setenv(auth.EnvVar, secret)
+	if slices.Contains(reg.AuthContract.SupportedModes, registry.AuthEnvVar) {
+		auth = registry.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "EXECUTOR_CONTRACT_INSPECT_SECRET"}
+		t.Setenv(auth.EnvVar, secret)
+	}
 	got := reg.InspectLocal(bytes.Clone(raw), auth)
+	if got.AuthPrerequisites.ResolvedMode == "" || !slices.Contains(got.AuthPrerequisites.SupportedModes, got.AuthPrerequisites.ResolvedMode) {
+		t.Error("local inspection omitted its resolved auth mode or supported modes")
+	}
+	if !got.AuthPrerequisites.IsolationCompatible && got.AuthPrerequisites.LocalPrerequisitesMet {
+		t.Error("local prerequisites passed despite incompatible isolation")
+	}
 	if got.AuthPrerequisites.LiveAuthVerified {
 		t.Error("local inspection claimed live authentication")
 	}
@@ -259,7 +287,8 @@ func testRegistrationReadiness(t *testing.T, reg registry.Registration, cfg Regi
 	check := func(t *testing.T, req registry.CheckRequest) registry.ReadinessReport {
 		t.Helper()
 		report := reg.Check(t.Context(), req)
-		if report.Executor != reg.Name || report.LiveAuthVerified || len(report.Checks) == 0 {
+		if report.Executor != reg.Name || report.LiveAuthVerified || len(report.Checks) == 0 ||
+			(report.Level != registry.AuthVerifyLocalOnly && report.Level != registry.AuthVerifyNotApplicable) {
 			t.Error("readiness report must name the executor, include checks, and leave live authentication unverified")
 		}
 		return report

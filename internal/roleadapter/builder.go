@@ -6,12 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
+	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -39,7 +45,7 @@ type builderReport struct {
 
 // StepAllocator reserves private directories and persists an intent before it
 // returns successfully. The caller binds it to the currently locked run.
-type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error)
+type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction, targetEnvID string) (workflow.StepAllocation, error)
 
 type BuilderExecutorAdapter struct {
 	Executor                  executor.Executor
@@ -85,8 +91,11 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	caps := a.Executor.Capabilities()
 	resources := a.Resources.Clone()
 	managed := executor.ManagedResources{
+		InstructionsFile: resources.InstructionsFile, InstructionsDigest: resources.InstructionsDigest,
+		RulesDir: resources.RulesDir, RuleDigests: resources.RuleDigests,
 		SkillsDir: resources.SkillsDir, SkillDigests: resources.SkillDigests,
 		MCPEnabled: resources.MCPEnabled, MCPServerNames: resources.MCPServerNames,
+		MCPFile: resources.MCPFile, MCPDigest: resources.MCPDigest,
 	}
 	if err := executor.ValidatePolicy(caps, a.Policy, managed); err != nil {
 		return fail(errorCode(err, "env_error"), err)
@@ -104,6 +113,11 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		}
 		return fail(errorCode(err, "policy_unsupported"), err)
 	}
+	if session.Action != executor.SessionActionNew {
+		if _, valid := workflow.ParseSessionEnvID(session.EnvID); !valid {
+			return fail("protocol_error", errors.New("builder continuation requires a bound session environment"))
+		}
+	}
 	if a.VerifyBinaries != nil {
 		if err := a.VerifyBinaries(ctx); err != nil {
 			return fail(errorCode(err, "executor_version_probe_failed"), err)
@@ -115,7 +129,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	if err := ctx.Err(); err != nil {
 		return fail(errorCode(err, "execution_error"), err)
 	}
-	step, err := a.AllocateStep(a.Executor.Name(), in.ExecutionMode, workflow.SessionAction(session.Action))
+	step, err := a.AllocateStep(a.Executor.Name(), in.ExecutionMode, workflow.SessionAction(session.Action), session.EnvID)
 	if err != nil {
 		code := "env_error"
 		if errors.Is(err, os.ErrExist) {
@@ -125,6 +139,18 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	}
 	dirs := executor.ExecutionDirs{
 		InstanceConfigDir: step.InstanceConfigDir, SessionDataDir: step.SessionDataDir, StepArtifactDir: step.StepArtifactDir,
+	}
+	if session.EnvID != "" && session.EnvID != step.SessionEnvID {
+		return fail("env_error", errors.New("step allocation changed the requested session environment"))
+	}
+	session.EnvID = step.SessionEnvID
+	var privatePaths []string
+	if dirs.SessionDataDir != "" {
+		privatePaths = append(privatePaths, dirs.SessionDataDir)
+		if resolved, err := filepath.EvalSymlinks(dirs.SessionDataDir); err == nil && resolved != dirs.SessionDataDir {
+			privatePaths = append(privatePaths, resolved)
+		}
+		redactor = executor.NewRedactorForValues(append(slices.Collect(maps.Values(a.Policy.Env)), privatePaths...))
 	}
 	diagnostics = &workflow.FailureDiagnostics{StepID: step.StepID, ExitCode: -1, ArtifactDir: step.StepArtifactDir}
 	ok := false
@@ -138,15 +164,28 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	if err := validateAllocation(a.Workspace, step, dirs); err != nil {
 		return fail(errorCode(err, "env_error"), err)
 	}
+	instruction, err := instance.ReadSnapshotInstruction(step.InstanceConfigDir, instance.ResourceSnapshot(resources))
+	if err != nil {
+		return fail("env_error", err)
+	}
+	artifactRoot, err := os.Lstat(dirs.StepArtifactDir)
+	if err != nil || artifactRoot.Mode() != os.ModeDir|0o700 {
+		diagnostics.ArtifactDir = ""
+		return fail("env_error", errors.New("step artifact directory must remain a private directory"))
+	}
 
 	result, err := a.Executor.Execute(ctx, executor.ExecuteRequest{
 		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in),
-		Dirs: dirs, Policy: a.Policy, Session: session, Resources: managed,
+		Dirs: dirs, Policy: a.Policy, Session: session, Resources: managed, SystemInstruction: instruction,
 		OutputSchema: json.RawMessage(builderOutputSchema), RequireOutputSchema: caps.OutputSchema,
 	})
 	observed := result.Observed
 	diagnostics.ExitCode = observed.ExitCode
 	diagnostics.StderrTail = redactor.String(observed.StderrTail)
+	if artifactErr := validateObservedArtifacts(dirs.StepArtifactDir, artifactRoot, observed.Artifacts); artifactErr != nil {
+		diagnostics.ArtifactDir = ""
+		return fail("protocol_error", artifactErr)
+	}
 	diagnostics.StdoutLog, diagnostics.StderrLog, diagnostics.OutputFile = observed.Artifacts.StdoutLog, observed.Artifacts.StderrLog, observed.Artifacts.OutputFile
 	usage := observed.Usage
 	uncached, _ := usage.UncachedInputTokens()
@@ -154,7 +193,12 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		InputTokens: usage.InputTokens, CachedInputTokens: usage.CachedInputTokens, UncachedInputTokens: uncached,
 		OutputTokens: usage.OutputTokens, TotalTokens: usage.TotalTokens, ReasoningOutputTokens: usage.ReasoningOutputTokens, Known: usage.Known,
 	}
-	diagnostics.Session = a.observedSession(observed.Session)
+	for _, field := range []string{observed.Session.SessionID, observed.Session.RecoveryKind, observed.Session.RecoveryKey} {
+		if slices.ContainsFunc(privatePaths, func(path string) bool { return strings.Contains(field, path) }) {
+			return fail("protocol_error", errors.New("observed session contains a private runtime path"))
+		}
+	}
+	diagnostics.Session = a.observedSession(observed.Session, step.SessionEnvID)
 	if err != nil || !result.OK {
 		retryable = result.Retryable
 		code := string(result.FailureKind)
@@ -181,13 +225,21 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 		return fail("execution_error", fmt.Errorf("Builder reported %s: %s", report.Status, report.Summary))
 	}
 
+	boundary := workflow.SecurityBoundary(observed.SecurityBoundary)
+	boundary.WorkspacePath = a.Workspace
+	boundary.SandboxMode = redactor.String(boundary.SandboxMode)
+	boundary.ApprovalMode = redactor.String(boundary.ApprovalMode)
+	boundary.Notes = slices.Clone(boundary.Notes)
+	for index := range boundary.Notes {
+		boundary.Notes[index] = redactor.String(boundary.Notes[index])
+	}
 	summary := &workflow.ObservedSummary{
 		StepID: step.StepID, ExitCode: observed.ExitCode, DurationMs: observed.DurationMs,
 		EffectiveProgressCount: observed.EffectiveProgressCount, LogEventCount: observed.LogEventCount,
 		StdoutBytes: observed.StdoutBytes, StderrBytes: observed.StderrBytes, StderrTruncated: observed.StderrTruncated,
 		ArtifactDir: step.StepArtifactDir, StdoutLog: observed.Artifacts.StdoutLog,
 		StderrLog: observed.Artifacts.StderrLog, OutputFile: observed.Artifacts.OutputFile,
-		SecurityBoundary: workflow.SecurityBoundary(observed.SecurityBoundary),
+		SecurityBoundary: boundary,
 		Usage:            diagnostics.Usage, Session: diagnostics.Session,
 	}
 
@@ -254,12 +306,12 @@ func decodeBuilderReport(output *executor.AgentOutput, requireSchema bool, redac
 	return report, nil
 }
 
-func (a *BuilderExecutorAdapter) observedSession(ref executor.SessionRef) *workflow.SessionRef {
+func (a *BuilderExecutorAdapter) observedSession(ref executor.SessionRef, envID string) *workflow.SessionRef {
 	if ref.SessionID == "" {
 		return nil
 	}
 	return &workflow.SessionRef{
-		Executor: a.Executor.Name(), SessionID: ref.SessionID, Action: workflow.SessionAction(ref.Action),
+		Executor: a.Executor.Name(), SessionID: ref.SessionID, EnvID: envID, Action: workflow.SessionAction(ref.Action),
 		RecoveryKind: ref.RecoveryKind, RecoveryKey: ref.RecoveryKey,
 	}
 }
@@ -282,7 +334,7 @@ func (a *BuilderExecutorAdapter) session(previous workflow.SessionRef, mode work
 		name = a.Executor.Name()
 	}
 	return executor.SessionRef{
-		Executor: name, SessionID: previous.SessionID, Action: executor.SessionAction(action),
+		Executor: name, SessionID: previous.SessionID, EnvID: previous.EnvID, Action: executor.SessionAction(action),
 		RecoveryKind: previous.RecoveryKind, RecoveryKey: previous.RecoveryKey,
 	}
 }
@@ -291,15 +343,67 @@ func validateAllocation(workspace string, step workflow.StepAllocation, dirs exe
 	if step.StepSeq < 1 || step.StepID == "" || dirs.InstanceConfigDir == "" || dirs.SessionDataDir == "" {
 		return errors.New("step allocator returned incomplete execution directories or identity")
 	}
-	if err := executor.ValidateExecutionDirs(workspace, dirs); err != nil {
+	if _, valid := workflow.ParseSessionEnvID(step.SessionEnvID); !valid || filepath.Base(dirs.SessionDataDir) != step.SessionEnvID {
+		return errors.New("step allocator returned an invalid session environment")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
 		return err
 	}
-	info, err := os.Lstat(filepath.Join(dirs.StepArtifactDir, "intent.json"))
+	if err := executor.ValidateExecutionDirsWithProtectedPaths(workspace, dirs, home, nil); err != nil {
+		return err
+	}
+	file, err := isolation.OpenNoFollowRegular(filepath.Join(dirs.StepArtifactDir, "intent.json"))
 	if err != nil {
 		return fmt.Errorf("inspect pre-launch step intent: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Mode() != 0o600 || info.Size() > 64<<10 {
 		return errors.New("pre-launch step intent must be a private 0600 file")
+	}
+	var intent struct {
+		StepID       string `json:"step_id"`
+		SessionEnvID string `json:"session_env_id"`
+	}
+	data, err := io.ReadAll(io.LimitReader(file, (64<<10)+1))
+	if err != nil || len(data) > 64<<10 || json.Unmarshal(data, &intent) != nil ||
+		intent.StepID != step.StepID || intent.SessionEnvID != step.SessionEnvID {
+		return errors.New("step intent does not match the allocated session environment")
+	}
+	return nil
+}
+
+func validateObservedArtifacts(dir string, before os.FileInfo, artifacts executor.Artifacts) error {
+	if current, err := os.Lstat(dir); err != nil || current.Mode() != before.Mode() || !os.SameFile(before, current) {
+		return errors.New("executor changed the allocated step artifact directory")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return errors.New("could not inspect the step artifact directory")
+	}
+	if artifacts.Dir != "" {
+		if actual, err := filepath.EvalSymlinks(artifacts.Dir); err != nil || actual != resolved {
+			return errors.New("executor returned an artifact directory outside the allocated step")
+		}
+	}
+	for _, path := range []string{artifacts.StdoutLog, artifacts.StderrLog, artifacts.OutputFile} {
+		if path == "" {
+			continue
+		}
+		actual, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return errors.New("could not resolve an executor artifact")
+		}
+		rel, err := filepath.Rel(resolved, actual)
+		if err != nil || rel == "." || !fs.ValidPath(filepath.ToSlash(rel)) {
+			return errors.New("executor returned an artifact outside the allocated step")
+		}
+		file, err := isolation.OpenNoFollowRegular(path)
+		if err != nil {
+			return errors.New("executor returned an unsafe artifact")
+		}
+		file.Close()
 	}
 	return nil
 }

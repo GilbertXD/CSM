@@ -36,10 +36,27 @@ func decodeConfig(raw json.RawMessage) (configDocument, error) {
 	return doc, nil
 }
 
+func fakeAuthContract() registry.AuthContract {
+	return registry.AuthContract{SupportedModes: []registry.AuthMode{registry.AuthNone}}
+}
+
+var fakeEnvironmentContract = registry.EnvironmentContract{
+	StandardProfile: registry.StandardEnvironmentProfile, Mechanism: registry.IsolationBuiltinSimulated,
+}
+
+func validateAuth(auth registry.AuthSelector) error {
+	if auth.Mode == "" {
+		auth.Mode = registry.AuthNone
+	}
+	return auth.ValidateAgainst(fakeAuthContract(), "", fakeEnvironmentContract)
+}
+
 func Registration() registry.Registration {
 	return registry.Registration{
 		Name: Name, Source: "builtin", Simulated: true, Summary: "Run a built-in scripted agent to simulate executor behavior.",
 		Capabilities:        New(Config{}).Capabilities(),
+		AuthContract:        fakeAuthContract(),
+		EnvironmentContract: fakeEnvironmentContract,
 		SecurityDefaults:    securityDefaults(),
 		ConfigSchema:        map[string]string{"scenario": "string"},
 		VersionSupport:      versionSupport(),
@@ -61,6 +78,10 @@ func Registration() registry.Registration {
 			if err == nil && doc.Scenario != nil && *doc.Scenario == ScenarioIdleTimeout {
 				config.DefaultIdleTimeout = 500 * time.Millisecond
 			}
+			if err == nil {
+				err = validateAuth(config.Auth)
+				config.Auth.Mode = registry.AuthNone
+			}
 			return config, err
 		},
 		Build: func(raw json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
@@ -68,7 +89,7 @@ func Registration() registry.Registration {
 			if err != nil {
 				return nil, err
 			}
-			if err := opts.Auth.Validate(); err != nil {
+			if err := validateAuth(opts.Auth); err != nil {
 				return nil, err
 			}
 			cfg := Config{}
@@ -121,7 +142,7 @@ func probeResolvedVersion(ctx context.Context, path string) registry.CLIVersionR
 
 func inspectLocal(raw json.RawMessage, auth registry.AuthSelector) registry.LocalInspection {
 	doc, err := decodeConfig(raw)
-	if err != nil || auth.Validate() != nil {
+	if err != nil || validateAuth(auth) != nil {
 		return registry.LocalInspection{}
 	}
 	if doc.Scenario == nil {
@@ -132,20 +153,22 @@ func inspectLocal(raw json.RawMessage, auth registry.AuthSelector) registry.Loca
 	return registry.LocalInspection{
 		Binary: registry.BinaryInfo{Available: err == nil, ResolvedPath: path, Source: "built_in"},
 		AuthPrerequisites: registry.AuthPrerequisites{
-			LocalPrerequisitesMet: true, Note: "The built-in fake executor requires no credentials.",
+			ResolvedMode: registry.AuthNone, SupportedModes: []registry.AuthMode{registry.AuthNone}, IsolationCompatible: true, LocalPrerequisitesMet: true, Note: "The built-in fake executor requires no credentials.",
 		},
 		EffectiveConfig: effective,
 	}
 }
 
 func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.ReadinessReport {
-	report := registry.ReadinessReport{OK: true, Executor: Name}
+	report := registry.ReadinessReport{OK: true, Executor: Name,
+		AuthVerification:   registry.AuthVerification{Level: registry.AuthVerifyNotApplicable, AuthMode: registry.AuthNone},
+		VerificationStatus: registry.VerificationStatus{Status: "missing"}}
 	_, err := decodeConfig(req.Config)
 	if req.ConfigError != nil {
 		err = req.ConfigError
 	}
 	if err == nil {
-		err = req.Auth.Validate()
+		err = validateAuth(req.Auth)
 	}
 	if err == nil {
 		err = New(Config{}).validatePolicy(req.Policy, req.Resources)
@@ -166,6 +189,7 @@ func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.Rea
 		} else {
 			report.AddSkipped("cli_version", "Resolve the binary availability check first.")
 		}
+		report.AuthPrerequisites = inspectLocal(req.Config, req.Auth).AuthPrerequisites
 		report.Validate("auth_prerequisites", nil, "The built-in fake executor requires no credentials.", "")
 	}
 	report.AddSkipped("proxy", "This executor does not use an upstream proxy.")

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
 )
 
 type Policy struct {
@@ -38,14 +40,27 @@ func ValidatePolicy(caps Capabilities, policy Policy, resources ...ManagedResour
 		return unsupportedPolicy("executor does not support network isolation")
 	}
 	for _, resource := range resources {
-		if resource.MCPEnabled && !caps.ManagedMCP {
+		switch {
+		case (resource.InstructionsFile != "" || resource.InstructionsDigest != "") && !caps.SystemInstruction:
+			return unsupportedPolicy("executor does not support system instructions")
+		case (resource.RulesDir != "" || len(resource.RuleDigests) != 0) && !caps.ManagedRules:
+			return unsupportedPolicy("executor does not support managed rules")
+		case (resource.MCPEnabled || len(resource.MCPServerNames) != 0 || resource.MCPFile != "" || resource.MCPDigest != "") && !caps.ManagedMCP:
 			return unsupportedPolicy("executor does not support managed MCP runtime execution")
-		}
-		if (resource.SkillsDir != "" || len(resource.SkillDigests) != 0) && !caps.ManagedSkills {
+		case (resource.SkillsDir != "" || len(resource.SkillDigests) != 0) && !caps.ManagedSkills:
 			return unsupportedPolicy("executor does not support managed skills")
 		}
 	}
 	return validateRuntimeLimits(policy)
+}
+
+// ValidateExecutionPolicy checks the runtime request, including instructions
+// supplied directly instead of through an assembly file.
+func ValidateExecutionPolicy(caps Capabilities, req ExecuteRequest) error {
+	if req.SystemInstruction != "" && !caps.SystemInstruction {
+		return unsupportedPolicy("executor does not support system instructions")
+	}
+	return ValidatePolicy(caps, req.Policy, req.Resources)
 }
 
 // ValidateOutputRequest checks the requested output format before execution.
@@ -179,6 +194,32 @@ func ValidateExecutionDirs(workspace string, dirs ExecutionDirs) error {
 			}
 		}
 		paths = append(paths, resolved)
+	}
+	return nil
+}
+
+// ValidateExecutionDirsWithProtectedPaths checks the isolated directory
+// contract in addition to the generic subprocess directory layout.
+func ValidateExecutionDirsWithProtectedPaths(workspace string, dirs ExecutionDirs, homeDir string, protectedHostPaths []string) error {
+	if err := ValidateExecutionDirs(workspace, dirs); err != nil {
+		return err
+	}
+	if dirs.SessionDataDir != "" {
+		info, err := os.Lstat(filepath.Clean(dirs.SessionDataDir))
+		switch {
+		case err == nil && info.Mode() != os.ModeDir|0o700:
+			return environmentError("session data directory must be a private 0700 directory")
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			return environmentError(fmt.Sprintf("inspect session data directory: %v", err))
+		}
+	}
+	for _, dir := range []string{dirs.InstanceConfigDir, dirs.SessionDataDir, dirs.StepArtifactDir} {
+		if dir == "" {
+			continue
+		}
+		if err := isolation.ValidateIsolatedPath(dir, homeDir, protectedHostPaths, workspace); err != nil {
+			return environmentError(fmt.Sprintf("invalid isolated execution directory: %v", err))
+		}
 	}
 	return nil
 }

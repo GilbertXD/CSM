@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/executor/teststub"
+	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
@@ -52,7 +57,7 @@ func TestBuilderRejectsVersionFailureBeforePreflightAndAllocation(t *testing.T) 
 					calls++
 					return rejection
 				},
-				AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+				AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction, string) (workflow.StepAllocation, error) {
 					t.Fatal("AllocateStep called after version rejection")
 					return workflow.StepAllocation{}, nil
 				},
@@ -107,10 +112,10 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 				t.Fatalf("unexpected intent: %s", intent)
 			}
 			if index != 0 && (req.Dirs.StepArtifactDir == previousDirs.StepArtifactDir ||
-				req.Dirs.InstanceConfigDir != previousDirs.InstanceConfigDir || req.Dirs.SessionDataDir != previousDirs.SessionDataDir) {
+				req.Dirs.InstanceConfigDir != previousDirs.InstanceConfigDir || req.Dirs.SessionDataDir == previousDirs.SessionDataDir) {
 				t.Fatalf("incorrect execution directories: %+v", req.Dirs)
 			}
-			if want := (executor.SessionRef{Executor: "stub", Action: executor.SessionActionNew}); req.Session != want {
+			if want := (executor.SessionRef{Executor: "stub", Action: executor.SessionActionNew, EnvID: fmt.Sprintf("env-%03d", index+1)}); req.Session != want {
 				t.Fatalf("default session for %s = %+v, want %+v", modes[index], req.Session, want)
 			}
 			if req.Workspace != workspace || req.Policy.Env["API_TOKEN"] != secret || req.Policy.Model != "test-model" || req.Policy.Effort != "high" ||
@@ -129,7 +134,7 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 				}`)},
 				Observed: executor.ObservedExecution{
 					StepID: req.StepID, ExitCode: 0, SecurityBoundary: executor.SecurityBoundary{WorkspacePath: workspace},
-					Session: executor.SessionRef{Executor: "stub", SessionID: "session", Action: req.Session.Action},
+					Session: executor.SessionRef{Executor: "stub", SessionID: "session", EnvID: "env-900", Action: req.Session.Action},
 					Usage:   executor.Usage{InputTokens: 12, CachedInputTokens: 3, OutputTokens: 4, TotalTokens: 16, ReasoningOutputTokens: 2, Known: true},
 				},
 			}, nil
@@ -172,13 +177,13 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 
 func TestBuilderExecutorAdapterExplicitSessionAction(t *testing.T) {
 	previous := workflow.SessionRef{
-		Executor: "stub", SessionID: "saved-session", RecoveryKind: "interrupted_turn", RecoveryKey: "saved-key",
+		Executor: "stub", SessionID: "saved-session", EnvID: "env-001", RecoveryKind: "interrupted_turn", RecoveryKey: "saved-key",
 	}
 	for _, action := range []workflow.SessionAction{workflow.SessionActionContinue, workflow.SessionActionRecoverTurn} {
 		t.Run(string(action), func(t *testing.T) {
 			adapter := BuilderExecutorAdapter{Executor: stubExecutor{}, SessionAction: action}
 			want := executor.SessionRef{
-				Executor: previous.Executor, SessionID: previous.SessionID, Action: executor.SessionAction(action),
+				Executor: previous.Executor, SessionID: previous.SessionID, EnvID: previous.EnvID, Action: executor.SessionAction(action),
 				RecoveryKind: previous.RecoveryKind, RecoveryKey: previous.RecoveryKey,
 			}
 			if got := adapter.session(previous, workflow.ExecutionModeBuild); got != want {
@@ -391,7 +396,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 			t.Fatal("unreserved step was launched")
 			return executor.ExecuteResult{}, nil
 		}},
-		AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+		AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction, string) (workflow.StepAllocation, error) {
 			return workflow.StepAllocation{}, &storage.ErrRunLocked{RunID: "run"}
 		},
 	}
@@ -410,7 +415,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 		}
 	}
 
-	adapter.AllocateStep = func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+	adapter.AllocateStep = func(string, workflow.ExecutionMode, workflow.SessionAction, string) (workflow.StepAllocation, error) {
 		return workflow.StepAllocation{
 			StepID: "step-without-intent", StepSeq: 1, StepArtifactDir: filepath.Join(workspace, "step"),
 			SessionDataDir: filepath.Join(workspace, "sessions"), InstanceConfigDir: filepath.Join(workspace, "config"),
@@ -423,7 +428,7 @@ func TestBuilderExecutorAdapterStopsBeforeLaunch(t *testing.T) {
 	}
 }
 
-func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
+func newAdapterStore(t *testing.T, setup ...func(*storage.Store) workflow.ResourceSnapshot) (string, *storage.Store, StepAllocator) {
 	t.Helper()
 	store, err := storage.New(t.TempDir(), "roleadapter-test-v1")
 	if err != nil {
@@ -435,14 +440,18 @@ func newAdapterStore(t *testing.T) (string, *storage.Store, StepAllocator) {
 	}
 	t.Cleanup(func() { lock.Close() })
 	workspace := t.TempDir()
+	var resources workflow.ResourceSnapshot
+	if len(setup) != 0 {
+		resources = setup[0](store)
+	}
 	if err := store.Commit(storage.RunMetadata{
-		RunID: "run", Status: workflow.StatusRunning, Workspace: workspace, BuilderConfig: json.RawMessage(`{}`),
+		RunID: "run", Status: workflow.StatusRunning, Workspace: workspace, BuilderConfig: json.RawMessage(`{}`), BuilderResources: resources,
 		RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, ExecutorSelection: workflow.ExecutorSelection{Builder: "stub"},
 	}, workflow.ExecutionTrace{}); err != nil {
 		t.Fatal(err)
 	}
-	return workspace, store, func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {
-		return store.AllocateStepForSession("run", name, mode, action)
+	return workspace, store, func(name string, mode workflow.ExecutionMode, action workflow.SessionAction, envID string) (workflow.StepAllocation, error) {
+		return store.AllocateStepForSession("run", name, mode, action, envID)
 	}
 }
 
@@ -456,6 +465,9 @@ func TestBuilderFailureDiagnostics(t *testing.T) {
 	adapter := BuilderExecutorAdapter{
 		Workspace: workspace, AllocateStep: allocate, Policy: executor.Policy{Env: map[string]string{"API_TOKEN": secret}},
 		Executor: stubExecutor{execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+			if err := os.WriteFile(filepath.Join(req.Dirs.StepArtifactDir, "stderr.log"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
 			return executor.ExecuteResult{
 				Outcome: executor.OutcomeFailed, FailureKind: executor.FailureExecutionError,
 				Observed: executor.ObservedExecution{
@@ -481,34 +493,63 @@ func TestBuilderFailureDiagnostics(t *testing.T) {
 	diag := failure.FailureDiagnostics()
 	if diag == nil || diag.StepID != "step-001-stub" || diag.ExitCode != 43 || diag.StderrTail != "credential [REDACTED]" ||
 		diag.StderrLog != filepath.Join(diag.ArtifactDir, "stderr.log") || diag.Usage != wantUsage || usageCalls != 1 ||
-		diag.Session == nil || diag.Session.SessionID != "failed-thread" {
+		diag.Session == nil || diag.Session.SessionID != "failed-thread" || diag.Session.EnvID != "env-001" {
 		t.Fatalf("missing diagnostic data: %+v", diag)
 	}
 }
 
 func TestBuilderExecutorAdapterPassesIsolatedResourceSnapshot(t *testing.T) {
-	workspace, _, allocate := newAdapterStore(t)
+	const instruction = "Pinned Run instruction."
+	var snapshot workflow.ResourceSnapshot
+	workspace, _, allocate := newAdapterStore(t, func(store *storage.Store) workflow.ResourceSnapshot {
+		dir, err := store.PrepareInstanceSnapshotDir("run", "stub")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules := t.TempDir()
+		if err := os.WriteFile(filepath.Join(rules, "build.md"), []byte("fixture rule"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skills := t.TempDir()
+		if err := os.Mkdir(filepath.Join(skills, "fixture"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skills, "fixture", "SKILL.md"), []byte("---\nname: fixture\ndescription: Fixture skill.\n---\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mcp := filepath.Join(t.TempDir(), "mcp.json")
+		if err := os.WriteFile(mcp, []byte(`{"schema_version":1,"servers":{"local":{"transport":"stdio","command":"fixture"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		input := instance.RunAssemblyInput{Instructions: instruction, RulesDir: rules, SkillsDir: skills, MCPFile: mcp}
+		resources, err := instance.AssembleRun(dir, nil, input, teststub.Registration(), registry.AuthSelector{Mode: registry.AuthNone})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot = workflow.ResourceSnapshot(resources)
+		return snapshot
+	})
 	builder := BuilderExecutorAdapter{
-		Workspace: workspace, AllocateStep: allocate,
+		Workspace: workspace, AllocateStep: allocate, Resources: snapshot,
 		Policy: executor.Policy{SandboxMode: "workspace-write"},
-		Resources: workflow.ResourceSnapshot{
-			SkillsDir:    filepath.Join(t.TempDir(), "skills"),
-			SkillDigests: map[string]string{"fixture/SKILL.md": "digest"},
-			MCPEnabled:   true, MCPServerNames: []string{"local"},
-		},
 	}
 	called := false
 	builder.Executor = stubExecutor{
-		caps: executor.Capabilities{ManagedSkills: true, ManagedMCP: true},
+		caps: executor.Capabilities{SystemInstruction: true, ManagedRules: true, ManagedSkills: true, ManagedMCP: true},
 		execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
 			called = true
-			if req.Policy.SandboxMode != "workspace-write" || req.Resources.SkillsDir != builder.Resources.SkillsDir ||
-				req.Resources.SkillDigests["fixture/SKILL.md"] != "digest" || !req.Resources.MCPEnabled ||
-				len(req.Resources.MCPServerNames) != 1 || req.Resources.MCPServerNames[0] != "local" {
+			r := req.Resources
+			if req.SystemInstruction != instruction || req.Policy.SandboxMode != "workspace-write" ||
+				r.InstructionsFile != snapshot.InstructionsFile || r.InstructionsDigest != snapshot.InstructionsDigest ||
+				r.RulesDir != snapshot.RulesDir || !reflect.DeepEqual(r.RuleDigests, snapshot.RuleDigests) ||
+				r.SkillsDir != snapshot.SkillsDir || !reflect.DeepEqual(r.SkillDigests, snapshot.SkillDigests) ||
+				!r.MCPEnabled || r.MCPFile != snapshot.MCPFile || r.MCPDigest != snapshot.MCPDigest ||
+				!reflect.DeepEqual(r.MCPServerNames, snapshot.MCPServerNames) {
 				t.Fatalf("builder resource request: %+v, policy %+v", req.Resources, req.Policy)
 			}
-			req.Resources.SkillDigests["fixture/SKILL.md"] = "changed"
-			req.Resources.MCPServerNames[0] = "changed"
+			r.RuleDigests["build.md"] = "changed"
+			r.SkillDigests["fixture/SKILL.md"] = "changed"
+			r.MCPServerNames[0] = "changed"
 			return executor.ExecuteResult{
 				OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
 				Output: &executor.AgentOutput{Text: "Resources received."},
@@ -516,12 +557,16 @@ func TestBuilderExecutorAdapterPassesIsolatedResourceSnapshot(t *testing.T) {
 		},
 	}
 	if _, err := builder.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild}); err != nil ||
-		!called || builder.Resources.SkillDigests["fixture/SKILL.md"] != "digest" || builder.Resources.MCPServerNames[0] != "local" {
-		t.Fatalf("builder did not receive its own copy of the resource snapshot: called=%t, resources=%+v, error=%v", called, builder.Resources, err)
+		!called || builder.Resources.SkillDigests["fixture/SKILL.md"] == "changed" ||
+		builder.Resources.RuleDigests["build.md"] == "changed" || builder.Resources.MCPServerNames[0] != "local" {
+		t.Fatalf("builder resource snapshot changed or was not passed: called=%t, resources=%+v, error=%v", called, builder.Resources, err)
+	}
+	if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 0 {
+		t.Fatalf("assembly wrote to workspace: %+v, %v", entries, err)
 	}
 
 	builder.Executor = stubExecutor{}
-	builder.AllocateStep = func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+	builder.AllocateStep = func(string, workflow.ExecutionMode, workflow.SessionAction, string) (workflow.StepAllocation, error) {
 		t.Fatal("unsupported resources caused an allocation")
 		return workflow.StepAllocation{}, nil
 	}
@@ -544,7 +589,7 @@ func TestVerificationRepairContinuationRequiresSavedSessionAndCapability(t *test
 			a := BuilderExecutorAdapter{
 				Executor:                  stubExecutor{caps: executor.Capabilities{SessionResume: tc.resume}},
 				VerifyRepairSessionAction: workflow.SessionActionContinue,
-				AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction) (workflow.StepAllocation, error) {
+				AllocateStep: func(string, workflow.ExecutionMode, workflow.SessionAction, string) (workflow.StepAllocation, error) {
 					t.Fatal("verification repair allocated a step without a valid continuation")
 					return workflow.StepAllocation{}, nil
 				},
@@ -598,6 +643,54 @@ func TestBuilderRetryClassificationAndNewSession(t *testing.T) {
 			if !errors.As(err, &failure) || failure.FaultCategory() != tc.category ||
 				failure.diagnostics == nil || failure.diagnostics.Retryable != (tc.category == workflow.FaultEnvTransient) {
 				t.Fatalf("Builder classification = %+v, %v", failure, err)
+			}
+		})
+	}
+}
+
+func TestBuilderExcludesSessionFilesFromExportedArtifacts(t *testing.T) {
+	for _, kind := range []string{"direct", "alias", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			workspace, _, allocate := newAdapterStore(t)
+			var sessionDir string
+			a := BuilderExecutorAdapter{Workspace: workspace, AllocateStep: allocate, Executor: stubExecutor{
+				execute: func(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+					sessionDir = req.Dirs.SessionDataDir
+					path := filepath.Join(sessionDir, "auth.json")
+					if err := os.WriteFile(path, []byte("synthetic credential"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					artifacts := executor.Artifacts{OutputFile: path}
+					switch kind {
+					case "alias":
+						alias := filepath.Join(req.Dirs.StepArtifactDir, "alias")
+						if err := os.Link(path, alias); err != nil {
+							t.Fatal(err)
+						}
+						artifacts.OutputFile = alias
+					case "directory":
+						backup := req.Dirs.StepArtifactDir + "-saved"
+						if err := os.Rename(req.Dirs.StepArtifactDir, backup); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(sessionDir, req.Dirs.StepArtifactDir); err != nil {
+							t.Fatal(err)
+						}
+						artifacts.OutputFile = filepath.Join(req.Dirs.StepArtifactDir, "auth.json")
+					}
+					return executor.ExecuteResult{OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
+						Observed: executor.ObservedExecution{Artifacts: artifacts, StderrTail: sessionDir},
+						Output:   &executor.AgentOutput{Text: "fixture completed"}}, nil
+				},
+			}}
+			_, err := a.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
+			var failure workflow.DiagnosticError
+			if !errors.As(err, &failure) || errorCode(err, "") != "protocol_error" {
+				t.Fatalf("runtime artifact was accepted: %v", err)
+			}
+			evidence, err := json.Marshal(failure.FailureDiagnostics())
+			if err != nil || strings.Contains(string(evidence), sessionDir) || strings.Contains(string(evidence), "auth.json") {
+				t.Fatalf("private session artifact leaked into diagnostics: %s, %v", evidence, err)
 			}
 		})
 	}

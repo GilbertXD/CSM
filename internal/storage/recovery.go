@@ -18,15 +18,16 @@ import (
 )
 
 type PreResumeBoundary struct {
-	Active               bool            `json:"active"`
-	PriorPauseStatus     workflow.Status `json:"prior_pause_status"`
-	BoundaryStepSeq      int             `json:"boundary_step_seq"`
-	BoundaryVerifySeq    int             `json:"boundary_verify_seq"`
-	BoundaryCheckpointID string          `json:"boundary_checkpoint_id,omitempty"`
-	BoundaryHead         string          `json:"boundary_head,omitempty"`
-	StartedAt            time.Time       `json:"started_at"`
-	UsageSHA256          string          `json:"usage_sha256"`
-	PauseSHA256          string          `json:"pause_sha256"`
+	Active                bool            `json:"active"`
+	PriorPauseStatus      workflow.Status `json:"prior_pause_status"`
+	BoundaryStepSeq       int             `json:"boundary_step_seq"`
+	BoundarySessionEnvSeq int             `json:"boundary_session_env_seq"`
+	BoundaryVerifySeq     int             `json:"boundary_verify_seq"`
+	BoundaryCheckpointID  string          `json:"boundary_checkpoint_id,omitempty"`
+	BoundaryHead          string          `json:"boundary_head,omitempty"`
+	StartedAt             time.Time       `json:"started_at"`
+	UsageSHA256           string          `json:"usage_sha256"`
+	PauseSHA256           string          `json:"pause_sha256"`
 }
 
 type RecoveryAssessment struct {
@@ -34,6 +35,7 @@ type RecoveryAssessment struct {
 	Status                     workflow.Status               `json:"status"`
 	Boundary                   PreResumeBoundary             `json:"pre_resume_boundary"`
 	NextStepSeq                int                           `json:"next_step_seq"`
+	NextSessionEnvSeq          int                           `json:"next_session_env_seq"`
 	NextVerifySeq              int                           `json:"next_verify_seq"`
 	ResidualProcessActive      bool                          `json:"residual_process_active"`
 	ResidualProcessSteps       []string                      `json:"residual_process_steps"`
@@ -270,6 +272,44 @@ func (s *Store) HasPostBoundaryArtifacts(runID string, stepSeq, verifySeq int) (
 	return false, "", nil
 }
 
+func postBoundarySessionEnv(runDir string, run RunMetadata, boundary int) (string, error) {
+	if run.RoleModes.Builder != workflow.RoleModeExecutor {
+		return "", nil
+	}
+	executors := filepath.Join(runDir, "executors")
+	scope := filepath.Join(executors, executorScope(run.ExecutorSelection))
+	sessions := filepath.Join(scope, "sessions")
+	for _, dir := range []string{executors, scope, sessions} {
+		if err := checkPrivateDir(dir); errors.Is(err, os.ErrNotExist) {
+			if run.BuilderSession == nil {
+				return "", nil
+			}
+			return "", errors.New("the paused Builder session environment is missing")
+		} else if err != nil {
+			return "", err
+		}
+	}
+	entries, err := os.ReadDir(sessions)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		seq, valid := workflow.ParseSessionEnvID(entry.Name())
+		if !valid || !entry.IsDir() || seq >= boundary {
+			return entry.Name(), nil
+		}
+		if err := checkPrivateDir(filepath.Join(sessions, entry.Name())); err != nil {
+			return "", err
+		}
+	}
+	if run.BuilderSession != nil {
+		if err := checkPrivateDir(filepath.Join(sessions, run.BuilderSession.EnvID)); err != nil {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
 // AssessRecovery reads the abandoned run under the caller's run lock.
 func (s *Store) AssessRecovery(ctx context.Context, runID string) (RunMetadata, RecoveryAssessment, error) {
 	dir, err := s.existingRunPath(runID)
@@ -286,6 +326,7 @@ func (s *Store) AssessRecovery(ctx context.Context, runID string) (RunMetadata, 
 	b := run.PreResumeBoundary
 	a := RecoveryAssessment{
 		RunID: runID, Status: run.Status, Boundary: b, NextStepSeq: run.NextStepSeq, NextVerifySeq: run.NextVerifySeq,
+		NextSessionEnvSeq:          run.NextSessionEnvSeq,
 		ProcessDetectionScope:      "inherited_exec_lock",
 		ProcessDetectionLimitation: "A detached descendant that closes inherited descriptors (including FD_CLOEXEC across exec) and leaves the process group via setsid can survive undetected. Absence requires OS-level containment.",
 		BlockingReasons:            []string{},
@@ -313,6 +354,14 @@ func (s *Store) AssessRecovery(ctx context.Context, runID string) (RunMetadata, 
 	if b.Active {
 		if b.BoundaryStepSeq != run.NextStepSeq {
 			block("step_cursor_changed")
+		}
+		if b.BoundarySessionEnvSeq != run.NextSessionEnvSeq {
+			block("session_environment_cursor_changed")
+		}
+		if name, err := postBoundarySessionEnv(dir, run, b.BoundarySessionEnvSeq); err != nil {
+			blockWithError("session_environment_scan_failed", err)
+		} else if name != "" {
+			block("post_boundary_session_environment:" + name)
 		}
 		if b.BoundaryVerifySeq != run.NextVerifySeq {
 			block("verification_cursor_changed")

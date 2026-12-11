@@ -26,6 +26,8 @@ type Capabilities struct {
 	InterruptedTurnRecovery bool `json:"interrupted_turn_recovery"`
 	StreamingEvents         bool `json:"streaming_events"`
 	PausedLimit             bool `json:"paused_limit"` // Reports an execution paused by a usage limit.
+	SystemInstruction       bool `json:"system_instruction"`
+	ManagedRules            bool `json:"managed_rules"`
 	ManagedSkills           bool `json:"managed_skills"`
 	ManagedMCP              bool `json:"managed_mcp"`
 }
@@ -40,7 +42,7 @@ type SecurityBoundary struct {
 }
 
 type ExecutionDirs struct {
-	InstanceConfigDir string // Configuration shared by executions of this instance.
+	InstanceConfigDir string // Immutable configuration snapshot shared by executions of this run.
 	SessionDataDir    string // Session data retained across executions and resumes.
 	StepArtifactDir   string // Private artifacts for a single invocation.
 }
@@ -56,6 +58,7 @@ const (
 type SessionRef struct {
 	Executor     string        `json:"executor"`
 	SessionID    string        `json:"session_id"`
+	EnvID        string        `json:"env_id,omitempty"` // Assigned by the Host.
 	Action       SessionAction `json:"action"`
 	RecoveryKind string        `json:"recovery_kind,omitempty"`
 	RecoveryKey  string        `json:"recovery_key,omitempty"`
@@ -90,10 +93,16 @@ type PreflightRequest struct {
 // ManagedResources describes the resources pinned to a run. SkillDigests
 // maps slash-separated paths under SkillsDir to their hex SHA-256 digests.
 type ManagedResources struct {
-	SkillsDir      string
-	SkillDigests   map[string]string
-	MCPEnabled     bool
-	MCPServerNames []string
+	InstructionsFile   string
+	InstructionsDigest string
+	RulesDir           string
+	RuleDigests        map[string]string
+	SkillsDir          string
+	SkillDigests       map[string]string
+	MCPEnabled         bool
+	MCPServerNames     []string
+	MCPFile            string
+	MCPDigest          string
 }
 
 type ExecuteRequest struct {

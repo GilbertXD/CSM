@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/executor/builtins"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -207,8 +208,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 11 ||
-		version.GraphVersion != "csm-m01.3-v1" || version.SkillProtocolVersion != "m01.3" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 12 ||
+		version.GraphVersion != "csm-m01.4-v1" || version.SkillProtocolVersion != "m01.4" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -326,7 +327,7 @@ func buildCSM(t *testing.T) string {
 	return binary
 }
 
-func buildCEPPPackage(t *testing.T) string {
+func buildCEPPPackage(t *testing.T, ldflags ...string) string {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "fixture")
 	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o700); err != nil {
@@ -334,7 +335,8 @@ func buildCEPPPackage(t *testing.T) string {
 	}
 	const entry = "bin/test-plugin"
 	path := filepath.Join(root, entry)
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", path, ".")
+	args := append([]string{"build", "-o", path}, ldflags...)
+	build := exec.CommandContext(t.Context(), "go", append(args, ".")...)
 	build.Dir = "../executor/pluginhost/testdata/testplugin"
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build standalone CEPP plugin: %v\n%s", err, output)
@@ -344,7 +346,7 @@ func buildCEPPPackage(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("read fixture metadata: %v\n%s", err, raw)
 	}
-	manifest := pluginhost.Manifest{SchemaVersion: 1, Entry: entry}
+	manifest := pluginhost.Manifest{SchemaVersion: 2, Entry: entry}
 	if err := json.Unmarshal(raw, &manifest.PluginMetadata); err != nil {
 		t.Fatal(err)
 	}
@@ -355,6 +357,122 @@ func buildCEPPPackage(t *testing.T) string {
 	}
 	writeWorktreeFixtureFile(t, filepath.Join(root, "plugin.json"), string(data))
 	return root
+}
+
+func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
+	binary := buildCSM(t)
+	source := buildCEPPPackage(t, "-ldflags", "-X main.fixtureProfile=native")
+	t.Setenv("HOME", t.TempDir())
+	useEmptyCLIConfig(t)
+	plugins := filepath.Join(t.TempDir(), "plugins")
+	t.Setenv("CSM_PLUGINS_DIR", plugins)
+	var installed pluginInfo
+	runProcessDiscovery(t, binary, 0, &installed, "plugins", "install", "--from", source)
+	if !installed.Valid || installed.Manifest.Simulated {
+		t.Fatalf("expected a non-simulated CEPP fixture: %+v", installed)
+	}
+	name := installed.Name
+	auth := []string{"--auth-mode", "native_ambient"}
+	var readiness verifiedReadiness
+	runProcessDiscovery(t, binary, 0, &readiness, append([]string{"executors", "check", name}, auth...)...)
+	if readiness.LiveAuthVerified || readiness.Verification != nil || readiness.VerificationStatus.Status != "missing" {
+		t.Fatalf("default readiness claimed verification: %+v", readiness)
+	}
+
+	runFlags := append([]string{"--builder-mode", "executor", "--builder-executor", name,
+		"--workspace", t.TempDir(), "--workspace-mode", "direct"}, auth...)
+	start := func(run processRun, args ...string) (workflow.RunResult, int) {
+		t.Helper()
+		flags := append([]string{"run", "--run-id", run.id, "--task", "Implement the fixture change"}, args...)
+		return executeWorkflowWithPrefix(t, binary, "[CSM] ", flags...)
+	}
+	run := newProcessRun(t, binary)
+	result, code := start(run, runFlags...)
+	assertRejectedRun(t, result, code, "executor_unverified_environment")
+	run = newProcessRun(t, binary)
+	override := append(slices.Clone(runFlags), "--planner-mode=external", "--allow-unverified-env")
+	pausedOverride, code := start(run, override...)
+	assertProcessPause(t, pausedOverride, code, workflow.InterruptPlanRequired, 1, 0)
+	var meta storage.RunMetadata
+	if err := json.Unmarshal(readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json")), &meta); err != nil || !meta.BuilderEnvironment.AllowUnverified {
+		t.Fatalf("verification override was not pinned: %+v, %v", meta.BuilderEnvironment, err)
+	}
+
+	var offline acceptance.Report
+	runProcessDiscovery(t, binary, 1, &offline, append([]string{"executors", "verify", name}, auth...)...)
+	if offline.Mode != registry.VerificationOffline || len(offline.Gates) != 8 || offline.Summary.OK ||
+		offline.Summary.LiveAuthVerified || len(offline.Summary.UnverifiedGates) == 0 {
+		t.Fatalf("offline verification approved unverified runtime gates: %+v", offline)
+	}
+	run = newProcessRun(t, binary)
+	result, code = start(run, runFlags...)
+	assertRejectedRun(t, result, code, "executor_unverified_environment")
+
+	var live acceptance.Report
+	runProcessDiscovery(t, binary, 0, &live, append([]string{"executors", "verify", name, "--mode", "live"}, auth...)...)
+	if live.Mode != registry.VerificationLive || !live.Summary.OK || !live.Summary.LiveAuthVerified ||
+		len(live.Summary.PassedGates) != 8 || len(live.Auth.HostObservedEvidence) == 0 ||
+		live.Auth.Level != registry.AuthVerifyLivePassed {
+		t.Fatalf("live verification lacks Host evidence: %+v", live)
+	}
+	recordDir := filepath.Join(plugins, ".verifications")
+	assertExecutorFileMode(t, recordDir, 0o700)
+	assertExecutorFileMode(t, filepath.Join(recordDir, name+".json"), 0o600)
+	runProcessDiscovery(t, binary, 0, &readiness, append([]string{"executors", "check", name}, auth...)...)
+	if readiness.LiveAuthVerified || readiness.VerificationStatus.Status != "valid" || !readiness.VerificationStatus.LiveAuthVerified {
+		t.Fatalf("local readiness should only report live evidence in the saved binding: %+v", readiness)
+	}
+	var inspection executorInspection
+	runProcessDiscovery(t, binary, 0, &inspection, "executors", "inspect", name, "--auth-mode", "none")
+	if inspection.VerificationStatus.Status != "stale" {
+		t.Fatalf("changed auth mode should stale the record: %+v", inspection.VerificationStatus)
+	}
+	runProcessDiscovery(t, binary, 0, &inspection, append([]string{"executors", "inspect", name,
+		"--executor-config", `{"scenario":"worktree_edit"}`}, auth...)...)
+	if inspection.VerificationStatus.Status != "stale" {
+		t.Fatalf("changed executor config should stale the record: %+v", inspection.VerificationStatus)
+	}
+
+	instructions := writeResponseFile(t, "Run-layer instructions")
+	rules, skills := t.TempDir(), t.TempDir()
+	writeWorktreeFixtureFile(t, filepath.Join(rules, "rules.md"), "Run-layer rule")
+	if err := os.Mkdir(filepath.Join(skills, "run-skill"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeWorktreeFixtureFile(t, filepath.Join(skills, "run-skill", "SKILL.md"), "---\nname: run-skill\ndescription: Run layer skill\n---\nRun-layer skill\n")
+	mcp := writeResponseFile(t, `{"schema_version":1,"servers":{"run-fixture":{"transport":"stdio","command":"run-fixture"}}}`)
+	run = newProcessRun(t, binary)
+	paused, code := start(run, append(slices.Clone(runFlags), "--planner-mode=external", "--require-live-verified",
+		"--run-instructions-file", instructions, "--run-rules-dir", rules, "--run-skills-dir", skills, "--run-mcp-file", mcp)...)
+	assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
+	meta = storage.RunMetadata{}
+	if err := json.Unmarshal(readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json")), &meta); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := meta.BuilderResources
+	if !meta.BuilderEnvironment.RequireLiveVerified || meta.ExecutorSelection.BuilderInstance != "" || snapshot.AssemblyDigest == "" ||
+		len(snapshot.RuleDigests) != 1 || len(snapshot.SkillDigests) != 1 || !snapshot.MCPEnabled ||
+		!bytes.Contains(readExecutorFile(t, snapshot.InstructionsFile), []byte("Run-layer instructions")) {
+		t.Fatalf("run-only assembly was not pinned: %+v", snapshot)
+	}
+	if err := os.Remove(instructions); err != nil {
+		t.Fatal(err)
+	}
+	built, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", run.resumeArgs(paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
+	assertProcessTerminal(t, built, code, 0, workflow.StatusCompleted)
+
+	instances := filepath.Join(t.TempDir(), "instances")
+	runProcessDiscovery(t, binary, 0, new(map[string]any), append([]string{"instances", "create", "--name", "verified", "--executor", name,
+		"--instances-dir", instances, "--system-instruction", "Persistent prompt"}, auth...)...)
+	var checked verifiedReadiness
+	runProcessDiscovery(t, binary, 0, &checked, "instances", "check", "verified", "--instances-dir", instances, "--live-auth")
+	if !checked.LiveAuthVerified || checked.Verification == nil || checked.VerificationStatus.Status != "valid" {
+		t.Fatalf("explicit instance live check did not report Host evidence: %+v", checked)
+	}
+	run = newProcessRun(t, binary)
+	result, code = start(run, "--builder-instance", "verified", "--instances-dir", instances, "--workspace", t.TempDir(),
+		"--workspace-mode", "direct", "--auth-mode", "none")
+	assertRejectedRun(t, result, code, "invalid_arguments")
 }
 
 func TestCEPPProductionWorkflow(t *testing.T) {
@@ -404,7 +522,7 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 		Executors             []string `json:"executors"`
 	}
 	runProcessDiscovery(t, binary, 0, &version, "version")
-	if version.PluginProtocolVersion != "cepp/v1" || version.DefaultPluginsDir != filepath.Join(os.Getenv("HOME"), ".csm", "plugins") ||
+	if version.PluginProtocolVersion != "cepp/v2" || version.DefaultPluginsDir != filepath.Join(os.Getenv("HOME"), ".csm", "plugins") ||
 		!slices.Equal(version.Executors, []string{"fake", installed.Name}) {
 		t.Fatalf("version discovery: %+v", version)
 	}
@@ -469,7 +587,7 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 			status.BuilderCLIVersion.BinaryPath == status.BuilderPlugin.BinaryPath {
 			t.Fatalf("independent plugin and CLI pins missing: %+v", status)
 		}
-		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.4-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -685,8 +803,8 @@ func TestCleanCoreProductionBinary(t *testing.T) {
 		Executors            []string `json:"executors"`
 	}
 	runProcessDiscovery(t, binary, 0, &version, "version")
-	if version.StorageSchemaVersion != 11 || version.GraphVersion != "csm-m01.3-v1" ||
-		version.SkillProtocolVersion != "m01.3" || !slices.Equal(version.Executors, []string{"fake"}) {
+	if version.StorageSchemaVersion != 12 || version.GraphVersion != "csm-m01.4-v1" ||
+		version.SkillProtocolVersion != "m01.4" || !slices.Equal(version.Executors, []string{"fake"}) {
 		t.Fatalf("unexpected production version: %+v", version)
 	}
 	var listed struct {
@@ -996,15 +1114,15 @@ func TestCrossProcessP2(t *testing.T) {
 			{"checkpoint", "checkpoint.bin", "", "tampered", "checkpoint.bin SHA-256"},
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
 			{"storage schema", "run.json", currentSchema, nextSchema, "storage schema version"},
-			{"graph version", "run.json", `"graph_version": "csm-m01.3-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", currentSchema, `"storage_schema_version": 1`, "storage schema version 1 (expected 11)"},
-			{"P3 storage schema", "run.json", currentSchema, `"storage_schema_version": 2`, "storage schema version 2 (expected 11)"},
-			{"P4 storage schema", "run.json", currentSchema, `"storage_schema_version": 3`, "storage schema version 3 (expected 11)"},
-			{"P5 storage schema", "run.json", currentSchema, `"storage_schema_version": 4`, "storage schema version 4 (expected 11)"},
-			{"P6.5 storage schema", "run.json", currentSchema, `"storage_schema_version": 5`, "storage schema version 5 (expected 11)"},
-			{"M01.2 storage schema", "run.json", currentSchema, `"storage_schema_version": 10`, "storage schema version 10 (expected 11)"},
-			{"P3 graph version", "run.json", `"graph_version": "csm-m01.3-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-m01.3-v1")`},
-			{"P2 graph version", "run.json", `"graph_version": "csm-m01.3-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-m01.3-v1")`},
+			{"graph version", "run.json", `"graph_version": "csm-m01.4-v1"`, `"graph_version": "other-graph"`, "graph version"},
+			{"P2 storage schema", "run.json", currentSchema, `"storage_schema_version": 1`, "storage schema version 1 (expected 12)"},
+			{"P3 storage schema", "run.json", currentSchema, `"storage_schema_version": 2`, "storage schema version 2 (expected 12)"},
+			{"P4 storage schema", "run.json", currentSchema, `"storage_schema_version": 3`, "storage schema version 3 (expected 12)"},
+			{"P5 storage schema", "run.json", currentSchema, `"storage_schema_version": 4`, "storage schema version 4 (expected 12)"},
+			{"P6.5 storage schema", "run.json", currentSchema, `"storage_schema_version": 5`, "storage schema version 5 (expected 12)"},
+			{"M01.2 storage schema", "run.json", currentSchema, `"storage_schema_version": 10`, "storage schema version 10 (expected 12)"},
+			{"P3 graph version", "run.json", `"graph_version": "csm-m01.4-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-m01.4-v1")`},
+			{"P2 graph version", "run.json", `"graph_version": "csm-m01.4-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-m01.4-v1")`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
@@ -1465,7 +1583,7 @@ func TestCrossProcessP3(t *testing.T) {
 		run.checkFiles(t, before)
 
 		instance := filepath.Join(run.stateDir, run.id, "executors", "fake")
-		sessionDir := filepath.Join(instance, "sessions")
+		sessionDir := filepath.Join(instance, "sessions", session.EnvID)
 		for _, dir := range []string{filepath.Join(instance, "config"), sessionDir} {
 			assertExecutorFileMode(t, dir, 0o700)
 		}
@@ -1483,7 +1601,7 @@ func TestCrossProcessP3(t *testing.T) {
 		assertProcessPause(t, second, code, workflow.InterruptReviewRequired, 1, 2)
 		stepTwo := assertExecutorBuild(t, second, run, "step-002-fake", workflow.ExecutionModeReviewRework)
 		assertIntent(t, run, workspace, stepTwo, "step-002-fake", 2, workflow.ExecutionModeReviewRework, workflow.SessionActionContinue, secret)
-		if second.State.BuilderSession.SessionID != session.SessionID ||
+		if second.State.BuilderSession.SessionID != session.SessionID || second.State.BuilderSession.EnvID != session.EnvID ||
 			second.State.BuilderSession.Action != workflow.SessionActionContinue ||
 			!bytes.Contains(readExecutorFile(t, filepath.Join(stepTwo, "result.json")), []byte("Persisted prompt SHA-256: "+savedSession.PromptDigest)) {
 			t.Fatalf("explicit continuation did not use the persisted session: %+v", second.State.BuilderSession)
@@ -1498,10 +1616,10 @@ func TestCrossProcessP3(t *testing.T) {
 		stepThree := assertExecutorBuild(t, third, run, "step-003-fake", workflow.ExecutionModeReviewRework)
 		assertIntent(t, run, workspace, stepThree, "step-003-fake", 3, workflow.ExecutionModeReviewRework, workflow.SessionActionNew, secret)
 		newSession := third.State.BuilderSession
-		if newSession.Action != workflow.SessionActionNew || newSession.SessionID == session.SessionID {
+		if newSession.Action != workflow.SessionActionNew || newSession.SessionID == session.SessionID || newSession.EnvID == session.EnvID {
 			t.Fatalf("default rework did not start a fresh session: %+v", newSession)
 		}
-		assertExecutorFileMode(t, filepath.Join(sessionDir, newSession.SessionID+".json"), 0o600)
+		assertExecutorFileMode(t, filepath.Join(instance, "sessions", newSession.EnvID, newSession.SessionID+".json"), 0o600)
 		assertExecutorFileMode(t, savedSessionFile, 0o600)
 		if !reflect.DeepEqual(firstFiles, readExecutorArtifacts(t, stepOne)) {
 			t.Fatal("rework changed the first step's artifacts")
@@ -1527,7 +1645,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 11 || metadata.GraphVersion != "csm-m01.3-v1" {
+			metadata.StorageSchemaVersion != 12 || metadata.GraphVersion != "csm-m01.4-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -1706,11 +1824,16 @@ func assertIntent(t *testing.T, run processRun, workspace, dir, id string, seq i
 		Workspace     string                 `json:"workspace"`
 		ExecutionMode workflow.ExecutionMode `json:"execution_mode"`
 		SessionAction workflow.SessionAction `json:"session_action"`
+		SessionEnvID  string                 `json:"session_env_id"`
 		CreatedAt     time.Time              `json:"created_at"`
 	}
 	if err := json.Unmarshal(data, &intent); err != nil {
 		t.Fatal(err)
 	}
+	if _, ok := workflow.ParseSessionEnvID(intent.SessionEnvID); !ok {
+		t.Fatalf("invalid session environment in intent: %+v", intent)
+	}
+	assertExecutorFileMode(t, filepath.Join(dir, "tmp"), 0o700)
 	if intent.RunID != run.id || intent.StepID != id || intent.StepSeq != seq || intent.Executor != "fake" ||
 		intent.Workspace != workspace || intent.ExecutionMode != mode || intent.SessionAction != action ||
 		intent.CreatedAt.IsZero() || secret != "" && bytes.Contains(data, []byte(secret)) ||
@@ -1727,6 +1850,15 @@ func readExecutorArtifacts(t *testing.T, dir string) map[string][]byte {
 	}
 	files := make(map[string][]byte, len(entries))
 	for _, entry := range entries {
+		if entry.Name() == "tmp" && entry.IsDir() {
+			path := filepath.Join(dir, entry.Name())
+			assertExecutorFileMode(t, path, 0o700)
+			contents, err := os.ReadDir(path)
+			if err != nil || len(contents) != 0 {
+				t.Fatalf("expected empty Fake Executor temp directory: %v, %v", contents, err)
+			}
+			continue
+		}
 		files[entry.Name()] = readExecutorFile(t, filepath.Join(dir, entry.Name()))
 	}
 	return files
@@ -1847,7 +1979,7 @@ func TestCrossProcessP4(t *testing.T) {
 				status.ExecutorSelection.BuilderInstance != cfg.Stub.InstanceName || status.BuilderPolicy == nil || status.BuilderPolicy.Model != cfg.DefaultModel || status.BuilderPolicy.Effort != cfg.DefaultEffort {
 				t.Fatalf("persisted config did not round-trip (exit %d): %+v", code, status)
 			}
-			session := filepath.Join(run.stateDir, run.id, "executors", cfg.Stub.InstanceName, "sessions")
+			session := filepath.Join(run.stateDir, run.id, "executors", cfg.Stub.InstanceName, "sessions", first.State.BuilderSession.EnvID)
 			if missingSession {
 				if err := os.Remove(filepath.Join(session, "session")); err != nil {
 					t.Fatal(err)
@@ -1860,9 +1992,9 @@ func TestCrossProcessP4(t *testing.T) {
 				assertProcessTerminal(t, next, code, 1, workflow.StatusFailed)
 				if next.State.BuildResult != nil || next.Error == nil || next.Error.Code != "execution_error" || next.Error.Diagnostics == nil ||
 					next.Error.Diagnostics.ExitCode != 44 || next.Error.Diagnostics.StepID != "step-002-stub" ||
-					next.Error.Diagnostics.StderrLog == "" || next.Error.Diagnostics.OutputFile == "" ||
+					next.Error.Diagnostics.StderrLog == "" || next.Error.Diagnostics.OutputFile != "" ||
 					!strings.Contains(next.Error.Diagnostics.StderrTail, "[REDACTED]") ||
-					strings.Contains(next.Error.Diagnostics.StderrTail, "csm-p4-offline-api-key") {
+					strings.Contains(next.Error.Diagnostics.StderrTail, "csm-p4-desktop-auth-fixture") {
 					t.Fatalf("resume diagnostics were lost: %+v", next)
 				}
 				if _, err := os.Stat(filepath.Join(session, "session")); !errors.Is(err, os.ErrNotExist) {
@@ -1894,7 +2026,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 11 || meta.GraphVersion != "csm-m01.3-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 12 || meta.GraphVersion != "csm-m01.4-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Stub metadata or leaked credentials")
 			}
@@ -1951,7 +2083,15 @@ func TestCLIControlledStubProcess(t *testing.T) {
 			t.Fatalf("incorrect session ID: %q", id)
 		}
 		if _, err := os.Stat(session); err != nil {
-			os.Stderr.WriteString("session is missing: " + os.Getenv("STUB_API_KEY") + "\n")
+			var auth struct {
+				Tokens struct {
+					AccessToken string `json:"access_token"`
+				} `json:"tokens"`
+			}
+			if err := json.Unmarshal(readExecutorFile(t, filepath.Join(home, "auth.json")), &auth); err != nil || auth.Tokens.AccessToken == "" {
+				t.Fatalf("missing staged auth secret: %v", err)
+			}
+			os.Stderr.WriteString("session is missing: " + auth.Tokens.AccessToken + "\n")
 			os.Exit(44)
 		}
 	} else if err := os.WriteFile(session, []byte("persisted"), 0o600); err != nil {
@@ -2124,7 +2264,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	if stubInfo.Name != "stub" || stubInfo.Simulated || !stubInfo.Binary.Available || stubInfo.Roles != nil ||
 		stubInfo.Binary.ResolvedPath != binary || stubInfo.Binary.Source != "config" ||
 		!slices.Equal(stubInfo.VersionSupport.VerifiedVersions, []string{"1.0.0"}) ||
-		!auth.LocalPrerequisitesMet || !auth.EnvAPIKeySet || !auth.AuthFilePresent || auth.AuthFilePath != authFile ||
+		!auth.LocalPrerequisitesMet || auth.ResolvedMode != registry.AuthFile || auth.EnvAPIKeySet || !auth.AuthFilePresent || auth.AuthFilePath != authFile ||
 		auth.LiveAuthVerified || !strings.Contains(auth.Note, "token validity") ||
 		stubInfo.SecurityBoundaryDefaults.ApprovalMode != "never" ||
 		!slices.Contains(stubInfo.SupportedConfigKeys, "stub.proxy.https_proxy") ||
@@ -2163,7 +2303,7 @@ func TestCLIExecutorDiscovery(t *testing.T) {
 	}
 	readDiscoveryWithRegistry(t, reg, 0, &instanceInfo, "instances", "inspect", "fixture", "--instances-dir", instances)
 	if instanceInfo.Binary.ResolvedPath != binary || !reflect.DeepEqual(instanceInfo.VersionSupport, stubInfo.VersionSupport) ||
-		instanceInfo.SchemaVersion != 2 || instanceInfo.Roles != nil {
+		instanceInfo.SchemaVersion != 3 || instanceInfo.Roles != nil {
 		t.Fatalf("instance inspect response: %+v", instanceInfo)
 	}
 	var instancesList struct {
@@ -2241,7 +2381,7 @@ func TestCLIExecutorReadiness(t *testing.T) {
 		},
 		{
 			name: "missing_binary_and_credentials", code: 1,
-			args:   []string{"stub", stubRunConfigArg(t, binary+".missing")},
+			args:   []string{"stub", stubRunConfigArg(t, binary+".missing"), "--auth-mode", "env_var", "--auth-env-var", "STUB_API_KEY"},
 			failed: []string{"binary", "auth_prerequisites"}, skipped: []string{"cli_version", "preflight"},
 		},
 		{
@@ -2261,7 +2401,7 @@ func TestCLIExecutorReadiness(t *testing.T) {
 		},
 		{
 			name: "explicit_preflight", code: 1,
-			args:   []string{"stub", executorConfigArg(t, map[string]any{"binary_path": binary, "auth_source": authFile, "preflight_enabled": true}), "--workspace", workspace},
+			args:   []string{"stub", executorConfigArg(t, map[string]any{"binary_path": binary, "auth_source": authFile, "preflight_enabled": true}), "--workspace", workspace, "--preflight"},
 			failed: []string{"preflight"}, workspace: true,
 		},
 	} {
@@ -2666,7 +2806,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	t.Setenv("CSM_CONFIG", "")
 	root := t.TempDir()
 	t.Setenv("CSM_STATE_DIR", root)
-	store, err := storage.New(root, "csm-m01.3-v1")
+	store, err := storage.New(root, "csm-m01.4-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2764,7 +2904,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 11 || item.GraphVersion != "csm-m01.3-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 12 || item.GraphVersion != "csm-m01.4-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -2830,7 +2970,7 @@ func assertLegacyRunRejected(t *testing.T, run processRun, interruptID string, s
 			runProcessDiscovery(t, run.binary, 1, &failure, args...)
 		}
 		if failure.Error == nil || failure.Error.Code != "invalid_run_state" ||
-			!strings.Contains(failure.Error.Message, fmt.Sprintf("storage schema version %d (expected 11)", schema)) {
+			!strings.Contains(failure.Error.Message, fmt.Sprintf("storage schema version %d (expected 12)", schema)) {
 			t.Fatalf("csm %v returned %+v", args, failure.Error)
 		}
 	}
@@ -2948,11 +3088,13 @@ func dummyRegistration(t *testing.T) registry.Registration {
 	}
 	return registry.Registration{
 		Name: "dummy", Simulated: true, Summary: "Runs a test agent.",
-		ConfigSchema:   map[string]string{"label": "fixture label"},
-		DefaultConfig:  func() json.RawMessage { return json.RawMessage(`{"label":"default"}`) },
-		ValidateConfig: validate,
-		VersionSupport: support,
-		ProbeVersion:   probe,
+		EnvironmentContract: registry.EnvironmentContract{StandardProfile: "csm-isolated-v1", Mechanism: registry.IsolationBuiltinSimulated},
+		AuthContract:        registry.AuthContract{DefaultMode: registry.AuthNone, SupportedModes: []registry.AuthMode{registry.AuthNone, registry.AuthEnvVar}},
+		ConfigSchema:        map[string]string{"label": "fixture label"},
+		DefaultConfig:       func() json.RawMessage { return json.RawMessage(`{"label":"default"}`) },
+		ValidateConfig:      validate,
+		VersionSupport:      support,
+		ProbeVersion:        probe,
 		InspectLocal: func(raw json.RawMessage, _ registry.AuthSelector) registry.LocalInspection {
 			return registry.LocalInspection{
 				Binary:            registry.BinaryInfo{Available: true, Source: "built_in"},
@@ -2974,7 +3116,7 @@ func dummyRegistration(t *testing.T) registry.Registration {
 			return report
 		},
 		Build: func(raw json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
-			if opts.InstanceName != "fixture" || opts.Auth.EnvVar != "CSM_FIXTURE_AUTH" {
+			if opts.InstanceName != "fixture" || opts.Auth.EnvVar != "FIXTURE_AUTH" {
 				t.Fatalf("lost instance selection or auth reference: %+v", opts)
 			}
 			var doc configuration
@@ -3045,7 +3187,7 @@ func TestCLIInjectedRegistryEndToEnd(t *testing.T) {
 
 	var created map[string]string
 	call(0, &created, "instances", "create", "--name", "fixture", "--executor", "dummy", "--model", "instance-model",
-		"--auth-env-var", "CSM_FIXTURE_AUTH", "--executor-config", `{"label":"instance"}`)
+		"--auth-mode", "env_var", "--auth-env-var", "FIXTURE_AUTH", "--executor-config", `{"label":"instance"}`)
 	if created["name"] != "fixture" {
 		t.Fatalf("incorrect create result: %v", created)
 	}
@@ -3144,7 +3286,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		{[]string{"--sandbox-mode", "danger-full-access"}, "policy_unsupported"},
 		{[]string{"--network-access"}, "policy_unsupported"},
 		{[]string{"--approval-mode", "on-request"}, "policy_unsupported"},
-		{[]string{"--mcp-enabled"}, "policy_unsupported"},
+		{[]string{"--mcp-enabled"}, "instance_create"},
 		{[]string{"--executor-config", `{"proxy":{"https_proxy":"https://secret:discovery-proxy-secret@proxy.invalid"}}`}, "invalid_config"},
 	} {
 		args := append([]string{"instances", "create", "--name", "dev", "--executor", "stub", "--instances-dir", root}, tc.flag...)
@@ -3198,7 +3340,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runs, err := storage.New(state, "csm-m01.3-v1")
+	runs, err := storage.New(state, "csm-m01.4-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3361,7 +3503,7 @@ func createManagedStubInstance(t *testing.T, cli, name, variant string) {
 	} else {
 		auth, https, model = "BETA_AUTH_VAR", "http://beta.invalid", "beta-model"
 	}
-	args = append(args, "--auth-env-var", auth, "--model", model, executorConfigArg(t, map[string]any{
+	args = append(args, "--auth-mode", "env_var", "--auth-env-var", auth, "--model", model, executorConfigArg(t, map[string]any{
 		"binary_path": binary, "preflight_enabled": false,
 		"proxy": map[string]string{"http_proxy": "http://" + variant + ".invalid", "https_proxy": https},
 	}))
@@ -3825,7 +3967,7 @@ func testWorktreeBuilderGitViolation(t *testing.T, binary string) {
 				!slices.Equal(got.Trace.NodeSequence, []string{"planner", "builder"}) || got.State.CodeCheckpoint != nil {
 				t.Fatalf("Builder Git operation entered the checkpoint chain: %+v", got)
 			}
-			store, err := storage.New(run.stateDir, "csm-m01.3-v1")
+			store, err := storage.New(run.stateDir, "csm-m01.4-v1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4093,7 +4235,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 		aborted, code := run.resume(t, paused.Interrupt.InterruptID, "--abort", "--reason=user abandoned")
 		assertProcessTerminal(t, aborted, code, 2, workflow.StatusAborted)
 
-		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.4-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4158,7 +4300,7 @@ func testWorktreeCleanup(t *testing.T, binary string) {
 			t.Fatalf("status failed: %+v", status)
 		}
 		spec := status.WorkspaceSpec
-		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.4-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4964,7 +5106,7 @@ func initCommandGoRepo(t *testing.T) string {
 
 func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 	t.Helper()
-	store, err := storage.New(run.stateDir, "csm-m01.3-v1")
+	store, err := storage.New(run.stateDir, "csm-m01.4-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4973,7 +5115,7 @@ func startP7bDelivery(t *testing.T, run processRun) *worktreeCodeManager {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lock.Close() })
-	snapshot, err := store.ValidateForResume(run.id, "csm-m01.3-v1")
+	snapshot, err := store.ValidateForResume(run.id, "csm-m01.4-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5214,7 +5356,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 		}
 		run.checkFiles(t, before)
 		release()
-		store, err := storage.New(run.stateDir, "csm-m01.3-v1")
+		store, err := storage.New(run.stateDir, "csm-m01.4-v1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5331,7 +5473,7 @@ func TestP7cRecoveryBoundaryHelper(t *testing.T) {
 		return
 	}
 	id := os.Getenv("CSM_TEST_RECOVERY_RUN_ID")
-	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), "csm-m01.3-v1")
+	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), "csm-m01.4-v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5340,7 +5482,7 @@ func TestP7cRecoveryBoundaryHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if _, err := store.ValidateForResume(id, "csm-m01.3-v1"); err != nil {
+	if _, err := store.ValidateForResume(id, "csm-m01.4-v1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.MarkRunning(id); err != nil {

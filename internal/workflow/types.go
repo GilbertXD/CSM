@@ -152,6 +152,7 @@ const (
 type SessionRef struct {
 	Executor     string        `json:"executor"`
 	SessionID    string        `json:"session_id"`
+	EnvID        string        `json:"env_id,omitempty"`
 	Action       SessionAction `json:"action"`
 	RecoveryKind string        `json:"recovery_kind,omitempty"`
 	RecoveryKey  string        `json:"recovery_key,omitempty"`
@@ -160,6 +161,7 @@ type SessionRef struct {
 type StepAllocation struct {
 	StepSeq           int
 	StepID            string
+	SessionEnvID      string
 	InstanceConfigDir string
 	SessionDataDir    string
 	StepArtifactDir   string
@@ -264,6 +266,12 @@ type CLIVersionSnapshot struct {
 	UnverifiedAllowed bool                         `json:"unverified_allowed"`
 }
 
+// EnvironmentVerification pins admission requirements for all Builder steps.
+type EnvironmentVerification struct {
+	AllowUnverified     bool `json:"allow_unverified,omitempty"`
+	RequireLiveVerified bool `json:"require_live_verified,omitempty"`
+}
+
 // PluginSnapshot pins the installed CEPP manifest and entry executable.
 type PluginSnapshot struct {
 	Name            string `json:"name"`
@@ -278,11 +286,17 @@ func (p PluginSnapshot) IsZero() bool { return p == (PluginSnapshot{}) }
 
 // ResourceSnapshot pins the managed resources copied into the run directory.
 type ResourceSnapshot struct {
-	SkillsDir      string            `json:"skills_dir,omitempty"`
-	SkillDigests   map[string]string `json:"skill_digests,omitempty"`
-	MCPEnabled     bool              `json:"mcp_enabled"`
-	MCPServerNames []string          `json:"mcp_server_names,omitempty"`
-	MCPDigest      string            `json:"mcp_digest,omitempty"`
+	AssemblyDigest     string            `json:"assembly_digest,omitempty"`
+	InstructionsFile   string            `json:"instructions_file,omitempty"`
+	InstructionsDigest string            `json:"instructions_digest,omitempty"`
+	RulesDir           string            `json:"rules_dir,omitempty"`
+	RuleDigests        map[string]string `json:"rule_digests,omitempty"`
+	MCPFile            string            `json:"mcp_file,omitempty"`
+	SkillsDir          string            `json:"skills_dir,omitempty"`
+	SkillDigests       map[string]string `json:"skill_digests,omitempty"`
+	MCPEnabled         bool              `json:"mcp_enabled"`
+	MCPServerNames     []string          `json:"mcp_server_names,omitempty"`
+	MCPDigest          string            `json:"mcp_digest,omitempty"`
 }
 
 type RoleModes struct {
@@ -534,10 +548,11 @@ type RunRequest struct {
 	// BuilderConfig is an adapter-validated, non-sensitive JSON object.
 	BuilderConfig json.RawMessage `json:"builder_config,omitempty"`
 	// CLI executor runs pin a version. In-process builders may omit the snapshot.
-	BuilderCLIVersion CLIVersionSnapshot `json:"builder_cli_version,omitzero"`
-	BuilderPlugin     PluginSnapshot     `json:"builder_plugin,omitzero"`
-	BuilderAuth       AuthSelector       `json:"builder_auth,omitzero"`
-	BuilderResources  ResourceSnapshot   `json:"builder_resources,omitzero"`
+	BuilderCLIVersion  CLIVersionSnapshot      `json:"builder_cli_version,omitzero"`
+	BuilderPlugin      PluginSnapshot          `json:"builder_plugin,omitzero"`
+	BuilderEnvironment EnvironmentVerification `json:"builder_environment,omitzero"`
+	BuilderAuth        AuthSelector            `json:"builder_auth,omitzero"`
+	BuilderResources   ResourceSnapshot        `json:"builder_resources,omitzero"`
 }
 
 const SimulatedRunDisclaimer = "This run simulates code development with mock agents."

@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor"
+
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/mockagent"
@@ -22,7 +24,7 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 11
+	StorageSchemaVersion = 12
 	metadataFile         = "run.json"
 	traceFile            = "trace.jsonl"
 	checkpointFile       = "checkpoint.bin"
@@ -74,49 +76,51 @@ type RunMetadata struct {
 	RecoveryTracePending []byte                         `json:"recovery_trace_pending,omitempty"`
 	CrashAborted         bool                           `json:"crash_aborted,omitempty"`
 
-	StorageSchemaVersion  int                         `json:"storage_schema_version"`
-	GraphVersion          string                      `json:"graph_version"`
-	RunID                 string                      `json:"run_id"`
-	TaskID                string                      `json:"task_id"`
-	Requirement           string                      `json:"requirement"`
-	Status                workflow.Status             `json:"status"`
-	Limits                workflow.RunLimits          `json:"limits"`
-	RoleModes             workflow.RoleModes          `json:"role_modes"`
-	ExecutorSelection     workflow.ExecutorSelection  `json:"executor_selection,omitzero"`
-	Workspace             string                      `json:"workspace,omitempty"`
-	WorkspaceSpec         workflow.WorkspaceSnapshot  `json:"workspace_spec,omitzero"`
-	CodeCheckpointsSHA256 string                      `json:"code_checkpoints_sha256,omitempty"`
-	LastCodeCheckpointID  string                      `json:"last_code_checkpoint_id,omitempty"`
-	ExpectedWorktreeHEAD  string                      `json:"expected_worktree_head,omitempty"`
-	Delivery              *workflow.DeliverySummary   `json:"delivery,omitempty"`
-	WorktreeCleanedAt     time.Time                   `json:"worktree_cleaned_at,omitzero"`
-	BuilderPolicy         workflow.BuilderPolicy      `json:"builder_policy,omitzero"`
-	BuilderConfig         json.RawMessage             `json:"builder_config,omitempty"`
-	BuilderCLIVersion     workflow.CLIVersionSnapshot `json:"builder_cli_version,omitzero"`
-	BuilderPlugin         workflow.PluginSnapshot     `json:"builder_plugin,omitzero"`
-	BuilderAuth           workflow.AuthSelector       `json:"builder_auth,omitzero"`
-	BuilderResources      workflow.ResourceSnapshot   `json:"builder_resources,omitzero"`
-	BuilderSnapshotSHA256 string                      `json:"builder_snapshot_sha256,omitempty"`
-	NextStepSeq           int                         `json:"next_step_seq,omitempty"`
-	BuilderSession        *workflow.SessionRef        `json:"builder_session,omitempty"`
-	LastStepID            string                      `json:"last_step_id,omitempty"`
-	ExecutorMode          string                      `json:"executor_mode"`
-	Simulated             bool                        `json:"simulated"`
-	Disclaimer            string                      `json:"disclaimer"`
-	MockConfig            mockagent.Config            `json:"mock_config"`
-	MockCursors           mockagent.Cursors           `json:"mock_cursors"`
-	CompletedSteps        int                         `json:"completed_steps"`
-	ResumeCount           int                         `json:"resume_count"`
-	PendingInterrupt      *workflow.PendingInterrupt  `json:"pending_interrupt"`
-	StateSnapshot         workflow.State              `json:"state_snapshot"`
-	Error                 *workflow.ErrorInfo         `json:"error"`
-	CheckpointSHA256      string                      `json:"checkpoint_sha256"`
-	TraceSHA256           string                      `json:"trace_sha256"`
-	TraceEventCount       int                         `json:"trace_event_count"`
-	TraceLastSequence     int                         `json:"trace_last_sequence"`
-	StartedAt             time.Time                   `json:"started_at"`
-	FinishedAt            time.Time                   `json:"finished_at"`
-	UpdatedAt             time.Time                   `json:"updated_at"`
+	StorageSchemaVersion  int                              `json:"storage_schema_version"`
+	GraphVersion          string                           `json:"graph_version"`
+	RunID                 string                           `json:"run_id"`
+	TaskID                string                           `json:"task_id"`
+	Requirement           string                           `json:"requirement"`
+	Status                workflow.Status                  `json:"status"`
+	Limits                workflow.RunLimits               `json:"limits"`
+	RoleModes             workflow.RoleModes               `json:"role_modes"`
+	ExecutorSelection     workflow.ExecutorSelection       `json:"executor_selection,omitzero"`
+	Workspace             string                           `json:"workspace,omitempty"`
+	WorkspaceSpec         workflow.WorkspaceSnapshot       `json:"workspace_spec,omitzero"`
+	CodeCheckpointsSHA256 string                           `json:"code_checkpoints_sha256,omitempty"`
+	LastCodeCheckpointID  string                           `json:"last_code_checkpoint_id,omitempty"`
+	ExpectedWorktreeHEAD  string                           `json:"expected_worktree_head,omitempty"`
+	Delivery              *workflow.DeliverySummary        `json:"delivery,omitempty"`
+	WorktreeCleanedAt     time.Time                        `json:"worktree_cleaned_at,omitzero"`
+	BuilderPolicy         workflow.BuilderPolicy           `json:"builder_policy,omitzero"`
+	BuilderConfig         json.RawMessage                  `json:"builder_config,omitempty"`
+	BuilderCLIVersion     workflow.CLIVersionSnapshot      `json:"builder_cli_version,omitzero"`
+	BuilderPlugin         workflow.PluginSnapshot          `json:"builder_plugin,omitzero"`
+	BuilderEnvironment    workflow.EnvironmentVerification `json:"builder_environment,omitzero"`
+	BuilderAuth           workflow.AuthSelector            `json:"builder_auth,omitzero"`
+	BuilderResources      workflow.ResourceSnapshot        `json:"builder_resources,omitzero"`
+	BuilderSnapshotSHA256 string                           `json:"builder_snapshot_sha256,omitempty"`
+	NextSessionEnvSeq     int                              `json:"next_session_env_seq,omitempty"`
+	NextStepSeq           int                              `json:"next_step_seq,omitempty"`
+	BuilderSession        *workflow.SessionRef             `json:"builder_session,omitempty"`
+	LastStepID            string                           `json:"last_step_id,omitempty"`
+	ExecutorMode          string                           `json:"executor_mode"`
+	Simulated             bool                             `json:"simulated"`
+	Disclaimer            string                           `json:"disclaimer"`
+	MockConfig            mockagent.Config                 `json:"mock_config"`
+	MockCursors           mockagent.Cursors                `json:"mock_cursors"`
+	CompletedSteps        int                              `json:"completed_steps"`
+	ResumeCount           int                              `json:"resume_count"`
+	PendingInterrupt      *workflow.PendingInterrupt       `json:"pending_interrupt"`
+	StateSnapshot         workflow.State                   `json:"state_snapshot"`
+	Error                 *workflow.ErrorInfo              `json:"error"`
+	CheckpointSHA256      string                           `json:"checkpoint_sha256"`
+	TraceSHA256           string                           `json:"trace_sha256"`
+	TraceEventCount       int                              `json:"trace_event_count"`
+	TraceLastSequence     int                              `json:"trace_last_sequence"`
+	StartedAt             time.Time                        `json:"started_at"`
+	FinishedAt            time.Time                        `json:"finished_at"`
+	UpdatedAt             time.Time                        `json:"updated_at"`
 
 	VerifierConfig      workflow.VerifierConfig          `json:"verifier_config,omitzero"`
 	NextVerifySeq       int                              `json:"next_verify_seq,omitempty"`
@@ -204,6 +208,7 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 		}
 		run.FailedAttempts = previous.FailedAttempts
 		run.NextStepSeq, run.LastStepID = previous.NextStepSeq, previous.LastStepID
+		run.NextSessionEnvSeq = previous.NextSessionEnvSeq
 		run.NextVerifySeq, run.LastVerification, run.VerificationHistory = previous.NextVerifySeq, previous.LastVerification, previous.VerificationHistory
 		// Code updates are published while the graph is running. A workflow
 		// snapshot must preserve the latest independently committed Git state.
@@ -232,6 +237,10 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 	}
 	if run.RoleModes.Builder == workflow.RoleModeExecutor && run.NextStepSeq == 0 {
 		run.NextStepSeq = 1
+		run.NextSessionEnvSeq = 1
+	}
+	if err := validateSessionMetadata(run); err != nil {
+		return err
 	}
 	if run.RoleModes.Verifier == workflow.RoleModeCommand && run.NextVerifySeq == 0 {
 		run.NextVerifySeq = 1
@@ -419,7 +428,7 @@ func (s *Store) MarkRunning(runID string) error {
 		return err
 	}
 	run.PreResumeBoundary = PreResumeBoundary{
-		Active: true, PriorPauseStatus: run.Status, UsageSHA256: usageSHA256, BoundaryStepSeq: run.NextStepSeq,
+		Active: true, PriorPauseStatus: run.Status, UsageSHA256: usageSHA256, BoundaryStepSeq: run.NextStepSeq, BoundarySessionEnvSeq: run.NextSessionEnvSeq,
 		BoundaryVerifySeq: run.NextVerifySeq, BoundaryCheckpointID: run.LastCodeCheckpointID,
 		BoundaryHead: run.ExpectedWorktreeHEAD, StartedAt: now, PauseSHA256: fingerprint,
 	}
@@ -445,6 +454,7 @@ type stepIntent struct {
 	Workspace     string                 `json:"workspace"`
 	ExecutionMode workflow.ExecutionMode `json:"execution_mode"`
 	SessionAction workflow.SessionAction `json:"session_action"`
+	SessionEnvID  string                 `json:"session_env_id"`
 	CreatedAt     time.Time              `json:"created_at"`
 }
 
@@ -487,16 +497,25 @@ func ensureExecutorConfigDir(configDir string) error {
 	return nil
 }
 
+func executorScope(selection workflow.ExecutorSelection) string {
+	if selection.BuilderInstance != "" {
+		return selection.BuilderInstance
+	}
+	return selection.Builder
+}
+
 func verifyRunResources(runDir string, run RunMetadata) error {
-	name := run.ExecutorSelection.BuilderInstance
-	if name == "" {
+	if run.RoleModes.Builder != workflow.RoleModeExecutor {
 		return nil
 	}
-	configDir := executorConfigDir(runDir, name)
+	configDir := executorConfigDir(runDir, executorScope(run.ExecutorSelection))
 	instanceDir := filepath.Dir(configDir)
-	for _, dir := range []string{filepath.Dir(instanceDir), instanceDir} {
+	for _, dir := range []string{filepath.Dir(instanceDir), instanceDir, configDir} {
 		if err := checkPrivateDir(dir); err != nil {
-			return fmt.Errorf("inspect instance snapshot: %w", err)
+			if errors.Is(err, os.ErrNotExist) && run.BuilderResources.IsZero() && run.ExecutorSelection.BuilderInstance == "" {
+				return nil
+			}
+			return fmt.Errorf("inspect executor snapshot: %w", err)
 		}
 	}
 	return instance.VerifySnapshot(configDir, instance.ResourceSnapshot(run.BuilderResources))
@@ -504,12 +523,12 @@ func verifyRunResources(runDir string, run RunMetadata) error {
 
 // AllocateStep reserves a step under the caller's held run lock.
 func (s *Store) AllocateStep(runID, executorName string, mode workflow.ExecutionMode) (StepAllocation, error) {
-	return s.AllocateStepForSession(runID, executorName, mode, "")
+	return s.AllocateStepForSession(runID, executorName, mode, "", "")
 }
 
 // AllocateStepForSession records the session action selected for this invocation.
 // The caller holds the run lock until execution and its final Commit complete.
-func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow.ExecutionMode, action workflow.SessionAction) (StepAllocation, error) {
+func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow.ExecutionMode, action workflow.SessionAction, targetEnvID string) (_ StepAllocation, allocErr error) {
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	if !registry.ValidName(executorName) {
@@ -548,35 +567,87 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 		return StepAllocation{}, err
 	}
 
-	artifactRoot := filepath.Join(dir, "artifacts")
-	instanceName := run.ExecutorSelection.BuilderInstance
-	if instanceName == "" {
-		instanceName = executorName
+	if run.NextSessionEnvSeq < 1 || run.NextSessionEnvSeq == math.MaxInt {
+		return StepAllocation{}, errors.New("session environment sequence is out of range")
 	}
-	configDir := executorConfigDir(dir, instanceName)
+	newSession := action == workflow.SessionActionNew
+	envID := targetEnvID
+	if newSession {
+		if envID != "" {
+			return StepAllocation{}, errors.New("new session cannot reuse a target environment")
+		}
+		envID = fmt.Sprintf("env-%03d", run.NextSessionEnvSeq)
+	} else {
+		seq, valid := workflow.ParseSessionEnvID(envID)
+		if !valid || seq >= run.NextSessionEnvSeq {
+			return StepAllocation{}, errors.New("continuation requires an allocated session environment ID")
+		}
+	}
+
+	artifactRoot := filepath.Join(dir, "artifacts")
+	configDir := executorConfigDir(dir, executorScope(run.ExecutorSelection))
 	instanceDir := filepath.Dir(configDir)
+	sessionsRoot := filepath.Join(instanceDir, "sessions")
 	stepID := fmt.Sprintf("step-%03d-%s", run.NextStepSeq, executorName)
 	allocation := StepAllocation{
-		StepSeq: run.NextStepSeq, StepID: stepID,
+		StepSeq: run.NextStepSeq, StepID: stepID, SessionEnvID: envID,
 		StepArtifactDir:   filepath.Join(artifactRoot, stepID),
 		InstanceConfigDir: configDir,
-		SessionDataDir:    filepath.Join(instanceDir, "sessions"),
+		SessionDataDir:    filepath.Join(sessionsRoot, envID),
 	}
 	if err := ensureExecutorConfigDir(configDir); err != nil {
 		return StepAllocation{}, err
 	}
-	for _, path := range []string{artifactRoot, allocation.SessionDataDir} {
-		if err := ensurePrivateDir(path); err != nil {
+	if err := ensurePrivateDir(artifactRoot); err != nil {
+		return StepAllocation{}, err
+	}
+	if newSession {
+		if err := ensurePrivateDir(sessionsRoot); err != nil {
 			return StepAllocation{}, err
 		}
+	} else {
+		for _, path := range []string{sessionsRoot, allocation.SessionDataDir} {
+			if err := checkPrivateDir(path); err != nil {
+				return StepAllocation{}, fmt.Errorf("inspect bound session environment: %w", err)
+			}
+		}
 	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return StepAllocation{}, err
+	}
+	if err := executor.ValidateExecutionDirsWithProtectedPaths(run.Workspace, executor.ExecutionDirs{
+		InstanceConfigDir: configDir, SessionDataDir: allocation.SessionDataDir, StepArtifactDir: allocation.StepArtifactDir,
+	}, home, nil); err != nil {
+		return StepAllocation{}, err
+	}
+
+	var created []string
+	durable := false
+	defer func() {
+		if allocErr != nil && !durable {
+			for index := len(created) - 1; index >= 0; index-- {
+				allocErr = errors.Join(allocErr, os.RemoveAll(created[index]), syncDirectory(filepath.Dir(created[index])))
+			}
+		}
+	}()
 	if err := os.Mkdir(allocation.StepArtifactDir, 0o700); err != nil {
 		return StepAllocation{}, fmt.Errorf("reserve step artifact directory: %w", err)
+	}
+	created = append(created, allocation.StepArtifactDir)
+	if newSession {
+		if err := os.Mkdir(allocation.SessionDataDir, 0o700); err != nil {
+			return StepAllocation{}, fmt.Errorf("reserve session environment: %w", err)
+		}
+		created = append(created, allocation.SessionDataDir)
+	}
+	if err := os.Mkdir(filepath.Join(allocation.StepArtifactDir, "tmp"), 0o700); err != nil {
+		return StepAllocation{}, err
 	}
 	now := time.Now().UTC()
 	intent, err := json.Marshal(stepIntent{
 		RunID: runID, StepID: stepID, StepSeq: run.NextStepSeq, Executor: executorName,
-		Workspace: run.Workspace, ExecutionMode: mode, SessionAction: action, CreatedAt: now,
+		Workspace: run.Workspace, ExecutionMode: mode, SessionAction: action, SessionEnvID: envID, CreatedAt: now,
 	})
 	if err != nil {
 		return StepAllocation{}, err
@@ -584,20 +655,28 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 	if err := writeAtomic(allocation.StepArtifactDir, "intent.json", append(intent, '\n')); err != nil {
 		return StepAllocation{}, fmt.Errorf("persist step intent: %w", err)
 	}
-	for _, path := range []string{artifactRoot, instanceDir, filepath.Dir(instanceDir)} {
+	for _, path := range []string{artifactRoot, sessionsRoot, instanceDir, filepath.Dir(instanceDir)} {
 		if err := syncDirectory(path); err != nil {
 			return StepAllocation{}, fmt.Errorf("sync executor directories: %w", err)
 		}
 	}
 	run.NextStepSeq++
+	if newSession {
+		run.NextSessionEnvSeq++
+	}
 	run.LastStepID, run.UpdatedAt = stepID, now
 	data, err := encodeMetadata(run)
 	if err != nil {
 		return StepAllocation{}, err
 	}
 	if err := writeAtomic(dir, metadataFile, data); err != nil {
+		// A directory sync can fail after atomic publication. Preserve the
+		// reservation when metadata is visible or its state is uncertain.
+		current, readErr := readRegularFile(filepath.Join(dir, metadataFile))
+		durable = readErr != nil || bytes.Equal(current, data)
 		return StepAllocation{}, fmt.Errorf("publish step reservation: %w", err)
 	}
+	durable = true
 	return allocation, nil
 }
 
@@ -729,7 +808,7 @@ func validateMetadataVersion(run RunMetadata, graphVersion string) error {
 		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
 	}
 	switch run.GraphVersion {
-	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1", "csm-m01.2-v1":
+	case "csm-p2-v1", "csm-p3-v1", "csm-p4-v1", "csm-p5-v1", "csm-p6-v1", "csm-p7a-v1", "csm-p7b-v1", "csm-p7c-v1", "csm-m01-v1", "csm-m01.2-v1", "csm-m01.3-v1":
 		return fmt.Errorf("incompatible legacy graph version %q", run.GraphVersion)
 	}
 	return nil
@@ -760,6 +839,28 @@ func validateMetadata(run RunMetadata, runID string) error {
 	if run.ResumeCount < 0 {
 		return errors.New("run.json resume count must be non-negative")
 	}
+	return validateSessionMetadata(run)
+}
+
+func validateSessionMetadata(run RunMetadata) error {
+	if run.RoleModes.Builder != workflow.RoleModeExecutor {
+		if run.NextSessionEnvSeq != 0 || run.BuilderSession != nil {
+			return errors.New("session allocation requires executor mode")
+		}
+		return nil
+	}
+	if run.NextSessionEnvSeq < 1 || run.NextSessionEnvSeq > run.NextStepSeq {
+		return errors.New("invalid session environment cursor")
+	}
+	if ref := run.BuilderSession; ref != nil {
+		if err := ref.Validate(); err != nil {
+			return err
+		}
+		seq, _ := workflow.ParseSessionEnvID(ref.EnvID)
+		if seq >= run.NextSessionEnvSeq || ref.Executor != run.ExecutorSelection.Builder {
+			return errors.New("builder session is outside its allocated executor scope")
+		}
+	}
 	return nil
 }
 
@@ -771,6 +872,9 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		return "", err
 	}
 	if err := run.WorkspaceSpec.Validate(run.RunID); err != nil {
+		return "", err
+	}
+	if err := run.BuilderEnvironment.Validate(run.RoleModes.Builder); err != nil {
 		return "", err
 	}
 	if run.RoleModes.Builder != workflow.RoleModeExecutor {
@@ -821,9 +925,6 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 	if err := run.BuilderResources.Validate(); err != nil {
 		return "", err
 	}
-	if run.ExecutorSelection.BuilderInstance == "" && !run.BuilderResources.IsZero() {
-		return "", errors.New("builder resources require an instance selection")
-	}
 	data, err := json.Marshal(struct {
 		Verifier       workflow.RoleMode
 		VerifierConfig workflow.VerifierConfig
@@ -834,12 +935,13 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		Config         json.RawMessage
 		Auth           workflow.AuthSelector
 		Resources      workflow.ResourceSnapshot
-		CLIVersion     workflow.CLIVersionSnapshot `json:",omitzero"`
-		Plugin         workflow.PluginSnapshot     `json:",omitzero"`
+		CLIVersion     workflow.CLIVersionSnapshot      `json:",omitzero"`
+		Plugin         workflow.PluginSnapshot          `json:",omitzero"`
+		Environment    workflow.EnvironmentVerification `json:",omitzero"`
 	}{
 		Verifier: run.RoleModes.WithDefaults().Verifier, VerifierConfig: run.VerifierConfig,
 		Selection: run.ExecutorSelection, Workspace: run.Workspace, WorkspaceSpec: run.WorkspaceSpec, Policy: run.BuilderPolicy,
-		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion, Plugin: run.BuilderPlugin,
+		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion, Plugin: run.BuilderPlugin, Environment: run.BuilderEnvironment,
 	})
 	if err != nil {
 		return "", err

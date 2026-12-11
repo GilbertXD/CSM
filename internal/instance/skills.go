@@ -25,12 +25,13 @@ const (
 )
 
 type skillTree struct {
-	skills  []Skill
-	digests map[string]string
+	skills        []Skill
+	digests       map[string]string
+	documentNames map[string]bool
 }
 
 func readSkills(source, dest *os.Root, private bool) (skillTree, error) {
-	tree := skillTree{skills: []Skill{}, digests: make(map[string]string)}
+	tree := skillTree{skills: []Skill{}, digests: make(map[string]string), documentNames: make(map[string]bool)}
 	if source == nil {
 		return tree, nil
 	}
@@ -65,7 +66,7 @@ func readSkills(source, dest *os.Root, private bool) (skillTree, error) {
 		}
 		skill := skills[skillName]
 		isDocument := relative == skillDocument
-		digest, description, err := readSkillFile(source, dest, name, private, isDocument)
+		digest, documentName, description, err := readSkillFile(source, dest, name, private, isDocument)
 		if err != nil {
 			return fmt.Errorf("invalid skill file %q: %w", name, err)
 		}
@@ -75,6 +76,11 @@ func readSkills(source, dest *os.Root, private bool) (skillTree, error) {
 		}
 		skill.Files = append(skill.Files, relative)
 		if isDocument {
+			key := strings.ToLower(documentName)
+			if tree.documentNames[key] {
+				return resourceConflict{resource: "skill " + documentName}
+			}
+			tree.documentNames[key] = true
 			skill.Description = description
 		}
 		return nil
@@ -111,10 +117,10 @@ func safeSkillPath(name string) bool {
 	return true
 }
 
-func readSkillFile(source, dest *os.Root, name string, private, document bool) (string, string, error) {
+func readSkillFile(source, dest *os.Root, name string, private, document bool) (string, string, string, error) {
 	input, err := openRegularFile(source, name, private)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	defer input.Close()
 
@@ -123,40 +129,40 @@ func readSkillFile(source, dest *os.Root, name string, private, document bool) (
 	var output *os.File
 	if dest != nil {
 		if err := dest.MkdirAll(path.Dir(name), 0o700); err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		output, err = dest.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		defer output.Close()
 		stream = io.TeeReader(stream, output)
 	}
 
-	var description string
+	var documentName, description string
 	if document {
-		description, err = skillDescription(stream)
+		documentName, description, err = skillDescription(stream)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 	}
 	if _, err := io.Copy(io.Discard, stream); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if output != nil {
 		if err := output.Sync(); err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 	}
-	return fmt.Sprintf("%x", hash.Sum(nil)), description, nil
+	return fmt.Sprintf("%x", hash.Sum(nil)), documentName, description, nil
 }
 
-func skillDescription(stream io.Reader) (string, error) {
+func skillDescription(stream io.Reader) (string, string, error) {
 	// The scanner can read beyond the frontmatter. The tee in the caller
 	// includes those buffered bytes in the digest and any snapshot copy.
 	scanner := bufio.NewScanner(io.LimitReader(stream, maxFrontmatterBytes))
 	if !scanner.Scan() || strings.TrimRight(strings.TrimPrefix(scanner.Text(), "\uFEFF"), " \t") != "---" {
-		return "", errors.New("SKILL.md requires YAML frontmatter")
+		return "", "", errors.New("SKILL.md requires YAML frontmatter")
 	}
 	var header bytes.Buffer
 	for scanner.Scan() {
@@ -168,14 +174,14 @@ func skillDescription(stream io.Reader) (string, error) {
 			}
 			if yaml.Unmarshal(header.Bytes(), &metadata) != nil || strings.TrimSpace(metadata.Name) == "" ||
 				strings.TrimSpace(metadata.Description) == "" {
-				return "", errors.New("SKILL.md frontmatter requires a name and description")
+				return "", "", errors.New("SKILL.md frontmatter requires a name and description")
 			}
-			return strings.TrimSpace(metadata.Description), nil
+			return strings.TrimSpace(metadata.Name), strings.TrimSpace(metadata.Description), nil
 		}
 		header.WriteString(line)
 		header.WriteByte('\n')
 	}
-	return "", errors.New("SKILL.md frontmatter is missing its closing delimiter or exceeds 64 KiB")
+	return "", "", errors.New("SKILL.md frontmatter is missing its closing delimiter or exceeds 64 KiB")
 }
 
 func syncSkillDirectories(root *os.Root) error {
@@ -185,4 +191,30 @@ func syncSkillDirectories(root *os.Root) error {
 		}
 		return syncDirectory(root, name)
 	})
+}
+
+func copySkillLayer(source, dest *os.Root, private bool, names map[string]bool) (skillTree, error) {
+	entries, err := fs.ReadDir(source.FS(), ".")
+	if err != nil {
+		return skillTree{}, err
+	}
+	for _, entry := range entries {
+		key := "dir:" + strings.ToLower(entry.Name())
+		if entry.IsDir() && names[key] {
+			return skillTree{}, resourceConflict{resource: "skill " + entry.Name()}
+		}
+		names[key] = true
+	}
+	tree, err := readSkills(source, dest, private)
+	if err != nil {
+		return skillTree{}, err
+	}
+	for name := range tree.documentNames {
+		key := "name:" + name
+		if names[key] {
+			return skillTree{}, resourceConflict{resource: "skill " + name}
+		}
+		names[key] = true
+	}
+	return tree, nil
 }

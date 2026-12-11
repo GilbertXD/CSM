@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,24 +62,32 @@ func (s *Store) Create(def Definition, opts CreateOptions) error {
 	if def.ExecutorConfig == nil {
 		def.ExecutorConfig = json.RawMessage("{}")
 	}
-	reg, err := s.validateDefinition(&def, def.Name, true)
+	prompt, err := LoadSystemInstruction(opts.SystemInstruction, opts.SystemInstructionFile)
+	if err != nil {
+		return err
+	}
+	if prompt != "" {
+		def.Resources.PromptEnabled = true
+	}
+	if def.Resources.PromptEnabled && prompt == "" {
+		return errors.New("enabled system instruction requires nonempty prompt.md content")
+	}
+	reg, err := s.validateDefinition(&def, def.Name, true, true)
 	if err != nil {
 		return err
 	}
 	if err := def.validatePolicy(reg); err != nil {
 		return err
 	}
-	if def.Auth.AuthSource != "" {
-		def.Auth.AuthSource, err = filepath.Abs(def.Auth.AuthSource)
-		if err != nil {
-			return errors.New("cannot resolve instance authentication source")
-		}
-	}
 	decl, err := readCreateMCP(opts.MCPFile)
 	if err != nil {
 		return err
 	}
 	if err := validateMCPDeclaration(def, decl); err != nil {
+		return err
+	}
+
+	if err := validateMCPEnvironment(decl, reg.EnvironmentContract, def.Auth); err != nil {
 		return err
 	}
 
@@ -104,7 +111,7 @@ func (s *Store) Create(def Definition, opts CreateOptions) error {
 		return err
 	}
 	defer release()
-	if err := writeDefinition(stage, def, opts, decl); err != nil {
+	if err := writeDefinition(stage, def, opts, decl, prompt); err != nil {
 		return err
 	}
 	// The directory lock serializes publications and removals by CSM.
@@ -123,7 +130,7 @@ func (s *Store) Create(def Definition, opts CreateOptions) error {
 	return lock.Sync()
 }
 
-func writeDefinition(stage *os.Root, def Definition, opts CreateOptions, decl mcpDeclaration) error {
+func writeDefinition(stage *os.Root, def Definition, opts CreateOptions, decl mcpDeclaration, prompt string) error {
 	data, err := json.MarshalIndent(def, "", "  ")
 	if err != nil {
 		return err
@@ -133,6 +140,11 @@ func writeDefinition(stage *os.Root, def Definition, opts CreateOptions, decl mc
 	}
 	if err := writePrivateFile(stage, configFileName, append(data, '\n')); err != nil {
 		return err
+	}
+	if def.Resources.PromptEnabled {
+		if err := writePrivateFile(stage, promptFileName, []byte(prompt)); err != nil {
+			return err
+		}
 	}
 	if err := stage.Mkdir(skillsDirectory, 0o700); err != nil {
 		return err
@@ -247,6 +259,12 @@ func (s *Store) inspect(root *os.Root, name string, local bool) (Inspection, err
 	if err != nil {
 		return Inspection{}, err
 	}
+	if _, err := readPrompt(dir, def.Resources.PromptEnabled); err != nil {
+		return Inspection{}, err
+	}
+	if err := validateMCPEnvironment(decl, reg.EnvironmentContract, def.Auth); err != nil {
+		return Inspection{}, err
+	}
 	skills, err := optionalSkills(dir, false)
 	if err != nil {
 		return Inspection{}, err
@@ -300,12 +318,9 @@ func (s *Store) readDefinition(dir *os.Root, name string, live bool) (Definition
 		}
 		return def, registry.Registration{}, errors.New("invalid instance config.json or unknown field")
 	}
-	reg, err := s.validateDefinition(&def, name, live)
+	reg, err := s.validateDefinition(&def, name, live, false)
 	if err != nil {
 		return def, registry.Registration{}, err
-	}
-	if def.Auth.AuthSource != "" && !filepath.IsAbs(def.Auth.AuthSource) {
-		def.Auth.AuthSource = filepath.Join(dir.Name(), def.Auth.AuthSource)
 	}
 	return def, reg, nil
 }
@@ -313,10 +328,12 @@ func (s *Store) readDefinition(dir *os.Root, name string, live bool) (Definition
 // Instance holds a shared store lock. A run's caller retains the handle until
 // the run has a locked metadata record referencing the instance.
 type Instance struct {
-	def  Definition
-	root *os.Root
-	lock *os.File
-	mcp  mcpDeclaration
+	def    Definition
+	root   *os.Root
+	lock   *os.File
+	mcp    mcpDeclaration
+	prompt string
+	reg    registry.Registration
 }
 
 // Open validates the definition and pins the MCP declaration. SnapshotToRun
@@ -353,11 +370,18 @@ func (s *Store) openInstance(root *os.Root, lock *os.File, name string) (*Instan
 	if err == nil {
 		err = validateMCPDeclaration(def, decl)
 	}
+	if err == nil {
+		err = validateMCPEnvironment(decl, reg.EnvironmentContract, def.Auth)
+	}
+	var prompt string
+	if err == nil {
+		prompt, err = readPrompt(dir, def.Resources.PromptEnabled)
+	}
 	if err != nil {
 		dir.Close()
 		return nil, err
 	}
-	return &Instance{def: def, root: dir, lock: lock, mcp: decl}, nil
+	return &Instance{def: def, root: dir, lock: lock, mcp: decl, prompt: prompt, reg: reg}, nil
 }
 
 func (i *Instance) Definition() Definition {
@@ -440,155 +464,7 @@ func (s *Store) SnapshotToRun(name, configDir string) (ResourceSnapshot, error) 
 // SnapshotToRun copies declared resources into a prepared run config
 // directory. The caller holds the run lock during publication.
 func (i *Instance) SnapshotToRun(configDir string) (ResourceSnapshot, error) {
-	if i.root == nil {
-		return ResourceSnapshot{}, errors.New("instance is closed")
-	}
-	if configDir == "" {
-		return ResourceSnapshot{}, errors.New("run config directory is required")
-	}
-	configDir, err := filepath.Abs(configDir)
-	if err != nil {
-		return ResourceSnapshot{}, err
-	}
-	dest, err := openDirectory(nil, configDir, true)
-	if err != nil {
-		return ResourceSnapshot{}, err
-	}
-	defer dest.Close()
-	for _, name := range []string{skillsDirectory, mcpFileName} {
-		if err := requireMissing(dest, name); err != nil {
-			return ResourceSnapshot{}, fmt.Errorf("snapshot path %q must be unused: %w", name, err)
-		}
-	}
-
-	stage, release, err := stagingDir(dest)
-	if err != nil {
-		return ResourceSnapshot{}, err
-	}
-	defer release()
-
-	snapshot := ResourceSnapshot{MCPEnabled: i.def.Resources.MCPEnabled, MCPDigest: i.mcp.digest(), MCPServerNames: slices.Clone(i.mcp.names)}
-	if i.def.Resources.SkillsEnabled {
-		tree, err := i.snapshotSkills(stage)
-		if err != nil {
-			return ResourceSnapshot{}, err
-		}
-		snapshot.SkillsDir = filepath.Join(configDir, skillsDirectory)
-		snapshot.SkillDigests = tree.digests
-	}
-	if i.mcp.raw != nil {
-		if err := writePrivateFile(stage, mcpFileName, i.mcp.raw); err != nil {
-			return ResourceSnapshot{}, err
-		}
-	}
-	if err := publishSnapshot(dest, stage, snapshot); err != nil {
-		return ResourceSnapshot{}, err
-	}
-	return snapshot, nil
-}
-
-func (i *Instance) snapshotSkills(stage *os.Root) (skillTree, error) {
-	source, err := optionalSkills(i.root, false)
-	if err != nil {
-		return skillTree{}, err
-	}
-	if source != nil {
-		defer source.Close()
-	}
-	if err := stage.Mkdir(skillsDirectory, 0o700); err != nil {
-		return skillTree{}, err
-	}
-	dest, err := openDirectory(stage, skillsDirectory, true)
-	if err != nil {
-		return skillTree{}, err
-	}
-	defer dest.Close()
-	tree, err := readSkills(source, dest, false)
-	if err != nil {
-		return skillTree{}, err
-	}
-	return tree, syncSkillDirectories(dest)
-}
-
-func publishSnapshot(dest, stage *os.Root, snapshot ResourceSnapshot) (err error) {
-	if err := syncDirectory(stage, "."); err != nil {
-		return err
-	}
-	var published []string
-	defer func() {
-		if err != nil {
-			for _, name := range published {
-				err = errors.Join(err, dest.RemoveAll(name))
-			}
-		}
-	}()
-	for _, item := range []struct {
-		name    string
-		present bool
-	}{{skillsDirectory, snapshot.SkillsDir != ""}, {mcpFileName, snapshot.MCPDigest != ""}} {
-		if !item.present {
-			continue
-		}
-		if err := requireMissing(dest, item.name); err != nil {
-			return err
-		}
-		if err := dest.Rename(filepath.Join(filepath.Base(stage.Name()), item.name), item.name); err != nil {
-			return err
-		}
-		published = append(published, item.name)
-	}
-	return syncDirectory(dest, ".")
-}
-
-// VerifySnapshot validates the run-local copies without reading the instance
-// definitions. configDir is derived from the locked run and its selection.
-func VerifySnapshot(configDir string, snapshot ResourceSnapshot) error {
-	if configDir == "" {
-		return errors.New("run config directory is required")
-	}
-	configDir, err := filepath.Abs(configDir)
-	if err != nil {
-		return err
-	}
-	dir, err := openDirectory(nil, configDir, true)
-	if err != nil {
-		return fmt.Errorf("open instance snapshot: %w", err)
-	}
-	defer dir.Close()
-
-	skills, err := optionalSkills(dir, true)
-	if err != nil {
-		return fmt.Errorf("inspect skill snapshot: %w", err)
-	}
-	if skills != nil {
-		defer skills.Close()
-	}
-	if snapshot.SkillsDir == "" {
-		if skills != nil || len(snapshot.SkillDigests) != 0 {
-			return errors.New("unexpected skills in instance snapshot")
-		}
-	} else {
-		if skills == nil || snapshot.SkillsDir != filepath.Join(configDir, skillsDirectory) {
-			return errors.New("instance skill snapshot directory is missing or invalid")
-		}
-		tree, err := readSkills(skills, nil, true)
-		if err != nil {
-			return fmt.Errorf("verify skill snapshot: %w", err)
-		}
-		if !maps.Equal(tree.digests, snapshot.SkillDigests) {
-			return errors.New("instance skill snapshot SHA-256 digest mismatch")
-		}
-	}
-
-	decl, err := optionalMCP(dir)
-	if err != nil {
-		return fmt.Errorf("verify MCP snapshot: %w", err)
-	}
-	if (snapshot.MCPEnabled && decl.raw == nil) || decl.digest() != snapshot.MCPDigest ||
-		!slices.Equal(decl.names, snapshot.MCPServerNames) {
-		return errors.New("MCP snapshot declaration or SHA-256 digest mismatch")
-	}
-	return nil
+	return AssembleRun(configDir, i, RunAssemblyInput{}, i.reg, i.def.Auth)
 }
 
 func validateMCPDeclaration(def Definition, decl mcpDeclaration) error {

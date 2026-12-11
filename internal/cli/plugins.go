@@ -3,16 +3,111 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
+	"io/fs"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
+
+func (app application) persistEnvironmentVerification(ctx context.Context, reg registry.Registration, pinned registry.RunConfig, report acceptance.Report) (registry.VerificationStatus, error) {
+	if reg.Plugin == nil {
+		return registry.VerificationStatus{Status: "missing"}, nil
+	}
+	if app.plugins == nil {
+		return registry.VerificationStatus{}, errors.New("plugin verification store is unavailable")
+	}
+	binding, err := pluginhost.NewVerificationBinding(*reg.Plugin, report.CLIVersion, pinned.Config, pinned.Auth)
+	if err != nil {
+		return registry.VerificationStatus{}, err
+	}
+	record := pluginhost.VerificationRecord{
+		VerificationBinding: binding, Mode: report.Mode, Summary: report.Summary, Gates: report.Gates, VerifiedAt: time.Now().UTC(),
+	}
+	// Publish a completed report even when the verification deadline caused
+	// probe failures, so an older approval cannot mask failed re-verification.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if err := app.plugins.SaveVerification(saveCtx, reg.Name, record); err != nil {
+		return registry.VerificationStatus{}, err
+	}
+	return record.ValidateBinding(binding), nil
+}
+
+func (app application) loadEnvironmentVerification(ctx context.Context, reg registry.Registration) (pluginhost.VerificationRecord, registry.VerificationStatus) {
+	if reg.Plugin == nil || app.plugins == nil {
+		return pluginhost.VerificationRecord{}, registry.VerificationStatus{Status: "missing"}
+	}
+	record, err := app.plugins.LoadVerification(ctx, reg.Name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return record, registry.VerificationStatus{Status: "missing", Reason: "No verification record is saved."}
+	}
+	if err != nil {
+		return record, registry.VerificationStatus{Status: "stale", Reason: "The saved verification record could not be read."}
+	}
+	return record, registry.VerificationStatus{}
+}
+
+func (app application) probeEnvironmentStatus(ctx context.Context, reg registry.Registration, raw json.RawMessage, auth registry.AuthSelector, instanceName, workspace string) registry.VerificationStatus {
+	record, status := app.loadEnvironmentVerification(ctx, reg)
+	if status.Status != "" {
+		return status
+	}
+	pinned, err := prepareExecutorRun(ctx, reg, raw, auth, instanceName, workspace)
+	if err != nil {
+		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Could not resolve the effective executor configuration and auth selection."}
+	}
+	cli := reg.ProbeVersion(ctx, pinned.Config)
+	if !cli.ProbeOK {
+		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Could not establish the current target CLI identity."}
+	}
+	binding, err := pluginhost.NewVerificationBinding(*reg.Plugin, cli, pinned.Config, pinned.Auth)
+	if err != nil {
+		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Could not establish the current verification binding."}
+	}
+	return record.ValidateBinding(binding)
+}
+
+func (app application) verifyBuilderEnvironment(ctx context.Context, req workflow.RunRequest) error {
+	reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
+	if err != nil {
+		return err
+	}
+	opts := req.BuilderEnvironment
+	if opts.AllowUnverified || ((reg.Plugin == nil || reg.Simulated) && !opts.RequireLiveVerified) {
+		return nil
+	}
+	record, status := app.loadEnvironmentVerification(ctx, reg)
+	if status.Status == "" {
+		pin := req.BuilderCLIVersion
+		binding, err := pluginhost.NewVerificationBinding(*reg.Plugin, registry.CLIVersionReport{
+			BinaryPath: pin.BinaryPath, BinarySHA256: pin.BinarySHA256, Raw: pin.Raw, Normalized: pin.Normalized,
+		}, req.BuilderConfig, req.BuilderAuth)
+		if err != nil {
+			status = registry.VerificationStatus{Status: "stale", Reason: "Could not establish the current verification binding."}
+		} else {
+			status = record.ValidateBinding(binding)
+		}
+	}
+	if status.Status == "valid" && status.OK {
+		if !opts.RequireLiveVerified || status.Mode == registry.VerificationLive && status.LiveAuthVerified && !reg.Simulated {
+			return nil
+		}
+		status.Reason = "This run requires a passing live authentication verification."
+	}
+	if status.Reason == "" {
+		status.Reason = "No passing bound executor environment verification is available."
+	}
+	return executorVersionError{"executor_unverified_environment", status.Reason + " Use csm executors verify for the selected executor configuration and auth mode."}
+}
 
 // scanPluginsDir uses the static flag definitions to skip other option values.
 // It leaves argument parsing and its command-specific diagnostics to dispatch.

@@ -7,12 +7,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/orchestration"
+	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -40,12 +46,6 @@ func (app application) selectedBuilder(req workflow.RunRequest) (executor.Execut
 	policy := executionPolicy(req.BuilderPolicy)
 	if err := executor.ValidateSecurityDefaults(reg.SecurityDefaults, policy); err != nil {
 		return nil, err
-	}
-	// Named instances must remain compatible with the registry on resume.
-	if req.ExecutorSelection.BuilderInstance != "" {
-		if err := reg.ValidatePolicy(policy, managedResources(req.BuilderResources)); err != nil {
-			return nil, err
-		}
 	}
 	return reg.Build(raw, registry.BuildOptions{InstanceName: req.ExecutorSelection.BuilderInstance, Auth: req.BuilderAuth})
 }
@@ -143,18 +143,21 @@ type executorListItem struct {
 }
 
 type executorInspection struct {
-	Name                     string                     `json:"name"`
-	Simulated                bool                       `json:"simulated"`
-	Summary                  string                     `json:"summary"`
-	Capabilities             executor.Capabilities      `json:"capabilities"`
-	SecurityBoundaryDefaults executor.SecurityBoundary  `json:"security_boundary_defaults"`
-	Binary                   registry.BinaryInfo        `json:"binary"`
-	VersionSupport           registry.VersionSupport    `json:"version_support"`
-	AuthPrerequisites        registry.AuthPrerequisites `json:"auth_prerequisites"`
-	EffectiveConfig          any                        `json:"effective_config"`
-	SupportedConfigKeys      []string                   `json:"supported_config_keys"`
-	SupportedFlags           []FlagSpec                 `json:"supported_flags"`
-	UnsupportedPolicies      []string                   `json:"unsupported_policies"`
+	Name                     string                       `json:"name"`
+	Simulated                bool                         `json:"simulated"`
+	Summary                  string                       `json:"summary"`
+	Capabilities             executor.Capabilities        `json:"capabilities"`
+	SecurityBoundaryDefaults executor.SecurityBoundary    `json:"security_boundary_defaults"`
+	Binary                   registry.BinaryInfo          `json:"binary"`
+	VersionSupport           registry.VersionSupport      `json:"version_support"`
+	AuthPrerequisites        registry.AuthPrerequisites   `json:"auth_prerequisites"`
+	AuthContract             registry.AuthContract        `json:"auth_contract"`
+	EnvironmentContract      registry.EnvironmentContract `json:"environment_contract"`
+	VerificationStatus       registry.VerificationStatus  `json:"verification_status"`
+	EffectiveConfig          any                          `json:"effective_config"`
+	SupportedConfigKeys      []string                     `json:"supported_config_keys"`
+	SupportedFlags           []FlagSpec                   `json:"supported_flags"`
+	UnsupportedPolicies      []string                     `json:"unsupported_policies"`
 }
 
 func inspectExecutor(reg registry.Registration, cfg runtimeConfig, local registry.LocalInspection) executorInspection {
@@ -172,7 +175,7 @@ func inspectExecutor(reg registry.Registration, cfg runtimeConfig, local registr
 	return executorInspection{
 		Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Capabilities: reg.Capabilities,
 		SecurityBoundaryDefaults: reg.SecurityDefaults, Binary: local.Binary, AuthPrerequisites: local.AuthPrerequisites,
-		VersionSupport:  reg.VersionSupport,
+		VersionSupport: reg.VersionSupport, AuthContract: reg.AuthContract, EnvironmentContract: reg.EnvironmentContract,
 		EffectiveConfig: effective, SupportedConfigKeys: keys, UnsupportedPolicies: reg.UnsupportedPolicies,
 		SupportedFlags: describeFlags(&CommandSpec{Name: reg.Name, Flags: flags}),
 	}
@@ -233,15 +236,47 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 	if err == nil {
 		raw, err = cfg.executorConfig(reg, nil, flags)
 	}
+	auth := authFlagsSelection(flags, registry.AuthSelector{})
 	if action == "check" {
 		req := readinessRequest(flags)
-		req.Config, req.ConfigError = raw, errors.Join(err, req.ConfigError)
-		return reportReadiness(stdout, stderr, reg.Check(ctx, req))
+		req.Config, req.Auth, req.ConfigError = raw, auth, errors.Join(err, req.ConfigError)
+		return app.checkExecutor(ctx, reg, req, "", flagValue[bool](flags, "live-auth"), stdout, stderr)
 	}
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_config", err.Error())
 	}
-	return reportJSON(stdout, stderr, inspectExecutor(reg, cfg, reg.InspectLocal(raw, registry.AuthSelector{})))
+	if action == "verify" {
+		mode := registry.VerificationMode(flagValue[string](flags, "mode"))
+		if mode != registry.VerificationOffline && mode != registry.VerificationLive {
+			return commandError(stdout, stderr, "invalid_arguments", "--mode must be offline or live")
+		}
+		req := readinessRequest(flags)
+		req.Config, req.Auth = raw, auth
+		if req.ConfigError == nil && req.Workspace != "" {
+			req.ConfigError = executor.ValidateWorkspace(req.Workspace)
+		}
+		if req.ConfigError != nil {
+			return commandError(stdout, stderr, "invalid_arguments", req.ConfigError.Error())
+		}
+		report, _, err := app.verifyExecutorEnvironment(ctx, reg, req, "", mode)
+		if err != nil {
+			return commandError(stdout, stderr, executorErrorCode(err, "executor_verification"), err.Error())
+		}
+		if writeJSON(stdout, stderr, report) && report.Summary.OK {
+			return 0
+		}
+		return 1
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return commandError(stdout, stderr, "invalid_auth", err.Error())
+	}
+	if _, err := reg.ResolveAuth(auth, home); err != nil {
+		return commandError(stdout, stderr, "invalid_auth", err.Error())
+	}
+	inspection := inspectExecutor(reg, cfg, reg.InspectLocal(raw, auth))
+	inspection.VerificationStatus = app.probeEnvironmentStatus(ctx, reg, raw, auth, "", "")
+	return reportJSON(stdout, stderr, inspection)
 }
 
 func parseNamedCommand(flags *flag.FlagSet, args []string) (string, error) {
@@ -262,7 +297,7 @@ func parseNamedCommand(flags *flag.FlagSet, args []string) (string, error) {
 }
 
 func readinessRequest(flags *flag.FlagSet) registry.CheckRequest {
-	req := registry.CheckRequest{Timeout: flagValue[time.Duration](flags, "timeout"), Workspace: flagValue[string](flags, "workspace")}
+	req := registry.CheckRequest{Preflight: new(false), Timeout: flagValue[time.Duration](flags, "timeout"), Workspace: flagValue[string](flags, "workspace")}
 	if flagWasSet(flags, "preflight") {
 		req.Preflight = new(flagValue[bool](flags, "preflight"))
 	}
@@ -299,6 +334,183 @@ func executionPolicy(policy workflow.BuilderPolicy) executor.Policy {
 
 func managedResources(snapshot workflow.ResourceSnapshot) executor.ManagedResources {
 	return executor.ManagedResources{
+		InstructionsFile: snapshot.InstructionsFile, InstructionsDigest: snapshot.InstructionsDigest,
+		RulesDir: snapshot.RulesDir, RuleDigests: snapshot.RuleDigests,
+		MCPFile: snapshot.MCPFile, MCPDigest: snapshot.MCPDigest,
 		SkillsDir: snapshot.SkillsDir, SkillDigests: snapshot.SkillDigests, MCPEnabled: snapshot.MCPEnabled, MCPServerNames: snapshot.MCPServerNames,
 	}
+}
+
+func authFlagsSelection(flags *flag.FlagSet, auth registry.AuthSelector) registry.AuthSelector {
+	if flagWasSet(flags, "auth-mode") {
+		auth.Mode = registry.AuthMode(flagValue[string](flags, "auth-mode"))
+	}
+	if flagWasSet(flags, "auth-env-var") {
+		auth.EnvVar = flagValue[string](flags, "auth-env-var")
+	}
+	if flagWasSet(flags, "auth-source") {
+		auth.AuthSource = flagValue[string](flags, "auth-source")
+	}
+	if flagWasSet(flags, "auth-home") {
+		auth.AuthHome = flagValue[string](flags, "auth-home")
+	}
+	if flagWasSet(flags, "allow-auth-refresh") {
+		auth.AllowNativeAuthRefresh = flagValue[bool](flags, "allow-auth-refresh")
+	}
+	return auth
+}
+
+func prepareExecutorRun(ctx context.Context, reg registry.Registration, config json.RawMessage, auth registry.AuthSelector, name, workspace string) (registry.RunConfig, error) {
+	pinned := registry.RunConfig{Config: config, BuildOptions: registry.BuildOptions{Auth: auth, InstanceName: name}}
+	var err error
+	if reg.PrepareRun != nil {
+		pinned, err = reg.PrepareRun(ctx, pinned)
+		if err != nil {
+			return pinned, err
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return pinned, err
+	}
+	pinned.Auth, err = reg.ResolveAuth(pinned.Auth, home, workspace)
+	if err != nil {
+		return pinned, err
+	}
+	pinned.Config, err = reg.ValidateConfig(pinned.Config)
+	return pinned, err
+}
+
+type verifiedReadiness struct {
+	registry.ReadinessReport
+	Verification *acceptance.Report `json:"verification,omitempty"`
+}
+
+func (app application) checkExecutor(ctx context.Context, reg registry.Registration, req registry.CheckRequest, instanceName string, live bool, stdout, stderr io.Writer) int {
+	if live {
+		req.Preflight = new(false)
+	}
+	report := reg.Check(ctx, req)
+	// Reports from all registration sources observe the same trust boundary.
+	report.LiveAuthVerified = false
+	report.AuthPrerequisites.LiveAuthVerified = false
+	if report.Level == registry.AuthVerifyLivePassed || report.Level == registry.AuthVerifyLiveFailed {
+		report.AuthVerification = registry.AuthVerification{
+			Level: registry.AuthVerifyLocalOnly, AuthMode: report.AuthPrerequisites.ResolvedMode,
+		}
+	}
+	if req.ConfigError == nil {
+		report.VerificationStatus = app.probeEnvironmentStatus(ctx, reg, req.Config, req.Auth, instanceName, req.Workspace)
+	}
+	if !live || !report.OK {
+		return reportReadiness(stdout, stderr, report)
+	}
+	verification, binding, err := app.verifyExecutorEnvironment(ctx, reg, req, instanceName, registry.VerificationLive)
+	if err != nil {
+		report.Validate("live_auth", err, "", "")
+		return reportReadiness(stdout, stderr, report)
+	}
+	report.AuthVerification = verification.Auth
+	report.VerificationStatus = binding
+	report.OK = report.OK && verification.Summary.OK
+	if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, Verification: &verification}) || !report.OK {
+		return 1
+	}
+	return 0
+}
+
+func (app application) verifyExecutorEnvironment(ctx context.Context, reg registry.Registration, req registry.CheckRequest, instanceName string, mode registry.VerificationMode) (acceptance.Report, registry.VerificationStatus, error) {
+	ctx, cancel := executionContext(ctx, req.Timeout)
+	defer cancel()
+	pinned, err := prepareExecutorRun(ctx, reg, req.Config, req.Auth, instanceName, req.Workspace)
+	if err != nil {
+		return acceptance.Report{}, registry.VerificationStatus{}, err
+	}
+	report := acceptance.Run(ctx, acceptance.Request{
+		Registration: reg, Config: pinned.Config, Auth: pinned.Auth, Mode: mode,
+		Workspace: req.Workspace, Policy: req.Policy,
+		Assemble: app.verificationAssembly,
+		NewSessionRun: func(ctx context.Context, sandbox acceptance.SessionRunRequest) (acceptance.SessionRun, error) {
+			return verificationSessions(ctx, sandbox, pinned)
+		},
+	})
+	status, err := app.persistEnvironmentVerification(ctx, reg, pinned, report)
+	return report, status, err
+}
+
+func (app application) verificationAssembly(_ context.Context, req acceptance.AssemblyRequest) (acceptance.Assembly, error) {
+	store, err := instance.New(filepath.Join(req.Root, "instances"), app.registry)
+	if err != nil {
+		return acceptance.Assembly{}, err
+	}
+	const name = "verification-instance"
+	def := instance.Definition{
+		Name: name, Executor: req.Registration.Name, Auth: req.Auth, ExecutorConfig: req.Config,
+		Resources: instance.Resources{SkillsEnabled: req.Instance.SkillsDir != "", MCPEnabled: req.Instance.MCPFile != ""},
+	}
+	if err := store.Create(def, instance.CreateOptions{
+		SkillsDir: req.Instance.SkillsDir, MCPFile: req.Instance.MCPFile, SystemInstruction: req.Instance.Instructions,
+	}); err != nil {
+		return acceptance.Assembly{}, err
+	}
+	baseline, err := store.Open(name)
+	if err != nil {
+		return acceptance.Assembly{}, err
+	}
+	defer baseline.Close()
+	configDir := filepath.Join(req.Root, "executors", name, "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return acceptance.Assembly{}, err
+	}
+	snapshot, err := instance.AssembleRun(configDir, baseline, instance.RunAssemblyInput{
+		Instructions: req.Run.Instructions, RulesDir: req.Run.RulesDir, SkillsDir: req.Run.SkillsDir, MCPFile: req.Run.MCPFile,
+	}, req.Registration, req.Auth)
+	if err != nil {
+		return acceptance.Assembly{}, err
+	}
+	instruction, err := instance.ReadSnapshotInstruction(configDir, snapshot)
+	if err != nil {
+		return acceptance.Assembly{}, err
+	}
+	return acceptance.Assembly{
+		InstanceDir: filepath.Join(store.Dir(), name), ConfigDir: configDir, SystemInstruction: instruction,
+		Resources: managedResources(workflow.ResourceSnapshot(snapshot)),
+	}, nil
+}
+
+func verificationSessions(_ context.Context, req acceptance.SessionRunRequest, pinned registry.RunConfig) (acceptance.SessionRun, error) {
+	store, err := storage.New(req.Root, orchestration.GraphVersion)
+	if err != nil {
+		return acceptance.SessionRun{}, err
+	}
+	const id = "executor-verification"
+	lock, err := store.CreateRun(id)
+	if err != nil {
+		return acceptance.SessionRun{}, err
+	}
+	if err := store.Commit(storage.RunMetadata{
+		RunID: id, Status: workflow.StatusRunning, Workspace: req.Workspace,
+		RoleModes:         workflow.RoleModes{Builder: workflow.RoleModeExecutor},
+		ExecutorSelection: workflow.ExecutorSelection{Builder: req.Registration.Name},
+		BuilderConfig:     pinned.Config, BuilderAuth: pinned.Auth,
+	}, workflow.ExecutionTrace{}); err != nil {
+		return acceptance.SessionRun{}, errors.Join(err, lock.Close())
+	}
+	return acceptance.SessionRun{
+		Allocate: func(_ context.Context, session executor.SessionRef) (acceptance.Step, error) {
+			step, err := store.AllocateStepForSession(id, req.Registration.Name, workflow.ExecutionModeBuild,
+				workflow.SessionAction(session.Action), session.EnvID)
+			return acceptance.Step{ID: step.StepID, EnvID: step.SessionEnvID, Dirs: executor.ExecutionDirs{
+				InstanceConfigDir: step.InstanceConfigDir, SessionDataDir: step.SessionDataDir, StepArtifactDir: step.StepArtifactDir,
+			}}, err
+		},
+		Cleanup: func(context.Context) error {
+			err := store.RequireNoResidualProcesses(id)
+			if executorErrorCode(err, "") == "residual_process_running" {
+				return acceptance.ErrCleanupLocked
+			}
+			return err
+		},
+		Close: lock.Close,
+	}, nil
 }

@@ -1,4 +1,4 @@
-// Package cepp defines the wire representation of CSM Executor Plugin Protocol v1.
+// Package cepp defines the wire representation of CSM Executor Plugin Protocol v2.
 package cepp
 
 import (
@@ -9,12 +9,13 @@ import (
 )
 
 const (
-	ProtocolVersion      = "cepp/v1"
-	JSONRPCVersion       = "2.0"
-	MaxControlFrameBytes = 256 << 10
-	MaxExecuteFrameBytes = 8 << 20
-	ExecLockEnv          = "CSM_EXEC_LOCK_FD"
-	ExecLockFD           = 3
+	ProtocolVersion            = "cepp/v2"
+	StandardEnvironmentProfile = "csm-isolated-v1"
+	JSONRPCVersion             = "2.0"
+	MaxControlFrameBytes       = 256 << 10
+	MaxExecuteFrameBytes       = 8 << 20
+	ExecLockEnv                = "CSM_EXEC_LOCK_FD"
+	ExecLockFD                 = 3
 )
 
 type Method string
@@ -26,6 +27,7 @@ const (
 	MethodProbeVersion   Method = "version/probe"
 	MethodCheckReadiness Method = "readiness/check"
 	MethodPrepareRun     Method = "run/prepare"
+	MethodVerifyFixtures Method = "verify/fixtures"
 	MethodPreflight      Method = "execute/preflight"
 	MethodExecuteRun     Method = "execute/run"
 	MethodExecuteEvent   Method = "execute/event"
@@ -40,6 +42,8 @@ type Capabilities struct {
 	InterruptedTurnRecovery bool `json:"interrupted_turn_recovery"`
 	StreamingEvents         bool `json:"streaming_events"`
 	PausedLimit             bool `json:"paused_limit"`
+	SystemInstruction       bool `json:"system_instruction"`
+	ManagedRules            bool `json:"managed_rules"`
 	ManagedSkills           bool `json:"managed_skills"`
 	ManagedMCP              bool `json:"managed_mcp"`
 }
@@ -59,29 +63,96 @@ type VersionSupport struct {
 	IncompatibleVersions []string `json:"incompatible_versions,omitzero"`
 }
 
+type AuthMode string
+
+const (
+	AuthNone          AuthMode = "none"
+	AuthNativeAmbient AuthMode = "native_ambient"
+	AuthFile          AuthMode = "auth_file"
+	AuthEnvVar        AuthMode = "env_var"
+	AuthIsolatedLogin AuthMode = "isolated_login"
+)
+
+func (mode AuthMode) Valid() bool {
+	switch mode {
+	case AuthNone, AuthNativeAmbient, AuthFile, AuthEnvVar, AuthIsolatedLogin:
+		return true
+	}
+	return false
+}
+
+type AuthContract struct {
+	SupportedModes            []AuthMode `json:"supported_modes"`
+	DefaultMode               AuthMode   `json:"default_mode,omitzero"`
+	DefaultEnvVars            []string   `json:"default_env_vars,omitzero"`
+	DefaultAuthFileHint       string     `json:"default_auth_file_hint,omitzero"`
+	SupportsNativeAuthRefresh bool       `json:"supports_native_auth_refresh"`
+	IsolatedLoginCommand      string     `json:"isolated_login_command,omitzero"` // User-facing command template.
+}
+
+type IsolationMechanism string
+
+const (
+	IsolationConfigHomeRedirect IsolationMechanism = "config_home_redirect"
+	IsolationHomeOverride       IsolationMechanism = "home_override"
+	IsolationCLIFlags           IsolationMechanism = "cli_flags"
+	IsolationHybrid             IsolationMechanism = "hybrid"
+	IsolationBuiltinSimulated   IsolationMechanism = "builtin_simulated"
+)
+
+func (mechanism IsolationMechanism) Valid() bool {
+	switch mechanism {
+	case IsolationConfigHomeRedirect, IsolationHomeOverride, IsolationCLIFlags, IsolationHybrid, IsolationBuiltinSimulated:
+		return true
+	}
+	return false
+}
+
+type EnvironmentContract struct {
+	StandardProfile       string             `json:"standard_profile"`
+	Mechanism             IsolationMechanism `json:"mechanism"`
+	PreservesNativeTools  bool               `json:"preserves_native_tools"`
+	ProtectedHostPaths    []string           `json:"protected_host_paths"`
+	AuthStatePaths        []string           `json:"auth_state_paths,omitzero"`
+	ConfigRedirectEnvVars []string           `json:"config_redirect_env_vars,omitzero"`
+	Notes                 []string           `json:"notes,omitzero"`
+}
+
 // PluginMetadata is shared by the manifest declarations and handshake result.
 // The installation paths and entry digest belong to the Host's manifest.
 type PluginMetadata struct {
-	ProtocolVersion     string            `json:"protocol_version"`
-	Name                string            `json:"name"`
-	PluginVersion       string            `json:"plugin_version"`
-	Simulated           bool              `json:"simulated"`
-	Summary             string            `json:"summary"`
-	Capabilities        Capabilities      `json:"capabilities"`
-	SecurityDefaults    SecurityBoundary  `json:"security_defaults"`
-	VersionSupport      VersionSupport    `json:"version_support"`
-	ConfigSchema        map[string]string `json:"config_schema"`
-	DefaultConfig       json.RawMessage   `json:"default_config"`
-	UnsupportedPolicies []string          `json:"unsupported_policies"`
+	ProtocolVersion     string              `json:"protocol_version"`
+	Name                string              `json:"name"`
+	PluginVersion       string              `json:"plugin_version"`
+	Simulated           bool                `json:"simulated"`
+	Summary             string              `json:"summary"`
+	Capabilities        Capabilities        `json:"capabilities"`
+	AuthContract        AuthContract        `json:"auth_contract"`
+	EnvironmentContract EnvironmentContract `json:"environment_contract"`
+	SecurityDefaults    SecurityBoundary    `json:"security_defaults"`
+	VersionSupport      VersionSupport      `json:"version_support"`
+	ConfigSchema        map[string]string   `json:"config_schema"`
+	DefaultConfig       json.RawMessage     `json:"default_config"`
+	UnsupportedPolicies []string            `json:"unsupported_policies"`
 }
 
 type HandshakeParams struct {
 	ProtocolVersion string `json:"protocol_version"`
 }
 
+func (p HandshakeParams) Validate() error {
+	if p.ProtocolVersion != ProtocolVersion {
+		return ErrUnsupportedProtocol
+	}
+	return nil
+}
+
 type AuthSelector struct {
-	EnvVar     string `json:"env_var,omitzero"`
-	AuthSource string `json:"auth_source,omitzero"`
+	Mode                   AuthMode `json:"mode,omitzero"`
+	EnvVar                 string   `json:"env_var,omitzero"`
+	AuthSource             string   `json:"auth_source,omitzero"`
+	AuthHome               string   `json:"auth_home,omitzero"`
+	AllowNativeAuthRefresh bool     `json:"allow_native_auth_refresh,omitzero"`
 }
 
 type ConfigParams struct {
@@ -105,11 +176,19 @@ type BinaryInfo struct {
 }
 
 type AuthPrerequisites struct {
-	EnvAPIKeySet          bool   `json:"env_api_key_set"`
-	AuthFilePath          string `json:"auth_file_path,omitzero"`
-	AuthFilePresent       bool   `json:"auth_file_present"`
-	LocalPrerequisitesMet bool   `json:"local_prerequisites_met"`
-	Note                  string `json:"note,omitzero"`
+	ResolvedMode          AuthMode   `json:"resolved_mode"`
+	SupportedModes        []AuthMode `json:"supported_modes"`
+	IsolationCompatible   bool       `json:"isolation_compatible"`
+	LocalPrerequisitesMet bool       `json:"local_prerequisites_met"`
+	EnvVarName            string     `json:"env_var_name,omitzero"`
+	EnvAPIKeySet          bool       `json:"env_api_key_set"`
+	AuthFilePath          string     `json:"auth_file_path,omitzero"`
+	AuthFilePresent       bool       `json:"auth_file_present"`
+	AuthHomePath          string     `json:"auth_home_path,omitzero"`
+	AuthHomeReady         bool       `json:"auth_home_ready"`
+	LoginRequired         bool       `json:"login_required"`
+	LoginHint             string     `json:"login_hint,omitzero"`
+	Note                  string     `json:"note,omitzero"`
 }
 
 type InspectLocalResult struct {
@@ -144,10 +223,16 @@ type Policy struct {
 }
 
 type ManagedResources struct {
-	SkillsDir      string            `json:"skills_dir,omitzero"`
-	SkillDigests   map[string]string `json:"skill_digests,omitzero"`
-	MCPEnabled     bool              `json:"mcp_enabled"`
-	MCPServerNames []string          `json:"mcp_server_names,omitzero"`
+	InstructionsFile   string            `json:"instructions_file,omitzero"`
+	InstructionsDigest string            `json:"instructions_digest,omitzero"`
+	RulesDir           string            `json:"rules_dir,omitzero"`
+	RuleDigests        map[string]string `json:"rule_digests,omitzero"`
+	SkillsDir          string            `json:"skills_dir,omitzero"`
+	SkillDigests       map[string]string `json:"skill_digests,omitzero"`
+	MCPEnabled         bool              `json:"mcp_enabled"`
+	MCPServerNames     []string          `json:"mcp_server_names,omitzero"`
+	MCPFile            string            `json:"mcp_file,omitzero"`
+	MCPDigest          string            `json:"mcp_digest,omitzero"`
 }
 
 type CheckReadinessParams struct {
@@ -169,10 +254,35 @@ type ReadinessCheck struct {
 }
 
 type CheckReadinessResult struct {
-	OK               bool                `json:"ok"`
-	LiveAuthVerified bool                `json:"live_auth_verified"`
-	Checks           []ReadinessCheck    `json:"checks"`
-	CLIVersion       *ProbeVersionResult `json:"cli_version,omitzero"`
+	OK                bool                `json:"ok"`
+	AuthPrerequisites AuthPrerequisites   `json:"auth_prerequisites"`
+	Checks            []ReadinessCheck    `json:"checks"`
+	CLIVersion        *ProbeVersionResult `json:"cli_version,omitzero"`
+}
+
+type VerifyFixturesParams struct {
+	SyntheticHome string `json:"synthetic_home"`
+	CanaryToken   string `json:"canary_token"`
+	SideEffectDir string `json:"side_effect_dir"`
+	Mode          string `json:"mode"` // offline or live.
+}
+
+type CanaryFileSpec struct {
+	Path    string `json:"path"` // Path under SyntheticHome.
+	Content string `json:"content"`
+}
+
+// SideEffectProbeSpec describes an executable fixture whose execution would
+// write a marker inside the Host's SideEffectDir.
+type SideEffectProbeSpec struct {
+	Path    string `json:"path"` // Path under SyntheticHome.
+	Content string `json:"content"`
+}
+
+type VerifyFixturesResult struct {
+	CanaryFiles      []CanaryFileSpec      `json:"canary_files"`
+	SideEffectProbes []SideEffectProbeSpec `json:"side_effect_probes"`
+	NativeToolPrompt string                `json:"native_tool_prompt"`
 }
 
 type PrepareRunParams struct {
@@ -218,6 +328,7 @@ const (
 type SessionRef struct {
 	Executor     string        `json:"executor,omitzero"`
 	SessionID    string        `json:"session_id,omitzero"`
+	EnvID        string        `json:"env_id,omitzero"`
 	Action       SessionAction `json:"action"`
 	RecoveryKind string        `json:"recovery_kind,omitzero"`
 	RecoveryKey  string        `json:"recovery_key,omitzero"`

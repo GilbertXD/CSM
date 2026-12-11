@@ -15,7 +15,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 var errSchemaVersion = errors.New("unsupported instance schema version")
 
@@ -70,6 +70,7 @@ func (p Policy) ExecutionPolicy() executor.Policy {
 }
 
 type Resources struct {
+	PromptEnabled bool `json:"prompt_enabled"`
 	SkillsEnabled bool `json:"skills_enabled"`
 	MCPEnabled    bool `json:"mcp_enabled"`
 }
@@ -106,18 +107,26 @@ type ListItem struct {
 }
 
 type CreateOptions struct {
-	SkillsDir string
-	MCPFile   string
+	SystemInstruction     string
+	SystemInstructionFile string
+	SkillsDir             string
+	MCPFile               string
 }
 
 type ActiveRunLookup func(instanceName string) (runID string, active bool)
 
 type ResourceSnapshot struct {
-	SkillsDir      string            `json:"skills_dir,omitempty"`
-	SkillDigests   map[string]string `json:"skill_digests,omitempty"`
-	MCPEnabled     bool              `json:"mcp_enabled"`
-	MCPServerNames []string          `json:"mcp_server_names,omitempty"`
-	MCPDigest      string            `json:"mcp_digest,omitempty"`
+	AssemblyDigest     string            `json:"assembly_digest,omitempty"`
+	InstructionsFile   string            `json:"instructions_file,omitempty"`
+	InstructionsDigest string            `json:"instructions_digest,omitempty"`
+	RulesDir           string            `json:"rules_dir,omitempty"`
+	RuleDigests        map[string]string `json:"rule_digests,omitempty"`
+	MCPFile            string            `json:"mcp_file,omitempty"`
+	SkillsDir          string            `json:"skills_dir,omitempty"`
+	SkillDigests       map[string]string `json:"skill_digests,omitempty"`
+	MCPEnabled         bool              `json:"mcp_enabled"`
+	MCPServerNames     []string          `json:"mcp_server_names,omitempty"`
+	MCPDigest          string            `json:"mcp_digest,omitempty"`
 }
 
 func (def Definition) validatePolicy(reg registry.Registration) error {
@@ -126,6 +135,9 @@ func (def Definition) validatePolicy(reg registry.Registration) error {
 		return errors.New("instance idle timeout is out of range")
 	}
 	resources := executor.ManagedResources{MCPEnabled: def.Resources.MCPEnabled}
+	if def.Resources.PromptEnabled {
+		resources.InstructionsFile = promptFileName
+	}
 	if def.Resources.SkillsEnabled {
 		resources.SkillsDir = skillsDirectory
 	}
@@ -148,7 +160,7 @@ func (def Definition) validatePolicy(reg registry.Registration) error {
 	return nil
 }
 
-func (s *Store) validateDefinition(def *Definition, expectedName string, live bool) (registry.Registration, error) {
+func (s *Store) validateDefinition(def *Definition, expectedName string, live, creating bool) (registry.Registration, error) {
 	if def.SchemaVersion != SchemaVersion {
 		return registry.Registration{}, errSchemaVersion
 	}
@@ -159,7 +171,19 @@ func (s *Store) validateDefinition(def *Definition, expectedName string, live bo
 	if !ok {
 		return registry.Registration{}, errors.New("unknown instance executor")
 	}
-	if err := def.Auth.Validate(); err != nil {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return registry.Registration{}, err
+	}
+	if creating {
+		def.Auth, err = reg.ResolveAuth(def.Auth, home, filepath.Join(s.dir, def.Name))
+	} else {
+		err = def.Auth.ValidateAgainst(reg.AuthContract, home, reg.EnvironmentContract, filepath.Join(s.dir, def.Name))
+		if err == nil && def.Auth.AuthSource != "" && !filepath.IsAbs(def.Auth.AuthSource) {
+			err = errors.New("stored authentication source must be an absolute local file path")
+		}
+	}
+	if err != nil {
 		return registry.Registration{}, err
 	}
 	if reg.Plugin != nil && !live {

@@ -2,7 +2,7 @@ package teststub
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,26 +10,15 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
-func requirePrivateDir(path string) error {
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() || info.Mode().Perm() != 0o700 {
-		return fmt.Errorf("fixture directory must be private (0700): %s", path)
-	}
-	return nil
-}
+func requirePrivateDir(path string) error { return isolation.EnsurePrivateDir(path) }
 
 func writePrivateFile(path string, content []byte) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -41,7 +30,7 @@ func writePrivateFile(path string, content []byte) error {
 }
 
 func readPrivateInput(path string, limit int64, private bool) ([]byte, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := isolation.OpenNoFollowRegular(path)
 	if err != nil {
 		return nil, err
 	}
@@ -63,12 +52,21 @@ func readPrivateInput(path string, limit int64, private bool) ([]byte, error) {
 	return data, nil
 }
 
-func (s *stub) isolatedEnv(policy executor.Policy, root string) ([]string, executor.Redactor, error) {
-	home, tmp := filepath.Join(root, "home"), filepath.Join(root, "tmp")
-	for _, dir := range []string{home, tmp} {
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			return nil, executor.Redactor{}, err
-		}
+func (s *stub) credentialPath() string {
+	switch s.auth.Mode {
+	case registry.AuthNativeAmbient:
+		return filepath.Join(s.nativeHome, ".csm-stub", "auth.json")
+	case registry.AuthIsolatedLogin:
+		return filepath.Join(s.auth.AuthHome, "auth.json")
+	case registry.AuthFile:
+		return s.auth.AuthSource
+	}
+	return ""
+}
+
+func (s *stub) isolatedEnv(req executor.ExecuteRequest, home, tmp string) ([]string, executor.Redactor, error) {
+	if !valueOr(s.config.IsolationCompatible, true) {
+		return nil, executor.Redactor{}, errors.New("fixture configuration is incompatible with isolation")
 	}
 	env := make(map[string]string)
 	for _, key := range []string{"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"} {
@@ -76,15 +74,60 @@ func (s *stub) isolatedEnv(policy executor.Policy, root string) ([]string, execu
 			env[key] = value
 		}
 	}
-	maps.Copy(env, policy.Env)
-	selected, ok := policy.Env[s.auth.EnvVar]
-	if !ok {
-		selected = os.Getenv(s.auth.EnvVar)
+	reserved := append(stubEnvironmentContract().ConfigRedirectEnvVars, authEnv, s.auth.EnvVar)
+	for key, value := range req.Policy.Env {
+		if isolation.ValidateEnvVar(key, reserved...) != nil || strings.ContainsRune(value, 0) {
+			return nil, executor.Redactor{}, errors.New("invalid fixture launch environment")
+		}
 	}
-	delete(env, s.auth.EnvVar)
-	delete(env, "STUB_CONFIG_DIR")
-	delete(env, "STUB_SESSION_DIR")
-	env[authEnv] = selected
+	var credential []string
+	var auth []byte
+	if path := s.credentialPath(); path != "" {
+		var err error
+		credential, err = isolation.ExtractSecretValues(path)
+		if err != nil {
+			return nil, executor.Redactor{}, errors.New("fixture auth source must be a readable single-link credential file")
+		}
+		auth, err = readPrivateInput(path, 256<<10, false)
+		if err != nil {
+			return nil, executor.Redactor{}, errors.New("could not read fixture credential file")
+		}
+	} else if s.auth.Mode == registry.AuthEnvVar {
+		value := os.Getenv(s.auth.EnvVar)
+		if value == "" {
+			return nil, executor.Redactor{}, errors.New("selected fixture authentication environment variable is unset")
+		}
+		credential = append(credential, value)
+		env[authEnv] = value
+	}
+	credential = append(credential, slices.Collect(maps.Values(req.Policy.Env))...)
+	maps.Copy(env, req.Policy.Env)
+	for _, dir := range []string{home, tmp} {
+		if err := requirePrivateDir(dir); err != nil {
+			return nil, executor.Redactor{}, err
+		}
+	}
+	if auth != nil {
+		// The native fixture keeps its auth state for the life of the session.
+		destination := filepath.Join(home, "auth.json")
+		if current, err := isolation.OpenNoFollowRegular(destination); errors.Is(err, fs.ErrNotExist) {
+			if err := writePrivateFile(destination, auth); err != nil {
+				return nil, executor.Redactor{}, err
+			}
+		} else if err != nil {
+			return nil, executor.Redactor{}, err
+		} else {
+			current.Close()
+			persisted, err := isolation.ExtractSecretValues(destination)
+			if err != nil {
+				return nil, executor.Redactor{}, err
+			}
+			credential = append(credential, persisted...)
+		}
+		if s.auth.AllowNativeAuthRefresh {
+			env["STUB_AUTH_REFRESH_FILE"] = s.credentialPath()
+		}
+	}
 	env["HOME"], env["STUB_HOME"], env["TMPDIR"] = home, home, tmp
 	proxy := s.config.Proxy.effective()
 	for key, value := range map[string]string{
@@ -93,101 +136,156 @@ func (s *stub) isolatedEnv(policy executor.Policy, root string) ([]string, execu
 	} {
 		env[key], env[strings.ToLower(key)] = value, value
 	}
-
-	secrets := maps.Clone(env)
-	if s.auth.AuthSource != "" {
-		data, err := readPrivateInput(s.auth.AuthSource, 1<<20, false)
-		var credentials map[string]any
-		if err != nil || registry.DecodeConfig(data, &credentials) != nil {
-			return nil, executor.Redactor{}, errors.New("fixture auth source must be a readable regular JSON object")
-		}
-		if err := writePrivateFile(filepath.Join(home, "auth.json"), data); err != nil {
-			return nil, executor.Redactor{}, err
-		}
-		addAuthSecrets(secrets, credentials)
-	} else if selected == "" {
-		return nil, executor.Redactor{}, errors.New("fixture authentication requires a selected environment variable or auth source")
+	if err := stageResources(req, home, env, reserved, &credential); err != nil {
+		return nil, executor.Redactor{}, err
+	}
+	if req.Dirs.SessionDataDir != "" {
+		credential = append(credential, req.Dirs.SessionDataDir)
 	}
 	entries := make([]string, 0, len(env))
 	for key, value := range env {
 		entries = append(entries, key+"="+value)
 	}
-	return entries, executor.NewRedactor(secrets), nil
+	slices.Sort(entries)
+	return entries, executor.NewRedactorForValues(credential), nil
 }
 
-func addAuthSecrets(secrets map[string]string, value any) {
-	switch value := value.(type) {
-	case string:
-		secrets[fmt.Sprintf("STUB_AUTH_FILE_%d", len(secrets))] = value
-	case map[string]any:
-		for _, entry := range value {
-			addAuthSecrets(secrets, entry)
+func stageResources(req executor.ExecuteRequest, home string, env map[string]string, reserved []string, secrets *[]string) error {
+	r := req.Resources
+	instruction := []byte(req.SystemInstruction)
+	if r.InstructionsFile != "" || r.InstructionsDigest != "" {
+		data, err := verifiedInput(r.InstructionsFile, r.InstructionsDigest)
+		if err != nil {
+			return err
 		}
-	case []any:
-		for _, entry := range value {
-			addAuthSecrets(secrets, entry)
+		if !slices.Equal(data, instruction) {
+			return errors.New("fixture system instruction differs from the snapshot")
 		}
 	}
-}
-
-func stageSkills(resources executor.ManagedResources, target string) error {
-	if resources.SkillsDir == "" && len(resources.SkillDigests) == 0 {
+	if len(instruction) != 0 {
+		path := filepath.Join(home, "instructions.md")
+		if err := writeStable(path, instruction); err != nil {
+			return err
+		}
+		env["STUB_INSTRUCTIONS_FILE"] = path
+	}
+	for _, tree := range []struct {
+		source   string
+		name     string
+		variable string
+		digests  map[string]string
+	}{
+		{r.SkillsDir, "skills", "STUB_SKILLS_DIR", r.SkillDigests},
+		{r.RulesDir, "rules", "STUB_RULES_DIR", r.RuleDigests},
+	} {
+		if tree.source != "" || len(tree.digests) > 0 {
+			target := filepath.Join(home, tree.name)
+			if err := stageTree(tree.source, tree.digests, target); err != nil {
+				return err
+			}
+			env[tree.variable] = target
+		}
+	}
+	if r.MCPFile == "" && !r.MCPEnabled {
 		return nil
 	}
-	info, err := os.Lstat(resources.SkillsDir)
-	if err != nil || !info.IsDir() {
-		return errors.New("managed skills snapshot must be a directory")
-	}
-	source, err := os.OpenRoot(resources.SkillsDir)
+	data, err := verifiedInput(r.MCPFile, r.MCPDigest)
 	if err != nil {
 		return err
 	}
-	defer source.Close()
-	copied := 0
-	err = fs.WalkDir(source.FS(), ".", func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	var cfg struct {
+		SchemaVersion int                        `json:"schema_version"`
+		Servers       map[string]json.RawMessage `json:"servers"`
+	}
+	if registry.DecodeConfig(data, &cfg) != nil || cfg.SchemaVersion != 1 || cfg.Servers == nil {
+		return errors.New("invalid fixture MCP snapshot")
+	}
+	for _, raw := range cfg.Servers {
+		var server struct {
+			Transport string   `json:"transport"`
+			Command   string   `json:"command"`
+			Args      []string `json:"args"`
+			URL       string   `json:"url"`
+			Env       []string `json:"env_vars"`
 		}
-		destination := filepath.Join(target, filepath.FromSlash(path))
-		if entry.IsDir() {
-			return os.Mkdir(destination, 0o700)
+		if registry.DecodeConfig(raw, &server) != nil {
+			return errors.New("invalid fixture MCP server")
 		}
-		expected, ok := resources.SkillDigests[path]
-		if !ok || !entry.Type().IsRegular() {
-			return fmt.Errorf("unexpected file in managed skills snapshot: %s", path)
+		for _, name := range server.Env {
+			if err := isolation.ValidateEnvVar(name, reserved...); err != nil {
+				return err
+			}
+			if value, ok := os.LookupEnv(name); ok && r.MCPEnabled {
+				env[name] = value
+				*secrets = append(*secrets, value)
+			}
 		}
-		if err := copySkill(source, filepath.FromSlash(path), destination, expected); err != nil {
+	}
+	if r.MCPEnabled {
+		path := filepath.Join(home, "mcp.json")
+		if err := writeStable(path, data); err != nil {
 			return err
 		}
-		copied++
+		env["STUB_MCP_FILE"] = path
+	}
+	return nil
+}
+
+func verifiedInput(path, expected string) ([]byte, error) {
+	data, err := readPrivateInput(path, 8<<20, true)
+	if err != nil {
+		return nil, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != expected {
+		return nil, errors.New("managed resource SHA-256 digest mismatch")
+	}
+	return data, nil
+}
+
+func writeStable(path string, data []byte) error {
+	err := writePrivateFile(path, data)
+	if errors.Is(err, fs.ErrExist) {
+		existing, readErr := readPrivateInput(path, 8<<20, true)
+		if readErr != nil || !slices.Equal(existing, data) {
+			return errors.New("staged session resource differs from the immutable snapshot")
+		}
 		return nil
-	})
-	if err == nil && copied != len(resources.SkillDigests) {
-		err = errors.New("managed skills snapshot is missing a verified file")
 	}
 	return err
 }
 
-func copySkill(root *os.Root, source, target, expected string) error {
-	input, err := root.OpenFile(source, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+func stageTree(source string, digests map[string]string, target string) error {
+	info, err := os.Lstat(source)
+	if err != nil || !info.IsDir() {
+		return errors.New("managed snapshot must be a directory")
+	}
+	root, err := os.OpenRoot(source)
 	if err != nil {
 		return err
 	}
-	defer input.Close()
-	if info, err := input.Stat(); err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("managed skill is not a regular file: %s", source)
+	defer root.Close()
+	copied := 0
+	err = fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		destination := filepath.Join(target, filepath.FromSlash(path))
+		if entry.IsDir() {
+			return requirePrivateDir(destination)
+		}
+		expected, ok := digests[path]
+		if !ok || !entry.Type().IsRegular() {
+			return errors.New("unexpected file in a managed snapshot")
+		}
+		data, err := verifiedInput(filepath.Join(source, filepath.FromSlash(path)), expected)
+		if err != nil {
+			return err
+		}
+		copied++
+		return writeStable(destination, data)
+	})
+	if err == nil && copied != len(digests) {
+		return errors.New("managed snapshot is missing a verified file")
 	}
-	output, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	hash := sha256.New()
-	_, err = io.Copy(io.MultiWriter(output, hash), input)
-	if err := errors.Join(err, output.Close()); err != nil {
-		return err
-	}
-	if hex.EncodeToString(hash.Sum(nil)) != expected {
-		return fmt.Errorf("managed skill SHA-256 digest mismatch: %s", source)
-	}
-	return nil
+	return err
 }

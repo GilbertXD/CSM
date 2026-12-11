@@ -259,6 +259,9 @@ func (s *Store) install(ctx context.Context, from string, upgrade bool, active A
 		if err := checkActiveRun(name, active); err != nil {
 			return PluginRecord{}, err
 		}
+		if err := invalidateVerification(root, name); err != nil {
+			return PluginRecord{}, err
+		}
 	}
 	if err := publish(root, stage, name, current); err != nil {
 		return PluginRecord{}, err
@@ -409,6 +412,9 @@ func (s *Store) Remove(ctx context.Context, name string, active ActiveRunCheck) 
 	}
 	if current, err := root.Lstat(name); err != nil || !os.SameFile(info, current) {
 		return ErrPluginChanged
+	}
+	if err := invalidateVerification(root, name); err != nil {
+		return err
 	}
 	removed := stagingPrefix + rand.Text()
 	if err := root.Rename(name, removed); err != nil {

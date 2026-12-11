@@ -1,15 +1,48 @@
 package teststub
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 )
+
+func scrubArtifact(path string, redactor executor.Redactor) error {
+	if path == "" {
+		return nil
+	}
+	data, err := readPrivateInput(path, 8<<20, true)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	clean := []byte(redactor.String(string(data)))
+	if bytes.Equal(clean, data) {
+		return nil
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".redacted-")
+	if err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	defer os.Remove(file.Name())
+	_, err = file.Write(clean)
+	if err = errors.Join(err, file.Close()); err == nil {
+		err = os.Rename(file.Name(), path)
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}
 
 // Fixture stdout is JSONL. Usage records are per-step snapshots. A usage
 // snapshot on the terminal turn event supersedes earlier snapshots.

@@ -69,9 +69,13 @@ var (
 	runIDFlag                = flagSpec("run-id", "", true, "existing run identifier")
 	builderSessionActionFlag = sessionActionFlag("builder-")
 	instancesDirFlag         = flagSpec("instances-dir", "", false, "instance directory (defaults to ~/.csm/instances)")
-	preflightFlag            = flagSpec("preflight", true, false, "override upstream connectivity preflight")
-	executorCheckFlags       = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag}
-	builderFlags             = slices.Concat([]FlagSpec{
+	preflightFlag            = flagSpec("preflight", false, false, "enable adapter-local fixture preflight when supported")
+	liveAuthFlag             = flagSpec("live-auth", false, false, "run isolated live authentication verification")
+	readinessFlags           = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag, liveAuthFlag}
+	executorCheckFlags       = slices.Concat(readinessFlags, authFlags())
+	executorVerifyFlags      = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
+		flagSpec("mode", "offline", false, "verification mode (offline or live)")}, authFlags())
+	builderFlags = slices.Concat([]FlagSpec{
 		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
 		flagSpec("builder-executor", "", false, "registered Builder executor type"),
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
@@ -89,6 +93,16 @@ var (
 		{130, "Workflow canceled"},
 	}
 )
+
+func authFlags() []FlagSpec {
+	return []FlagSpec{
+		flagSpec("auth-mode", "", false, "authentication mode (none, native_ambient, auth_file, env_var, or isolated_login)"),
+		flagSpec("auth-env-var", "", false, "environment variable name for env_var authentication"),
+		flagSpec("auth-source", "", false, "local file for auth_file authentication"),
+		flagSpec("auth-home", "", false, "private home for isolated_login authentication"),
+		flagSpec("allow-auth-refresh", false, false, "authorize native credential refresh for this selection"),
+	}
+}
 
 func executorPolicyFlags(prefix string) []FlagSpec {
 	return []FlagSpec{
@@ -122,9 +136,16 @@ func runFlags() []FlagSpec {
 		flagSpec("verify-repair-session-action", "new", false, "verification repair Builder session action (new or continue)"),
 		flagSpec("planner-mode", string(workflow.RoleModeMock), false, "Planner mode (mock or external)"),
 		flagSpec("reviewer-mode", string(workflow.RoleModeMock), false, "Reviewer mode (mock or external)"),
-	}, builderFlags, []FlagSpec{
+	}, builderFlags, authFlags(), []FlagSpec{
 		flagSpec("workspace-mode", "", false, "workspace mode (direct or worktree). Real executors default to worktree and require Git. Mock and simulated executors default to direct"),
 		flagSpec("allow-unverified-cli", false, false, "authorize the resolved unknown Builder CLI version for this run"),
+		flagSpec("allow-unverified-env", false, false, "authorize this run without passing bound executor environment verification"),
+		flagSpec("require-live-verified", false, false, "require a passing bound live authentication verification"),
+		flagSpec("run-instructions", "", false, "temporary system instructions for this run"),
+		flagSpec("run-instructions-file", "", false, "file of temporary system instructions for this run"),
+		flagSpec("run-rules-dir", "", false, "directory of temporary managed rules"),
+		flagSpec("run-skills-dir", "", false, "directory of temporary managed skills"),
+		flagSpec("run-mcp-file", "", false, "file of temporary MCP declarations"),
 		flagSpec("max-rework", 0, false, "set both rework limits unless individually overridden"),
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),
@@ -195,7 +216,7 @@ func commandTree() CommandSpec {
 			},
 			{
 				Name: "executors", Summary: "Discover registered executors and check readiness.",
-				Usage: "csm executors <list|inspect|check> [options]", ExitCodes: basicExitCodes,
+				Usage: "csm executors <list|inspect|check|verify> [options]", ExitCodes: basicExitCodes,
 				Examples: []string{"csm executors list"},
 				Subcommands: []CommandSpec{
 					{
@@ -205,14 +226,20 @@ func commandTree() CommandSpec {
 					},
 					{
 						Name: "inspect", Summary: "Report an executor's capabilities, configuration, and local prerequisites.",
-						Usage: "csm executors inspect <name> [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm executors inspect <name> [options]", Flags: slices.Concat([]FlagSpec{configFlag, executorConfigFlag, pluginsDirFlag}, authFlags()), ExitCodes: basicExitCodes,
 						Examples: []string{"csm executors inspect <name>"},
 					},
 					{
-						Name: "check", Summary: "Check executor readiness, including upstream connectivity when enabled.",
+						Name: "check", Summary: "Check local executor readiness or explicitly request live authentication verification.",
 						Usage: "csm executors check <name> [options]", Flags: executorCheckFlags,
 						ExitCodes: []ExitCodeSpec{{0, "All active readiness checks passed"}, {1, "A readiness check failed or arguments were invalid"}},
-						Examples:  []string{"csm executors check <name> --preflight=false"},
+						Examples:  []string{"csm executors check <name>", "csm executors check <name> --live-auth"},
+					},
+					{
+						Name: "verify", Summary: "Verify the executor environment and authentication contract.",
+						Usage: "csm executors verify <name> [options]", Flags: executorVerifyFlags,
+						ExitCodes: []ExitCodeSpec{{0, "Required verification gates passed"}, {1, "Verification failed, evidence is incomplete, or arguments were invalid"}},
+						Examples:  []string{"csm executors verify <name> --mode offline", "csm executors verify <name> --mode live"},
 					},
 				},
 			},
@@ -236,13 +263,13 @@ func commandTree() CommandSpec {
 							flagSpec("executor", "", true, "registered executor type"),
 							flagSpec("description", "", false, "instance description"),
 							executorConfigFlag,
-							flagSpec("auth-env-var", "", false, "environment variable name for credentials"),
-							flagSpec("auth-source", "", false, "local file reference for credentials"),
+							flagSpec("system-instruction", "", false, "persistent Instance system instruction text"),
+							flagSpec("system-instruction-file", "", false, "file containing the persistent Instance system instruction"),
 							flagSpec("skills-enabled", false, false, "enable instance-managed skills"),
 							flagSpec("skills-dir", "", false, "directory of skills to copy into the instance"),
 							flagSpec("mcp-enabled", false, false, "request managed MCP execution if supported"),
 							flagSpec("mcp-file", "", false, "MCP declaration file to copy into the instance"),
-						}, executorPolicyFlags("")),
+						}, executorPolicyFlags(""), authFlags()),
 						Examples: []string{"csm instances create --name dev --executor <type>"},
 					},
 					{
@@ -253,7 +280,7 @@ func commandTree() CommandSpec {
 					{
 						Name: "check", Summary: "Check an instance's executor, resource policy, and readiness.",
 						Usage: "csm instances check <name> [options]", ExitCodes: basicExitCodes,
-						Flags:    slices.Concat([]FlagSpec{instancesDirFlag}, executorCheckFlags),
+						Flags:    slices.Concat([]FlagSpec{instancesDirFlag}, readinessFlags),
 						Examples: []string{"csm instances check dev --preflight=false"},
 					},
 					{

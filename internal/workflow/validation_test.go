@@ -205,6 +205,7 @@ func TestStateCloneCopiesCodeCheckpointAndDelivery(t *testing.T) {
 }
 
 func TestBuilderSnapshotValidation(t *testing.T) {
+	configDir := filepath.Join(t.TempDir(), "config")
 	request := RunRequest{
 		Requirement: "develop the feature", Limits: DefaultRunLimits(),
 		RoleModes: RoleModes{Builder: RoleModeExecutor}, Workspace: t.TempDir(),
@@ -216,17 +217,26 @@ func TestBuilderSnapshotValidation(t *testing.T) {
 			Raw: "executor 1.0.0", Normalized: "1.0.0", Status: registry.CompatibilityVerified,
 			VerifiedVersions: []string{"1.0.0"},
 		},
-		BuilderPlugin: PluginSnapshot{Name: "test-executor", PluginVersion: "1.0.0", ProtocolVersion: "cepp/v1",
+		BuilderPlugin: PluginSnapshot{Name: "test-executor", PluginVersion: "1.0.0", ProtocolVersion: "cepp/v2",
 			ManifestSHA256: strings.Repeat("b", 64), BinarySHA256: strings.Repeat("c", 64), BinaryPath: filepath.Join(t.TempDir(), "plugin")},
-		BuilderAuth: AuthSelector{EnvVar: "TEST_AUTH_TOKEN", AuthSource: "/credentials/auth.json"},
+		BuilderAuth: AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "TEST_AUTH_TOKEN"},
 		BuilderResources: ResourceSnapshot{
-			SkillsDir:      filepath.Join(t.TempDir(), "skills"),
+			AssemblyDigest:   strings.Repeat("d", 64),
+			InstructionsFile: filepath.Join(configDir, "instructions.md"), InstructionsDigest: strings.Repeat("e", 64),
+			RulesDir: filepath.Join(configDir, "rules"), RuleDigests: map[string]string{"build.md": strings.Repeat("f", 64)},
+			MCPFile:        filepath.Join(configDir, "mcp.json"),
+			SkillsDir:      filepath.Join(configDir, "skills"),
 			SkillDigests:   map[string]string{"review/SKILL.md": strings.Repeat("a", 64)},
 			MCPServerNames: []string{"local", "remote"}, MCPDigest: strings.Repeat("b", 64),
 		},
 	}
 	if err := request.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	runOnly := request
+	runOnly.ExecutorSelection.BuilderInstance = ""
+	if err := runOnly.Validate(); err != nil {
+		t.Fatalf("Run-only resources rejected: %v", err)
 	}
 	for _, tc := range []struct {
 		name   string
@@ -247,7 +257,7 @@ func TestBuilderSnapshotValidation(t *testing.T) {
 		{"unauthorized unknown version", func(r *RunRequest) { r.BuilderCLIVersion.Status = registry.CompatibilityUnknown }},
 		{"authorization on verified version", func(r *RunRequest) { r.BuilderCLIVersion.UnverifiedAllowed = true }},
 		{"different plugin name", func(r *RunRequest) { r.BuilderPlugin.Name = "different" }},
-		{"unsupported protocol", func(r *RunRequest) { r.BuilderPlugin.ProtocolVersion = "cepp/v2" }},
+		{"unsupported protocol", func(r *RunRequest) { r.BuilderPlugin.ProtocolVersion = "cepp/v1" }},
 		{"invalid plugin version", func(r *RunRequest) { r.BuilderPlugin.PluginVersion = "1.0" }},
 		{"invalid manifest fingerprint", func(r *RunRequest) { r.BuilderPlugin.ManifestSHA256 = "invalid" }},
 		{"invalid plugin fingerprint", func(r *RunRequest) { r.BuilderPlugin.BinarySHA256 = "invalid" }},
@@ -260,6 +270,11 @@ func TestBuilderSnapshotValidation(t *testing.T) {
 		{"unsafe skill path", func(r *RunRequest) { r.BuilderResources.SkillDigests["../SKILL.md"] = strings.Repeat("a", 64) }},
 		{"unsorted MCP servers", func(r *RunRequest) { r.BuilderResources.MCPServerNames = []string{"remote", "local"} }},
 		{"missing MCP digest", func(r *RunRequest) { r.BuilderResources.MCPDigest = "" }},
+		{"missing manifest digest", func(r *RunRequest) { r.BuilderResources.AssemblyDigest = "" }},
+		{"session paths", func(r *RunRequest) {
+			r.BuilderResources.RulesDir = filepath.Join(filepath.Dir(configDir), "sessions", "env-001", "rules")
+		}},
+		{"unsafe rule extension", func(r *RunRequest) { r.BuilderResources.RuleDigests["helper.sh"] = strings.Repeat("f", 64) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := request

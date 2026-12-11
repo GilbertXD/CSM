@@ -2,10 +2,12 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -16,7 +18,8 @@ import (
 
 type instanceInspection struct {
 	instance.Inspection
-	VersionSupport registry.VersionSupport `json:"version_support"`
+	VersionSupport     registry.VersionSupport     `json:"version_support"`
+	VerificationStatus registry.VerificationStatus `json:"verification_status"`
 }
 
 func (app application) openInstanceStore(flags *flag.FlagSet) (*instance.Store, error) {
@@ -86,7 +89,21 @@ func (app application) runInstances(ctx context.Context, action string, flags *f
 		if !ok {
 			return commandError(stdout, stderr, "unknown_executor", "instance executor is not registered")
 		}
-		return reportJSON(stdout, stderr, instanceInspection{Inspection: inspection, VersionSupport: reg.VersionSupport})
+		status := registry.VerificationStatus{Status: "missing"}
+		if reg.Plugin != nil {
+			cfg, _, configErr := app.loadRuntimeConfig(flags)
+			if configErr == nil {
+				var raw json.RawMessage
+				raw, configErr = cfg.executorConfig(reg, inspection.ExecutorConfig, nil)
+				if configErr == nil {
+					status = app.probeEnvironmentStatus(ctx, reg, raw, inspection.Auth, inspection.Name, "")
+				}
+			}
+			if configErr != nil {
+				status = registry.VerificationStatus{Status: "stale", Reason: "Could not resolve effective Instance configuration."}
+			}
+		}
+		return reportJSON(stdout, stderr, instanceInspection{Inspection: inspection, VersionSupport: reg.VersionSupport, VerificationStatus: status})
 	}
 }
 
@@ -109,6 +126,8 @@ func (app application) createInstance(store *instance.Store, flags *flag.FlagSet
 	}
 	opts := instance.CreateOptions{
 		SkillsDir: flagValue[string](flags, "skills-dir"), MCPFile: flagValue[string](flags, "mcp-file"),
+		SystemInstruction:     flagValue[string](flags, "system-instruction"),
+		SystemInstructionFile: flagValue[string](flags, "system-instruction-file"),
 	}
 	skillsEnabled := flagValue[bool](flags, "skills-enabled")
 	if opts.SkillsDir != "" && !flagWasSet(flags, "skills-enabled") {
@@ -116,9 +135,7 @@ func (app application) createInstance(store *instance.Store, flags *flag.FlagSet
 	}
 	def := instance.Definition{
 		Name: name, Executor: reg.Name, Description: flagValue[string](flags, "description"),
-		Policy: policy, ExecutorConfig: config, Auth: registry.AuthSelector{
-			EnvVar: flagValue[string](flags, "auth-env-var"), AuthSource: flagValue[string](flags, "auth-source"),
-		},
+		Policy: policy, ExecutorConfig: config, Auth: authFlagsSelection(flags, registry.AuthSelector{}),
 		Resources: instance.Resources{SkillsEnabled: skillsEnabled, MCPEnabled: flagValue[bool](flags, "mcp-enabled")},
 	}
 	if err := store.Create(def, opts); err != nil {
@@ -155,11 +172,16 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 	}
 	req.Auth, req.Policy = inspection.Auth, inspection.Policy.ExecutionPolicy()
 	req.Resources.MCPEnabled = inspection.Resources.MCPEnabled
-	req.Resources.MCPServerNames = inspection.MCP.ServerNames
+	if req.Resources.MCPEnabled {
+		req.Resources.MCPServerNames = inspection.MCP.ServerNames
+	}
+	if inspection.Resources.PromptEnabled {
+		req.Resources.InstructionsFile = "prompt.md"
+	}
 	if inspection.Resources.SkillsEnabled {
 		req.Resources.SkillsDir = "skills"
 	}
-	return reportReadiness(stdout, stderr, reg.Check(ctx, req))
+	return app.checkExecutor(ctx, reg, req, inspection.Name, flagValue[bool](flags, "live-auth"), stdout, stderr)
 }
 
 func applyExecutorPolicyFlags(flags *flag.FlagSet, policy instance.Policy, prefix string) (instance.Policy, error) {
@@ -263,6 +285,9 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	}
 	if def.Name != "" {
 		resources := executor.ManagedResources{MCPEnabled: def.Resources.MCPEnabled}
+		if def.Resources.PromptEnabled {
+			resources.InstructionsFile = "prompt.md"
+		}
 		if def.Resources.SkillsEnabled {
 			resources.SkillsDir = "skills"
 		}
@@ -270,27 +295,30 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 			return err
 		}
 	}
-	pinned := registry.RunConfig{
-		Config: raw, BuildOptions: registry.BuildOptions{InstanceName: req.ExecutorSelection.BuilderInstance, Auth: def.Auth},
-	}
-	if reg.PrepareRun != nil {
-		pinned, err = reg.PrepareRun(ctx, pinned)
+	auth := authFlagsSelection(flags, def.Auth)
+	if def.Name != "" {
+		home, err := os.UserHomeDir()
 		if err != nil {
-			if executorErrorCode(err, "") == string(executor.FailureBinaryNotFound) {
-				return executorVersionError{"executor_version_probe_failed", err.Error()}
-			}
 			return err
 		}
+		resolved, err := reg.ResolveAuth(auth, home, req.Workspace)
+		if err != nil || resolved != def.Auth {
+			return executorVersionError{"invalid_arguments", "run authentication options conflict with the selected instance"}
+		}
+		auth = resolved
+	}
+	pinned, err := prepareExecutorRun(ctx, reg, raw, auth, req.ExecutorSelection.BuilderInstance, req.Workspace)
+	if err != nil {
+		if executorErrorCode(err, "") == string(executor.FailureBinaryNotFound) {
+			return executorVersionError{"executor_version_probe_failed", err.Error()}
+		}
+		return err
+	}
+	if def.Name != "" && (pinned.Auth != def.Auth || pinned.InstanceName != def.Name) {
+		return errors.New("executor changed the selected instance authentication or identity")
 	}
 	if policy.IdleTimeoutMs == 0 && !flagWasSet(flags, "builder-idle-timeout") {
 		policy.IdleTimeoutMs = millis(pinned.DefaultIdleTimeout)
-	}
-	if err := pinned.Auth.Validate(); err != nil {
-		return err
-	}
-	pinned.Config, err = reg.ValidateConfig(pinned.Config)
-	if err != nil {
-		return err
 	}
 	version, err := pinBuilderVersion(ctx, reg, pinned.Config, flagValue[bool](flags, "allow-unverified-cli"))
 	if err != nil {
@@ -302,5 +330,5 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	if reg.Plugin != nil {
 		req.BuilderPlugin = pluginSnapshot(reg.Name, *reg.Plugin)
 	}
-	return nil
+	return app.verifyBuilderEnvironment(ctx, *req)
 }

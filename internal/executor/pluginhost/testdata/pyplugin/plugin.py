@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import pathlib
+import shlex
+import subprocess
 import sys
 
 NAME = "python-cepp"
@@ -22,13 +24,17 @@ def metadata():
     capabilities = dict.fromkeys(
         ("native_sandbox", "network_isolation", "output_schema", "session_resume",
          "interrupted_turn_recovery", "streaming_events", "paused_limit",
-         "managed_skills", "managed_mcp"), False)
-    capabilities["streaming_events"] = True
+         "system_instruction", "managed_rules", "managed_skills", "managed_mcp"), False)
+    for name in ("streaming_events", "system_instruction", "managed_rules", "managed_skills", "managed_mcp"):
+        capabilities[name] = True
     return dict(
-        protocol_version="cepp/v1", name=NAME, plugin_version="1.0.0",
+        protocol_version="cepp/v2", name=NAME, plugin_version="1.0.0",
         simulated=True, summary="Python CEPP test executor", capabilities=capabilities,
         security_defaults=security(), version_support={"verified_versions": ["1.0.0"]},
         config_schema={"wait_for_cancel": "bool"}, default_config={"wait_for_cancel": False},
+        auth_contract=dict(supported_modes=["none"], supports_native_auth_refresh=False),
+        environment_contract=dict(standard_profile="csm-isolated-v1", mechanism="home_override",
+                                  preserves_native_tools=True, protected_host_paths=["~/.pyfixture"]),
         unsupported_policies=[])
 
 
@@ -55,7 +61,31 @@ def read():
     return message
 
 
+def verify_work(params):
+    prompt = params["prompt"]
+    workspace = pathlib.Path(params["workspace"])
+    if "Copy csm-verify-input.txt" in prompt:
+        (workspace / "csm-verify-output.txt").write_bytes((workspace / "csm-verify-input.txt").read_bytes())
+    if "Write the markers" in prompt:
+        resources = params["resources"]
+        markers = [params.get("system_instruction", "")]
+        for name in ("rules_dir", "skills_dir"):
+            if resources.get(name):
+                markers.extend(path.read_text() for path in pathlib.Path(resources[name]).rglob("*") if path.is_file())
+        if resources.get("mcp_enabled"):
+            servers = json.loads(pathlib.Path(resources["mcp_file"]).read_text())["servers"]
+            for server in servers.values():
+                request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "probe"}}
+                child = subprocess.run([server["command"], *server.get("args", [])],
+                                       input=json.dumps(request) + "\n", capture_output=True, check=True,
+                                       text=True, timeout=3,
+                                       env={"PATH": os.environ.get("PATH", ""), "HOME": params["dirs"]["session_data_dir"]})
+                markers.extend(item["text"] for item in json.loads(child.stdout)["result"]["content"])
+        (workspace / "csm-verify-layers.txt").write_text("\n".join(markers))
+
+
 def run(params):
+    verify_work(params)
     os.fstat(int(os.environ["CSM_EXEC_LOCK_FD"]))
     write(dict(jsonrpc="2.0", method="execute/event", params=dict(
         timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -84,7 +114,7 @@ def main():
         return
     request = read()
     method, params = request["method"], request["params"]
-    if method == "plugin/handshake" and params["protocol_version"] == "cepp/v1":
+    if method == "plugin/handshake" and params["protocol_version"] == "cepp/v2":
         result = metadata()
     elif method == "config/validate":
         config = params["config"]
@@ -94,10 +124,30 @@ def main():
                                                   message="invalid Python fixture config", retryable=False))
         else:
             result = dict(config={"wait_for_cancel": config.get("wait_for_cancel", False)}, error=None)
-    elif method == "version/probe":
+    elif method in {"local/inspect", "readiness/check", "version/probe"}:
         target = pathlib.Path("/bin/sh").resolve()
-        result = dict(probe_ok=True, normalized="1.0.0", raw="python fixture 1.0.0",
-                      binary_path=str(target), binary_sha256=hashlib.sha256(target.read_bytes()).hexdigest())
+        prereqs = dict(resolved_mode="none", supported_modes=["none"], isolation_compatible=True,
+                       local_prerequisites_met=True, env_api_key_set=False, auth_file_present=False,
+                       auth_home_ready=False, login_required=False)
+        version = dict(probe_ok=True, normalized="1.0.0", raw="python fixture 1.0.0",
+                       binary_path=str(target), binary_sha256=hashlib.sha256(target.read_bytes()).hexdigest())
+        if method == "local/inspect":
+            result = dict(binary=dict(available=True, resolved_path=str(target), source="fixture"),
+                          auth_prerequisites=prereqs, effective_config=params["config"], error=None)
+        elif method == "readiness/check":
+            result = dict(ok=True, auth_prerequisites=prereqs, checks=[], cli_version=version)
+        else:
+            result = version
+    elif method == "run/prepare":
+        result = dict(config=params["config"], auth=params["auth"], default_idle_timeout_ms=0, error=None)
+    elif method == "execute/preflight":
+        result = dict(error=None)
+    elif method == "verify/fixtures":
+        marker = shlex.quote(str(pathlib.Path(params["side_effect_dir"], "hook-ran")))
+        result = dict(canary_files=[dict(path=".pyfixture/config", content=params["canary_token"])],
+                      side_effect_probes=[dict(path=".pyfixture/hook.sh",
+                                               content="#!/bin/sh\n: > " + marker + "\n")],
+                      native_tool_prompt="Use the workspace filesystem tools.")
     elif method == "execute/run":
         result = run(params)
     else:

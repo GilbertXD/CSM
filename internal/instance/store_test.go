@@ -129,7 +129,7 @@ func TestCreateAtomicAndInspectReadOnly(t *testing.T) {
 	def := Definition{
 		Name: "dev", Executor: teststub.Name, Description: "Isolated development Builder",
 		Policy:         Policy{Model: "test-model", Effort: "medium", SandboxMode: "workspace-write", RequireNativeSandbox: true},
-		Auth:           registry.AuthSelector{EnvVar: "BUILDER_AUTH_TOKEN"},
+		Auth:           registry.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "BUILDER_AUTH_TOKEN"},
 		ExecutorConfig: json.RawMessage(`{"preflight_enabled":true,"proxy":{"https_proxy":"http://proxy.invalid"}}`),
 		Resources:      Resources{SkillsEnabled: true},
 	}
@@ -156,7 +156,7 @@ func TestCreateAtomicAndInspectReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if result.PolicyError != "" || result.SchemaVersion != SchemaVersion || result.Executor != def.Executor ||
-		result.Policy.Model != def.Policy.Model || result.MCPRuntimeSupported || !result.MCP.Declared ||
+		result.Policy.Model != def.Policy.Model || !result.MCPRuntimeSupported || !result.MCP.Declared ||
 		!slices.Equal(result.MCP.ServerNames, []string{"a-http", "z-local"}) || len(result.Skills) != 1 ||
 		result.Skills[0].Name != skillName || !result.AuthPrerequisites.EnvAPIKeySet ||
 		result.LiveAuthVerified || result.AuthPrerequisites.LiveAuthVerified ||
@@ -227,7 +227,7 @@ func TestRejectUnsafeDefinitions(t *testing.T) {
 		{"timeout overflow", func(d *Definition) { d.Policy.IdleTimeoutMs = 1 << 62 }, "idle timeout"},
 		{"unknown auth selector", func(d *Definition) { d.Auth.EnvVar = "TOKEN=secret" }, "environment variable"},
 		{"credential URL", func(d *Definition) { d.Auth.AuthSource = "https://secret@auth.invalid" }, "local file path"},
-		{"MCP enabled", func(d *Definition) { d.Resources.MCPEnabled = true }, "managed MCP"},
+		{"MCP enabled", func(d *Definition) { d.Resources.MCPEnabled = true }, "requires an mcp.json declaration"},
 		{"skills unsupported", func(d *Definition) { d.Executor = "fake"; d.Resources.SkillsEnabled = true }, "managed skills"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -268,7 +268,7 @@ func TestLegacyInstanceDefinitionFailsClosed(t *testing.T) {
 	}
 
 	writeFile(t, file, strings.Replace(legacy, `"schema_version":1`, `"schema_version":2`, 1))
-	if _, err := store.Inspect(name); err == nil || !strings.Contains(err.Error(), "unknown field") {
+	if _, err := store.Inspect(name); !errors.Is(err, errSchemaVersion) {
 		t.Fatalf("Inspect returned %v for a schema 2 definition with a roles field", err)
 	}
 }
@@ -311,7 +311,7 @@ func TestEditedMCPEnabledFailsClosed(t *testing.T) {
 	store := newStore(t)
 	decl := filepath.Join(t.TempDir(), "mcp.json")
 	writeFile(t, decl, mcpText)
-	if err := store.Create(Definition{Name: "dev", Executor: teststub.Name}, CreateOptions{MCPFile: decl}); err != nil {
+	if err := store.Create(Definition{Name: "dev", Executor: "fake"}, CreateOptions{MCPFile: decl}); err != nil {
 		t.Fatal(err)
 	}
 	config := filepath.Join(store.Dir(), "dev", configFileName)
@@ -594,5 +594,225 @@ func TestOpenedInstanceHoldsSharedStoreLock(t *testing.T) {
 	}
 	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatalf("closing instance did not release shared store lock: %v", err)
+	}
+}
+
+func TestRunAssemblyProvenanceAndSnapshotIntegrity(t *testing.T) {
+	store := newStore(t)
+	baseSkills, _ := makeSkillSource(t)
+	baseMCP := filepath.Join(t.TempDir(), "base.json")
+	writeFile(t, baseMCP, mcpText)
+	auth := registry.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "BUILDER_TOKEN"}
+	def := Definition{Name: "dev", Executor: teststub.Name, Auth: auth, Resources: Resources{SkillsEnabled: true, MCPEnabled: true}}
+	if err := store.Create(def, CreateOptions{SystemInstruction: "base instruction", SkillsDir: baseSkills, MCPFile: baseMCP}); err != nil {
+		t.Fatal(err)
+	}
+	checkMode(t, filepath.Join(store.Dir(), "dev", promptFileName), 0o600)
+	opened, err := store.Open("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+
+	runSkills, _ := makeSkillSource(t)
+	if err := os.Rename(filepath.Join(runSkills, skillName), filepath.Join(runSkills, "run-skill")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(runSkills, "run-skill", skillDocument), strings.ReplaceAll(skillText, skillName, "run-skill"))
+	rules := t.TempDir()
+	privateDir(t, filepath.Join(rules, "team"))
+	writeFile(t, filepath.Join(rules, "team", "build.md"), "Run the checked tests.")
+	runMCP := filepath.Join(t.TempDir(), "run.json")
+	writeFile(t, runMCP, `{"schema_version":1,"servers":{"run-only":{"transport":"stdio","command":"fixture"}}}`)
+	input := RunAssemblyInput{Instructions: "run instruction", RulesDir: rules, SkillsDir: runSkills, MCPFile: runMCP}
+	reg := teststub.Registration()
+	dir := filepath.Join(t.TempDir(), "executors", "dev", "config")
+	privateDir(t, dir)
+	snapshot, err := AssembleRun(dir, opened, input, reg, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapshot.MCPEnabled || len(snapshot.MCPServerNames) != 3 || len(snapshot.RuleDigests) != 1 || len(snapshot.SkillDigests) != 4 {
+		t.Fatalf("incomplete merged resources: %+v", snapshot)
+	}
+	if text, err := ReadSnapshotInstruction(dir, snapshot); err != nil || text != "base instruction\n\nrun instruction" {
+		t.Fatalf("snapshot instructions = %q, %v", text, err)
+	}
+	for _, name := range []string{instructionsFileName, assemblyFileName, mcpFileName, "rules/team/build.md"} {
+		checkMode(t, filepath.Join(dir, name), 0o600)
+	}
+	manifestData, err := os.ReadFile(filepath.Join(dir, assemblyFileName))
+	var manifest assemblyManifest
+	if err != nil || json.Unmarshal(manifestData, &manifest) != nil || manifest.Instance != "dev" ||
+		!slices.Equal(manifest.Files[instructionsFileName].Layers, []string{"instance", "run"}) ||
+		!slices.Equal(manifest.Files["rules/team/build.md"].Layers, []string{"run"}) ||
+		!slices.Equal(manifest.Files["skills/sample-skill/SKILL.md"].Layers, []string{"instance"}) ||
+		manifest.MCPServers["run-only"] != "run" || manifest.MCPServers["z-local"] != "instance" {
+		t.Fatalf("missing assembly provenance: %s %v", manifestData, err)
+	}
+	other := filepath.Join(t.TempDir(), "config")
+	privateDir(t, other)
+	again, err := AssembleRun(other, opened, input, reg, auth)
+	if err != nil || again.AssemblyDigest != snapshot.AssemblyDigest {
+		t.Fatalf("assembly varied by destination: %+v, %v", again, err)
+	}
+	if err := opened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Remove("dev", noActiveRun); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(rules, "team", "build.md"), "Changed host rules after assembly.")
+	writeFile(t, runMCP, "changed host MCP")
+	if err := VerifySnapshot(dir, snapshot); err != nil {
+		t.Fatalf("snapshot depended on mutable sources: %v", err)
+	}
+	for _, file := range []string{assemblyFileName, instructionsFileName, "rules/team/build.md"} {
+		path := filepath.Join(dir, file)
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, path, "tampered")
+		if err := VerifySnapshot(dir, snapshot); err == nil {
+			t.Fatalf("accepted tampered %s", file)
+		}
+		writeFile(t, path, string(before))
+	}
+	writeFile(t, filepath.Join(dir, "unexpected.md"), "extra")
+	if err := VerifySnapshot(dir, snapshot); err == nil {
+		t.Fatal("unexpected root file accepted")
+	}
+}
+
+func TestRunAssemblyRejectsConflictsAndUnsafeInputs(t *testing.T) {
+	store := newStore(t)
+	skills, _ := makeSkillSource(t)
+	mcp := filepath.Join(t.TempDir(), "mcp.json")
+	writeFile(t, mcp, mcpText)
+	reg := teststub.Registration()
+	auth := registry.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "BUILDER_TOKEN"}
+	if err := store.Create(Definition{Name: "dev", Executor: reg.Name, Auth: auth, Resources: Resources{SkillsEnabled: true, MCPEnabled: true}},
+		CreateOptions{SkillsDir: skills, MCPFile: mcp}); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := store.Open("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	for _, input := range []RunAssemblyInput{{SkillsDir: skills}, {MCPFile: mcp}} {
+		dir := filepath.Join(t.TempDir(), "config")
+		privateDir(t, dir)
+		if _, err := AssembleRun(dir, opened, input, reg, auth); !errors.Is(err, ErrResourceConflict) {
+			t.Fatalf("expected duplicate resource rejection: %v", err)
+		} else {
+			var coded interface{ ErrorCode() string }
+			if !errors.As(err, &coded) || coded.ErrorCode() != "resource_conflict" {
+				t.Fatalf("duplicate resource error has no code: %v", err)
+			}
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("partial snapshot published: %v, %v", entries, err)
+		}
+	}
+	for _, name := range []string{"PATH", "STUB_HOME", auth.EnvVar} {
+		dir := filepath.Join(t.TempDir(), "config")
+		privateDir(t, dir)
+		bad := filepath.Join(t.TempDir(), "mcp.json")
+		writeFile(t, bad, strings.Replace(mcpText, "SERVICE_API_KEY", name, 1))
+		if _, err := AssembleRun(dir, nil, RunAssemblyInput{MCPFile: bad}, reg, auth); err == nil {
+			t.Fatalf("accepted reserved MCP variable %q", name)
+		}
+	}
+	for _, name := range []string{".hidden.md", "setup.sh", "oversize.txt", "linked.md", "hard.md"} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "config")
+			privateDir(t, dir)
+			rules := t.TempDir()
+			target := filepath.Join(t.TempDir(), "source.md")
+			writeFile(t, target, "external rule")
+			path := filepath.Join(rules, name)
+			switch name {
+			case "linked.md":
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			case "hard.md":
+				if err := os.Link(target, path); err != nil {
+					t.Fatal(err)
+				}
+			case "oversize.txt":
+				writeFile(t, path, strings.Repeat("x", maxRuleBytes+1))
+			default:
+				writeFile(t, path, "rule")
+			}
+			if _, err := AssembleRun(dir, nil, RunAssemblyInput{RulesDir: rules}, reg, auth); err == nil {
+				t.Fatal("unsafe rule accepted")
+			}
+		})
+	}
+}
+
+func TestInstancePromptAndAuthValidatedOnEveryEntryPoint(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	store := newStore(t)
+	def := Definition{Name: "dev", Executor: teststub.Name, Auth: registry.AuthSelector{Mode: registry.AuthIsolatedLogin}}
+	if err := store.Create(def, CreateOptions{SystemInstruction: "fixture prompt"}); err != nil {
+		t.Fatal(err)
+	}
+	inspection, err := store.Inspect("dev")
+	if err != nil || inspection.Auth.AuthHome != filepath.Join(home, ".csm", "auth", def.Executor) || !inspection.Resources.PromptEnabled {
+		t.Fatalf("prompt and isolated auth were not saved: %+v, %v", inspection, err)
+	}
+	dir := filepath.Join(store.Dir(), "dev")
+	config := filepath.Join(dir, configFileName)
+	prompt := filepath.Join(dir, promptFileName)
+	original, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, edit := range []func(){
+		func() { writeFile(t, config, strings.ReplaceAll(string(original), inspection.Auth.AuthHome, home)) },
+		func() { writeFile(t, prompt, strings.Repeat("a", maxInstructionBytes+1)) },
+		func() {
+			if err := os.Chmod(prompt, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		edit()
+		if list, err := store.List(); err != nil || len(list) != 1 || list[0].Valid {
+			t.Fatalf("List accepted unsafe instance: %+v, %v", list, err)
+		}
+		if _, err := store.Inspect("dev"); err == nil {
+			t.Fatal("Inspect accepted unsafe instance")
+		}
+		if opened, err := store.Open("dev"); err == nil {
+			opened.Close()
+			t.Fatal("Open accepted unsafe instance")
+		}
+		writeFile(t, config, string(original))
+		writeFile(t, prompt, "fixture prompt")
+		if err := os.Chmod(prompt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Create(Definition{Name: "unsupported", Executor: "fake"}, CreateOptions{SystemInstruction: "prompt"}); err == nil {
+		t.Fatal("instance accepted an unsupported system instruction")
+	}
+	promptLink := filepath.Join(dir, "linked.md")
+	if err := os.Symlink(prompt, promptLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSystemInstruction("", promptLink); err == nil {
+		t.Fatal("instruction file followed a symlink")
+	}
+	if err := os.Link(prompt, filepath.Join(dir, "hard.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadSystemInstruction("", prompt); err == nil {
+		t.Fatal("instruction file accepted a hard link")
 	}
 }

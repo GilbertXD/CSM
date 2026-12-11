@@ -6,16 +6,8 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
-	"errors"
 	"io"
 	"strconv"
-)
-
-var (
-	ErrFrameTooLarge  = errors.New("CEPP frame exceeds its size limit")
-	ErrTruncatedFrame = errors.New("CEPP frame is missing its terminating LF")
-	ErrInvalidFrame   = errors.New("invalid CEPP JSON-RPC frame")
-	ErrInvalidBody    = errors.New("invalid CEPP message body")
 )
 
 // Message is an envelope whose method-specific objects are decoded separately.

@@ -362,7 +362,7 @@ func build(ctx context.Context, _ graphSignal) (graphSignal, error) {
 			ExecutionMode: state.ExecutionMode, Feedback: state.LastFeedback,
 			ForceNewSession: state.ForceNewBuilderSession,
 		}
-		if state.BuilderSession != nil {
+		if state.BuilderSession != nil && !input.ForceNewSession {
 			input.Session = *state.BuilderSession
 		}
 		manager := run.components.CodeManager
@@ -517,6 +517,7 @@ func (run *runData) handleFailedBuild(ctx context.Context, state *workflow.State
 		Details: map[string]any{"step_id": evidence.StepID, "fault_category": category, "retry_count": *quota, "max_retries": maxRetries},
 	})
 	input.ForceNewSession = true
+	input.Session = workflow.SessionRef{}
 	input.RetryHint = ""
 	if category == workflow.FaultProtocol {
 		input.RetryHint = "Follow the required CLI result format and provide the complete structured result."

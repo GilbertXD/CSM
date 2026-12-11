@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -60,10 +61,17 @@ func (e *pluginExecutor) reconcile(result executor.ExecuteResult, req executor.E
 	}
 	result.Output = output
 	if !*reply.OK {
-		return result, decodeFailure(&reply.ErrorDetail, executor.NewRedactor(nil))
+		return result, decodeFailure(&reply.ErrorDetail, redactor)
 	}
 	result.OK, result.Outcome, result.FailureKind = true, executor.OutcomeCompleted, executor.FailureNone
 	return result, nil
+}
+
+func isolationDisclosure() []string {
+	return []string{
+		"The private session data directory may contain credentials and is excluded from artifact exports.",
+		"The adapter isolates configuration and runtime directories. OS filesystem restrictions depend on the native sandbox.",
+	}
 }
 
 func validUsage(u cepp.Usage) bool {
@@ -98,7 +106,7 @@ func (e *pluginExecutor) reportedBoundary(req executor.ExecuteRequest, reported 
 		NativeSandboxEnforced: reported.NativeSandboxEnforced, NetworkIsolated: reported.NetworkIsolated,
 		SandboxMode: redactor.String(reported.SandboxMode), ApprovalMode: redactor.String(reported.ApprovalMode),
 		WorkspacePath: req.Workspace,
-		Notes:         []string{"Security settings, target exit status, stream counts, session, and usage were reported by the external plugin."},
+		Notes:         append(isolationDisclosure(), "Security settings, target exit status, stream counts, session, and usage were reported by the external plugin."),
 	}
 	for _, note := range reported.Notes {
 		boundary.Notes = append(boundary.Notes, redactor.String(note))
@@ -129,7 +137,7 @@ func (e *pluginExecutor) reportedSession(request executor.SessionRef, reported *
 		}
 	}
 	return executor.SessionRef{
-		Executor: e.Name(), SessionID: reported.SessionID, Action: action,
+		Executor: e.Name(), SessionID: reported.SessionID, EnvID: request.EnvID, Action: action,
 		RecoveryKind: reported.RecoveryKind, RecoveryKey: reported.RecoveryKey,
 	}, nil
 }
@@ -157,7 +165,7 @@ func confinedArtifacts(dir string, reported cepp.Artifacts, redactor executor.Re
 		components := strings.Split(item.value, "/")
 		for i := 1; i <= len(components); i++ {
 			info, err := root.Lstat(strings.Join(components[:i], "/"))
-			if err != nil || (i == len(components) && !info.Mode().IsRegular()) ||
+			if err != nil || (i == len(components) && !singleLinkArtifact(info)) ||
 				(i != len(components) && !info.IsDir()) {
 				return executor.Artifacts{}, errors.New("plugin artifact is not a regular file inside the step directory")
 			}
@@ -165,6 +173,11 @@ func confinedArtifacts(dir string, reported cepp.Artifacts, redactor executor.Re
 		*item.dest = filepath.Join(dir, filepath.FromSlash(item.value))
 	}
 	return artifacts, nil
+}
+
+func singleLinkArtifact(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return info.Mode().IsRegular() && ok && stat.Nlink == 1
 }
 
 func reservedArtifact(name string) bool {

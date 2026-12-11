@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
 )
 
 func sensitiveEnvName(name string) bool {
@@ -32,8 +34,8 @@ func NonSensitiveEnvNames(env map[string]string) []string {
 	return names
 }
 
-// Redactor replaces credentials drawn from sensitive environment variables. It
-// is safe for concurrent use. Raw subprocess logs intentionally bypass it.
+// Redactor replaces credential values in text and agent output. It is safe for
+// concurrent use.
 type Redactor struct {
 	replacer *strings.Replacer
 }
@@ -46,6 +48,20 @@ func NewRedactor(env map[string]string) Redactor {
 		}
 	}
 	return NewRedactorForValues(secrets)
+}
+
+// NewLaunchRedactor treats every value granted to the adapter via launch_env
+// as sensitive. When provided, authSource supplies additional credential values.
+func NewLaunchRedactor(launchEnv map[string]string, authSource string) (Redactor, error) {
+	secrets := slices.Collect(maps.Values(launchEnv))
+	if authSource != "" {
+		values, err := isolation.ExtractSecretValues(authSource)
+		if err != nil {
+			return Redactor{}, err
+		}
+		secrets = append(secrets, values...)
+	}
+	return NewRedactorForValues(secrets), nil
 }
 
 // NewRedactorForValues treats every supplied value as sensitive, regardless of
@@ -103,6 +119,11 @@ func (r Redactor) redactJSONValue(value any) (any, bool) {
 	switch value := value.(type) {
 	case string:
 		return r.String(value), true
+	case json.Number:
+		if r.String(value.String()) != value.String() {
+			return "[REDACTED]", true
+		}
+		return value, true
 	case []any:
 		for i, item := range value {
 			redacted, ok := r.redactJSONValue(item)

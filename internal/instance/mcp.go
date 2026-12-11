@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
@@ -80,7 +81,7 @@ func (server MCPServer) validate() error {
 	}
 	seen := make(map[string]bool, len(server.EnvVars))
 	for _, name := range server.EnvVars {
-		if name == "" || (registry.AuthSelector{EnvVar: name}).Validate() != nil || seen[name] {
+		if name == "" || isolation.ValidateEnvVarName(name) != nil || seen[name] {
 			return errors.New("env_vars must contain distinct environment variable names")
 		}
 		seen[name] = true
@@ -122,7 +123,7 @@ func credentialArgument(arg string) bool {
 		if credentialKey(key) || key == "-H" || key == "-u" || key == "--env" {
 			return true
 		}
-	} else if assignment && key != "" && (registry.AuthSelector{EnvVar: key}).Validate() == nil {
+	} else if assignment && key != "" && isolation.ValidateEnvVarName(key) == nil {
 		return true
 	}
 	if !assignment || !strings.HasPrefix(key, "-") {
@@ -136,8 +137,9 @@ func credentialArgument(arg string) bool {
 }
 
 type mcpDeclaration struct {
-	raw   []byte
-	names []string
+	config MCPConfig
+	raw    []byte
+	names  []string
 }
 
 func readMCP(root *os.Root, name string, private bool) (mcpDeclaration, error) {
@@ -149,7 +151,7 @@ func readMCP(root *os.Root, name string, private bool) (mcpDeclaration, error) {
 	if err != nil {
 		return mcpDeclaration{}, err
 	}
-	return mcpDeclaration{raw: data, names: slices.Sorted(maps.Keys(cfg.Servers))}, nil
+	return mcpDeclaration{config: cfg, raw: data, names: slices.Sorted(maps.Keys(cfg.Servers))}, nil
 }
 
 func optionalMCP(root *os.Root) (mcpDeclaration, error) {
@@ -165,4 +167,16 @@ func (decl mcpDeclaration) digest() string {
 		return ""
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(decl.raw))
+}
+
+func validateMCPEnvironment(decl mcpDeclaration, env registry.EnvironmentContract, auth registry.AuthSelector) error {
+	reserved := append(slices.Clone(env.ConfigRedirectEnvVars), auth.EnvVar)
+	for _, name := range decl.names {
+		for _, key := range decl.config.Servers[name].EnvVars {
+			if err := isolation.ValidateEnvVar(key, reserved...); err != nil {
+				return fmt.Errorf("MCP server %q: %w", name, err)
+			}
+		}
+	}
+	return nil
 }

@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 type stub struct {
-	config config
-	auth   registry.AuthSelector
+	config     config
+	auth       registry.AuthSelector
+	nativeHome string
 	// Only package tests can emulate a fixture without schema support.
 	disableOutputSchema bool
 }
@@ -35,6 +37,7 @@ func capabilities() executor.Capabilities {
 	return executor.Capabilities{
 		NativeSandbox: true, NetworkIsolation: true, OutputSchema: true,
 		SessionResume: true, StreamingEvents: true, ManagedSkills: true,
+		SystemInstruction: true, ManagedRules: true, ManagedMCP: true,
 	}
 }
 
@@ -75,7 +78,7 @@ func (s *stub) Preflight(ctx context.Context, req executor.PreflightRequest) err
 		return err
 	}
 	defer os.RemoveAll(root)
-	env, redactor, err := s.isolatedEnv(req.Policy, root)
+	env, redactor, err := s.isolatedEnv(executor.ExecuteRequest{Policy: req.Policy}, filepath.Join(root, "home"), filepath.Join(root, "tmp"))
 	if err != nil {
 		return err
 	}
@@ -106,7 +109,10 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 	if err := executor.ValidateOutputRequest(caps, req.OutputSchema, req.RequireOutputSchema); err != nil {
 		return fail(err)
 	}
-	if err := validatePolicy(req.Policy, req.Resources); err != nil {
+	if err := executor.ValidateExecutionPolicy(caps, req); err != nil {
+		return fail(err)
+	}
+	if err := validatePolicy(req.Policy); err != nil {
 		return fail(err)
 	}
 	if err := executor.ValidateSessionRequest(caps, req.Session); err != nil {
@@ -126,7 +132,7 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 	if dirs.InstanceConfigDir == "" || dirs.SessionDataDir == "" {
 		return fail(errors.New("fixture requires separate instance configuration and session directories"))
 	}
-	if err := executor.ValidateExecutionDirs(req.Workspace, dirs); err != nil {
+	if err := executor.ValidateExecutionDirsWithProtectedPaths(req.Workspace, dirs, s.nativeHome, stubEnvironmentContract().ProtectedHostPaths); err != nil {
 		return fail(err)
 	}
 	for _, path := range []*string{&dirs.InstanceConfigDir, &dirs.SessionDataDir, &dirs.StepArtifactDir} {
@@ -141,19 +147,30 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 	if err != nil {
 		return fail(err)
 	}
+	if req.Session.Action == executor.SessionActionContinue {
+		info, err := os.Lstat(dirs.SessionDataDir)
+		if err != nil || info.Mode() != os.ModeDir|0o700 {
+			return fail(errors.New("fixture continuation requires the existing private session directory"))
+		}
+	}
+	if err := s.auth.ValidateAgainst(stubAuthContract(), s.nativeHome, stubEnvironmentContract(),
+		req.Workspace, dirs.InstanceConfigDir, dirs.SessionDataDir, dirs.StepArtifactDir); err != nil {
+		return fail(err)
+	}
 	for _, dir := range []string{dirs.InstanceConfigDir, dirs.SessionDataDir, dirs.StepArtifactDir} {
 		if err := requirePrivateDir(dir); err != nil {
 			return fail(err)
 		}
 	}
-	env, childRedactor, err := s.isolatedEnv(req.Policy, dirs.StepArtifactDir)
+	before, err := isolation.SnapshotPaths([]string{dirs.InstanceConfigDir}, nil, 4096)
+	if err != nil {
+		return fail(err)
+	}
+	env, childRedactor, err := s.isolatedEnv(req, filepath.Join(dirs.SessionDataDir, "home"), filepath.Join(dirs.StepArtifactDir, "tmp"))
 	if err != nil {
 		return fail(err)
 	}
 	redactor = childRedactor
-	if err := stageSkills(req.Resources, filepath.Join(dirs.StepArtifactDir, "home", "skills")); err != nil {
-		return fail(err)
-	}
 	output := filepath.Join(dirs.StepArtifactDir, "output.json")
 	if err := writePrivateFile(output, nil); err != nil {
 		return fail(err)
@@ -196,15 +213,34 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 		},
 	})
 	observed := &result.Observed
-	observed.Artifacts.Dir, observed.Artifacts.OutputFile = dirs.StepArtifactDir, output
+	observed.Artifacts.Dir = dirs.StepArtifactDir
 	observed.StderrTail = redactor.String(observed.StderrTail)
 	observed.SecurityBoundary = securityDefaults()
 	observed.SecurityBoundary.WorkspacePath = req.Workspace
+	observed.SecurityBoundary.Notes = []string{"Session data can contain credentials and is excluded from artifact exports.",
+		"Directory isolation relies on the adapter. OS filesystem restrictions depend on the native sandbox."}
 	observed.Usage = stream.usage
+	for _, path := range []*string{&observed.Artifacts.StdoutLog, &observed.Artifacts.StderrLog} {
+		if err := scrubArtifact(*path, redactor); err != nil {
+			*path = ""
+			_ = os.Remove(output)
+			return fail(errors.New("could not sanitize fixture diagnostic artifact"))
+		}
+	}
+	// Publish only the validated, redacted agent output.
+	defer func() {
+		if !result.OK {
+			_ = os.Remove(output)
+		}
+	}()
+	after, snapshotErr := isolation.SnapshotPaths([]string{dirs.InstanceConfigDir}, nil, 4096)
+	if snapshotErr != nil || len(isolation.DiffSnapshots(before, after).Unexpected) != 0 {
+		return fail(protocolError("fixture changed the immutable executor configuration"))
+	}
 	validSession := registry.ValidName(stream.session) && redactor.String(stream.session) == stream.session &&
 		!stream.sessionMismatch && (req.Session.Action != executor.SessionActionContinue || stream.session == req.Session.SessionID)
 	if validSession {
-		observed.Session = executor.SessionRef{Executor: Name, SessionID: stream.session, Action: req.Session.Action}
+		observed.Session = executor.SessionRef{Executor: Name, SessionID: stream.session, EnvID: req.Session.EnvID, Action: req.Session.Action}
 	}
 	if stream.failure != "" && !observed.TimedOut && !observed.Canceled {
 		if executor.IsTransientUpstreamDiagnostic(stream.failure) {
@@ -229,6 +265,15 @@ func (s *stub) Execute(ctx context.Context, req executor.ExecuteRequest) (execut
 		}
 	}
 	result.Output = &clean
+	content := []byte(clean.Text)
+	if len(clean.Structured) != 0 {
+		content = clean.Structured
+	}
+	if err := os.WriteFile(output, content, 0o600); err != nil {
+		result.Output = nil
+		return fail(errors.New("could not publish redacted fixture output"))
+	}
+	observed.Artifacts.OutputFile = output
 	result.OK, result.Outcome, result.FailureKind = true, executor.OutcomeCompleted, executor.FailureNone
 	return result, nil
 }

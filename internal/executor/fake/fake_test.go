@@ -126,7 +126,9 @@ func configureContractFixture(t *testing.T, scenario contracttest.Scenario, req 
 		dirs := req.Dirs
 		hooks.CheckDirectories = func(t *testing.T) {
 			t.Helper()
-			requirePrivateFile(t, filepath.Join(dirs.InstanceConfigDir, instanceFile))
+			if entries, err := os.ReadDir(dirs.InstanceConfigDir); err != nil || len(entries) != 0 {
+				t.Fatalf("fake worker changed immutable configuration: %v, %v", entries, err)
+			}
 			sessions, err := os.ReadDir(dirs.SessionDataDir)
 			if err != nil || len(sessions) != 1 || !strings.HasSuffix(sessions[0].Name(), ".json") {
 				t.Fatalf("expected one session file in the session directory: %v %v", sessions, err)
@@ -201,10 +203,11 @@ func checkReleasedLock(t *testing.T, path string) {
 
 func TestFakeExecutorReportsSimulation(t *testing.T) {
 	workspace := t.TempDir()
+	state := t.TempDir()
 	dirs := executor.ExecutionDirs{
-		InstanceConfigDir: filepath.Join(workspace, "config"),
-		SessionDataDir:    filepath.Join(workspace, "sessions"),
-		StepArtifactDir:   filepath.Join(workspace, "step"),
+		InstanceConfigDir: filepath.Join(state, "config"),
+		SessionDataDir:    filepath.Join(state, "sessions"),
+		StepArtifactDir:   filepath.Join(state, "step"),
 	}
 	req := executor.ExecuteRequest{
 		Workspace: workspace,
@@ -245,12 +248,13 @@ func TestFakeExecutorRedactsInheritedCredential(t *testing.T) {
 	const secret = "inherited-fake-token-2915"
 	t.Setenv(echoTokenEnv, secret)
 	workspace := t.TempDir()
+	state := t.TempDir()
 	req := executor.ExecuteRequest{
 		Workspace: workspace,
 		Dirs: executor.ExecutionDirs{
-			InstanceConfigDir: filepath.Join(workspace, "config"),
-			SessionDataDir:    filepath.Join(workspace, "sessions"),
-			StepArtifactDir:   filepath.Join(workspace, "step"),
+			InstanceConfigDir: filepath.Join(state, "config"),
+			SessionDataDir:    filepath.Join(state, "sessions"),
+			StepArtifactDir:   filepath.Join(state, "step"),
 		},
 		Policy: executor.Policy{
 			Timeout: 5 * time.Second,
@@ -300,13 +304,20 @@ func TestFakeRejectsManagedResourcesBeforeStarting(t *testing.T) {
 		{MCPEnabled: true},
 		{SkillsDir: "/snapshot/skills"},
 		{SkillDigests: map[string]string{"example/SKILL.md": "digest"}},
+		{InstructionsFile: "/snapshot/instructions.md"},
+		{RulesDir: "/snapshot/rules"},
 	} {
 		res, err := ex.Execute(t.Context(), executor.ExecuteRequest{Resources: resources})
 		var failure *executor.ExecutionError
 		if !errors.As(err, &failure) || failure.Kind != executor.FailurePolicyUnsupported ||
-			res.Outcome != executor.OutcomePolicyUnsupported || res.Observed.ExitCode != -1 {
+			res.Outcome != executor.OutcomePolicyUnsupported || res.Observed.ExitCode != -1 ||
+			res.Observed.Artifacts != (executor.Artifacts{}) {
 			t.Fatalf("unsupported resources were accepted: %+v (%v)", res, err)
 		}
+	}
+	res, err := ex.Execute(t.Context(), executor.ExecuteRequest{SystemInstruction: "unsupported instruction"})
+	if err == nil || res.FailureKind != executor.FailurePolicyUnsupported || res.Observed.ExitCode != -1 {
+		t.Fatalf("direct system instruction reached the fake worker: %+v (%v)", res, err)
 	}
 }
 

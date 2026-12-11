@@ -18,6 +18,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/builtins"
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
@@ -123,7 +124,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		result = app.runWorkflow(ctx, flags, remaining, stderr)
 	case "resume":
 		result = app.resumeWorkflow(ctx, flags, remaining, stderr)
-	case "executors list", "executors inspect", "executors check":
+	case "executors list", "executors inspect", "executors check", "executors verify":
 		return app.runExecutors(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "runs verification":
 		return runVerificationReports(flags, remaining, stdout, stderr)
@@ -187,6 +188,10 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		TaskID:        flagValue[string](flags, "task-id"),
 		RunID:         flagValue[string](flags, "run-id"),
 		WorkspaceMode: workflow.WorkspaceMode(flagValue[string](flags, "workspace-mode")),
+		BuilderEnvironment: workflow.EnvironmentVerification{
+			AllowUnverified:     flagValue[bool](flags, "allow-unverified-env"),
+			RequireLiveVerified: flagValue[bool](flags, "require-live-verified"),
+		},
 		Limits: workflow.RunLimits{
 			MaxVerifyReworks:   flagValue[int](flags, "max-verify-reworks"),
 			MaxReviewReworks:   flagValue[int](flags, "max-review-reworks"),
@@ -250,6 +255,20 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	if req.RoleModes.Builder != workflow.RoleModeExecutor && flagWasSet(flags, "executor-config") {
 		return app.cliFailure(req, "invalid_arguments", errors.New("--executor-config requires an executor Builder"), stderr)
+	}
+	if req.RoleModes.Builder != workflow.RoleModeExecutor {
+		for _, option := range authFlags() {
+			if flagWasSet(flags, option.Name) {
+				return app.cliFailure(req, "invalid_arguments", fmt.Errorf("--%s requires an executor Builder", option.Name), stderr)
+			}
+		}
+	}
+	assembly, err := runAssemblyInput(flags)
+	if err != nil {
+		return app.cliFailure(req, "invalid_arguments", err, stderr)
+	}
+	if assembly != (instance.RunAssemblyInput{}) && req.RoleModes.Builder != workflow.RoleModeExecutor {
+		return app.cliFailure(req, "invalid_arguments", errors.New("Run assembly requires an executor Builder"), stderr)
 	}
 	if flagValue[time.Duration](flags, "builder-idle-timeout") < 0 {
 		return app.cliFailure(req, "invalid_arguments", errors.New("builder idle timeout must be non-negative"), stderr)
@@ -365,17 +384,9 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	defer lock.Close()
 
-	if name := req.ExecutorSelection.BuilderInstance; ex != nil && name != "" {
-		dir, err := store.PrepareInstanceSnapshotDir(req.RunID, name)
-		if err != nil {
-			return app.cliFailure(req, "storage_error", err, stderr)
-		}
-		if selected != nil {
-			snapshot, err := selected.SnapshotToRun(dir)
-			if err != nil {
-				return app.cliFailure(req, "invalid_instance_snapshot", err, stderr)
-			}
-			req.BuilderResources = workflow.ResourceSnapshot(snapshot)
+	if ex != nil {
+		if err := app.prepareRunAssembly(store, &req, selected, assembly); err != nil {
+			return app.cliFailure(req, executorErrorCode(err, "invalid_instance_snapshot"), err, stderr)
 		}
 	}
 	meta := storage.RunMetadata{
@@ -409,6 +420,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources = req.BuilderConfig, req.BuilderAuth, req.BuilderResources
 		meta.BuilderCLIVersion = req.BuilderCLIVersion.Clone()
 		meta.BuilderPlugin = req.BuilderPlugin
+		meta.BuilderEnvironment = req.BuilderEnvironment
 		components.Builder = app.executorBuilder(req, ex, store, false)
 		if components.CodeManager == nil {
 			components.FailedBuildHandler = directFailedBuildHandler{store, req.RunID}
@@ -504,9 +516,10 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		RunID: meta.RunID, TaskID: meta.TaskID, Requirement: meta.Requirement, RoleModes: meta.RoleModes, Limits: meta.Limits,
 		ExecutorSelection: meta.ExecutorSelection, Workspace: meta.Workspace, BuilderPolicy: meta.BuilderPolicy,
 		BuilderConfig: meta.BuilderConfig, BuilderAuth: meta.BuilderAuth, BuilderResources: meta.BuilderResources,
-		BuilderCLIVersion: meta.BuilderCLIVersion.Clone(),
-		BuilderPlugin:     meta.BuilderPlugin,
-		WorkspaceMode:     meta.WorkspaceSpec.Mode, WorkspaceSpec: meta.WorkspaceSpec,
+		BuilderCLIVersion:  meta.BuilderCLIVersion.Clone(),
+		BuilderPlugin:      meta.BuilderPlugin,
+		BuilderEnvironment: meta.BuilderEnvironment,
+		WorkspaceMode:      meta.WorkspaceSpec.Mode, WorkspaceSpec: meta.WorkspaceSpec,
 		VerifierConfig: meta.VerifierConfig.Clone(),
 	}
 	if err := workflow.ValidateResumePayload(*meta.PendingInterrupt, payload); err != nil {
@@ -553,6 +566,9 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		}
 	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor && !nonBuilder {
+		if err := app.verifyBuilderEnvironment(ctx, req); err != nil {
+			return failure(executorErrorCode(err, "executor_unverified_environment"), err)
+		}
 		ex, err = app.selectedBuilder(req)
 		if err != nil {
 			return failure("invalid_run_state", err)
@@ -776,15 +792,73 @@ func (app application) executorBuilder(req workflow.RunRequest, ex executor.Exec
 		VerifyRepairSessionAction: req.VerifierConfig.VerifyRepairSessionAction,
 		ResumeSessionOverride:     resumeOverride,
 		VerifyBinaries: func(ctx context.Context) error {
-			return app.verifyBuilderVersion(ctx, req)
+			if err := app.verifyBuilderVersion(ctx, req); err != nil {
+				return err
+			}
+			return app.verifyBuilderEnvironment(ctx, req)
 		},
-		AllocateStep: func(name string, mode workflow.ExecutionMode, action workflow.SessionAction) (workflow.StepAllocation, error) {
-			return store.AllocateStepForSession(req.RunID, name, mode, action)
+		AllocateStep: func(name string, mode workflow.ExecutionMode, action workflow.SessionAction, envID string) (workflow.StepAllocation, error) {
+			return store.AllocateStepForSession(req.RunID, name, mode, action, envID)
 		},
 		OnStepUsage: func(stepID, name string, mode workflow.ExecutionMode, ok bool, usage workflow.TokenUsage) error {
 			return store.RecordStepUsage(req.RunID, stepID, name, mode, ok, usage)
 		},
 	}
+}
+
+func runAssemblyInput(flags *flag.FlagSet) (instance.RunAssemblyInput, error) {
+	instructions, err := instance.LoadSystemInstruction(
+		flagValue[string](flags, "run-instructions"), flagValue[string](flags, "run-instructions-file"),
+	)
+	return instance.RunAssemblyInput{
+		Instructions: instructions, RulesDir: flagValue[string](flags, "run-rules-dir"),
+		SkillsDir: flagValue[string](flags, "run-skills-dir"), MCPFile: flagValue[string](flags, "run-mcp-file"),
+	}, err
+}
+
+func (app application) prepareRunAssembly(store *storage.Store, req *workflow.RunRequest, baseline *instance.Instance, input instance.RunAssemblyInput) error {
+	reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
+	if err != nil {
+		return err
+	}
+	runDir, err := store.RunDir(req.RunID)
+	if err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	workspace := req.Workspace
+	if req.WorkspaceMode == workflow.WorkspaceModeWorktree {
+		workspace = filepath.Join(runDir, "worktree")
+	}
+	if err := req.BuilderAuth.ValidateAgainst(reg.AuthContract, home, reg.EnvironmentContract, workspace, runDir); err != nil {
+		return err
+	}
+	scope := req.ExecutorSelection.BuilderInstance
+	if scope == "" {
+		scope = req.ExecutorSelection.Builder
+		if input == (instance.RunAssemblyInput{}) {
+			return nil
+		}
+	}
+	config := filepath.Join(runDir, "executors", scope, "config")
+	if err := isolation.ValidateIsolatedPath(config, home, reg.EnvironmentContract.ProtectedHostPaths, workspace); err != nil {
+		return err
+	}
+	dir, err := store.PrepareInstanceSnapshotDir(req.RunID, scope)
+	if err != nil {
+		return err
+	}
+	if baseline == nil && input == (instance.RunAssemblyInput{}) {
+		return nil
+	}
+	snapshot, err := instance.AssembleRun(dir, baseline, input, reg, req.BuilderAuth)
+	if err == nil {
+		req.BuilderResources = workflow.ResourceSnapshot(snapshot)
+	}
+	return err
 }
 
 func newID() string {

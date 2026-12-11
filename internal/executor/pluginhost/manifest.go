@@ -23,7 +23,7 @@ import (
 
 const (
 	manifestFile     = "plugin.json"
-	manifestVersion  = 1
+	manifestVersion  = 2
 	maxManifestBytes = 256 << 10
 )
 
@@ -51,6 +51,12 @@ func (s *Store) parseManifest(data []byte) (Manifest, error) {
 	if err := cepp.DecodeObject(data, &manifest); err != nil {
 		return Manifest{}, errors.New("invalid plugin.json or unknown member")
 	}
+	if manifest.SchemaVersion != manifestVersion {
+		return Manifest{}, errors.New("unsupported plugin manifest schema version")
+	}
+	if err := (cepp.HandshakeParams{ProtocolVersion: manifest.ProtocolVersion}).Validate(); err != nil {
+		return Manifest{}, err
+	}
 	fields, err := validateMetadataMembers(data)
 	if err != nil {
 		return Manifest{}, err
@@ -70,7 +76,8 @@ func validateMetadataMembers(data []byte) (map[string]json.RawMessage, error) {
 		return nil, err
 	}
 	if err := requireMembers(fields, []string{"protocol_version", "name", "plugin_version", "simulated", "summary",
-		"capabilities", "security_defaults", "version_support", "config_schema", "default_config", "unsupported_policies"}); err != nil {
+		"capabilities", "security_defaults", "version_support", "config_schema", "default_config", "unsupported_policies",
+		"auth_contract", "environment_contract"}); err != nil {
 		return nil, err
 	}
 	for _, group := range []struct {
@@ -78,9 +85,11 @@ func validateMetadataMembers(data []byte) (map[string]json.RawMessage, error) {
 		keys []string
 	}{
 		{"capabilities", []string{"native_sandbox", "network_isolation", "output_schema", "session_resume", "interrupted_turn_recovery",
-			"streaming_events", "paused_limit", "managed_skills", "managed_mcp"}},
+			"streaming_events", "paused_limit", "system_instruction", "managed_rules", "managed_skills", "managed_mcp"}},
 		{"security_defaults", []string{"native_sandbox_enforced", "sandbox_mode", "network_isolated", "approval_mode"}},
 		{"version_support", []string{"verified_versions"}},
+		{"auth_contract", []string{"supported_modes", "supports_native_auth_refresh"}},
+		{"environment_contract", []string{"standard_profile", "mechanism", "preserves_native_tools", "protected_host_paths"}},
 	} {
 		var object map[string]json.RawMessage
 		if err := cepp.DecodeObject(fields[group.name], &object); err != nil {
@@ -105,10 +114,6 @@ func requireMembers(fields map[string]json.RawMessage, required []string) error 
 
 func (s *Store) validateManifest(m Manifest) error {
 	switch {
-	case m.SchemaVersion != manifestVersion:
-		return errors.New("unsupported plugin manifest schema version")
-	case m.ProtocolVersion != cepp.ProtocolVersion:
-		return errors.New("unsupported plugin protocol version")
 	case !registry.ValidName(m.Name):
 		return errors.New("invalid plugin name")
 	case s.reserved[m.Name]:
@@ -133,6 +138,12 @@ func (s *Store) validateManifest(m Manifest) error {
 	}
 	if err := registry.VersionSupport(m.VersionSupport).Validate(); err != nil {
 		return fmt.Errorf("invalid plugin version_support: %w", err)
+	}
+	if err := registry.AuthContract(m.AuthContract).Validate(); err != nil {
+		return fmt.Errorf("invalid plugin auth_contract: %w", err)
+	}
+	if err := registry.EnvironmentContract(m.EnvironmentContract).Validate(m.Simulated); err != nil {
+		return fmt.Errorf("invalid plugin environment_contract: %w", err)
 	}
 	if len(m.VersionSupport.VerifiedVersions) == 0 &&
 		(!m.Simulated || len(m.VersionSupport.IncompatibleVersions) == 0 && m.VersionSupport.MinVersion == "") {

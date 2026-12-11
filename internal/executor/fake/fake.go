@@ -58,7 +58,6 @@ const (
 	exitProtocol    = 21
 	exitTransient   = 22
 	outputName      = "result.json"
-	instanceFile    = "worker.json"
 	grandchildFile  = "grandchild.lock"
 	maxOutputBytes  = 1 << 20
 )
@@ -181,6 +180,9 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 	if err := executor.ValidateOutputRequest(caps, req.OutputSchema, req.RequireOutputSchema); err != nil {
 		return fail(err)
 	}
+	if err := executor.ValidateExecutionPolicy(caps, req); err != nil {
+		return fail(err)
+	}
 	binary, err := f.preflight(ctx, executor.PreflightRequest{Workspace: req.Workspace, Policy: req.Policy}, req.Resources)
 	if err != nil {
 		return fail(err)
@@ -194,7 +196,11 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 	if req.Dirs.InstanceConfigDir == "" || req.Dirs.SessionDataDir == "" {
 		return fail(envFailure("fake executor requires instance config and session data directories"))
 	}
-	if err := executor.ValidateExecutionDirs(req.Workspace, req.Dirs); err != nil {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fail(envFailure("could not resolve host home"))
+	}
+	if err := executor.ValidateExecutionDirsWithProtectedPaths(req.Workspace, req.Dirs, home, nil); err != nil {
 		return fail(err)
 	}
 	// Worker arguments are absolute because the child starts in Workspace.
@@ -214,6 +220,7 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 		"-session-dir", req.Dirs.SessionDataDir,
 		"-session-id", req.Session.SessionID,
 		"-session-action", string(req.Session.Action),
+		"-step-id", req.StepID,
 		"-parent-pid", fmt.Sprint(os.Getpid()),
 		"-o", outputPath,
 	)
@@ -283,6 +290,7 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 		return fail(err)
 	}
 	result.Observed.Session = reply.Session
+	result.Observed.Session.EnvID = req.Session.EnvID
 	result.Observed.Usage = reply.Usage
 	if reply.Outcome == executor.OutcomePausedLimit {
 		output := redactor.AgentOutput(executor.AgentOutput{Text: reply.Text})
@@ -555,6 +563,7 @@ func MaybeRunWorker(args []string, stdin io.Reader, stdout, stderr io.Writer) (c
 type workerOptions struct {
 	scenario, output, configDir, sessionDir, sessionID, action string
 	schema                                                     string
+	stepID                                                     string
 	parentPID                                                  int
 }
 
@@ -569,6 +578,7 @@ func runWorker(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flags.StringVar(&opts.sessionDir, "session-dir", "", "session data directory")
 	flags.StringVar(&opts.sessionID, "session-id", "", "session identifier")
 	flags.StringVar(&opts.action, "session-action", "", "session action")
+	flags.StringVar(&opts.stepID, "step-id", "", "workflow step identifier")
 	flags.IntVar(&opts.parentPID, "parent-pid", 0, "executor process ID")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || opts.parentPID <= 0 ||
 		opts.output == "" || opts.configDir == "" || opts.sessionDir == "" || !validScenario(opts.scenario) {
@@ -594,21 +604,14 @@ func executeWorker(opts workerOptions, promptDigest string, stdout, stderr io.Wr
 
 	switch opts.scenario {
 	case ScenarioTransientThenPass, ScenarioDirtyFailThenPass, ScenarioProtocolThenPass, ScenarioDirtyPauseThenPass:
-		if err := ensurePrivateDir(opts.sessionDir); err != nil {
-			fmt.Fprintln(stderr, err)
-			return exitEnvironment
-		}
-		marker := filepath.Join(opts.sessionDir, opts.scenario+".attempt")
-		err := writePrivateFile(marker, nil)
-		if errors.Is(err, os.ErrExist) {
+		// The scripted fault is once per run. The attempt sequence survives
+		// retries and pauses that intentionally allocate a fresh session.
+		if opts.stepID != "" && opts.stepID != "step-001-fake" {
 			if opts.action != string(executor.SessionActionNew) {
 				fmt.Fprintln(stderr, "retry fixture requires a new session")
 				return exitEnvironment
 			}
 			opts.scenario = ScenarioHappyPath
-		} else if err != nil {
-			fmt.Fprintln(stderr, err)
-			return exitEnvironment
 		}
 	}
 	switch opts.scenario {
@@ -723,11 +726,6 @@ func setupWorkerSession(opts workerOptions, promptDigest string, reply *workerRe
 			return exitEnvironment, err
 		}
 	}
-	if err := writePrivateFile(filepath.Join(opts.configDir, instanceFile), []byte("{\"executor\":\"fake\"}\n")); err != nil &&
-		!errors.Is(err, os.ErrExist) {
-		return exitEnvironment, err
-	}
-
 	switch reply.Session.Action {
 	case executor.SessionActionNew:
 		id := rand.Text()

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/contracttest"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -40,7 +41,7 @@ func fixtureRegistration(t *testing.T, source string) registry.Registration {
 	}
 	var manifest Manifest
 	must(t, cepp.DecodeObject(raw, &manifest.PluginMetadata))
-	manifest.SchemaVersion, manifest.Entry = 1, entry
+	manifest.SchemaVersion, manifest.Entry = manifestVersion, entry
 	manifest.EntrySHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
 	raw, err = jsonv2.Marshal(manifest)
 	must(t, err)
@@ -89,6 +90,10 @@ func fixtureRequest(t *testing.T) executor.ExecuteRequest {
 
 func TestExternalGoPlugin(t *testing.T) {
 	reg := fixtureRegistration(t, buildFixture(t))
+	t.Run("environment", func(t *testing.T) {
+		contracttest.RunEnvironment(t, acceptance.Request{Registration: reg, Workspace: t.TempDir(),
+			IncompatibleConfig: scenarioConfig("incompatible_isolation")})
+	})
 	t.Run("contract", func(t *testing.T) {
 		contracttest.Run(t, contracttest.SuiteConfig{
 			New: func(t *testing.T, scenario contracttest.Scenario) executor.Executor {
@@ -130,7 +135,7 @@ func TestExternalGoPlugin(t *testing.T) {
 	t.Run("readiness_auth_claim", func(t *testing.T) {
 		req := readinessFixture("claims_live_auth")(t)
 		req.Preflight = new(true)
-		if report := reg.Check(t.Context(), req); !report.OK || report.LiveAuthVerified {
+		if report := reg.Check(t.Context(), req); report.OK || report.LiveAuthVerified {
 			t.Fatalf("unexpected readiness report: %+v", report)
 		}
 	})
@@ -163,9 +168,9 @@ func configureContract(t *testing.T, scenario contracttest.Scenario, req *execut
 	}
 	return contracttest.ScenarioHooks{
 		CheckDirectories: func(t *testing.T) {
-			for _, dir := range []string{req.Dirs.InstanceConfigDir, req.Dirs.SessionDataDir} {
+			for dir, want := range map[string]int{req.Dirs.InstanceConfigDir: 0, req.Dirs.SessionDataDir: 1} {
 				entries, err := os.ReadDir(dir)
-				if err != nil || len(entries) != 1 {
+				if err != nil || len(entries) != want {
 					t.Fatalf("fixture did not use %s: %v", dir, err)
 				}
 			}
@@ -402,6 +407,9 @@ func testLateSuccess(t *testing.T, reg registry.Registration, reason cepp.Cancel
 
 func TestPythonPlugin(t *testing.T) {
 	reg := fixtureRegistration(t, "testdata/pyplugin/plugin.py")
+	t.Run("environment", func(t *testing.T) {
+		contracttest.RunEnvironment(t, acceptance.Request{Registration: reg, Workspace: t.TempDir()})
+	})
 	if report := reg.ProbeVersion(t.Context(), reg.DefaultConfig()); !report.ProbeOK || report.Status != registry.CompatibilityVerified {
 		t.Fatalf("Python probe = %+v", report)
 	}
@@ -432,4 +440,354 @@ func TestPythonPlugin(t *testing.T) {
 	if err != nil || string(raw) != "canceled" {
 		t.Fatalf("Python cancellation marker = %q, %v", raw, err)
 	}
+}
+
+func TestHostLocalReadinessAndPreparation(t *testing.T) {
+	meta := hostFixtureMetadata()
+	meta.AuthContract = cepp.AuthContract{SupportedModes: []cepp.AuthMode{cepp.AuthIsolatedLogin},
+		IsolatedLoginCommand: "fixture login --home {{auth_home}}", SupportsNativeAuthRefresh: true}
+	t.Setenv("HOME", t.TempDir())
+	home := filepath.Join(os.Getenv("HOME"), ".csm", "auth", meta.Name)
+	loginAuth := cepp.AuthSelector{Mode: cepp.AuthIsolatedLogin, AuthHome: home}
+	prereq := hostFixturePrerequisites(cepp.AuthIsolatedLogin, true)
+	prereq.AuthHomeReady = true
+	must(t, os.MkdirAll(home, 0o700))
+	target, digest, err := targetIdentity(t.Context(), "/bin/sh")
+	must(t, err)
+	check := cepp.CheckReadinessResult{OK: true, AuthPrerequisites: prereq, Checks: []cepp.ReadinessCheck{
+		{Name: "fixture", Message: "local only", OK: true},
+	}, CLIVersion: &cepp.ProbeVersionResult{ProbeOK: true, BinaryPath: target, BinarySHA256: digest, Normalized: "1.0.0", Raw: "fixture 1.0.0"}}
+	config := json.RawMessage(`{}`)
+	reg, store := installHostFixture(t, meta,
+		hostFixtureReply(t, cepp.MethodInspectLocal, cepp.InspectLocalResult{AuthPrerequisites: prereq, EffectiveConfig: config}, "")+
+			hostFixtureReply(t, cepp.MethodPrepareRun, cepp.PrepareRunResult{Config: config, Auth: loginAuth}, "")+
+			hostFixtureReply(t, cepp.MethodCheckReadiness, check, "case \"$request\" in *'\"preflight\":false'*) ;; *) exit 19;; esac\n"))
+	run, err := reg.PrepareRun(t.Context(), registry.RunConfig{Config: config})
+	must(t, err)
+	if run.Auth != registry.AuthSelector(loginAuth) || run.Auth.AllowNativeAuthRefresh {
+		t.Fatalf("unexpected prepared auth: %+v", run.Auth)
+	}
+	inspect := reg.InspectLocal(config, registry.AuthSelector{})
+	if !inspect.AuthPrerequisites.IsolationCompatible || !inspect.AuthPrerequisites.AuthHomeReady ||
+		!inspect.AuthPrerequisites.LocalPrerequisitesMet || inspect.AuthPrerequisites.LiveAuthVerified {
+		t.Fatalf("unexpected local auth prerequisites: %+v", inspect.AuthPrerequisites)
+	}
+	report := reg.Check(t.Context(), registry.CheckRequest{Config: config, Preflight: new(true)})
+	if !report.OK || report.AuthVerification.Level != registry.AuthVerifyLocalOnly || report.LiveAuthVerified || report.VerificationStatus.Status != "missing" {
+		t.Fatalf("unexpected readiness report: %+v", report)
+	}
+	binding, err := NewVerificationBinding(*reg.Plugin, *report.CLIVersion, config, run.Auth)
+	must(t, err)
+	gates := make([]registry.GateResult, 8)
+	for i := range gates {
+		gates[i] = registry.GateResult{ID: fmt.Sprintf("G%d", i+1), Status: registry.GatePassed}
+	}
+	must(t, store.SaveVerification(t.Context(), reg.Name, VerificationRecord{
+		VerificationBinding: binding, Mode: registry.VerificationLive, Gates: gates,
+		Summary: registry.SummarizeVerification(registry.VerificationLive, gates, true),
+	}))
+	bound := reg.Check(t.Context(), registry.CheckRequest{Config: config})
+	if !bound.OK || bound.LiveAuthVerified || bound.VerificationStatus.Status != "valid" || !bound.VerificationStatus.LiveAuthVerified {
+		t.Fatalf("readiness confused a stored record with a fresh live probe: %+v", bound)
+	}
+	stale := reg.Check(t.Context(), registry.CheckRequest{Config: json.RawMessage(`{"changed":true}`)})
+	if stale.VerificationStatus.Status != "stale" || stale.VerificationStatus.OK {
+		t.Fatalf("changed config reused saved verification: %+v", stale)
+	}
+	loginAuth.AllowNativeAuthRefresh = true
+	reg, _ = installHostFixture(t, meta, hostFixtureReply(t, cepp.MethodPrepareRun, cepp.PrepareRunResult{Config: config, Auth: loginAuth}, ""))
+	if _, err := reg.PrepareRun(t.Context(), registry.RunConfig{Config: config}); err == nil {
+		t.Fatal("run preparation accepted adapter-authorized native auth refresh")
+	}
+}
+
+func TestHostMissingAuthFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	auth := registry.AuthSelector{Mode: registry.AuthFile, AuthSource: filepath.Join(home, "credentials.json")}
+	meta := hostFixtureMetadata()
+	meta.AuthContract = cepp.AuthContract{SupportedModes: []cepp.AuthMode{cepp.AuthFile},
+		DefaultMode: cepp.AuthFile, DefaultAuthFileHint: "~/credentials.json"}
+	prereq := hostFixturePrerequisites(cepp.AuthFile, true)
+	prereq.AuthFilePresent = true
+	target, digest, err := targetIdentity(t.Context(), "/bin/sh")
+	must(t, err)
+	config := meta.DefaultConfig
+	binary := cepp.BinaryInfo{Available: true, ResolvedPath: target, Source: "fixture"}
+	check := cepp.CheckReadinessResult{OK: true, AuthPrerequisites: prereq, Checks: []cepp.ReadinessCheck{
+		{Name: "binary", OK: true, Message: "target present"},
+	}, CLIVersion: &cepp.ProbeVersionResult{ProbeOK: true, BinaryPath: target, BinarySHA256: digest, Normalized: "1.0.0", Raw: "fixture 1.0.0"}}
+	inspectMarker := filepath.Join(t.TempDir(), "inspected")
+	reg, _ := installHostFixture(t, meta,
+		hostFixtureReply(t, cepp.MethodInspectLocal, cepp.InspectLocalResult{Binary: binary, AuthPrerequisites: prereq, EffectiveConfig: config},
+			"printf '%s' inspected > "+shellQuote(inspectMarker)+"\n")+
+			hostFixtureReply(t, cepp.MethodCheckReadiness, check, "")+
+			hostFixtureReply(t, cepp.MethodPrepareRun, cepp.PrepareRunResult{Config: config, Auth: cepp.AuthSelector(auth), DefaultIdleTimeoutMs: 1000}, ""))
+
+	assertMissing(t, auth.AuthSource)
+	assertMissingPrerequisites := func(p registry.AuthPrerequisites) {
+		t.Helper()
+		if p.ResolvedMode != registry.AuthFile || p.AuthFilePath != auth.AuthSource || !p.IsolationCompatible ||
+			p.AuthFilePresent || p.LocalPrerequisitesMet || p.LiveAuthVerified {
+			t.Fatalf("unexpected missing auth file prerequisites: %+v", p)
+		}
+	}
+	inspect := reg.InspectLocal(config, registry.AuthSelector{})
+	assertMissingPrerequisites(inspect.AuthPrerequisites)
+	if inspect.Binary != registry.BinaryInfo(binary) || string(inspect.EffectiveConfig) != string(config) {
+		t.Fatalf("inspection lost binary or config evidence: %+v", inspect)
+	}
+	must(t, os.Remove(inspectMarker))
+
+	checkReq := registry.CheckRequest{Config: config}
+	report := reg.Check(t.Context(), checkReq)
+	assertMissingPrerequisites(report.AuthPrerequisites)
+	if report.OK || report.LiveAuthVerified || report.CLIVersion == nil || report.CLIVersion.Status != registry.CompatibilityVerified ||
+		report.CLIVersion.BinaryPath != target || report.TargetBinarySHA256 != digest {
+		t.Fatalf("readiness lost CLI version evidence or accepted missing credentials: %+v", report)
+	}
+	wantChecks := map[string]bool{"auth_prerequisites": false, "binary": true, "cli_version": true}
+	for _, check := range report.Checks {
+		if want, ok := wantChecks[check.Name]; !ok || check.OK != want || check.Skipped {
+			t.Fatalf("unexpected readiness check: %+v", check)
+		}
+		delete(wantChecks, check.Name)
+	}
+	if len(wantChecks) != 0 {
+		t.Fatalf("missing readiness checks: %v", wantChecks)
+	}
+	runReq := registry.RunConfig{Config: config}
+	run, err := reg.PrepareRun(t.Context(), runReq)
+	must(t, err)
+	if run.Auth != auth || string(run.Config) != string(config) || run.DefaultIdleTimeout != time.Second {
+		t.Fatalf("unexpected prepared run: %+v", run)
+	}
+
+	const unsafeAuthFile = "cannot safely read the selected authentication file"
+	ex := buildExecutor(t, reg, config)
+	req := fixtureRequest(t)
+	must(t, os.Remove(req.Dirs.StepArtifactDir))
+	var failure *executor.ExecutionError
+	err = ex.Preflight(t.Context(), executor.PreflightRequest{Workspace: req.Workspace, Policy: req.Policy})
+	if !errors.As(err, &failure) || failure.Kind != executor.FailureEnvError || failure.Message != unsafeAuthFile {
+		t.Fatalf("preflight did not reject the missing auth file before launch: %v", err)
+	}
+	result, err := ex.Execute(t.Context(), req)
+	requireFailureKind(t, result, err, executor.FailureEnvError)
+	if result.FailureMessage != unsafeAuthFile || result.Observed.ExitCode != -1 || result.Observed.Artifacts != (executor.Artifacts{}) {
+		t.Fatalf("execution did not reject the missing auth file before launch: %+v", result)
+	}
+	assertMissing(t, req.Dirs.StepArtifactDir)
+	assertMissing(t, inspectMarker)
+
+	credential := filepath.Join(t.TempDir(), "target.json")
+	must(t, os.WriteFile(credential, []byte(`{"token":"fixture-secret"}`), 0o600))
+	for _, test := range []struct {
+		name   string
+		create func() error
+	}{
+		{"dangling symlink", func() error { return os.Symlink(credential+".absent", auth.AuthSource) }},
+		{"hardlink", func() error { return os.Link(credential, auth.AuthSource) }},
+		{"malformed file", func() error { return os.WriteFile(auth.AuthSource, []byte(`{"token":`), 0o600) }},
+		{"oversized file", func() error { return os.WriteFile(auth.AuthSource, make([]byte, 1<<20), 0o600) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			must(t, test.create())
+			t.Cleanup(func() { must(t, os.Remove(auth.AuthSource)) })
+			if got := reg.InspectLocal(config, registry.AuthSelector{}); got.Binary.Available || got.EffectiveConfig != nil || got.AuthPrerequisites.LocalPrerequisitesMet {
+				t.Fatalf("inspection accepted unsafe auth file: %+v", got)
+			}
+			if got := reg.Check(t.Context(), checkReq); got.OK || got.CLIVersion != nil || len(got.Checks) != 1 || got.Checks[0].Message != unsafeAuthFile {
+				t.Fatalf("readiness accepted unsafe auth file: %+v", got)
+			}
+			_, err := reg.PrepareRun(t.Context(), runReq)
+			var failure *executor.ExecutionError
+			if !errors.As(err, &failure) || failure.Kind != executor.FailureEnvError || failure.Message != unsafeAuthFile {
+				t.Fatalf("preparation accepted unsafe auth file: %v", err)
+			}
+			assertMissing(t, inspectMarker)
+		})
+	}
+}
+
+func TestHostExecutionIsolationAndRedaction(t *testing.T) {
+	req := fixtureRequest(t)
+	req.Session = executor.SessionRef{Action: executor.SessionActionNew, EnvID: "env-001"}
+	authFile := filepath.Join(t.TempDir(), "home-auth.json")
+	must(t, os.WriteFile(authFile, []byte(`{"token":"file-test-secret"}`), 0o600))
+	t.Setenv("FIXTURE_MCP_TOKEN", "mcp-test-secret")
+	meta := hostFixtureMetadata()
+	meta.Capabilities.SystemInstruction, meta.Capabilities.ManagedMCP = true, true
+	meta.AuthContract = cepp.AuthContract{SupportedModes: []cepp.AuthMode{cepp.AuthFile}}
+	config := json.RawMessage(`{}`)
+	prereq := hostFixturePrerequisites(cepp.AuthFile, true)
+	prereq.AuthFilePresent = true
+	controls := hostFixtureReply(t, cepp.MethodInspectLocal, cepp.InspectLocalResult{AuthPrerequisites: prereq, EffectiveConfig: config}, "")
+	instructions := filepath.Join(req.Dirs.InstanceConfigDir, "instructions.md")
+	must(t, os.WriteFile(instructions, []byte("host instruction"), 0o600))
+	mcp := []byte(`{"schema_version":1,"servers":{"fixture":{"transport":"stdio","command":"fixture","env_vars":["FIXTURE_MCP_TOKEN"]}}}`)
+	mcpFile := filepath.Join(req.Dirs.InstanceConfigDir, "mcp.json")
+	must(t, os.WriteFile(mcpFile, mcp, 0o600))
+	req.SystemInstruction = "host instruction"
+	req.Resources = executor.ManagedResources{
+		InstructionsFile: instructions, InstructionsDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(req.SystemInstruction))),
+		MCPEnabled: true, MCPServerNames: []string{"fixture"}, MCPFile: mcpFile, MCPDigest: fmt.Sprintf("%x", sha256.Sum256(mcp)),
+	}
+	reply := cepp.ExecuteRunResult{
+		OK: new(true), ErrorDetail: cepp.ErrorDetail{Outcome: cepp.OutcomeCompleted, FailureKind: cepp.FailureNone},
+		Output: &cepp.AgentOutput{Text: "file-test-secret mcp-test-secret " + req.Dirs.SessionDataDir},
+		Reported: &cepp.ExecutionReport{
+			StderrTail:       "file-test-secret",
+			Session:          &cepp.SessionRef{SessionID: "fixture-session", EnvID: "env-from-adapter", Action: cepp.SessionNew},
+			SecurityBoundary: cepp.SecurityBoundary{Notes: []string{"mcp-test-secret"}},
+		},
+	}
+	guard := "case \"$request\" in *'\"FIXTURE_MCP_TOKEN\":\"mcp-test-secret\"'*) ;; *) exit 19;; esac\n"
+	build := func(t *testing.T, reg registry.Registration, source string) executor.Executor {
+		t.Helper()
+		ex, err := reg.Build(config, registry.BuildOptions{Auth: registry.AuthSelector{Mode: registry.AuthFile, AuthSource: source}})
+		must(t, err)
+		return ex
+	}
+	reg, _ := installHostFixture(t, meta, controls+hostFixtureReply(t, cepp.MethodExecuteRun, reply, guard))
+	t.Run("managed files and credentials", func(t *testing.T) {
+		result, err := build(t, reg, authFile).Execute(t.Context(), req)
+		must(t, err)
+		if !result.OK || result.Output.Text != "[REDACTED] [REDACTED] [REDACTED]" ||
+			result.Observed.StderrTail != "[REDACTED]" || result.Observed.Session.EnvID != req.Session.EnvID ||
+			!strings.Contains(strings.Join(result.Observed.SecurityBoundary.Notes, " "), "excluded from artifact exports") {
+			t.Fatalf("unexpected isolated execution: %+v", result)
+		}
+		if entries, err := os.ReadDir(req.Dirs.SessionDataDir); err != nil || len(entries) != 0 {
+			t.Fatalf("host copied a credential into session data: %+v, %v", entries, err)
+		}
+	})
+
+	nextStep := func(t *testing.T) executor.ExecuteRequest {
+		change := req
+		change.Dirs.StepArtifactDir = filepath.Join(t.TempDir(), "step")
+		return change
+	}
+	assertPrelaunch := func(t *testing.T, ex executor.Executor, request executor.ExecuteRequest) {
+		t.Helper()
+		result, err := ex.Execute(t.Context(), request)
+		requireFailureKind(t, result, err, executor.FailureEnvError)
+		if result.Observed.ExitCode != -1 || result.Observed.Artifacts != (executor.Artifacts{}) {
+			t.Fatalf("pre-launch rejection reported execution artifacts: %+v", result)
+		}
+		assertMissing(t, request.Dirs.StepArtifactDir)
+	}
+	t.Run("unsafe auth file", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "linked")
+		must(t, os.Symlink(authFile, link))
+		assertPrelaunch(t, build(t, reg, link), nextStep(t))
+		hardlink := filepath.Join(t.TempDir(), "hardlink")
+		must(t, os.Link(authFile, hardlink))
+		assertPrelaunch(t, build(t, reg, hardlink), nextStep(t))
+		must(t, os.Remove(hardlink))
+		assertPrelaunch(t, build(t, reg, filepath.Join(t.TempDir(), "absent")), nextStep(t))
+	})
+	t.Run("incompatible auth isolation", func(t *testing.T) {
+		prereq := hostFixturePrerequisites(cepp.AuthFile, false)
+		incompatible, _ := installHostFixture(t, meta, hostFixtureReply(t, cepp.MethodInspectLocal,
+			cepp.InspectLocalResult{AuthPrerequisites: prereq, EffectiveConfig: config}, ""))
+		source := registry.AuthSelector{Mode: registry.AuthFile, AuthSource: authFile}
+		if got := incompatible.InspectLocal(config, source).AuthPrerequisites; got.LocalPrerequisitesMet || got.IsolationCompatible {
+			t.Fatalf("accepted incompatible isolation: %+v", got)
+		}
+		assertPrelaunch(t, build(t, incompatible, authFile), nextStep(t))
+	})
+	t.Run("reserved MCP environment and snapshot digest", func(t *testing.T) {
+		invalid := nextStep(t)
+		ex := build(t, reg, authFile)
+		invalid.Resources.MCPDigest = strings.Repeat("0", 64)
+		assertPrelaunch(t, ex, invalid)
+		reserved := []byte(strings.ReplaceAll(string(mcp), "FIXTURE_MCP_TOKEN", "HOME"))
+		must(t, os.WriteFile(mcpFile, reserved, 0o600))
+		t.Cleanup(func() { must(t, os.WriteFile(mcpFile, mcp, 0o600)) })
+		invalid.Resources.MCPDigest = fmt.Sprintf("%x", sha256.Sum256(reserved))
+		assertPrelaunch(t, ex, invalid)
+	})
+	t.Run("snapshot mutation", func(t *testing.T) {
+		reg, _ := installHostFixture(t, meta, controls+hostFixtureReply(t, cepp.MethodExecuteRun, reply,
+			guard+"printf '%s' modified > "+shellQuote(instructions)+"\n"))
+		result, err := build(t, reg, authFile).Execute(t.Context(), nextStep(t))
+		requireFailureKind(t, result, err, executor.FailureProtocolError)
+		if result.Output != nil || !strings.Contains(err.Error(), "immutable executor configuration") {
+			t.Fatalf("snapshot mutation was not rejected: %+v, %v", result, err)
+		}
+	})
+}
+
+func TestHostVerifyFixturesConfinement(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	must(t, os.Mkdir(home, 0o700))
+	effects := filepath.Join(home, "effects")
+	must(t, os.Mkdir(effects, 0o700))
+	symlink := filepath.Join(home, "link")
+	must(t, os.Symlink(t.TempDir(), symlink))
+	params := cepp.VerifyFixturesParams{SyntheticHome: home, SideEffectDir: effects, CanaryToken: "canary", Mode: "offline"}
+	for _, test := range []struct {
+		path string
+		ok   bool
+	}{
+		{".fixture/config", true},
+		{filepath.Join(home, ".fixture", "config"), true},
+		{filepath.Join(home, "link", "file"), false},
+		{filepath.Join(filepath.Dir(home), "outside"), false},
+		{"../outside", false},
+		{effects, false},
+		{home, false},
+	} {
+		reg, _ := installHostFixture(t, hostFixtureMetadata(), hostFixtureReply(t, cepp.MethodVerifyFixtures, cepp.VerifyFixturesResult{
+			CanaryFiles:      []cepp.CanaryFileSpec{{Path: test.path, Content: "canary"}},
+			SideEffectProbes: []cepp.SideEffectProbeSpec{{Path: ".fixture/hook", Content: "fixture"}},
+			NativeToolPrompt: "Update the scratch file.",
+		}, ""))
+		got, err := reg.VerifyFixtures(t.Context(), params)
+		if (err == nil) != test.ok {
+			t.Errorf("fixture path %q accepted=%t, want %t: %v", test.path, err == nil, test.ok, err)
+		}
+		if test.ok && (len(got.CanaryFiles) != 1 || got.CanaryFiles[0].Path != filepath.Join(home, ".fixture", "config")) {
+			t.Errorf("canary path did not resolve within the fixture home: %+v", got.CanaryFiles)
+		}
+	}
+}
+
+func hostFixtureMetadata() cepp.PluginMetadata {
+	meta := metadata("host-fixture", "1.0.0")
+	meta.Simulated = false
+	meta.DefaultConfig = json.RawMessage(`{}`)
+	meta.EnvironmentContract = cepp.EnvironmentContract{
+		StandardProfile: cepp.StandardEnvironmentProfile, Mechanism: cepp.IsolationHomeOverride,
+		PreservesNativeTools: true, ProtectedHostPaths: []string{"~/.fixture"}, ConfigRedirectEnvVars: []string{"FIXTURE_HOME"},
+	}
+	return meta
+}
+
+func hostFixturePrerequisites(mode cepp.AuthMode, compatible bool) cepp.AuthPrerequisites {
+	return cepp.AuthPrerequisites{
+		ResolvedMode: mode, SupportedModes: []cepp.AuthMode{mode}, IsolationCompatible: compatible, LocalPrerequisitesMet: true,
+	}
+}
+
+func hostFixtureReply(t *testing.T, method cepp.Method, result any, before string) string {
+	t.Helper()
+	reply, err := cepp.EncodeResult(1, method, result)
+	must(t, err)
+	return "*" + string(method) + "*)\n" + before + "printf %s " + shellQuote(string(reply)) + "\n;;\n"
+}
+
+func installHostFixture(t *testing.T, meta cepp.PluginMetadata, cases string) (registry.Registration, *Store) {
+	t.Helper()
+	pkg := filepath.Join(t.TempDir(), "host-package")
+	script := "IFS= read -r request\ncase \"$request\" in\n" +
+		hostFixtureReply(t, cepp.MethodHandshake, meta, "") +
+		hostFixtureReply(t, cepp.MethodValidateConfig, cepp.ValidateConfigResult{Config: meta.DefaultConfig}, "") +
+		cases + "*) exit 13;;\nesac\n"
+	writePackage(t, pkg, meta, script)
+	store := newTestStore(t)
+	record, err := store.Install(t.Context(), pkg)
+	must(t, err)
+	return store.Registration(record), store
 }

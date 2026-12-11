@@ -36,7 +36,7 @@ const (
 
 // CredentialEnv carries the synthetic credential for CredentialEcho and
 // ExecutionError. Configure can copy it to the fixture's own environment key.
-const CredentialEnv = "CSM_CONTRACT_TEST_TOKEN"
+const CredentialEnv = "EXECUTOR_CONTRACT_TEST_TOKEN"
 
 const (
 	credential   = "csm-contract-fixture-secret-8f29"
@@ -216,11 +216,12 @@ func newRequest(t *testing.T) executor.ExecuteRequest {
 	root := t.TempDir()
 	return executor.ExecuteRequest{
 		StepID:    "step-001",
+		Session:   executor.SessionRef{EnvID: "env-001"},
 		Workspace: makeDir(t, root, "workspace"),
 		Prompt:    "contract fixture prompt",
 		Dirs: executor.ExecutionDirs{
 			InstanceConfigDir: makeDir(t, root, "config"),
-			SessionDataDir:    makeDir(t, root, "sessions"),
+			SessionDataDir:    makeDir(t, root, "env-001"),
 			StepArtifactDir:   makeDir(t, root, "step-001"),
 		},
 		Policy: executor.Policy{Timeout: 8 * time.Second},
@@ -642,6 +643,7 @@ func assertSessionState(t *testing.T, prior executor.SessionRef, req executor.Ex
 		output = string(got.Output.Structured)
 	}
 	if got.Observed.Session.SessionID != prior.SessionID || got.Observed.Session.Action != req.Session.Action ||
+		got.Observed.Session.EnvID != req.Session.EnvID ||
 		!strings.Contains(output, fmt.Sprintf("%x", sha256.Sum256([]byte(sessionSeed)))) {
 		t.Fatalf("session did not resume the persisted turn: session=%+v output=%+v", got.Observed.Session, got.Output)
 	}

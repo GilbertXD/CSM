@@ -1,0 +1,53 @@
+# CSM Executor Plugin Protocol v2
+
+CEPP connects CSM to a standalone Executor adapter. A package contains a `plugin.json` manifest and its executable entry under `bin/`. The manifest declares `schema_version: 2`, `protocol_version: "cepp/v2"`, the entry SHA-256, and the metadata returned by `plugin/handshake`. CSM verifies the entry and checks the handshake against the installed manifest. Older protocol and manifest versions are rejected.
+
+## Transport and methods
+
+CEPP uses JSON-RPC 2.0 over newline-delimited JSON on the adapter's stdin and stdout. Write diagnostics to stderr. Use the request ID on the corresponding result or error. Control frames are bounded to 256 KiB and execution frames to 8 MiB. The Host launches the entry directly and owns process observation and cancellation.
+
+| Method | Purpose |
+| --- | --- |
+| `plugin/handshake` | Return the declared metadata for the requested protocol version |
+| `config/validate` | Validate and normalize the effective executor configuration |
+| `local/inspect` | Report local binary availability and auth prerequisites |
+| `version/probe` | Report target CLI path, digest, and raw and normalized version |
+| `readiness/check` | Report local checks and auth prerequisites |
+| `run/prepare` | Resolve run configuration and auth references subject to Host validation |
+| `verify/fixtures` | Describe synthetic personal configuration, side-effect probes, and a native-tool prompt |
+| `execute/preflight` | Check explicit execution prerequisites |
+| `execute/run` | Run one step, including the requested session action |
+| `execute/event` | Stream observations as JSON-RPC notifications |
+| `execute/cancel` | Receive a best-effort stop request during execution |
+
+## Environment and auth declarations
+
+`environment_contract.standard_profile` is `csm-isolated-v1`. The `mechanism` is one of `config_home_redirect`, `home_override`, `cli_flags`, `hybrid`, or `builtin_simulated`. Non-simulated adapters declare `preserves_native_tools: true` and enumerate the native personal config paths in `protected_host_paths`. Use clean `~/`-relative paths. Declare `auth_state_paths` within those paths for narrowly scoped, authorized refreshes. List environment names that control redirects in `config_redirect_env_vars`. Use `notes` to describe limitations.
+
+`auth_contract` declares the supported modes, optional default, and `supports_native_auth_refresh`. If `isolated_login` is supported, provide an `isolated_login_command` template containing `{{auth_home}}`. The Host displays the login guidance and validates the selected auth home. Users perform any required login themselves.
+
+| `auth.mode` | Credential source |
+| --- | --- |
+| `none` | No credential |
+| `native_ambient` | Native credential state, subject to the declared isolation mechanism |
+| `auth_file` | A private regular file selected by `auth_source` |
+| `env_var` | The selected `env_var` |
+| `isolated_login` | Credentials under `auth_home`, defaulting to `~/.csm/auth/<executor>` |
+
+`auth.allow_native_auth_refresh` defaults to false. It is valid only when the contract supports refresh and the selected mode is `native_ambient`, `auth_file`, or `isolated_login`. Match the requested authorization in `run/prepare`. Return local observations in `auth_prerequisites`, including the resolved mode, isolation compatibility, and login or credential requirements. Live auth verification is owned by CSM and is based on an explicit isolated execution probe.
+
+## Resources and execution directories
+
+`execute/run` receives the prompt, workspace, policy, session action, execution directories, and optional `system_instruction`, managed resources, and output schema. Advertise each supported input in `capabilities`. Managed resources can include `instructions_file` and its digest, `rules_dir` and per-file digests, `skills_dir` and per-file digests, and `mcp_file` with its digest and server names.
+
+- `instance_config_dir` is the immutable assembly snapshot. Read it in place and keep it byte-for-byte unchanged. Use the workspace for native project rules and work products.
+- `session_data_dir` is a private `0700` directory under `executors/<scope>/sessions/env-NNN`. A new session starts empty. Continue and interrupted-turn recovery reuse the Host's exact bound directory. Place native runtime state and any adapter-owned credential copies here. The Host supplies the session environment ID and excludes this directory from artifact exports.
+- `step_artifact_dir` is a private directory for one step. Return artifact paths relative to it. Its `tmp/` is reserved for step-local temporary files.
+
+`launch_env` contains selected credential and MCP variable values when authorized. The Host denies dangerous keys and overlap with authentication and config redirect variables for MCP, and redacts selected secret values. Avoid emitting credentials in any stream, file, or diagnostic. Directory isolation is separate from OS filesystem sandboxing. Declare sandbox and network controls according to the enforcement actually supplied by the target. Keep the Host-supplied execution lock descriptor open for the duration of the execution tree.
+
+## Verification fixtures and records
+
+`verify/fixtures` receives `synthetic_home`, `canary_token`, `side_effect_dir`, and `mode`. Return `canary_files` and `side_effect_probes` as file specifications confined to the synthetic home. Cover every declared protected path with vendor-specific traps. The Host materializes the files and checks independently that poisoned personal config did not affect execution, the canary stayed absent from output and session state, and the side-effect directory stayed empty. `native_tool_prompt` can describe how to exercise the native workspace tool path.
+
+`csm executors verify` runs the eight framework gates. Offline mode is the default and makes zero real model calls. Gates without suitable controlled probes report `unverified`. Explicit `--mode live` authorizes isolated live execution. Each result includes Host observations, adapter reports, scope, and limitations. The Host binds plugin verification records to the manifest, entry, target CLI, effective config, and auth mode and refresh authorization. See the [architecture and usage gate](architecture.md#executor-environment-verification).

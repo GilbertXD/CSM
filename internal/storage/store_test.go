@@ -15,14 +15,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/executor/teststub"
+	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/mockagent"
 	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 const (
-	testGraphVersion = "csm-m01.3-v1"
+	testGraphVersion = "csm-m01.4-v1"
 	testRunID        = "Run_1"
 )
 
@@ -170,7 +173,7 @@ func TestRunSnapshotLifecycle(t *testing.T) {
 	want.Status = workflow.StatusRunning
 	want.UpdatedAt = status.Metadata.UpdatedAt
 	boundary := status.Metadata.PreResumeBoundary
-	if !boundary.Active || boundary.PriorPauseStatus != got.Status || boundary.BoundaryStepSeq != got.NextStepSeq ||
+	if !boundary.Active || boundary.PriorPauseStatus != got.Status || boundary.BoundaryStepSeq != got.NextStepSeq || boundary.BoundarySessionEnvSeq != got.NextSessionEnvSeq ||
 		boundary.BoundaryVerifySeq != got.NextVerifySeq || boundary.PauseSHA256 == "" || !boundary.StartedAt.Equal(want.UpdatedAt) {
 		t.Fatalf("invalid resume boundary: %+v", boundary)
 	}
@@ -269,7 +272,9 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 11)"},
+		{"previous schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 11 }), "storage schema version 11 (expected 12)"},
+		{"previous graph", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-m01.3-v1" }), "graph version"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 12)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
@@ -277,14 +282,14 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 11)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 11)"},
-		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 11)"},
-		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 11)"},
-		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-m01.3-v1")`},
-		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-m01.3-v1")`},
-		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-m01.3-v1")`},
-		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-m01.3-v1")`},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 12)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 12)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 12)"},
+		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 12)"},
+		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-m01.4-v1")`},
+		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-m01.4-v1")`},
+		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-m01.4-v1")`},
+		{"P2 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p2-v1" }), `graph version "csm-p2-v1" (expected "csm-m01.4-v1")`},
 		{"run ID mismatch", changeMetadata(func(run *RunMetadata) { run.RunID = "other" }), "run ID"},
 		{"missing checkpoint hash", changeMetadata(func(run *RunMetadata) { run.CheckpointSHA256 = "" }), "checkpoint SHA-256"},
 		{"trace event count", changeMetadata(func(run *RunMetadata) { run.TraceEventCount++ }), "event count or last sequence"},
@@ -375,7 +380,7 @@ func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
 				t.Fatalf("legacy run listing = %+v, %v", list, err)
 			}
 			item := list.Runs[0]
-			want := fmt.Sprintf("incompatible storage schema version %d (expected 11)", version)
+			want := fmt.Sprintf("incompatible storage schema version %d (expected 12)", version)
 			if item.RunID != testRunID || item.Compatible || !item.Readable || item.StorageSchemaVersion != version ||
 				item.GraphVersion != graph || !strings.Contains(item.Error, want) {
 				t.Fatalf("legacy list entry = %+v", item)
@@ -409,7 +414,7 @@ func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
 		t.Fatal(err)
 	}
 	paused, err := store.ValidateForResume(testRunID, testGraphVersion)
-	if err != nil || paused.Metadata.StorageSchemaVersion != 11 || paused.CodeCheckpoints == nil ||
+	if err != nil || paused.Metadata.StorageSchemaVersion != 12 || paused.CodeCheckpoints == nil ||
 		paused.CodeCheckpoints.LastActiveCheckpoint() != nil {
 		t.Fatalf("base code checkpoint snapshot = %+v, %v", paused, err)
 	}
@@ -834,7 +839,6 @@ func TestAllocateStepPersistsIntentAndCursor(t *testing.T) {
 		RoleModes:         workflow.RoleModes{Builder: workflow.RoleModeExecutor}.WithDefaults(),
 		ExecutorSelection: workflow.ExecutorSelection{Builder: "fake"}, Workspace: t.TempDir(),
 		BuilderPolicy: workflow.BuilderPolicy{IdleTimeoutMs: 100, ApprovalMode: "never"}, BuilderConfig: json.RawMessage(`{"scenario":"happy_path"}`),
-		BuilderSession: &workflow.SessionRef{Executor: "fake", SessionID: "prior-session", Action: workflow.SessionActionNew},
 	}
 	trace := workflow.ExecutionTrace{StartedAt: time.Now()}
 	if err := store.Commit(run, trace); err != nil {
@@ -845,7 +849,7 @@ func TestAllocateStepPersistsIntentAndCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstIntent := readStepIntent(t, first, run, workflow.ExecutionModeBuild, workflow.SessionActionNew)
-	second, err := store.AllocateStepForSession(testRunID, "fake", workflow.ExecutionModeReviewRework, workflow.SessionActionContinue)
+	second, err := store.AllocateStepForSession(testRunID, "fake", workflow.ExecutionModeReviewRework, workflow.SessionActionContinue, first.SessionEnvID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -885,7 +889,7 @@ func TestAllocateStepPersistsIntentAndCursor(t *testing.T) {
 	}
 
 	run.Status = workflow.StatusCompleted
-	run.StateSnapshot.BuilderSession = &workflow.SessionRef{Executor: "fake", SessionID: "session-1", Action: workflow.SessionActionContinue}
+	run.StateSnapshot.BuilderSession = &workflow.SessionRef{Executor: "fake", SessionID: "session-1", EnvID: first.SessionEnvID, Action: workflow.SessionActionContinue}
 	if err := store.Commit(run, trace); err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +909,7 @@ func TestAllocateStepPersistsIntentAndCursor(t *testing.T) {
 
 func readStepIntent(t *testing.T, step StepAllocation, run RunMetadata, mode workflow.ExecutionMode, action workflow.SessionAction) []byte {
 	t.Helper()
-	for _, path := range []string{step.InstanceConfigDir, step.SessionDataDir, step.StepArtifactDir} {
+	for _, path := range []string{step.InstanceConfigDir, step.SessionDataDir, step.StepArtifactDir, filepath.Join(step.StepArtifactDir, "tmp")} {
 		assertMode(t, path, 0o700)
 	}
 	path := filepath.Join(step.StepArtifactDir, "intent.json")
@@ -922,7 +926,7 @@ func readStepIntent(t *testing.T, step StepAllocation, run RunMetadata, mode wor
 	if err := json.Unmarshal(data, &fields); err != nil {
 		t.Fatal(err)
 	}
-	if len(fields) != 8 || intent.RunID != run.RunID || intent.StepID != step.StepID || intent.StepSeq != step.StepSeq ||
+	if len(fields) != 9 || intent.SessionEnvID != step.SessionEnvID || intent.RunID != run.RunID || intent.StepID != step.StepID || intent.StepSeq != step.StepSeq ||
 		intent.Executor != run.ExecutorSelection.Builder || intent.Workspace != run.Workspace ||
 		intent.ExecutionMode != mode || intent.SessionAction != action || intent.CreatedAt.IsZero() {
 		t.Fatalf("wrong intent: %s", data)
@@ -1101,12 +1105,23 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 		VerifiedVersions: []string{"1.0.0"}, UnverifiedAllowed: true,
 	}
 	run.BuilderPlugin = workflow.PluginSnapshot{
-		Name: executorName, PluginVersion: "1.0.0", ProtocolVersion: "cepp/v1", BinaryPath: filepath.Join(t.TempDir(), "plugin"),
+		Name: executorName, PluginVersion: "1.0.0", ProtocolVersion: "cepp/v2", BinaryPath: filepath.Join(t.TempDir(), "plugin"),
 		ManifestSHA256: strings.Repeat("c", 64), BinarySHA256: strings.Repeat("d", 64),
 	}
-	run.BuilderAuth.EnvVar = "CSM_STORE_TEST_AUTH"
+	run.BuilderAuth = workflow.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "STORE_TEST_AUTH"}
+	manifest, err := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"instance":       instanceName,
+		"files":          map[string]any{"skills/" + relativeSkill: map[string]any{"sha256": digest(skill), "layers": []string{"instance"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "assembly.json"), manifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	run.BuilderResources = workflow.ResourceSnapshot{
-		SkillsDir: skillsDir, SkillDigests: map[string]string{relativeSkill: digest(skill)},
+		AssemblyDigest: digest(manifest), SkillsDir: skillsDir, SkillDigests: map[string]string{relativeSkill: digest(skill)},
 	}
 	if err := store.BlobStore().Set(t.Context(), testRunID, []byte("checkpoint")); err != nil {
 		t.Fatal(err)
@@ -1179,7 +1194,7 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 		func() (RunSnapshot, error) { return store.LoadStatus(testRunID) },
 		func() (RunSnapshot, error) { return store.ValidateForResume(testRunID, testGraphVersion) },
 	} {
-		if _, err := inspect(); err == nil || !strings.Contains(err.Error(), "skill snapshot SHA-256") {
+		if _, err := inspect(); err == nil || !strings.Contains(err.Error(), "skills snapshot SHA-256") {
 			t.Fatalf("edited skill snapshot accepted: %v", err)
 		}
 	}
@@ -1190,7 +1205,8 @@ func TestInstanceRunSnapshotAndActiveLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	step, err := store.AllocateStep(testRunID, executorName, workflow.ExecutionModeBuild)
-	if err != nil || step.InstanceConfigDir != configDir || step.SessionDataDir != filepath.Join(filepath.Dir(configDir), "sessions") {
+	if err != nil || step.InstanceConfigDir != configDir || step.SessionEnvID != "env-001" ||
+		step.SessionDataDir != filepath.Join(filepath.Dir(configDir), "sessions", "env-001") {
 		t.Fatalf("step did not use snapshotted instance directory: %+v, %v", step, err)
 	}
 	if err := store.RecordStepUsage(testRunID, step.StepID, executorName, workflow.ExecutionModeBuild, true, workflow.TokenUsage{Known: true}); err != nil {
@@ -1261,7 +1277,7 @@ func TestVerificationReportAndConfigIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, err := store.LoadStatus(testRunID)
-	if err != nil || snapshot.Metadata.StorageSchemaVersion != 11 || snapshot.Metadata.NextVerifySeq != 2 ||
+	if err != nil || snapshot.Metadata.StorageSchemaVersion != 12 || snapshot.Metadata.NextVerifySeq != 2 ||
 		snapshot.Metadata.LastVerification == nil || *snapshot.Metadata.LastVerification != ref {
 		t.Fatalf("verification state %+v: %v", snapshot.Metadata, err)
 	}
@@ -1405,5 +1421,123 @@ func TestCrashRecoveryRejectsMissingBoundariesAndPreservesCorruptCheckpoint(t *t
 	}
 	if _, err := store.LoadStatus(testRunID); err == nil || !strings.Contains(err.Error(), "checkpoint.bin SHA-256") {
 		t.Fatalf("ordinary status integrity check accepted the damaged checkpoint: %v", err)
+	}
+}
+
+func TestSessionEnvironmentAllocationReuseAndCleanup(t *testing.T) {
+	store, _ := createTestRun(t)
+	run := RunMetadata{RunID: testRunID, Status: workflow.StatusRunning, Workspace: t.TempDir(),
+		RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, ExecutorSelection: workflow.ExecutorSelection{Builder: "fake"},
+		BuilderConfig: json.RawMessage(`{}`)}
+	if err := store.Commit(run, workflow.ExecutionTrace{}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.AllocateStep(testRunID, "fake", workflow.ExecutionModeBuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(a.SessionDataDir, "native-state")
+	if err := os.WriteFile(state, []byte("isolated state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.AllocateStep(testRunID, "fake", workflow.ExecutionModeReviewRework)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := filepath.Join(store.root, testRunID, "executors", "fake", "sessions")
+	if a.SessionEnvID != "env-001" || a.SessionDataDir != filepath.Join(scope, "env-001") ||
+		b.SessionEnvID != "env-002" || b.SessionDataDir != filepath.Join(scope, "env-002") {
+		t.Fatalf("wrong session allocation: %+v, %+v", a, b)
+	}
+	if entries, err := os.ReadDir(b.SessionDataDir); err != nil || len(entries) != 0 {
+		t.Fatalf("new session inherited runtime data: %+v, %v", entries, err)
+	}
+	for _, action := range []workflow.SessionAction{workflow.SessionActionContinue, workflow.SessionActionRecoverTurn} {
+		step, err := store.AllocateStepForSession(testRunID, "fake", workflow.ExecutionModeReviewRework, action, a.SessionEnvID)
+		if err != nil || step.SessionDataDir != a.SessionDataDir || step.StepArtifactDir == a.StepArtifactDir {
+			t.Fatalf("%s failed to reuse resolved session: %+v, %v", action, step, err)
+		}
+		readStepIntent(t, step, run, workflow.ExecutionModeReviewRework, action)
+	}
+	for _, id := range []string{"", "../env-001", "env-1", "env-003"} {
+		if _, err := store.AllocateStepForSession(testRunID, "fake", workflow.ExecutionModeReviewRework, workflow.SessionActionContinue, id); err == nil {
+			t.Fatalf("continued with invalid session ID %q", id)
+		}
+	}
+	if err := os.Remove(b.SessionDataDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AllocateStepForSession(testRunID, "fake", workflow.ExecutionModeReviewRework, workflow.SessionActionContinue, b.SessionEnvID); err == nil {
+		t.Fatal("continued with missing session data")
+	}
+	if err := os.Symlink(a.SessionDataDir, b.SessionDataDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AllocateStepForSession(testRunID, "fake", workflow.ExecutionModeReviewRework, workflow.SessionActionContinue, b.SessionEnvID); err == nil {
+		t.Fatal("continued through a session directory symlink")
+	}
+	lock, err := executor.CreateStepProcessLock(filepath.Join(a.StepArtifactDir, "exec.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := store.RequireNoResidualProcesses(testRunID); err == nil {
+		t.Fatal("cleanup ignored the held execution lock")
+	}
+	status, err := store.LoadStatus(testRunID)
+	if err != nil || status.Metadata.NextSessionEnvSeq != 3 || status.Metadata.NextStepSeq != 5 {
+		t.Fatalf("failed continuation changed an allocation cursor: %+v, %v", status.Metadata, err)
+	}
+}
+
+func TestRunOnlySnapshotAndSessionRecoveryBoundary(t *testing.T) {
+	store, _ := createTestRun(t)
+	reg := teststub.Registration()
+	meta, trace := pausedRun()
+	meta.RoleModes.Builder = workflow.RoleModeExecutor
+	meta.ExecutorSelection.Builder = reg.Name
+	meta.BuilderConfig = reg.DefaultConfig()
+	meta.Workspace = t.TempDir()
+	dir, err := store.PrepareInstanceSnapshotDir(testRunID, reg.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resource, err := instance.AssembleRun(dir, nil, instance.RunAssemblyInput{Instructions: "run-only prompt"}, reg,
+		registry.AuthSelector{Mode: registry.AuthNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.BuilderResources = workflow.ResourceSnapshot(resource)
+	if err := store.BlobStore().Set(t.Context(), testRunID, []byte("fixture checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Commit(meta, trace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ValidateForResume(testRunID, testGraphVersion); err != nil {
+		t.Fatalf("Run-only snapshot could not be resumed: %v", err)
+	}
+	if err := store.MarkRunning(testRunID); err != nil {
+		t.Fatal(err)
+	}
+	sessions := filepath.Join(filepath.Dir(dir), "sessions")
+	if err := os.MkdirAll(filepath.Join(sessions, "env-001"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, assessment, err := store.AssessRecovery(t.Context(), testRunID)
+	if err != nil || assessment.Boundary.BoundarySessionEnvSeq != 1 || assessment.CanRecoverToPause ||
+		!slices.Contains(assessment.BlockingReasons, "post_boundary_session_environment:env-001") {
+		t.Fatalf("orphan session allocation escaped recovery checks: %+v, %v", assessment, err)
+	}
+	if err := os.Remove(filepath.Join(sessions, "env-001")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AllocateStep(testRunID, reg.Name, workflow.ExecutionModeBuild); err != nil {
+		t.Fatal(err)
+	}
+	_, assessment, err = store.AssessRecovery(t.Context(), testRunID)
+	if err != nil || assessment.NextSessionEnvSeq != 2 || assessment.CanRecoverToPause ||
+		!slices.Contains(assessment.BlockingReasons, "session_environment_cursor_changed") {
+		t.Fatalf("recovery lost the session sequence boundary: %+v, %v", assessment, err)
 	}
 }

@@ -2,6 +2,14 @@ package cepp
 
 import "errors"
 
+var (
+	ErrFrameTooLarge       = errors.New("CEPP frame exceeds its size limit")
+	ErrTruncatedFrame      = errors.New("CEPP frame is missing its terminating LF")
+	ErrInvalidFrame        = errors.New("invalid CEPP JSON-RPC frame")
+	ErrInvalidBody         = errors.New("invalid CEPP message body")
+	ErrUnsupportedProtocol = errors.New("unsupported CEPP protocol version")
+)
+
 type RPCErrorCode int64
 
 const (

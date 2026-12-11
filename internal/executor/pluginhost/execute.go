@@ -2,10 +2,13 @@ package pluginhost
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -19,6 +22,8 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/cepp"
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 const (
@@ -34,7 +39,11 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		Executor: e.Name(), Simulated: e.record.Manifest.Simulated,
 		Observed: executor.ObservedExecution{StepID: req.StepID, ExitCode: -1},
 	}
-	redactor := executor.NewRedactor(nil)
+	var sessionPaths []string
+	if req.Dirs.SessionDataDir != "" {
+		sessionPaths = []string{req.Dirs.SessionDataDir, filepath.Clean(req.Dirs.SessionDataDir)}
+	}
+	redactor := executor.NewRedactorForValues(sessionPaths)
 	hostObserved := true
 	defer func() {
 		if failure, ok := err.(*executor.ExecutionError); ok {
@@ -49,11 +58,65 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	if ctx.Err() != nil {
 		return result, contextFailure(ctx.Err())
 	}
+	if req.Policy.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, req.Policy.Timeout)
+		defer cancel()
+	}
 	if err := e.validateExecute(req); err != nil {
 		return result, err
 	}
-	launchEnv := e.launchEnv(req.Policy.Env)
-	secrets := slices.Collect(maps.Values(launchEnv))
+	for _, path := range []*string{&req.Workspace, &req.Dirs.InstanceConfigDir, &req.Dirs.SessionDataDir, &req.Dirs.StepArtifactDir} {
+		if *path != "" {
+			absolute, err := filepath.Abs(*path)
+			if err != nil {
+				return result, executionFailure(executor.FailureEnvError, "could not resolve an execution directory")
+			}
+			*path = absolute
+		}
+	}
+	secrets, err := authSecrets(e.opts.Auth)
+	if err != nil {
+		return result, executionFailure(executor.FailureEnvError, "cannot safely read the selected authentication file")
+	}
+	redactor = executor.NewRedactorForValues(append(slices.Clone(secrets), sessionPaths...))
+	check := e.inspectResolved(ctx, e.config, e.opts.Auth, redactor)
+	if ctx.Err() != nil {
+		return result, contextFailure(ctx.Err())
+	}
+	if !check.AuthPrerequisites.LocalPrerequisitesMet {
+		return result, executionFailure(executor.FailureEnvError, "isolated authentication prerequisites were not met")
+	}
+	snapshot, names, err := verifiedExecutionConfig(req)
+	if err != nil {
+		return result, executionFailure(executor.FailureEnvError, "invalid immutable executor configuration: "+err.Error())
+	}
+	launchEnv, err := e.launchEnv(req.Policy.Env, names, req.Resources.MCPEnabled)
+	if err != nil {
+		return result, executionFailure(executor.FailureEnvError, err.Error())
+	}
+	secrets = append(secrets, slices.Collect(maps.Values(launchEnv))...)
+	sessionDir := filepath.Clean(req.Dirs.SessionDataDir)
+	if req.Session.Action == "" || req.Session.Action == executor.SessionActionNew {
+		err = isolation.EnsurePrivateDir(sessionDir)
+	} else {
+		var existing *os.Root
+		existing, err = openDir(nil, sessionDir, true)
+		if err == nil {
+			existing.Close()
+		}
+	}
+	if err != nil {
+		return result, executionFailure(executor.FailureEnvError, "could not open private session data directory")
+	}
+	sessionInfo, err := os.Lstat(sessionDir)
+	if err != nil || sessionInfo.Mode() != os.ModeDir|0o700 {
+		return result, executionFailure(executor.FailureEnvError, "invalid private session data directory")
+	}
+	secrets = append(secrets, sessionPaths...)
+	if resolved, err := filepath.EvalSymlinks(sessionDir); err == nil {
+		secrets = append(secrets, resolved)
+	}
 	redactor = executor.NewRedactorForValues(secrets)
 	params := executeParams(e, req, launchEnv)
 	frame, err := cepp.EncodeRequest(rpcID, cepp.MethodExecuteRun, params)
@@ -61,11 +124,6 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		return result, protocolError(err.Error())
 	}
 
-	var cancel context.CancelFunc
-	if req.Policy.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, req.Policy.Timeout)
-		defer cancel()
-	}
 	dir := filepath.Clean(req.Dirs.StepArtifactDir)
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return result, executionFailure(executor.FailureEnvError, "could not create plugin artifact directory")
@@ -94,6 +152,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	result.Observed.Artifacts.Dir = req.Dirs.StepArtifactDir
 	result.Observed.Artifacts.StderrLog = filepath.Join(dir, "plugin.stderr.log")
 	result.Observed.SecurityBoundary.WorkspacePath = req.Workspace
+	result.Observed.SecurityBoundary.Notes = isolationDisclosure()
 
 	var stdin, stdout, stderr pipe
 	for _, p := range []*pipe{&stdin, &stdout, &stderr} {
@@ -106,7 +165,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 	cmd := exec.Command(e.record.EntryPath)
 	cmd.Dir = filepath.Dir(e.record.EntryPath)
-	cmd.Env = append(minimalEnv(), cepp.ExecLockEnv+"="+strconv.Itoa(cepp.ExecLockFD))
+	cmd.Env = append(minimalEnv(e.opts.VerificationHome), cepp.ExecLockEnv+"="+strconv.Itoa(cepp.ExecLockFD))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write
 	cmd.ExtraFiles = []*os.File{lock}
 	executor.ConfigureProcessGroup(cmd)
@@ -142,6 +201,15 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	if _, err := stderrLog.WriteString(result.Observed.StderrTail); err != nil && failure == nil {
 		failure = executionFailure(executor.FailureEnvError, "could not write plugin stderr log")
 	}
+	if req.Dirs.InstanceConfigDir != "" {
+		after, err := isolation.SnapshotPaths([]string{req.Dirs.InstanceConfigDir}, nil, maxConfigEntries)
+		if err != nil || len(isolation.DiffSnapshots(snapshot, after).Unexpected) != 0 {
+			return result, protocolError("plugin changed the immutable executor configuration")
+		}
+	}
+	if current, err := os.Lstat(sessionDir); err != nil || current.Mode() != sessionInfo.Mode() || !os.SameFile(sessionInfo, current) {
+		return result, protocolError("plugin changed the session data directory boundary")
+	}
 	if failure != nil {
 		return result, failure
 	}
@@ -158,7 +226,10 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 }
 
 func (e *pluginExecutor) validateExecute(req executor.ExecuteRequest) error {
-	if err := e.validatePolicy(req.Policy, req.Resources); err != nil {
+	if err := executor.ValidateExecutionPolicy(e.Capabilities(), req); err != nil {
+		return err
+	}
+	if err := executor.ValidateSecurityDefaults(executor.SecurityBoundary(e.record.Manifest.SecurityDefaults), req.Policy); err != nil {
 		return err
 	}
 	if err := executor.ValidateSessionRequest(e.Capabilities(), req.Session); err != nil {
@@ -171,34 +242,256 @@ func (e *pluginExecutor) validateExecute(req executor.ExecuteRequest) error {
 	if err := executor.ValidateOutputRequest(e.Capabilities(), req.OutputSchema, req.RequireOutputSchema); err != nil {
 		return err
 	}
-	if err := executor.ValidateExecutionDirs(req.Workspace, req.Dirs); err != nil {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return executionFailure(executor.FailureEnvError, "could not resolve host home")
+	}
+	protected := e.record.Manifest.EnvironmentContract.ProtectedHostPaths
+	if err := executor.ValidateExecutionDirsWithProtectedPaths(req.Workspace, req.Dirs, home, protected); err != nil {
 		return err
+	}
+	if e.opts.VerificationHome != "" {
+		if err := executor.ValidateExecutionDirsWithProtectedPaths(req.Workspace, req.Dirs, e.opts.VerificationHome, protected); err != nil {
+			return err
+		}
+	}
+	auth, err := e.resolveAuth(e.opts, req.Workspace)
+	if err != nil || auth != e.opts.Auth {
+		return executionFailure(executor.FailureEnvError, "invalid authentication selection for execution")
+	}
+	if auth.AuthHome != "" {
+		if err := isolation.ValidateIsolatedPath(auth.AuthHome, home, protected, req.Dirs.InstanceConfigDir, req.Dirs.SessionDataDir, req.Dirs.StepArtifactDir); err != nil {
+			return executionFailure(executor.FailureEnvError, "authentication home overlaps executor directories")
+		}
+	}
+	if auth.AuthSource != "" {
+		if err := isolation.ValidateIsolatedPath(auth.AuthSource, home, nil, req.Dirs.StepArtifactDir, req.Dirs.InstanceConfigDir, req.Dirs.SessionDataDir); err != nil {
+			return executionFailure(executor.FailureEnvError, "authentication source overlaps executor directories")
+		}
+	}
+	if req.Dirs.SessionDataDir == "" {
+		return executionFailure(executor.FailureEnvError, "plugin execution requires a private session data directory")
 	}
 	if req.StepID == "" {
 		return executionFailure(executor.FailureEnvError, "plugin execution requires a step ID")
 	}
-	for name, value := range req.Policy.Env {
-		if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, '\x00') {
-			return executionFailure(executor.FailureEnvError, "invalid plugin launch environment")
+	return nil
+}
+
+func (e *pluginExecutor) launchEnv(explicit map[string]string, mcpNames []string, enableMCP bool) (map[string]string, error) {
+	authEnv := e.opts.Auth.EnvVar
+	reserved := append(slices.Clone(e.record.Manifest.EnvironmentContract.ConfigRedirectEnvVars), authEnv)
+	env := make(map[string]string, len(explicit)+len(mcpNames)+1)
+	for name, value := range explicit {
+		if isolation.ValidateEnvVar(name, reserved...) != nil || strings.ContainsRune(value, '\x00') {
+			return nil, errors.New("invalid or reserved plugin launch environment variable")
+		}
+		env[name] = value
+	}
+	for _, name := range mcpNames {
+		if err := isolation.ValidateEnvVar(name, reserved...); err != nil {
+			return nil, err
+		}
+		if value, ok := os.LookupEnv(name); enableMCP && ok {
+			if _, exists := env[name]; !exists {
+				env[name] = value
+			}
+		}
+	}
+	if authEnv != "" {
+		value, ok := os.LookupEnv(authEnv)
+		if !ok || value == "" {
+			return nil, errors.New("selected authentication environment variable is unset")
+		}
+		env[authEnv] = value
+	}
+	return env, nil
+}
+
+const maxConfigEntries = 4096
+
+func verifiedExecutionConfig(req executor.ExecuteRequest) (isolation.Snapshot, []string, error) {
+	r := req.Resources
+	if req.Dirs.InstanceConfigDir == "" {
+		if r.InstructionsFile != "" || r.InstructionsDigest != "" || r.RulesDir != "" || len(r.RuleDigests) > 0 ||
+			r.SkillsDir != "" || len(r.SkillDigests) > 0 || r.MCPFile != "" || r.MCPDigest != "" || r.MCPEnabled || len(r.MCPServerNames) > 0 {
+			return isolation.Snapshot{}, nil, errors.New("managed resources require a configuration directory")
+		}
+		return isolation.Snapshot{}, nil, nil
+	}
+	path := req.Dirs.InstanceConfigDir
+	root, err := openDir(nil, path, true)
+	if err != nil {
+		return isolation.Snapshot{}, nil, err
+	}
+	defer root.Close()
+	before, err := isolation.SnapshotPaths([]string{path}, nil, maxConfigEntries)
+	if err != nil {
+		return isolation.Snapshot{}, nil, err
+	}
+	if err := validateConfigEntries(root, r); err != nil {
+		return isolation.Snapshot{}, nil, err
+	}
+	instructions, err := readConfigFile(root, "instructions.md", r.InstructionsFile, r.InstructionsDigest, 256<<10)
+	if err != nil {
+		return isolation.Snapshot{}, nil, err
+	}
+	if instructions != nil && string(instructions) != req.SystemInstruction {
+		return isolation.Snapshot{}, nil, errors.New("system instruction differs from its verified snapshot")
+	}
+	for _, tree := range []struct {
+		name, path string
+		digests    map[string]string
+	}{{"rules", r.RulesDir, r.RuleDigests}, {"skills", r.SkillsDir, r.SkillDigests}} {
+		if err := verifyResourceTree(root, tree.name, tree.path, tree.digests); err != nil {
+			return isolation.Snapshot{}, nil, err
+		}
+	}
+	mcp, err := readConfigFile(root, "mcp.json", r.MCPFile, r.MCPDigest, 1<<20)
+	if err != nil {
+		return isolation.Snapshot{}, nil, err
+	}
+	names, err := managedMCPEnv(mcp, r)
+	if err != nil {
+		return isolation.Snapshot{}, nil, err
+	}
+	current, err := isolation.SnapshotPaths([]string{path}, nil, maxConfigEntries)
+	if err != nil || len(isolation.DiffSnapshots(before, current).Unexpected) != 0 {
+		return isolation.Snapshot{}, nil, errors.New("executor configuration changed while verifying resources")
+	}
+	return current, names, nil
+}
+
+func validateConfigEntries(root *os.Root, r executor.ManagedResources) error {
+	allowed := map[string]bool{
+		"assembly.json":   true,
+		"instructions.md": r.InstructionsFile != "",
+		"rules":           r.RulesDir != "",
+		"skills":          r.SkillsDir != "",
+		"mcp.json":        r.MCPFile != "",
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(len(allowed) + 1)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	for _, entry := range entries {
+		if !allowed[entry.Name()] {
+			return errors.New("unexpected entry in the immutable executor configuration")
+		}
+		if entry.Name() == "assembly.json" {
+			file, err := openRegular(root, entry.Name(), privateFile)
+			if err != nil {
+				return err
+			}
+			file.Close()
 		}
 	}
 	return nil
 }
 
-func (e *pluginExecutor) launchEnv(explicit map[string]string) map[string]string {
-	env := make(map[string]string, len(explicit)+1)
-	if name := e.opts.Auth.EnvVar; name != "" {
-		if value, ok := os.LookupEnv(name); ok {
-			env[name] = value
-		}
+func readConfigFile(root *os.Root, name, path, digest string, limit int64) ([]byte, error) {
+	if path == "" && digest == "" {
+		return nil, nil
 	}
-	maps.Copy(env, explicit)
-	return env
+	if filepath.Clean(path) != filepath.Join(root.Name(), name) || !validSHA256(digest) {
+		return nil, fmt.Errorf("invalid %s path or digest", name)
+	}
+	file, err := openRegular(root, name, privateFile)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, fmt.Errorf("could not read bounded %s snapshot", name)
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != digest {
+		return nil, fmt.Errorf("%s snapshot digest mismatch", name)
+	}
+	return data, nil
+}
+
+func verifyResourceTree(parent *os.Root, name, path string, digests map[string]string) error {
+	if path == "" && len(digests) == 0 {
+		return nil
+	}
+	if filepath.Clean(path) != filepath.Join(parent.Name(), name) {
+		return fmt.Errorf("invalid %s snapshot directory", name)
+	}
+	root, err := openDir(parent, name, true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	count := 0
+	err = fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		digest, ok := digests[path]
+		if !ok || !entry.Type().IsRegular() {
+			return fmt.Errorf("unexpected file in %s snapshot", name)
+		}
+		count++
+		_, err = readConfigFile(root, path, filepath.Join(root.Name(), path), digest, 8<<20)
+		return err
+	})
+	if err == nil && count != len(digests) {
+		return fmt.Errorf("missing file from %s snapshot", name)
+	}
+	return err
+}
+
+func managedMCPEnv(data []byte, resources executor.ManagedResources) ([]string, error) {
+	if data == nil {
+		if resources.MCPEnabled || len(resources.MCPServerNames) > 0 {
+			return nil, errors.New("managed MCP requires a verified mcp.json")
+		}
+		return nil, nil
+	}
+	// Read the shared declaration format without importing Instance storage.
+	var config struct {
+		SchemaVersion int `json:"schema_version"`
+		Servers       map[string]struct {
+			Transport string   `json:"transport"`
+			Command   string   `json:"command"`
+			Args      []string `json:"args"`
+			URL       string   `json:"url"`
+			EnvVars   []string `json:"env_vars"`
+		} `json:"servers"`
+	}
+	if registry.DecodeConfig(data, &config) != nil || config.SchemaVersion != 1 || config.Servers == nil {
+		return nil, errors.New("invalid mcp.json declaration")
+	}
+	names := slices.Sorted(maps.Keys(config.Servers))
+	declaredNames := slices.Clone(resources.MCPServerNames)
+	slices.Sort(declaredNames)
+	if !slices.Equal(names, declaredNames) {
+		return nil, errors.New("MCP server names differ from the verified snapshot")
+	}
+	var env []string
+	for _, name := range names {
+		server := config.Servers[name]
+		if !registry.ValidName(name) || (server.Transport != "stdio" && server.Transport != "http") {
+			return nil, errors.New("invalid MCP server in the snapshot")
+		}
+		env = append(env, server.EnvVars...)
+	}
+	slices.Sort(env)
+	return slices.Compact(env), nil
 }
 
 func executeParams(e *pluginExecutor, req executor.ExecuteRequest, env map[string]string) cepp.ExecuteRunParams {
 	session := cepp.SessionRef{
-		Executor: req.Session.Executor, SessionID: req.Session.SessionID, Action: cepp.SessionAction(req.Session.Action),
+		Executor: req.Session.Executor, SessionID: req.Session.SessionID, EnvID: req.Session.EnvID, Action: cepp.SessionAction(req.Session.Action),
 		RecoveryKind: req.Session.RecoveryKind, RecoveryKey: req.Session.RecoveryKey,
 	}
 	if session.Action == "" {

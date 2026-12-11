@@ -14,17 +14,37 @@ import (
 func TestMethodRoundTrips(t *testing.T) {
 	config := json.RawMessage(`{"precise":9007199254740993,"exponent":1e999999,"integer":1.25e2}`)
 	policy := Policy{TimeoutMs: 9000, IdleTimeoutMs: 1250, Model: "example", MaxStderrBytes: 4096}
-	auth := AuthSelector{EnvVar: "FIXTURE_TOKEN", AuthSource: "/auth/settings.json"}
+	auth := AuthSelector{Mode: AuthEnvVar, EnvVar: "FIXTURE_TOKEN"}
+	authModes := []AuthMode{AuthNone, AuthNativeAmbient, AuthFile, AuthEnvVar, AuthIsolatedLogin}
+	prerequisites := AuthPrerequisites{
+		ResolvedMode: AuthEnvVar, SupportedModes: authModes, IsolationCompatible: true,
+		LocalPrerequisitesMet: true, EnvVarName: "FIXTURE_TOKEN", EnvAPIKeySet: true,
+	}
 	metadata := PluginMetadata{
 		ProtocolVersion: ProtocolVersion, Name: "sample", PluginVersion: "1.0.0", Summary: "Example adapter",
-		Capabilities:     Capabilities{ManagedSkills: true, OutputSchema: true, StreamingEvents: true},
+		Capabilities: Capabilities{SystemInstruction: true, ManagedRules: true, ManagedSkills: true, OutputSchema: true, StreamingEvents: true},
+		AuthContract: AuthContract{
+			SupportedModes: authModes, DefaultMode: AuthEnvVar, SupportsNativeAuthRefresh: true,
+			DefaultEnvVars: []string{"FIXTURE_TOKEN", "FIXTURE_BACKUP_TOKEN"}, DefaultAuthFileHint: "~/.sample/auth.json",
+			IsolatedLoginCommand: "sample login --home {{auth_home}}",
+		},
+		EnvironmentContract: EnvironmentContract{
+			StandardProfile: StandardEnvironmentProfile, Mechanism: IsolationHybrid, PreservesNativeTools: true,
+			ProtectedHostPaths: []string{"~/.sample"}, AuthStatePaths: []string{"~/.sample/auth.json"},
+			ConfigRedirectEnvVars: []string{"SAMPLE_HOME"}, Notes: []string{"Uses a separate configuration directory."},
+		},
 		SecurityDefaults: SecurityBoundary{NativeSandboxEnforced: true, SandboxMode: "workspace", Notes: []string{"fixture"}},
 		VersionSupport:   VersionSupport{VerifiedVersions: []string{"2.1.0"}, MinVersion: "2.0.0"},
 		ConfigSchema:     map[string]string{"precise": "number"}, DefaultConfig: config,
 		UnsupportedPolicies: []string{"managed MCP"},
 	}
 	version := ProbeVersionResult{ProbeOK: true, BinaryPath: "/bin/target", BinarySHA256: strings.Repeat("a", 64), Raw: "target 2.1.0", Normalized: "2.1.0"}
-	resources := ManagedResources{SkillsDir: "/state/skills", SkillDigests: map[string]string{"sample/SKILL.md": strings.Repeat("b", 64)}}
+	resources := ManagedResources{
+		InstructionsFile: "/state/instructions.md", InstructionsDigest: strings.Repeat("a", 64),
+		RulesDir: "/state/rules", RuleDigests: map[string]string{"check.md": strings.Repeat("b", 64)},
+		SkillsDir: "/state/skills", SkillDigests: map[string]string{"sample/SKILL.md": strings.Repeat("c", 64)},
+		MCPFile: "/state/mcp.json", MCPDigest: strings.Repeat("d", 64), MCPEnabled: true, MCPServerNames: []string{"fixture"},
+	}
 	roundTripRequest(t, MethodHandshake, HandshakeParams{ProtocolVersion: ProtocolVersion})
 	roundTripResult(t, MethodHandshake, metadata)
 	roundTripRequest(t, MethodValidateConfig, ConfigParams{Config: config})
@@ -35,7 +55,7 @@ func TestMethodRoundTrips(t *testing.T) {
 	roundTripRequest(t, MethodInspectLocal, InspectLocalParams{Config: config, Auth: auth})
 	roundTripResult(t, MethodInspectLocal, InspectLocalResult{
 		Binary: BinaryInfo{Available: true, ResolvedPath: "/bin/target", Source: "config"}, EffectiveConfig: config,
-		AuthPrerequisites: AuthPrerequisites{EnvAPIKeySet: true, LocalPrerequisitesMet: true},
+		AuthPrerequisites: prerequisites,
 	})
 	roundTripRequest(t, MethodProbeVersion, ConfigParams{Config: config})
 	roundTripResult(t, MethodProbeVersion, version)
@@ -43,16 +63,27 @@ func TestMethodRoundTrips(t *testing.T) {
 		Config: config, Auth: auth, TimeoutMs: 2300, Workspace: "/workspace", Policy: policy, Resources: resources, Preflight: new(false),
 	})
 	roundTripResult(t, MethodCheckReadiness, CheckReadinessResult{
-		OK: true, Checks: []ReadinessCheck{{Name: "config", OK: true, Message: "valid"}}, CLIVersion: &version,
+		OK: true, AuthPrerequisites: prerequisites, Checks: []ReadinessCheck{{Name: "config", OK: true, Message: "valid"}}, CLIVersion: &version,
 	})
 	roundTripRequest(t, MethodPrepareRun, PrepareRunParams{Config: config, InstanceName: "test", Auth: auth})
 	roundTripResult(t, MethodPrepareRun, PrepareRunResult{Config: config, InstanceName: "test", Auth: auth, DefaultIdleTimeoutMs: 2500})
 	roundTripRequest(t, MethodPreflight, PreflightParams{Config: config, Auth: auth, Workspace: "/workspace", Policy: policy})
 	roundTripResult(t, MethodPreflight, PreflightResult{})
+	roundTripRequest(t, MethodVerifyFixtures, VerifyFixturesParams{
+		SyntheticHome: "/synthetic", CanaryToken: "fixture-canary", SideEffectDir: "/synthetic/effects", Mode: "offline",
+	})
+	roundTripResult(t, MethodVerifyFixtures, VerifyFixturesResult{
+		CanaryFiles: []CanaryFileSpec{{Path: "/synthetic/.sample/config", Content: "fixture-canary"}},
+		SideEffectProbes: []SideEffectProbeSpec{{
+			Path: "/synthetic/.sample/hook", Content: "#!/bin/sh\ntouch /synthetic/effects/hook-ran\n",
+		}},
+		NativeToolPrompt: "Read and update the scratch workspace file.",
+	})
 	roundTripRequest(t, MethodExecuteRun, ExecuteRunParams{
 		Config: config, Auth: auth, StepID: "step-001", Workspace: "/workspace", Prompt: "multiline\nprompt",
 		Dirs: ExecutionDirs{StepArtifactDir: "/state/step"}, Policy: policy, Resources: resources,
-		Session: SessionRef{Action: SessionNew}, OutputSchema: json.RawMessage(`{"enum":[9007199254740993,1e999999,1.25e2]}`),
+		Session: SessionRef{Action: SessionNew, EnvID: "env-001"}, SystemInstruction: "system instruction",
+		OutputSchema:        json.RawMessage(`{"enum":[9007199254740993,1e999999,1.25e2]}`),
 		RequireOutputSchema: true, LaunchEnv: map[string]string{"FIXTURE_TOKEN": "synthetic-fixture"},
 	})
 	result := ExecuteRunResult{
@@ -73,6 +104,46 @@ func TestMethodRoundTrips(t *testing.T) {
 		Kind:      EventToolActivity, EffectiveProgress: true, Message: "tool\nactivity", RawType: "example/tool",
 	})
 	roundTripNotification(t, MethodExecuteCancel, ExecuteCancelParams{StepID: "step-001", Reason: CancelIdleTimeout})
+}
+
+func TestV2AuthWireBoundary(t *testing.T) {
+	if ProtocolVersion != "cepp/v2" {
+		t.Fatalf("protocol version = %q", ProtocolVersion)
+	}
+	if err := (HandshakeParams{ProtocolVersion: ProtocolVersion}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"", "cepp/v1", "cepp/v3"} {
+		if err := (HandshakeParams{ProtocolVersion: version}).Validate(); !errors.Is(err, ErrUnsupportedProtocol) {
+			t.Errorf("handshake version %q = %v", version, err)
+		}
+	}
+	for _, auth := range []AuthSelector{
+		{Mode: AuthNone},
+		{Mode: AuthNativeAmbient, AllowNativeAuthRefresh: true},
+		{Mode: AuthFile, AuthSource: "/fixtures/auth.json"},
+		{Mode: AuthEnvVar, EnvVar: "FIXTURE_KEY"},
+		{Mode: AuthIsolatedLogin, AuthHome: "/isolated/auth", AllowNativeAuthRefresh: true},
+	} {
+		if !auth.Mode.Valid() {
+			t.Fatalf("invalid auth mode %q", auth.Mode)
+		}
+		roundTripRequest(t, MethodPrepareRun, PrepareRunParams{Config: json.RawMessage(`{}`), Auth: auth})
+	}
+	if AuthMode("").Valid() || AuthMode("ambient").Valid() || IsolationMechanism("isolated").Valid() {
+		t.Fatal("an undeclared enum value was accepted")
+	}
+	var auth AuthSelector
+	if err := DecodeObject([]byte(`{"mode":"native_ambient"}`), &auth); err != nil || auth.AllowNativeAuthRefresh {
+		t.Fatalf("absent refresh authorization = %+v, %v", auth, err)
+	}
+	var readiness CheckReadinessResult
+	if err := DecodeObject([]byte(`{"ok":true,"live_auth_verified":true}`), &readiness); !errors.Is(err, ErrInvalidBody) {
+		t.Fatalf("plugin live verification claim was accepted: %v", err)
+	}
+	if err := DecodeObject([]byte(`{"ok":true,"auth_prerequisites":{"live_auth_verified":true}}`), &readiness); !errors.Is(err, ErrInvalidBody) {
+		t.Fatalf("plugin live verification claim in prerequisites was accepted: %v", err)
+	}
 }
 
 func roundTripRequest[T any](t *testing.T, method Method, params T) {
@@ -218,6 +289,7 @@ func TestFrameBoundaries(t *testing.T) {
 	}{
 		{"control reply", `{"jsonrpc":"2.0","id":7,"result":{"text":"`, `"}}`, MethodHandshake, MaxControlFrameBytes},
 		{"control request", `{"jsonrpc":"2.0","id":7,"method":"config/validate","params":{"config":{"text":"`, `"}}}`, "", MaxControlFrameBytes},
+		{"fixtures reply", `{"jsonrpc":"2.0","id":7,"result":{"native_tool_prompt":"`, `"}}`, MethodVerifyFixtures, MaxControlFrameBytes},
 		{"event during execute", `{"jsonrpc":"2.0","method":"execute/event","params":{"message":"`, `"}}`, MethodExecuteRun, MaxControlFrameBytes},
 		{"execute reply", `{"jsonrpc":"2.0","id":7,"result":{"text":"`, `"}}`, MethodExecuteRun, MaxExecuteFrameBytes},
 		{"execute request", `{"jsonrpc":"2.0","id":7,"method":"execute/run","params":{"prompt":"`, `"}}`, "", MaxExecuteFrameBytes},

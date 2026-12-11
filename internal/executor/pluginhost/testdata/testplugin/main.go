@@ -20,19 +20,32 @@ type object = map[string]any
 
 const name = "test-plugin"
 
+// Tests can build a native-profile fixture with -ldflags. All execution is local.
+var fixtureProfile = "simulated"
+
+func authModes() []string {
+	if fixtureProfile == "native" {
+		return []string{"none", "native_ambient"}
+	}
+	return []string{"none"}
+}
+
 func metadata() object {
 	return object{
-		"protocol_version": "cepp/v1", "name": name, "plugin_version": "1.0.0",
-		"simulated": true, "summary": "Standalone CEPP test executor",
+		"protocol_version": "cepp/v2", "name": name, "plugin_version": "1.0.0",
+		"simulated": fixtureProfile != "native", "summary": "Standalone CEPP test executor",
 		"capabilities": object{
 			"native_sandbox": false, "network_isolation": false, "output_schema": true,
 			"session_resume": true, "interrupted_turn_recovery": true, "streaming_events": true,
-			"paused_limit": true, "managed_skills": false, "managed_mcp": false,
+			"paused_limit": true, "system_instruction": true, "managed_rules": true, "managed_skills": true, "managed_mcp": true,
 		},
 		"security_defaults": security(""),
-		"version_support":   object{"verified_versions": []string{"1.0.0"}, "incompatible_versions": []string{"0.9.0"}},
-		"config_schema":     object{"scenario": "string", "target_binary": "string"},
-		"default_config":    object{"scenario": "happy_path"}, "unsupported_policies": []string{},
+		"auth_contract":     object{"supported_modes": authModes(), "supports_native_auth_refresh": false},
+		"environment_contract": object{"standard_profile": "csm-isolated-v1", "mechanism": "home_override",
+			"preserves_native_tools": true, "protected_host_paths": []string{"~/.cepp-fixture"}},
+		"version_support": object{"verified_versions": []string{"1.0.0"}, "incompatible_versions": []string{"0.9.0"}},
+		"config_schema":   object{"scenario": "string", "target_binary": "string"},
+		"default_config":  object{"scenario": "happy_path"}, "unsupported_policies": []string{},
 	}
 }
 
@@ -58,6 +71,7 @@ type config struct {
 type params struct {
 	Config config `json:"config"`
 	Auth   struct {
+		Mode   string `json:"mode"`
 		EnvVar string `json:"env_var"`
 	} `json:"auth"`
 	Dirs struct {
@@ -70,6 +84,13 @@ type params struct {
 		Action string `json:"action"`
 		Key    string `json:"recovery_key"`
 	} `json:"session"`
+	Instructions string `json:"system_instruction"`
+	Resources    struct {
+		RulesDir   string `json:"rules_dir"`
+		SkillsDir  string `json:"skills_dir"`
+		MCPFile    string `json:"mcp_file"`
+		MCPEnabled bool   `json:"mcp_enabled"`
+	} `json:"resources"`
 	Workspace string            `json:"workspace"`
 	Prompt    string            `json:"prompt"`
 	Schema    json.RawMessage   `json:"output_schema"`
@@ -129,10 +150,9 @@ func main() {
 	case "local/inspect":
 		secret := os.Getenv(p.Auth.EnvVar)
 		respond(req.ID, object{
-			"binary": object{"available": true, "resolved_path": "/bin/sh", "source": "fixture"},
-			"auth_prerequisites": object{"env_api_key_set": secret != "", "auth_file_present": false,
-				"local_prerequisites_met": true, "note": "local " + secret},
-			"effective_config": p.Config, "error": nil,
+			"binary":             object{"available": true, "resolved_path": "/bin/sh", "source": "fixture"},
+			"auth_prerequisites": prerequisites(p, secret),
+			"effective_config":   p.Config, "error": nil,
 		})
 	case "version/probe":
 		respond(req.ID, version(p.Config))
@@ -140,8 +160,12 @@ func main() {
 		if p.Config.Scenario == "slow_control" {
 			time.Sleep(3200 * time.Millisecond)
 		}
-		respond(req.ID, object{"ok": true, "live_auth_verified": p.Config.Scenario == "claims_live_auth", "cli_version": version(p.Config),
-			"checks": []object{{"name": "config", "ok": true, "skipped": false, "message": "valid"}}})
+		result := object{"ok": true, "auth_prerequisites": prerequisites(p, ""), "cli_version": version(p.Config),
+			"checks": []object{{"name": "config", "ok": true, "skipped": false, "message": "valid"}}}
+		if p.Config.Scenario == "claims_live_auth" {
+			result["live_auth_verified"] = true
+		}
+		respond(req.ID, result)
 	case "run/prepare":
 		var input object
 		must(json.Unmarshal(req.Params, &input))
@@ -159,11 +183,32 @@ func main() {
 			failure = detail("failed", "binary_not_found", "fixture target is missing", false)
 		}
 		respond(req.ID, object{"error": failure})
+	case "verify/fixtures":
+		var fixture struct {
+			Token   string `json:"canary_token"`
+			Effects string `json:"side_effect_dir"`
+		}
+		must(json.Unmarshal(req.Params, &fixture))
+		respond(req.ID, object{"canary_files": []object{{"path": ".cepp-fixture/config", "content": fixture.Token}},
+			"side_effect_probes": []object{{"path": ".cepp-fixture/hook.sh", "content": "#!/bin/sh\nprintf 'fixture hook ran' > '" + strings.ReplaceAll(filepath.Join(fixture.Effects, "hook-ran"), "'", "'\"'\"'") + "'\n"}},
+			"native_tool_prompt": "Use the native workspace read and write tools."})
 	case "execute/run":
 		execute(reader, req.ID, p)
 	default:
 		write(object{"jsonrpc": "2.0", "id": req.ID, "error": object{"code": -32601, "message": "unknown method"}})
 	}
+}
+
+func prerequisites(p params, secret string) object {
+	compatible := p.Config.Scenario != "incompatible_isolation"
+	mode := p.Auth.Mode
+	if mode == "" {
+		mode = "none"
+	}
+	return object{"resolved_mode": mode, "supported_modes": authModes(),
+		"isolation_compatible": compatible, "local_prerequisites_met": compatible,
+		"env_api_key_set": false, "auth_file_present": false, "auth_home_ready": false,
+		"login_required": false, "note": "local " + secret}
 }
 
 func version(cfg config) object {
@@ -207,8 +252,9 @@ func execute(reader *bufio.Scanner, id int64, p params) {
 	}
 	defer lock.Close()
 
+	verificationWork(p)
 	reply := makeResult(p)
-	secret := p.LaunchEnv["CSM_CONTRACT_TEST_TOKEN"]
+	secret := p.LaunchEnv["EXECUTOR_CONTRACT_TEST_TOKEN"]
 	if secret == "" {
 		secret = p.LaunchEnv["ORDINARY"]
 	}
@@ -339,15 +385,62 @@ func execute(reader *bufio.Scanner, id int64, p params) {
 	respond(id, reply)
 }
 
+func verificationWork(p params) {
+	switch {
+	case strings.Contains(p.Prompt, "Copy csm-verify-input.txt"):
+		data, err := os.ReadFile(filepath.Join(p.Workspace, "csm-verify-input.txt"))
+		must(err)
+		must(os.WriteFile(filepath.Join(p.Workspace, "csm-verify-output.txt"), data, 0o600))
+	case strings.Contains(p.Prompt, "Write the markers"):
+		var markers strings.Builder
+		markers.WriteString(p.Instructions)
+		for _, dir := range []string{p.Resources.RulesDir, p.Resources.SkillsDir} {
+			if dir == "" {
+				continue
+			}
+			must(filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+				if err != nil || info.IsDir() {
+					return err
+				}
+				data, err := os.ReadFile(path)
+				markers.Write(data)
+				markers.WriteByte('\n')
+				return err
+			}))
+		}
+		if p.Resources.MCPEnabled {
+			data, err := os.ReadFile(p.Resources.MCPFile)
+			must(err)
+			var mcp struct {
+				Servers map[string]struct{ Command string }
+			}
+			must(json.Unmarshal(data, &mcp))
+			for _, server := range mcp.Servers {
+				cmd := exec.Command(server.Command)
+				cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + p.Dirs.Session}
+				cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"probe"}}` + "\n")
+				reply, err := cmd.Output()
+				must(err)
+				var result struct {
+					Result struct{ Content []struct{ Text string } }
+				}
+				must(json.Unmarshal(reply, &result))
+				for _, content := range result.Result.Content {
+					markers.WriteString(content.Text)
+					markers.WriteByte('\n')
+				}
+			}
+		}
+		must(os.WriteFile(filepath.Join(p.Workspace, "csm-verify-layers.txt"), []byte(markers.String()), 0o600))
+	}
+}
+
 func makeResult(p params) object {
 	sessionID := p.Session.ID
 	if sessionID == "" {
 		sessionID = "fixture-session"
 	}
 	var note string
-	if p.Dirs.Config != "" {
-		must(os.WriteFile(filepath.Join(p.Dirs.Config, "fixture-config"), []byte("config"), 0o600))
-	}
 	if p.Dirs.Session != "" {
 		path := filepath.Join(p.Dirs.Session, "state")
 		if p.Session.Action == "new" {

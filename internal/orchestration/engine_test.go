@@ -1181,43 +1181,66 @@ func TestBuilderSessionAndObservationsRoundTripCheckpoint(t *testing.T) {
 	req.ExecutorSelection.Builder = "stub"
 	req.Workspace = t.TempDir()
 	req.BuilderConfig = json.RawMessage(`{"mode":"offline"}`)
-	req.BuilderAuth.EnvVar = "CSM_TEST_TOKEN"
+	req.BuilderAuth = workflow.AuthSelector{Mode: "env_var", EnvVar: "TEST_TOKEN"}
 	const sessionID = "session-from-checkpoint"
 	var calls int
-	builder := executorBuilderFunc(func(_ context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
+	store, err := storage.New(t.TempDir(), GraphVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.CreateRun(req.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	run := &checkpointRun{store: store, req: req}
+	run.save(t, workflow.RunResult{RunID: req.RunID, Status: workflow.StatusRunning, RoleModes: req.RoleModes}, mockagent.Cursors{})
+	run.builder = executorBuilderFunc(func(_ context.Context, in workflow.BuilderInput) (workflow.BuilderOutput, error) {
 		calls++
 		action := workflow.SessionActionNew
 		if calls == 2 {
-			if in.Session.SessionID != sessionID || in.ExecutionMode != workflow.ExecutionModeReviewRework {
+			if in.Session.SessionID != sessionID || in.Session.EnvID != "env-001" || in.ExecutionMode != workflow.ExecutionModeReviewRework {
 				t.Fatalf("resumed input lost its session or execution mode: %+v", in)
 			}
 			action = workflow.SessionActionContinue
+		}
+		step, err := store.AllocateStepForSession(req.RunID, req.ExecutorSelection.Builder, in.ExecutionMode, action, in.Session.EnvID)
+		if err != nil {
+			t.Fatalf("allocate checkpoint fixture session: %v", err)
+		}
+		if step.SessionEnvID != "env-001" {
+			t.Fatalf("expected the resumed session environment to remain env-001, got %q", step.SessionEnvID)
 		}
 		return workflow.BuilderOutput{
 			PlanVersion: in.Plan.Version, ExecutionMode: in.ExecutionMode, Summary: "simulated build", Simulated: true,
 			Executor: "stub",
 			Reported: &workflow.SelfReportedSummary{Unverified: true, Summary: "simulated build", FilesChanged: []string{"example.go"}},
 			Observed: &workflow.ObservedSummary{
-				StepID: fmt.Sprintf("step-%03d", calls), Usage: workflow.TokenUsage{InputTokens: 8, CachedInputTokens: 2, OutputTokens: 3, TotalTokens: 11}, ArtifactDir: fmt.Sprintf("artifact-%03d", calls),
+				StepID: step.StepID, Usage: workflow.TokenUsage{InputTokens: 8, CachedInputTokens: 2, OutputTokens: 3, TotalTokens: 11}, ArtifactDir: fmt.Sprintf("artifact-%03d", calls),
 				SecurityBoundary: workflow.SecurityBoundary{WorkspacePath: req.Workspace, Notes: []string{"simulated"}},
-				Session:          &workflow.SessionRef{Executor: "stub", SessionID: sessionID, Action: action},
+				Session:          &workflow.SessionRef{Executor: "stub", SessionID: sessionID, EnvID: step.SessionEnvID, Action: action},
 			},
 		}, nil
 	})
-	run, first := startCheckpointRun(t, req, mockagent.Config{}, builder)
+	components, cursors := run.components(t, mockagent.Config{}, mockagent.Cursors{})
+	first := run.engine(t).Run(t.Context(), req, components, nil)
+	run.save(t, first, cursors())
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
 	assertPause(t, first, workflow.InterruptReviewRequired, 1, 3, 0)
 	next := run.resume(t, reviewReply(workflow.ReviewDecisionRevise, "revise"), func(req *ResumeRequest) {
 		// Eino restores the authoritative session from its checkpoint.
-		req.State.BuilderSession = &workflow.SessionRef{SessionID: "metadata-fallback"}
+		req.State.BuilderSession = &workflow.SessionRef{SessionID: "metadata-fallback", EnvID: "env-999"}
 	})
 	assertPause(t, next, workflow.InterruptReviewRequired, 1, 6, 1)
 	done := run.resume(t, reviewReply(workflow.ReviewDecisionApprove, ""), nil)
 	if done.Status != workflow.StatusCompleted || calls != 2 || done.State.BuilderSession == nil ||
-		done.State.BuilderSession.SessionID != sessionID || done.State.BuilderSession.Action != workflow.SessionActionContinue ||
+		done.State.BuilderSession.SessionID != sessionID || done.State.BuilderSession.EnvID != "env-001" || done.State.BuilderSession.Action != workflow.SessionActionContinue ||
 		!reflect.DeepEqual(done.State.BuildResult, next.State.BuildResult) ||
 		done.State.BuildResult.Reported.FilesChanged[0] != "example.go" ||
 		done.State.BuildResult.Observed.SecurityBoundary.Notes[0] != "simulated" ||
-		done.State.BuildResult.Observed.StepID != "step-002" || done.State.BuildResult.Observed.Usage.TotalTokens != 11 {
+		done.State.BuildResult.Observed.StepID != "step-002-stub" || done.State.BuildResult.Observed.Usage.TotalTokens != 11 {
 		t.Fatalf("executor metadata did not round-trip: calls=%d result=%+v", calls, done)
 	}
 	snapshot, err := run.store.LoadStatus(req.RunID)

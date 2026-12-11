@@ -9,7 +9,9 @@
 | `internal/executor` | Role-independent contract, policy and session validation, JSON format and schema checks, subprocess lifetime and streams, and redaction |
 | `internal/executor/fake` | Scripted Fake Executor and built-in subprocess worker |
 | `internal/executor/teststub` | Non-simulated executor for offline tests |
-| `internal/executor/cepp` | CEPP v1 wire types, strict JSON-RPC decoding, and bounded NDJSON framing |
+| `internal/executor/cepp` | CEPP v2 wire types, strict JSON-RPC decoding, and bounded NDJSON framing |
+| `internal/executor/isolation` | Path and environment validation, private file operations, and scoped integrity checks |
+| `internal/executor/acceptance` | Framework-owned environment and auth verification gates |
 | `internal/executor/pluginhost` | Locked plugin store, static discovery, live RPC adapters, and process supervision |
 | `internal/executor/registry` and `internal/executor/builtins` | Executor metadata, version probing and compatibility, adapter hooks, and registration of compiled-in types |
 | `internal/instance` | Private instance definitions, skill and MCP validation, and run-local resource copies |
@@ -26,11 +28,11 @@ Eino imports live in `internal/orchestration`. The executor core uses the Go sta
 
 `CommandSpec` defines the command tree, aliases, usage, exit codes, and examples. Its `FlagSpec` entries build the real Go `FlagSet` for each command. Text help and deterministic `help --json` read those same flag registrations for names, types, defaults, and descriptions. JSON help also publishes required flags and dotted `config_schema` keys derived from executor registrations. Help exits before dispatch, so asking for help on a workflow command requires no workspace, config, or run state.
 
-M01.3 uses storage schema `11`, graph `csm-m01.3-v1`, skill protocol `m01.3`, and plugin protocol `cepp/v1`. `csm version` reports these versions alongside its build revision, executor names, and default state, instance, config, and plugin paths. Version and help derive executor metadata from static discovery.
+M01.4 uses storage schema `12`, graph `csm-m01.4-v1`, skill protocol `m01.4`, and plugin protocol `cepp/v2` with manifest schema `2`. `csm version` reports these versions alongside its build revision, executor names, and default state, instance, config, and plugin paths. Version and help derive executor metadata from static discovery.
 
 The Registry combines the built-in `fake` executor with independently installed CEPP plugins. Discovery verifies each manifest and entry digest and records failures per entry. The command tree and flag parser are independent of installed executors. Use `--executor-config <json-or-file>` on `run`, `executors check`, `instances create`, and `instances check`. For a run or check, configuration layers apply from lowest to highest precedence as executor defaults, `config.json`, named instance configuration when applicable, and `--executor-config`. The command merges objects recursively and validates the effective configuration with the selected executor.
 
-The plugin directory comes from `--plugins-dir`, `CSM_PLUGINS_DIR`, or `~/.csm/plugins` in order. `csm plugins list` reports healthy and invalid entries, `inspect` reads the static manifest and checks integrity, and `verify` also checks the live CEPP handshake. Use `csm plugins install --from <dir>` to install and add `--upgrade` to replace an existing plugin. Install and upgrade publish a verified staging directory under the store lock. `csm plugins remove <name>` and upgrades consult active run locks in the selected `--state-dir`. [CEPP v1 specification](cepp-v1.md)
+The plugin directory comes from `--plugins-dir`, `CSM_PLUGINS_DIR`, or `~/.csm/plugins` in order. `csm plugins list` reports healthy and invalid entries, `inspect` reads the static manifest and checks integrity, and `verify` also checks the live CEPP handshake. Use `csm plugins install --from <dir>` to install and add `--upgrade` to replace an existing plugin. Install and upgrade publish a verified staging directory under the store lock. `csm plugins remove <name>` and upgrades consult active run locks in the selected `--state-dir`. [CEPP v2 specification](cepp-v2.md)
 
 `version`, `help --json`, `plugins list`, `plugins inspect`, `executors list`, `instances list`, and `config init` launch zero plugin processes. `executors list` reports installed entry integrity and manifest declarations for plugins. Use `executors check` or `instances check` for live readiness evidence. `instances list` validates saved JSON, recognized configuration types from the manifest, and instance policy statically. `config init` writes manifest defaults into a private template. `executors inspect` and `instances inspect` can call live plugin inspection. `status` and `runs inspect` use local Git to check attached worktrees.
 
@@ -47,13 +49,13 @@ For external executors, `version/probe` returns the target CLI's path, digest an
 
 The minimum uses SemVer 2.0.0 precedence, including numeric ordering within prereleases and prerelease ordering before the corresponding release. Explicit lists match full parsed versions, including prerelease and build metadata. Record new verified entries only after isolated real smoke tests for the exact resolved binary. [Maintenance skill](../skills/csm-maintain/SKILL.md).
 
-`executors check` and `instances check` probe after the binary availability check, include a structured `cli_version` diagnostic, and require `verified`. When other readiness checks pass, preflight may also test upstream connectivity. `csm run` requires a verified CLI by default. A new run can explicitly authorize an `unknown` version with `--allow-unverified-cli`, and stores that authorization with the exact version, path, and digest. `incompatible` and `probe_failed` always reject the run.
+`executors check` and `instances check` report local readiness by default. They probe the target version after confirming binary availability, report a structured `cli_version` diagnostic, and require `verified`. Default checks make zero real model requests and report `live_auth_verified: false`. `csm run` requires a verified CLI by default. A new run can explicitly authorize an `unknown` version with `--allow-unverified-cli`, and stores that authorization with the exact version, path, and digest. `incompatible` and `probe_failed` always reject the run.
 
-A plugin-backed run stores both `builder_plugin` and `builder_cli_version` in its integrity-checked snapshot. The first pins the manifest and plugin entry. The second pins the target CLI version, path and binary SHA-256. Resume and each Builder step verify both identities. `csm status` and `csm runs inspect` expose both pins. Schema versions `1` through `10` remain readable in `runs list` with `compatible: false`. Resume and recovery require the current storage schema and graph.
+A plugin-backed run stores both `builder_plugin` and `builder_cli_version` in its integrity-checked snapshot. The first pins the manifest and plugin entry. The second pins the target CLI version, path and binary SHA-256. Resume and each Builder step verify both identities. `csm status` and `csm runs inspect` expose both pins. Schema versions `1` through `11` remain readable in `runs list` with `compatible: false`. Resume and recovery require the current storage schema and graph.
 
 ## Executor instances
 
-An instance definition lives at `~/.csm/instances/<name>/config.json` or under the selected `--instances-dir`. `instance.SchemaVersion = 2` defines a registered executor, its execution policy, auth selectors, validated `executor_config`, and resource switches. Schema `1` definitions remain on disk and appear as invalid in `instances list`. Both inspection and opening the instance reject them.
+An instance definition lives at `~/.csm/instances/<name>/config.json` or under the selected `--instances-dir`. `instance.SchemaVersion = 3` defines a registered executor, its execution policy, auth selection, validated `executor_config`, and resource switches. Schema `1` and `2` definitions remain on disk and appear as invalid in `instances list`. Both inspection and opening the instance reject them.
 
 `instances create` takes `--model`, `--effort`, `--idle-timeout`, `--sandbox-mode`, `--approval-mode`, `--network-access`, `--session-action`, `--require-native-sandbox`, and `--require-network-isolation`. Workflow entry points keep their Builder flags, including `--builder-model` and `--builder-effort` on `run` and `--builder-session-action` on `resume`. For new runs the CLI applies explicit workflow flags, instance values, global `default_model` and `default_effort`, and executor defaults in that precedence order and enforces mandatory executor security settings. The global config loader rejects `builder_model` and `builder_effort`.
 
@@ -62,6 +64,20 @@ An instance definition lives at `~/.csm/instances/<name>/config.json` or under t
 An optional `skills/` directory contains individual skills and their supporting files. Each skill provides `SKILL.md` with YAML `name` and `description` frontmatter. Resource validation rejects hidden names, invalid paths, symlinks, and hard links. A run snapshots enabled skills and records the SHA-256 of each relative path's file content. The selected executor must support managed skills for the run to enable them. Fake rejects managed skills.
 
 Optional `mcp.json` uses schema version `1` and safe server names. A `stdio` server has a command and optional arguments. An `http` server has an HTTP(S) URL. Both can declare environment variable names through `env_vars`. The schema rejects unknown fields, embedded URL credentials, and plaintext credential fields. CSM persists the declaration, digest, and server names for inspection and integrity validation. Fake reports `ManagedMCP=false` and rejects requests to enable MCP before subprocess launch.
+
+### Authentication and three-layer assembly
+
+Select `none`, `native_ambient`, `auth_file`, `env_var`, or `isolated_login` with `--auth-mode` and the matching credential reference flags. `isolated_login` defaults to `~/.csm/auth/<executor>`. The Host validates auth homes against the user's home, declared protected paths, and execution paths. An adapter's `SupportsNativeAuthRefresh` describes a capability. A caller authorizes that capability with `--allow-auth-refresh` for one of the eligible modes, and it defaults to false. An explicit run selector combined with a named instance must match the instance's auth selection.
+
+The Executor's native configuration is the first layer. The optional Instance adds persistent policy, config, `prompt.md`, skills, and MCP declarations. `instances create --system-instruction` or `--system-instruction-file` saves a private UTF-8 prompt. The Run adds temporary instructions, rules, skills, and MCP through `--run-instructions`, `--run-instructions-file`, `--run-rules-dir`, `--run-skills-dir`, and `--run-mcp-file`. Run resources also work with a directly selected Executor.
+
+CSM combines Instance and Run resources deterministically in `executors/<scope>/config/`. `instructions.md` contains the Instance prompt followed by the Run instructions. Duplicate Skill or MCP server names fail with `resource_conflict`. `assembly.json` records provenance and digests. CSM verifies the snapshot on resume and before and after execution, forwards the managed inputs through CEPP, and loads MCP variable values only from the verified declaration and allowed keys. The workspace remains available for native project rules and contains no CSM assembly files.
+
+### Executor environment verification
+
+`csm executors verify <name>` runs eight gates for the declared contract, personal configuration isolation, Host integrity, native tools, layered assembly, session and run separation, auth reuse, and fail-closed validation. The Host materializes canaries and side-effect probes supplied by the adapter, bounds integrity checks to declared protected paths, and records Host observations and adapter reports in separate fields with scope and limitations. Auth state exemptions apply only when supported and explicitly authorized. Offline mode is the default and makes zero real model calls. A check without evidence stays `unverified`. Use `--mode live` for isolated live probes, or use `--live-auth` with `executors check` or `instances check`.
+
+The plugin store saves the record under `.verifications/` with private permissions. It binds the plugin manifest and entry digests, target CLI path, digest and version, effective config digest, auth mode, and refresh authorization. Inspection and readiness report `valid`, `stale`, or `missing`. Upgrade and removal invalidate saved records. A non-simulated CEPP Builder requires a current passing record and otherwise fails with `executor_unverified_environment`. `--require-live-verified` additionally requires a successful live auth probe. `--allow-unverified-env` authorizes a per-run override. The run stores this choice in its immutable Builder snapshot.
 
 ## Executor contract
 
@@ -87,9 +103,9 @@ The Unix subprocess runtime streams bounded stdout lines and retains a bounded s
 
 ### Add an executor
 
-1. Implement the CEPP v1 methods using the language and target CLI of your choice. Declare the supported capabilities, security defaults, and verified CLI versions in `plugin.json`.
+1. Implement the CEPP v2 methods using the language and target CLI of your choice. Declare the supported capabilities, security defaults, and verified CLI versions in `plugin.json`.
 2. Build an independent executable or supply an executable script, compute its entry SHA-256, and package it under `bin/` with the manifest.
-3. Install with `csm plugins install`, confirm the live handshake with `csm plugins verify`, and check the target CLI with `csm executors check` before running a workflow. The repository exercises this path with a standalone Go fixture and a Python fixture. [CEPP v1 specification](cepp-v1.md)
+3. Install with `csm plugins install`, confirm the live handshake with `csm plugins verify`, and check the target CLI with `csm executors check` before running a workflow. The repository exercises this path with a standalone Go fixture and a Python fixture. [CEPP v2 specification](cepp-v2.md)
 
 ## Graph and state
 
@@ -145,7 +161,7 @@ The state root is selected by `--state-dir`, then `CSM_STATE_DIR`, then `~/.csm/
 | `checkpoints.json` | Code checkpoint and rollback history for a managed worktree run |
 | `worktree/` | The linked checkout used for Builder execution and local review |
 
-CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. Run directories from schemas `1` through `9`, including P7c (`csm-p7c-v1`) and M01.1 (`csm-m01-v1`), stay on disk and appear in `runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those schemas and incompatible graph versions. Start a fresh run after a storage or graph version mismatch. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
+CSM writes a checkpoint first when Eino pauses, then writes the trace and commits `run.json` last. Each write uses a temporary file in the destination directory, a file sync, an atomic rename, and a directory sync. Run directories from schemas `1` through `11`, including P7c (`csm-p7c-v1`) and M01.1 (`csm-m01-v1`), stay on disk and appear in `runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those schemas and incompatible graph versions. Start a fresh run after a storage or graph version mismatch. Readers also validate trace SHA-256, sequence continuity, event count, and last sequence. An interrupted snapshot requires its matching final interrupt event and a non-empty checkpoint with the recorded SHA-256. A read that straddles file publication can reject the mixed snapshot.
 
 Resume parses IDs and payload syntax, acquires the lock, checks the committed snapshot, and validates the response against its pending interrupt. These steps leave run files unchanged on failure. CSM publishes `running` in `run.json` before calling Eino. While that process runs, status can report the active lock and the last committed trace. The operating system releases the lock if the process is killed. A leftover `running` snapshot and every terminal status are ineligible for resume.
 
@@ -212,11 +228,11 @@ Each executed attempt has a private `artifacts/verify-NNN` directory with `0600`
 
 | Contract directory | Path under the run | Lifetime |
 | --- | --- | --- |
-| `InstanceConfigDir` | `executors/<instance>/config` | Shared configuration for this executor instance |
-| `SessionDataDir` | `executors/<instance>/sessions` | Session state retained across build steps and graph resumes for explicit reuse |
+| `InstanceConfigDir` | `executors/<scope>/config` | Immutable resource snapshot for the run |
+| `SessionDataDir` | `executors/<scope>/sessions/env-NNN` | Private native runtime state for one Session |
 | `StepArtifactDir` | `artifacts/step-NNN-<executor>` | Exclusive directory for a single execution attempt |
 
-Under the run lock, the store creates the step directory exclusively, writes its `intent.json`, and publishes the next sequence and last step ID in `run.json` before launch. The intent contains the run and step IDs, sequence, executor, workspace, execution mode, session action, and timestamp. A process crash can leave the intent and partial logs for inspection. A later run uses its own run ID and artifact history.
+Under the run lock, the store creates the step directory and its `0700` `tmp/`, writes the step's `intent.json`, and publishes the allocation cursors in `run.json` before launch. A `new` action allocates an empty session directory. `continue` and `recover_turn` reuse the Host-bound `env_id`, recorded in the intent as `session_env_id`. Session directories may hold credentials and stay outside resource snapshots and artifact exports. A process crash can leave the intent and partial logs for inspection. Recovery checks the session allocation cursor alongside the step and verifier cursors.
 
 Run and executor directories use `0700`, and framework files use `0600`. Before invoking the graph, CSM persists the selected executor and instance, workspace, non-sensitive Builder policy, adapter-validated `builder_config`, `builder_auth` references, `builder_resources` manifest, and the binary pins. The `builder_cli_version` pin includes the resolved path, binary SHA-256 when recorded, raw and normalized versions, compatibility status, declared verified versions, and any per-run authorization. Plugin-backed runs also store `builder_plugin` with the plugin and protocol versions and both installed digests. The store includes both pins in `builder_snapshot_sha256`, validates the digest and resource copies on resume, and rejects changes to committed Builder settings. The source instance and global config may change or disappear between segments. The session reference and step cursor track execution progress separately.
 

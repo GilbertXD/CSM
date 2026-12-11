@@ -22,7 +22,7 @@ const controlTimeout = 3 * time.Second
 
 func (s *Store) handshake(ctx context.Context, record PluginRecord) error {
 	var actual cepp.PluginMetadata
-	err := callControl(ctx, record.EntryPath, "", cepp.MethodHandshake, cepp.HandshakeParams{ProtocolVersion: cepp.ProtocolVersion}, &actual,
+	err := callControl(ctx, record.EntryPath, "", "", cepp.MethodHandshake, cepp.HandshakeParams{ProtocolVersion: cepp.ProtocolVersion}, &actual,
 		func(_ context.Context, cmd *exec.Cmd) error { return cmd.Start() })
 	if err != nil {
 		return fmt.Errorf("plugin handshake: %w", err)
@@ -52,9 +52,13 @@ func matchesMetadata(want, actual cepp.PluginMetadata) bool {
 	return reflect.DeepEqual(want, actual)
 }
 
-func minimalEnv() []string {
+func minimalEnv(homeOverride string) []string {
 	env := []string{}
 	for _, name := range []string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"} {
+		if name == "HOME" && homeOverride != "" {
+			env = append(env, "HOME="+homeOverride)
+			continue
+		}
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
 		}
@@ -63,7 +67,7 @@ func minimalEnv() []string {
 }
 
 // callControl handles a single request to an entry verified by the caller.
-func callControl(ctx context.Context, path, authEnv string, method cepp.Method, params, result any, start func(context.Context, *exec.Cmd) error) error {
+func callControl(ctx context.Context, path, homeOverride, authEnv string, method cepp.Method, params, result any, start func(context.Context, *exec.Cmd) error) error {
 	request, err := cepp.EncodeRequest(1, method, params)
 	if err != nil {
 		return err
@@ -92,7 +96,7 @@ func callControl(ctx context.Context, path, authEnv string, method cepp.Method, 
 
 	cmd := exec.Command(path)
 	cmd.Dir = filepath.Dir(path)
-	cmd.Env = minimalEnv()
+	cmd.Env = minimalEnv(homeOverride)
 	if authEnv != "" {
 		if value, ok := os.LookupEnv(authEnv); ok {
 			cmd.Env = append(cmd.Env, authEnv+"="+value)
@@ -191,16 +195,29 @@ func validateControlMembers(method cepp.Method, raw json.RawMessage) error {
 	case cepp.MethodProbeVersion:
 		nonNull = []string{"probe_ok"}
 	case cepp.MethodCheckReadiness:
-		nonNull = []string{"ok", "live_auth_verified", "checks"}
+		nonNull = []string{"ok", "auth_prerequisites", "checks"}
 	case cepp.MethodPrepareRun:
 		nonNull, nullable = []string{"auth", "default_idle_timeout_ms"}, []string{"config", "error"}
 	case cepp.MethodPreflight:
 		nullable = []string{"error"}
+	case cepp.MethodVerifyFixtures:
+		nonNull = []string{"canary_files", "side_effect_probes", "native_tool_prompt"}
 	}
 	for _, key := range nullable {
 		if fields[key] == nil {
 			return cepp.ErrInvalidBody
 		}
 	}
-	return requireMembers(fields, nonNull)
+	if err := requireMembers(fields, nonNull); err != nil {
+		return err
+	}
+	if method == cepp.MethodInspectLocal || method == cepp.MethodCheckReadiness {
+		var auth map[string]json.RawMessage
+		if err := cepp.DecodeObject(fields["auth_prerequisites"], &auth); err != nil {
+			return err
+		}
+		return requireMembers(auth, []string{"resolved_mode", "supported_modes", "isolation_compatible", "local_prerequisites_met",
+			"env_api_key_set", "auth_file_present", "auth_home_ready", "login_required"})
+	}
+	return nil
 }

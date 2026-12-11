@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,7 +14,13 @@ import (
 
 func registration(name string) Registration {
 	return Registration{
-		Name:                name,
+		Name:         name,
+		AuthContract: AuthContract{SupportedModes: []AuthMode{AuthNone}},
+		EnvironmentContract: EnvironmentContract{
+			StandardProfile: StandardEnvironmentProfile, Mechanism: IsolationHomeOverride, PreservesNativeTools: true,
+			ProtectedHostPaths: []string{"~/.adapter"}, AuthStatePaths: []string{"~/.adapter/auth.json"},
+			ConfigRedirectEnvVars: []string{"HOME"}, Notes: []string{"environment notes"},
+		},
 		SecurityDefaults:    executor.SecurityBoundary{Notes: []string{"sandbox settings"}},
 		ConfigSchema:        map[string]string{"example": "original"},
 		UnsupportedPolicies: []string{"MCP"},
@@ -32,6 +39,8 @@ func TestRegistry(t *testing.T) {
 	alpha := registration("alpha")
 	alpha.Source = "plugin"
 	alpha.Plugin = &PluginMetadata{PluginVersion: "1.0.0"}
+	alpha.AuthContract.SupportedModes = append(alpha.AuthContract.SupportedModes, AuthEnvVar)
+	alpha.AuthContract.DefaultEnvVars = []string{"ADAPTER_TOKEN"}
 	if err := reg.Register(registration("zeta")); err != nil {
 		t.Fatal(err)
 	}
@@ -47,9 +56,14 @@ func TestRegistry(t *testing.T) {
 	alpha.Plugin.PluginVersion = "9.0.0"
 	alpha.ConfigSchema["example"] = "mutated"
 	alpha.VersionSupport.VerifiedVersions[0] = "8.0.0"
+	alpha.AuthContract.SupportedModes[0] = AuthNativeAmbient
+	alpha.AuthContract.DefaultEnvVars[0] = "CHANGED"
+	alpha.EnvironmentContract.ProtectedHostPaths[0] = "~/.mutated"
 	saved, ok := reg.Lookup("alpha")
 	if !ok || saved.Source != "plugin" || saved.Plugin == nil || saved.Plugin.PluginVersion != "1.0.0" ||
-		saved.ConfigSchema["example"] != "original" || saved.VersionSupport.VerifiedVersions[0] != "1.2.3" {
+		saved.ConfigSchema["example"] != "original" || saved.VersionSupport.VerifiedVersions[0] != "1.2.3" ||
+		saved.AuthContract.SupportedModes[0] != AuthNone || saved.AuthContract.DefaultEnvVars[0] != "ADAPTER_TOKEN" ||
+		saved.EnvironmentContract.ProtectedHostPaths[0] != "~/.adapter" {
 		t.Fatal("registry retained mutable caller metadata")
 	}
 	saved.SecurityDefaults.Notes[0] = "changed"
@@ -57,10 +71,17 @@ func TestRegistry(t *testing.T) {
 	saved.Plugin.PluginVersion = "2.0.0"
 	saved.ConfigSchema["example"] = "changed"
 	saved.VersionSupport.IncompatibleVersions[0] = "6.0.0"
+	saved.AuthContract.DefaultEnvVars[0] = "CHANGED_AGAIN"
+	saved.EnvironmentContract.AuthStatePaths[0] = "~/.changed"
+	saved.EnvironmentContract.ConfigRedirectEnvVars[0] = "CHANGED"
+	saved.EnvironmentContract.Notes[0] = "changed"
 	listed := reg.List()[0]
 	if listed.SecurityDefaults.Notes[0] != "sandbox settings" ||
 		listed.UnsupportedPolicies[0] != "MCP" || listed.Plugin.PluginVersion != "1.0.0" ||
-		listed.ConfigSchema["example"] != "original" || listed.VersionSupport.IncompatibleVersions[0] != "1.0.0" {
+		listed.ConfigSchema["example"] != "original" || listed.VersionSupport.IncompatibleVersions[0] != "1.0.0" ||
+		listed.AuthContract.DefaultEnvVars[0] != "ADAPTER_TOKEN" ||
+		listed.EnvironmentContract.AuthStatePaths[0] != "~/.adapter/auth.json" ||
+		listed.EnvironmentContract.ConfigRedirectEnvVars[0] != "HOME" || listed.EnvironmentContract.Notes[0] != "environment notes" {
 		t.Fatal("registry exposed mutable metadata")
 	}
 	if _, ok := reg.Lookup("missing"); ok {
@@ -68,6 +89,160 @@ func TestRegistry(t *testing.T) {
 	}
 	if err := reg.Register(alpha); err == nil {
 		t.Fatal("duplicate name registered")
+	}
+}
+
+func TestEnvironmentAndAuthContractsFailClosed(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		alter func(*Registration)
+	}{
+		{"missing profile", func(r *Registration) { r.EnvironmentContract.StandardProfile = "" }},
+		{"unknown mechanism", func(r *Registration) { r.EnvironmentContract.Mechanism = "unknown" }},
+		{"simulated mechanism", func(r *Registration) { r.EnvironmentContract.Mechanism = IsolationBuiltinSimulated }},
+		{"tools disabled", func(r *Registration) { r.EnvironmentContract.PreservesNativeTools = false }},
+		{"missing protected paths", func(r *Registration) { r.EnvironmentContract.ProtectedHostPaths = nil }},
+		{"invalid protected path", func(r *Registration) { r.EnvironmentContract.ProtectedHostPaths = []string{"~"} }},
+		{"broad auth exemption", func(r *Registration) {
+			r.EnvironmentContract.AuthStatePaths = []string{"~/.adapter"}
+			r.EnvironmentContract.ProtectedHostPaths = []string{"~/.adapter/config"}
+		}},
+		{"duplicate redirect", func(r *Registration) { r.EnvironmentContract.ConfigRedirectEnvVars = []string{"HOME", "home"} }},
+		{"missing auth modes", func(r *Registration) { r.AuthContract.SupportedModes = nil }},
+		{"duplicate auth modes", func(r *Registration) { r.AuthContract.SupportedModes = []AuthMode{AuthNone, AuthNone} }},
+		{"invalid auth mode", func(r *Registration) { r.AuthContract.SupportedModes = []AuthMode{"unknown"} }},
+		{"invalid default auth mode", func(r *Registration) { r.AuthContract.DefaultMode = AuthFile }},
+		{"missing login template", func(r *Registration) {
+			r.AuthContract.SupportedModes = []AuthMode{AuthIsolatedLogin}
+			r.AuthContract.IsolatedLoginCommand = "adapter login"
+		}},
+		{"invalid refresh declaration", func(r *Registration) { r.AuthContract.SupportsNativeAuthRefresh = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reg := registration("sample")
+			test.alter(&reg)
+			if err := New().Register(reg); err == nil {
+				t.Fatal("invalid executor contract accepted")
+			}
+		})
+	}
+}
+
+func TestResolveAuthSelector(t *testing.T) {
+	home, workspace := t.TempDir(), t.TempDir()
+	reg := registration("sample")
+	reg.AuthContract = AuthContract{SupportedModes: []AuthMode{AuthIsolatedLogin, AuthNativeAmbient, AuthNone, AuthFile, AuthEnvVar},
+		IsolatedLoginCommand: "adapter login --home {{auth_home}}", SupportsNativeAuthRefresh: true}
+	reg.EnvironmentContract.ConfigRedirectEnvVars = []string{"ADAPTER_HOME"}
+	defaultHome := filepath.Join(home, ".csm", "auth", reg.Name)
+	got, err := reg.ResolveAuth(AuthSelector{}, home, workspace)
+	if err != nil || got != (AuthSelector{Mode: AuthIsolatedLogin, AuthHome: defaultHome}) {
+		t.Fatalf("default isolated auth home = %+v, %v", got, err)
+	}
+	if err := New().Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	for _, selector := range []AuthSelector{
+		{Mode: AuthNone}, {Mode: AuthNativeAmbient, AllowNativeAuthRefresh: true},
+		{Mode: AuthFile, AuthSource: "~/credentials.json", AllowNativeAuthRefresh: true},
+		{Mode: AuthEnvVar, EnvVar: "EXAMPLE_TOKEN"},
+		{Mode: AuthIsolatedLogin, AuthHome: defaultHome, AllowNativeAuthRefresh: true},
+	} {
+		got, err := reg.ResolveAuth(selector, home, workspace)
+		if err != nil || got.Mode != selector.Mode || got.AllowNativeAuthRefresh != selector.AllowNativeAuthRefresh {
+			t.Errorf("valid auth = %+v, %v", got, err)
+		}
+		if selector.Mode == AuthFile && got.AuthSource != filepath.Join(home, "credentials.json") {
+			t.Errorf("auth source was not expanded: %+v", got)
+		}
+	}
+	for _, selector := range []AuthSelector{
+		{Mode: "unknown"}, {Mode: AuthNone, AllowNativeAuthRefresh: true}, {Mode: AuthNativeAmbient, AuthHome: defaultHome},
+		{Mode: AuthEnvVar, EnvVar: "PATH"}, {Mode: AuthEnvVar, EnvVar: "adapter_home"},
+		{Mode: AuthEnvVar, EnvVar: "EXAMPLE_TOKEN", AllowNativeAuthRefresh: true}, {Mode: AuthEnvVar},
+		{Mode: AuthFile}, {Mode: AuthFile, AuthSource: "/my/auth", EnvVar: "EXAMPLE_TOKEN"},
+		{Mode: AuthIsolatedLogin, AuthSource: "/my/auth"}, {Mode: AuthIsolatedLogin, AuthHome: home},
+		{Mode: AuthIsolatedLogin, AuthHome: filepath.Join(home, ".adapter", "child")},
+		{Mode: AuthIsolatedLogin, AuthHome: filepath.Join(workspace, "auth")},
+	} {
+		if _, err := reg.ResolveAuth(selector, home, workspace); err == nil {
+			t.Errorf("invalid auth selector accepted: %+v", selector)
+		}
+	}
+	reg.AuthContract.SupportsNativeAuthRefresh = false
+	if _, err := reg.ResolveAuth(AuthSelector{Mode: AuthNativeAmbient, AllowNativeAuthRefresh: true}, home, workspace); err == nil {
+		t.Fatal("refresh was authorized without a capability")
+	}
+	reg.AuthContract.SupportedModes = []AuthMode{AuthNone}
+	if _, err := reg.ResolveAuth(AuthSelector{Mode: AuthNativeAmbient}, home, workspace); err == nil {
+		t.Fatal("unsupported mode was accepted")
+	}
+}
+
+func TestValidateAuthContractDefaults(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		vars []string
+		file string
+	}{
+		{name: "empty variable", vars: []string{""}},
+		{name: "invalid variable", vars: []string{"ADAPTER-TOKEN"}},
+		{name: "reserved variable", vars: []string{"ADAPTER_TOKEN", "home"}},
+		{name: "duplicate variable", vars: []string{"ADAPTER_TOKEN", "ADAPTER_TOKEN"}},
+		{name: "case variant duplicate variable", vars: []string{"ADAPTER_TOKEN", "adapter_token"}},
+		{name: "URL", file: "https://example.invalid/auth.json"},
+		{name: "NUL", file: "auth\x00.json"},
+		{name: "carriage return", file: "auth\r.json"},
+		{name: "line feed", file: "auth\n.json"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			contract := AuthContract{SupportedModes: []AuthMode{AuthEnvVar, AuthFile},
+				DefaultEnvVars: test.vars, DefaultAuthFileHint: test.file}
+			if err := contract.Validate(); err == nil {
+				t.Fatal("invalid authentication default accepted")
+			}
+		})
+	}
+}
+
+func TestResolveAuthContractDefaults(t *testing.T) {
+	home := t.TempDir()
+	reg := registration("sample")
+	reg.AuthContract = AuthContract{SupportedModes: []AuthMode{AuthEnvVar, AuthFile},
+		DefaultEnvVars: []string{"ADAPTER_TOKEN", "BACKUP_TOKEN"}, DefaultAuthFileHint: "~/credentials.json"}
+	if err := reg.AuthContract.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name        string
+		defaultMode AuthMode
+		selector    AuthSelector
+		want        AuthSelector
+	}{
+		{"default env mode", AuthEnvVar, AuthSelector{}, AuthSelector{Mode: AuthEnvVar, EnvVar: "ADAPTER_TOKEN"}},
+		{"default file mode", AuthFile, AuthSelector{}, AuthSelector{Mode: AuthFile, AuthSource: filepath.Join(home, "credentials.json")}},
+		{"implicit default mode", "", AuthSelector{}, AuthSelector{Mode: AuthEnvVar, EnvVar: "ADAPTER_TOKEN"}},
+		{"selected env mode", AuthFile, AuthSelector{Mode: AuthEnvVar}, AuthSelector{Mode: AuthEnvVar, EnvVar: "ADAPTER_TOKEN"}},
+		{"selected file mode", AuthEnvVar, AuthSelector{Mode: AuthFile}, AuthSelector{Mode: AuthFile, AuthSource: filepath.Join(home, "credentials.json")}},
+		{"explicit env var", AuthEnvVar, AuthSelector{EnvVar: "EXPLICIT_TOKEN"}, AuthSelector{Mode: AuthEnvVar, EnvVar: "EXPLICIT_TOKEN"}},
+		{"explicit auth source", AuthFile, AuthSelector{AuthSource: "~/explicit.json"}, AuthSelector{Mode: AuthFile, AuthSource: filepath.Join(home, "explicit.json")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reg.AuthContract.DefaultMode = test.defaultMode
+			got, err := reg.ResolveAuth(test.selector, home)
+			if err != nil || got != test.want {
+				t.Fatalf("resolved auth = %+v, %v, want %+v", got, err, test.want)
+			}
+		})
+	}
+	for _, mode := range []AuthMode{AuthEnvVar, AuthFile} {
+		if err := (AuthSelector{Mode: mode}).ValidateAgainst(reg.AuthContract, home, reg.EnvironmentContract); err == nil {
+			t.Errorf("unresolved selector for %s passed strict validation", mode)
+		}
+	}
+	reg.EnvironmentContract.ConfigRedirectEnvVars = []string{"adapter_token"}
+	if _, err := reg.ResolveAuth(AuthSelector{Mode: AuthEnvVar}, home); err == nil {
+		t.Error("default auth variable can override the config redirect")
 	}
 }
 

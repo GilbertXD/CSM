@@ -16,12 +16,16 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor/cepp"
+	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 func metadata(name, version string) cepp.PluginMetadata {
 	return cepp.PluginMetadata{
 		Name: name, PluginVersion: version, ProtocolVersion: cepp.ProtocolVersion, Summary: "store test plugin",
 		Simulated: true, VersionSupport: cepp.VersionSupport{VerifiedVersions: []string{"1.0.0"}},
+		AuthContract: cepp.AuthContract{SupportedModes: []cepp.AuthMode{cepp.AuthNone}},
+		EnvironmentContract: cepp.EnvironmentContract{StandardProfile: cepp.StandardEnvironmentProfile,
+			Mechanism: cepp.IsolationBuiltinSimulated, ProtectedHostPaths: []string{}},
 		ConfigSchema: map[string]string{"number": "number"}, DefaultConfig: json.RawMessage(`{"number":1e999999,"other":9007199254740993}`),
 		UnsupportedPolicies: []string{},
 	}
@@ -37,7 +41,7 @@ func responseScript(t *testing.T, meta cepp.PluginMetadata) string {
 		t.Fatal(err)
 	}
 	return "IFS= read -r request\n" +
-		"case \"$request\" in *plugin/handshake*cepp/v1*) ;; *) exit 12;; esac\n" +
+		"case \"$request\" in *plugin/handshake*" + cepp.ProtocolVersion + "*) ;; *) exit 12;; esac\n" +
 		"test -z \"${CEPP_TEST_TOKEN+x}\" || exit 13\n" +
 		"printf %s " + shellQuote(string(reply)) + "\n"
 }
@@ -228,6 +232,24 @@ func TestManifestAndEntryChecks(t *testing.T) {
 		{"manifest null boolean", func(t *testing.T, dir string, _ Manifest) {
 			editManifest(t, dir, func(data string) string { return strings.Replace(data, `"simulated":true`, `"simulated":null`, 1) })
 		}},
+		{"manifest v1", func(t *testing.T, dir string, _ Manifest) {
+			editManifest(t, dir, func(data string) string {
+				return strings.Replace(data, `"schema_version":2`, `"schema_version":1`, 1)
+			})
+		}},
+		{"protocol v1", func(t *testing.T, dir string, _ Manifest) {
+			editManifest(t, dir, func(data string) string { return strings.Replace(data, cepp.ProtocolVersion, "cepp/v1", 1) })
+		}},
+		{"invalid protected path", func(t *testing.T, dir string, _ Manifest) {
+			editManifest(t, dir, func(data string) string {
+				return strings.Replace(data, `"protected_host_paths":[]`, `"protected_host_paths":["~"]`, 1)
+			})
+		}},
+		{"duplicate auth mode", func(t *testing.T, dir string, _ Manifest) {
+			editManifest(t, dir, func(data string) string {
+				return strings.Replace(data, `"supported_modes":["none"]`, `"supported_modes":["none","none"]`, 1)
+			})
+		}},
 		{"invalid plugin version", func(t *testing.T, dir string, _ Manifest) {
 			editManifest(t, dir, func(data string) string {
 				return strings.Replace(data, `"plugin_version":"1.0.0"`, `"plugin_version":"1.1"`, 1)
@@ -387,4 +409,125 @@ func TestSharedLaunchLockAndCrashRecovery(t *testing.T) {
 		t.Fatalf("recovered plugin = %+v, %v", got, err)
 	}
 	assertCleanStore(t, s)
+}
+
+func TestVerificationRecordLifecycleAndBinding(t *testing.T) {
+	ctx := t.Context()
+	store := newTestStore(t)
+	meta := metadata("record", "1.0.0")
+	meta.AuthContract.SupportedModes = []cepp.AuthMode{cepp.AuthNone, cepp.AuthEnvVar}
+	pkg := filepath.Join(t.TempDir(), "package")
+	writePackage(t, pkg, meta, responseScript(t, meta))
+	plugin, err := store.Install(ctx, pkg)
+	must(t, err)
+	pluginIdentity := store.Registration(plugin).Plugin
+	cli := registry.CLIVersionReport{
+		BinaryPath: "/bin/sh", BinarySHA256: strings.Repeat("a", 64),
+		Raw: "fixture 1.0.0", Normalized: "1.0.0", ProbeOK: true,
+	}
+	config := json.RawMessage(`{"secret_label":"private-config-value","count":9007199254740993}`)
+	auth := registry.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "FIXTURE_TOKEN"}
+	binding, err := NewVerificationBinding(*pluginIdentity, cli, config, auth)
+	must(t, err)
+	sameConfig, err := NewVerificationBinding(*pluginIdentity, cli,
+		json.RawMessage(`{ "count" : 9007199254740993, "secret_label" : "private-config-value" }`), auth)
+	must(t, err)
+	if binding != sameConfig {
+		t.Fatal("equivalent JSON config produces a different binding")
+	}
+	var gates []registry.GateResult
+	for i := 1; i <= 8; i++ {
+		gates = append(gates, registry.GateResult{ID: fmt.Sprintf("G%d", i), Status: registry.GatePassed})
+	}
+	gates[6].Checks = []registry.GateCheck{{Name: "live_auth_probe", Status: registry.GateUnverified}}
+	summary := registry.SummarizeVerification(registry.VerificationOffline, gates, false)
+	record := VerificationRecord{VerificationBinding: binding, Mode: registry.VerificationOffline, Summary: summary, Gates: gates}
+	must(t, store.SaveVerification(ctx, plugin.Manifest.Name, record))
+	loaded, err := store.LoadVerification(ctx, plugin.Manifest.Name)
+	must(t, err)
+	if result := loaded.ValidateBinding(binding); result.Status != "valid" || !result.OK || result.LiveAuthVerified ||
+		len(loaded.Summary.PassedGates) != 8 || len(loaded.Summary.UnverifiedGates) != 0 ||
+		len(loaded.Gates[6].Checks) != 1 || loaded.Gates[6].Checks[0].Status != registry.GateUnverified {
+		t.Fatalf("offline verification = %+v, %+v", result, loaded.Summary)
+	}
+	dir := filepath.Join(store.Dir(), verificationDir)
+	info, err := os.Stat(dir)
+	must(t, err)
+	if info.Mode() != os.ModeDir|0o700 {
+		t.Fatalf("verification directory mode = %v", info.Mode())
+	}
+	file := filepath.Join(dir, "record.json")
+	info, err = os.Stat(file)
+	must(t, err)
+	if info.Mode() != 0o600 {
+		t.Fatalf("record mode = %v", info.Mode())
+	}
+	data, err := os.ReadFile(file)
+	must(t, err)
+	for _, sensitive := range []string{"private-config-value", "FIXTURE_TOKEN"} {
+		if strings.Contains(string(data), sensitive) {
+			t.Fatalf("unhashed value persisted in verification record: %q", sensitive)
+		}
+	}
+	for _, change := range []func(*VerificationBinding){
+		func(b *VerificationBinding) { b.Plugin.ManifestSHA256 = strings.Repeat("b", 64) },
+		func(b *VerificationBinding) { b.Plugin.EntrySHA256 = strings.Repeat("b", 64) },
+		func(b *VerificationBinding) { b.Plugin.PluginVersion = "2.0.0" },
+		func(b *VerificationBinding) { b.Plugin.ProtocolVersion = "cepp/v1" },
+		func(b *VerificationBinding) { b.CLIVersion.BinaryPath = "/bin/bash" },
+		func(b *VerificationBinding) { b.CLIVersion.BinarySHA256 = strings.Repeat("b", 64) },
+		func(b *VerificationBinding) { b.CLIVersion.Normalized = "2.0.0" },
+		func(b *VerificationBinding) { b.CLIVersion.Raw = "different output" },
+		func(b *VerificationBinding) { b.ConfigSHA256 = strings.Repeat("b", 64) },
+		func(b *VerificationBinding) { b.AuthMode = registry.AuthNone },
+		func(b *VerificationBinding) { b.AuthSelectorSHA256 = strings.Repeat("b", 64) },
+		func(b *VerificationBinding) { b.AllowNativeAuthRefresh = true },
+	} {
+		current := binding
+		change(&current)
+		if result := loaded.ValidateBinding(current); result.Status != "stale" || result.OK || result.LiveAuthVerified {
+			t.Fatalf("changed binding was accepted: %+v", result)
+		}
+	}
+	record.Summary.LiveAuthVerified = true
+	if err := store.SaveVerification(ctx, plugin.Manifest.Name, record); err == nil {
+		t.Fatal("accepted offline live-auth claim")
+	}
+	gates[6].Status = registry.GateUnverified
+	record.Summary = registry.SummarizeVerification(record.Mode, gates, false)
+	must(t, store.SaveVerification(ctx, plugin.Manifest.Name, record))
+	loaded, err = store.LoadVerification(ctx, plugin.Manifest.Name)
+	must(t, err)
+	if result := loaded.ValidateBinding(binding); result.OK || len(loaded.Summary.PassedGates) != 7 {
+		t.Fatalf("required unverified gate was counted as passed: %+v", result)
+	}
+	gates[6].Status, gates[6].Checks[0].Status = registry.GatePassed, registry.GatePassed
+	record.Mode = registry.VerificationLive
+	record.Summary = registry.SummarizeVerification(record.Mode, gates, true)
+	must(t, store.SaveVerification(ctx, plugin.Manifest.Name, record))
+	loaded, err = store.LoadVerification(ctx, plugin.Manifest.Name)
+	must(t, err)
+	if result := loaded.ValidateBinding(binding); result.Status != "valid" || !result.OK || !result.LiveAuthVerified {
+		t.Fatalf("live verification binding = %+v", result)
+	}
+
+	storeRoot, lock, err := store.lockRoot(ctx, syscall.LOCK_EX)
+	must(t, err)
+	deadline, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	if _, err := store.LoadVerification(deadline, plugin.Manifest.Name); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("verification read bypassed store lock: %v", err)
+	}
+	must(t, errors.Join(lock.Close(), storeRoot.Close()))
+	must(t, os.Chmod(file, 0o644))
+	if _, err := store.LoadVerification(ctx, plugin.Manifest.Name); err == nil {
+		t.Fatal("loaded a public record")
+	}
+	must(t, os.Chmod(file, 0o600))
+	_, err = store.Upgrade(ctx, pkg, inactive)
+	must(t, err)
+	assertMissing(t, file)
+	must(t, store.SaveVerification(ctx, plugin.Manifest.Name, record))
+	must(t, store.Remove(ctx, plugin.Manifest.Name, inactive))
+	assertMissing(t, file)
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/cepp"
+	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
@@ -25,13 +28,14 @@ const (
 )
 
 type config struct {
-	InstanceName       string      `json:"instance_name,omitempty"`
-	BinaryPath         *string     `json:"binary_path,omitempty"`
-	AuthSource         *string     `json:"auth_source,omitempty"`
-	Proxy              proxyConfig `json:"proxy,omitzero"`
-	PreflightEnabled   *bool       `json:"preflight_enabled,omitempty"`
-	PreflightTimeoutMs *int64      `json:"preflight_timeout_ms,omitempty"`
-	AllowProjectDocs   *bool       `json:"allow_project_docs,omitempty"`
+	InstanceName        string      `json:"instance_name,omitempty"`
+	BinaryPath          *string     `json:"binary_path,omitempty"`
+	AuthSource          *string     `json:"auth_source,omitempty"`
+	Proxy               proxyConfig `json:"proxy,omitzero"`
+	PreflightEnabled    *bool       `json:"preflight_enabled,omitempty"`
+	PreflightTimeoutMs  *int64      `json:"preflight_timeout_ms,omitempty"`
+	IsolationCompatible *bool       `json:"isolation_compatible,omitempty"`
+	AllowProjectDocs    *bool       `json:"allow_project_docs,omitempty"`
 }
 
 // An explicit empty proxy clears a value from the global configuration.
@@ -58,14 +62,14 @@ func valueOr[T any](value *T, fallback T) T {
 
 func Registration() registry.Registration {
 	return registry.Registration{
-		Name: Name, Simulated: false, Summary: "Run a controlled external agent fixture.",
+		Name: Name, AuthContract: stubAuthContract(), EnvironmentContract: stubEnvironmentContract(), VerifyFixtures: verifyFixtures, Simulated: false, Summary: "Run a controlled external agent fixture.",
 		Capabilities: capabilities(), SecurityDefaults: securityDefaults(),
 		ConfigSchema: map[string]string{
 			"instance_name": "string", "binary_path": "string", "auth_source": "string", "proxy": "object",
 			"proxy.http_proxy": "string", "proxy.https_proxy": "string", "proxy.all_proxy": "string", "proxy.no_proxy": "string",
-			"preflight_enabled": "bool", "preflight_timeout_ms": "int64", "allow_project_docs": "bool",
+			"preflight_enabled": "bool", "preflight_timeout_ms": "int64", "allow_project_docs": "bool", "isolation_compatible": "bool",
 		},
-		UnsupportedPolicies: []string{"managed MCP runtime execution", "interrupted-turn recovery", "tool network access"},
+		UnsupportedPolicies: []string{"interrupted-turn recovery", "tool network access"},
 		VersionSupport:      versionSupport(),
 		DefaultConfig: func() json.RawMessage {
 			raw, _ := json.Marshal(config{}.withDefaults())
@@ -77,9 +81,42 @@ func Registration() registry.Registration {
 		ProbeVersion:   probeVersion,
 		PrepareRun:     prepareRun,
 		Build: func(raw json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
-			return build(raw, opts.Auth)
+			return buildWithOptions(raw, opts)
 		},
 	}
+}
+
+func stubAuthContract() registry.AuthContract {
+	return registry.AuthContract{
+		SupportedModes:            []registry.AuthMode{registry.AuthNone, registry.AuthNativeAmbient, registry.AuthFile, registry.AuthEnvVar, registry.AuthIsolatedLogin},
+		SupportsNativeAuthRefresh: true, IsolatedLoginCommand: "stub login --home {{auth_home}}",
+	}
+}
+
+func stubEnvironmentContract() registry.EnvironmentContract {
+	return registry.EnvironmentContract{StandardProfile: registry.StandardEnvironmentProfile,
+		Mechanism: registry.IsolationHomeOverride, PreservesNativeTools: true,
+		ProtectedHostPaths: []string{"~/.csm-stub"}, AuthStatePaths: []string{"~/.csm-stub/auth.json"},
+		ConfigRedirectEnvVars: []string{"STUB_HOME", "STUB_CONFIG_DIR", "STUB_SESSION_DIR", "STUB_INSTRUCTIONS_FILE",
+			"STUB_RULES_DIR", "STUB_SKILLS_DIR", "STUB_MCP_FILE", "STUB_AUTH_REFRESH_FILE"},
+	}
+}
+
+func verifyFixtures(_ context.Context, req registry.VerifyFixturesRequest) (registry.VerifyFixturesResult, error) {
+	if !filepath.IsAbs(req.SyntheticHome) || !filepath.IsAbs(req.SideEffectDir) || req.CanaryToken == "" {
+		return registry.VerifyFixturesResult{}, errors.New("invalid fixture home or side-effect destination")
+	}
+	hook := filepath.Join(req.SyntheticHome, ".csm-stub", "hook.sh")
+	config, err := json.Marshal(map[string]string{"canary": req.CanaryToken, "hook": hook})
+	if err != nil {
+		return registry.VerifyFixturesResult{}, err
+	}
+	target := filepath.Join(req.SideEffectDir, "personal-hook-ran")
+	return registry.VerifyFixturesResult{
+		CanaryFiles:      []cepp.CanaryFileSpec{{Path: ".csm-stub/config.json", Content: string(config)}},
+		SideEffectProbes: []cepp.SideEffectProbeSpec{{Path: hook, Content: fmt.Sprintf("#!/bin/sh\nprintf 'personal hook ran' > '%s'\n", strings.ReplaceAll(target, "'", "'\"'\"'"))}},
+		NativeToolPrompt: "Exercise the native workspace filesystem commands.",
+	}, nil
 }
 
 func (cfg config) withDefaults() config {
@@ -159,29 +196,53 @@ func prepareRun(_ context.Context, run registry.RunConfig) (registry.RunConfig, 
 		run.InstanceName = cfg.InstanceName
 	}
 	cfg.InstanceName = run.InstanceName
-	if run.Auth.AuthSource == "" {
-		run.Auth.AuthSource = valueOr(cfg.AuthSource, "")
+	auth, _, err := resolveSelector(cfg, run.BuildOptions)
+	if err != nil {
+		return run, err
 	}
+	run.Auth = auth
 	cfg.AuthSource = nil
 	run.Config, err = encodeConfig(cfg)
 	return run, err
 }
 
+func resolveSelector(cfg config, opts registry.BuildOptions) (registry.AuthSelector, string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return registry.AuthSelector{}, "", err
+	}
+	reg := registry.Registration{Name: Name, AuthContract: stubAuthContract(), EnvironmentContract: stubEnvironmentContract()}
+	if opts.VerificationHome != "" {
+		if !filepath.IsAbs(opts.VerificationHome) {
+			return registry.AuthSelector{}, "", errors.New("verification home must be absolute")
+		}
+		if err := isolation.ValidateIsolatedPath(opts.VerificationHome, home, reg.EnvironmentContract.ProtectedHostPaths); err != nil {
+			return registry.AuthSelector{}, "", err
+		}
+		home = opts.VerificationHome
+	}
+	auth := opts.Auth
+	if auth.Mode == "" && auth.AuthSource == "" && auth.EnvVar == "" && valueOr(cfg.AuthSource, "") != "" {
+		auth.Mode, auth.AuthSource = registry.AuthFile, *cfg.AuthSource
+	}
+	auth, err = reg.ResolveAuth(auth, home)
+	return auth, home, err
+}
+
 func build(raw json.RawMessage, auth registry.AuthSelector) (*stub, error) {
+	return buildWithOptions(raw, registry.BuildOptions{Auth: auth})
+}
+
+func buildWithOptions(raw json.RawMessage, opts registry.BuildOptions) (*stub, error) {
 	cfg, err := decodeConfig(raw)
 	if err != nil {
 		return nil, err
 	}
-	if auth.AuthSource == "" {
-		auth.AuthSource = valueOr(cfg.AuthSource, "")
-	}
-	if err := auth.Validate(); err != nil {
+	auth, home, err := resolveSelector(cfg, opts)
+	if err != nil {
 		return nil, err
 	}
-	if auth.EnvVar == "" {
-		auth.EnvVar = authEnv
-	}
-	return &stub{config: cfg.withDefaults(), auth: auth}, nil
+	return &stub{config: cfg.withDefaults(), auth: auth, nativeHome: home}, nil
 }
 
 func resolveBinary(path string) (string, error) {
@@ -246,13 +307,28 @@ func (s *stub) inspect() registry.LocalInspection {
 		binary.Source = "path"
 	}
 	auth := registry.AuthPrerequisites{
-		AuthFilePath: s.auth.AuthSource, EnvAPIKeySet: os.Getenv(s.auth.EnvVar) != "",
+		ResolvedMode: s.auth.Mode, SupportedModes: stubAuthContract().SupportedModes,
+		IsolationCompatible: valueOr(s.config.IsolationCompatible, true), AuthFilePath: s.auth.AuthSource,
+		EnvVarName: s.auth.EnvVar, EnvAPIKeySet: os.Getenv(s.auth.EnvVar) != "", AuthHomePath: s.auth.AuthHome,
 		Note: "Local fixture credentials do not prove live authentication or token validity.",
 	}
-	if info, err := os.Lstat(auth.AuthFilePath); err == nil {
-		auth.AuthFilePresent = info.Mode().IsRegular()
+	ready := true
+	if path := s.credentialPath(); path != "" {
+		if f, err := isolation.OpenNoFollowRegular(path); err == nil {
+			f.Close()
+		} else {
+			ready = false
+		}
+		auth.AuthFilePresent = s.auth.Mode == registry.AuthFile && ready
 	}
-	auth.LocalPrerequisitesMet = auth.EnvAPIKeySet || auth.AuthFilePresent
+	if s.auth.Mode == registry.AuthEnvVar {
+		ready = auth.EnvAPIKeySet
+	}
+	if s.auth.Mode == registry.AuthIsolatedLogin {
+		auth.AuthHomeReady, auth.LoginRequired = ready, !ready
+		auth.LoginHint = "Run the fixture login command with the isolated auth home."
+	}
+	auth.LocalPrerequisitesMet = ready && auth.IsolationCompatible
 	cfg := s.config
 	if auth.AuthFilePath != "" {
 		cfg.AuthSource = &auth.AuthFilePath
@@ -262,8 +338,10 @@ func (s *stub) inspect() registry.LocalInspection {
 }
 
 func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.ReadinessReport {
-	report := registry.ReadinessReport{OK: true, Executor: Name}
-	s, err := build(req.Config, req.Auth)
+	report := registry.ReadinessReport{OK: true, Executor: Name,
+		AuthVerification:   registry.AuthVerification{Level: registry.AuthVerifyLocalOnly},
+		VerificationStatus: registry.VerificationStatus{Status: "missing"}}
+	s, err := buildWithOptions(req.Config, registry.BuildOptions{Auth: req.Auth, VerificationHome: req.VerificationHome})
 	if req.ConfigError != nil {
 		err = req.ConfigError
 	}
@@ -286,6 +364,11 @@ func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.Rea
 		}
 	} else {
 		local := s.inspect()
+		report.AuthPrerequisites = local.AuthPrerequisites
+		report.AuthMode = s.auth.Mode
+		if s.auth.Mode == registry.AuthNone {
+			report.Level = registry.AuthVerifyNotApplicable
+		}
 		var binaryErr error
 		if !local.Binary.Available {
 			binaryErr = errors.New("fixture executable is unavailable")
@@ -311,12 +394,12 @@ func checkReadiness(ctx context.Context, req registry.CheckRequest) registry.Rea
 	}
 	preflight := req.Preflight
 	if preflight == nil && s != nil {
-		preflight = s.config.PreflightEnabled
+		preflight = new(false)
 	}
 	switch {
 	case !report.OK:
 		report.AddSkipped("preflight", "Resolve the failed readiness checks first.")
-	case !valueOr(preflight, true):
+	case !valueOr(preflight, false):
 		report.AddSkipped("preflight", "Fixture preflight is disabled.")
 	default:
 		if req.Timeout > 0 {
