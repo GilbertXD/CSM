@@ -74,7 +74,8 @@ var (
 	readinessFlags           = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag, liveAuthFlag}
 	executorCheckFlags       = slices.Concat(readinessFlags, authFlags())
 	executorVerifyFlags      = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
-		flagSpec("mode", "offline", false, "verification mode (offline or live)")}, authFlags())
+		flagSpec("mode", "offline", false, "verification mode (offline or live)"),
+		flagSpec("step-timeout", time.Duration(0), false, "per-turn timeout (zero uses 90s live or 15s offline)")}, authFlags())
 	builderFlags = slices.Concat([]FlagSpec{
 		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
 		flagSpec("builder-executor", "", false, "registered Builder executor type"),

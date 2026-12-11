@@ -719,6 +719,63 @@ func TestHostExecutionIsolationAndRedaction(t *testing.T) {
 	})
 }
 
+func TestProxyLaunchEnvRedactsOnlyUnsafeValues(t *testing.T) {
+	const dirty = "https://fixture-user:fixture-password@proxy.example:7897"
+	const badScheme = "gopher://proxy.example:7897"
+	t.Setenv("HTTP_PROXY", "http://ambient.invalid:80")
+	t.Setenv("NO_PROXY", "ambient.invalid")
+	req := fixtureRequest(t)
+	req.Policy.RequireNetworkIsolation = true
+	req.Policy.Env = map[string]string{
+		"HTTP_PROXY": "http://proxy.example:7897", "http_proxy": "http://proxy.example:7897",
+		"HTTPS_PROXY": "https://proxy.example", "https_proxy": dirty,
+		"ALL_PROXY": "socks5h://[::1]:1080", "all_proxy": badScheme,
+		"NO_PROXY": "localhost", "no_proxy": "127.0.0.1",
+	}
+	guard := `test -z "${HTTP_PROXY+x}${NO_PROXY+x}" || exit 20
+case "$request" in *'"launch_env":{'*) ;; *) exit 21;; esac
+case "$request" in *'"require_network_isolation":true'*) ;; *) exit 22;; esac
+case "$request" in *'"network_access":false'*) ;; *) exit 23;; esac
+`
+	for name, value := range req.Policy.Env {
+		guard += "case \"$request\" in *" + shellQuote(strconv.Quote(name)+":"+strconv.Quote(value)) + "*) ;; *) exit 24;; esac\n"
+	}
+	output := "localhost 127.0.0.1 http://proxy.example:7897 " + dirty + " " + badScheme
+	const want = "localhost 127.0.0.1 http://proxy.example:7897 [REDACTED] [REDACTED]"
+	guard += "printf '%s' " + shellQuote(output) + " >&2\n"
+	meta := hostFixtureMetadata()
+	meta.Capabilities.NetworkIsolation = true
+	controls := hostFixtureReply(t, cepp.MethodInspectLocal, cepp.InspectLocalResult{
+		AuthPrerequisites: hostFixturePrerequisites(cepp.AuthNone, true), EffectiveConfig: meta.DefaultConfig,
+	}, "")
+	reply := cepp.ExecuteRunResult{
+		OK: new(true), ErrorDetail: cepp.ErrorDetail{Outcome: cepp.OutcomeCompleted, FailureKind: cepp.FailureNone},
+		Output: &cepp.AgentOutput{Text: output}, Reported: &cepp.ExecutionReport{
+			StderrTail: output, SecurityBoundary: cepp.SecurityBoundary{NetworkIsolated: true},
+		},
+	}
+	reg, _ := installHostFixture(t, meta, controls+hostFixtureReply(t, cepp.MethodExecuteRun, reply, guard))
+	result, err := buildExecutor(t, reg, meta.DefaultConfig).Execute(t.Context(), req)
+	must(t, err)
+	if !result.OK || !result.Observed.SecurityBoundary.NetworkIsolated || result.Output == nil || result.Output.Text != want || result.Observed.StderrTail != want {
+		t.Fatalf("proxy redaction or execution policy changed: %+v", result)
+	}
+	stderr, err := os.ReadFile(result.Observed.Artifacts.StderrLog)
+	must(t, err)
+	if string(stderr) != want {
+		t.Fatalf("plugin stderr redaction did not preserve safe proxy values")
+	}
+
+	reply.Reported.SecurityBoundary.NetworkIsolated = false
+	reg, _ = installHostFixture(t, meta, controls+hostFixtureReply(t, cepp.MethodExecuteRun, reply, guard))
+	req.Dirs.StepArtifactDir = fixtureRequest(t).Dirs.StepArtifactDir
+	result, err = buildExecutor(t, reg, meta.DefaultConfig).Execute(t.Context(), req)
+	requireFailureKind(t, result, err, executor.FailureProtocolError)
+	if !strings.Contains(err.Error(), "security boundary inconsistent with execution policy") {
+		t.Fatalf("expected enforced network isolation, got %v", err)
+	}
+}
+
 func TestHostVerifyFixturesConfinement(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	must(t, os.Mkdir(home, 0o700))

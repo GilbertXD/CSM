@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -210,6 +211,81 @@ func TestExtractSecretValues(t *testing.T) {
 	}
 }
 
+func TestExtractSecretValuesWithOptions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.json")
+	write(t, path, `{
+		"auth_mode":"device", "id_token":"root-token", "tokens.id_token":"literal-dot-token",
+		"tokens":{"id_token":"nested-token","auth_mode":"auth-mode-secret","refresh_token":"refresh-secret"},
+		"entries":[{"name":"first-name","token":"first-token"},{"name":"second-name"}],
+		"secrets":["shared-value"],"label":"shared-value"
+	}`)
+	all, err := isolation.ExtractSecretValues(path)
+	want := []string{"auth-mode-secret", "device", "first-name", "first-token", "literal-dot-token", "nested-token", "refresh-secret", "root-token", "second-name", "shared-value"}
+	if err != nil || !slices.Equal(all, want) {
+		t.Fatalf("default extraction = %q, %v, want %q", all, err, want)
+	}
+	opts := isolation.SecretExtractOptions{ExcludeJSONPaths: []string{"auth_mode", "tokens.id_token", "entries.1.name", "entries", "label", "missing"}}
+	values, err := isolation.ExtractSecretValuesWithOptions(path, opts)
+	want = []string{"auth-mode-secret", "first-name", "first-token", "literal-dot-token", "refresh-secret", "root-token", "shared-value"}
+	if err != nil || !slices.Equal(values, want) {
+		t.Fatalf("explicit exclusions = %q, %v, want %q", values, err, want)
+	}
+	write(t, path, `["first","second"]`)
+	values, err = isolation.ExtractSecretValuesWithOptions(path, isolation.SecretExtractOptions{ExcludeJSONPaths: []string{"0"}})
+	if err != nil || !slices.Equal(values, []string{"second"}) {
+		t.Fatalf("root array extraction = %q, %v", values, err)
+	}
+	write(t, path, `"root-secret"`)
+	values, err = isolation.ExtractSecretValues(path)
+	if err != nil || !slices.Equal(values, []string{"root-secret"}) {
+		t.Fatalf("root string extraction = %q, %v", values, err)
+	}
+	dotenv := filepath.Join(dir, ".env")
+	write(t, dotenv, "auth_mode=dotenv-secret\n")
+	values, err = isolation.ExtractSecretValuesWithOptions(dotenv, opts)
+	if err != nil || !slices.Equal(values, []string{"dotenv-secret"}) {
+		t.Fatalf("dotenv values = %q, %v", values, err)
+	}
+}
+
+func TestValidateSafeProxyEnvValue(t *testing.T) {
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		for _, value := range []string{"http://proxy:7897", "https://proxy.example/", "socks5://127.0.0.1:1080", "socks5h://[::1]:1080"} {
+			if err := isolation.ValidateSafeProxyEnvValue(name, value); !isolation.IsProxyEnvName(name) || err != nil {
+				t.Errorf("rejected %s=%q: %v", name, value, err)
+			}
+		}
+	}
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		for _, value := range []string{"*", "localhost,127.0.0.1,.example.test,*.internal", "::1,[::1],[2001:db8::1]:443,local:80,10.0.0.0/8,fd00::/8"} {
+			if err := isolation.ValidateSafeProxyEnvValue(name, value); !isolation.IsProxyEnvName(name) || err != nil {
+				t.Errorf("rejected %s=%q: %v", name, value, err)
+			}
+		}
+	}
+	for _, value := range []string{
+		"", "proxy:80", "ftp://proxy:80", "http:///", "http://:80", "http://proxy:", "http://proxy:65536", "http://proxy:0",
+		"http://user:pass@proxy:80", "http://user@proxy", "http://@proxy", "http://proxy?token=secret", "http://proxy?",
+		"http://proxy#secret", "http://proxy#", "http://proxy/secret", "http://proxy/%2f", "http://proxy\t", "http://proxy\u00a0",
+		"http://::1:80", "http://[proxy]:80", "http://invalid..proxy",
+	} {
+		if err := isolation.ValidateSafeProxyEnvValue("HTTP_PROXY", value); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("unsafe proxy %q produced error %v", value, err)
+		}
+	}
+	for _, value := range []string{"", "localhost,,example.test", " localhost", "localhost,\texample.test", "http://localhost", "user:secret@proxy", "localhost?token=secret", "localhost:secret", "[proxy]:80"} {
+		if err := isolation.ValidateSafeProxyEnvValue("NO_PROXY", value); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("unsafe no_proxy %q produced error %v", value, err)
+		}
+	}
+	for _, name := range []string{"PROXY", "Http_Proxy", "CUSTOM_HTTP_PROXY"} {
+		if isolation.IsProxyEnvName(name) || isolation.ValidateSafeProxyEnvValue(name, "http://proxy") == nil {
+			t.Errorf("recognized nonstandard proxy variable %q", name)
+		}
+	}
+}
+
 func TestSnapshotPathsScopedChanges(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -284,6 +360,99 @@ func TestSnapshotPathsScopedChanges(t *testing.T) {
 	}
 	if _, err := isolation.SnapshotPaths([]string{sparse}, nil, 1); err == nil {
 		t.Fatal("snapshot ignored byte limit")
+	}
+}
+
+func TestSnapshotPathsTieredCoverageAndChanges(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "protected")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	small, overBudget, authDir, large := filepath.Join(dir, "a-small"), filepath.Join(dir, "b-over-budget"),
+		filepath.Join(dir, "c-auth"), filepath.Join(dir, "d-large")
+	if err := os.Mkdir(authDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	credential := filepath.Join(authDir, "credential")
+	write(t, small, "small")
+	write(t, overBudget, "small")
+	write(t, credential, "credential over the file and total limits")
+	file, err := os.Create(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(file.Truncate(65<<20), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	symlink(t, "absent-target", link)
+	paths := []string{small, dir}
+	opts := isolation.TieredSnapshotOptions{MaxEntries: 7, MaxFileContentBytes: 8, MaxContentBytes: 5, AlwaysHashPaths: []string{authDir}}
+	before, stats, err := isolation.SnapshotPathsTiered(paths, []string{authDir}, opts)
+	want := isolation.TieredSnapshotStats{TotalEntries: 7, ContentHashedFiles: 2, MetadataOnlyFiles: 2}
+	if err != nil || stats != want {
+		t.Fatalf("tiered coverage = %+v, %v, want %+v", stats, err, want)
+	}
+	unchanged, _, err := isolation.SnapshotPathsTiered(paths, []string{authDir}, opts)
+	if diff := isolation.DiffSnapshots(before, unchanged); err != nil || len(diff.Unexpected)+len(diff.Exempt) != 0 {
+		t.Fatalf("unchanged tree differed: %+v, %v", diff, err)
+	}
+	// A same-size write with its mtime restored must still change the ctime.
+	info, err := os.Stat(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err = os.OpenFile(large, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteAt([]byte("changed"), 0)
+	if err := errors.Join(err, file.Close(), os.Chtimes(large, info.ModTime(), info.ModTime())); err != nil {
+		t.Fatal(err)
+	}
+	write(t, small, "other")
+	write(t, credential, "changed credential")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	symlink(t, "other-missing-target", link)
+	after, _, err := isolation.SnapshotPathsTiered(paths, []string{authDir}, opts)
+	if diff := isolation.DiffSnapshots(before, after); err != nil || !slices.Equal(diff.Unexpected, []string{small, large, link}) ||
+		!slices.Equal(diff.Exempt, []string{credential}) {
+		t.Fatalf("tiered mutations = %+v, %v", diff, err)
+	}
+	if err := os.Remove(overBudget); err != nil {
+		t.Fatal(err)
+	}
+	created := filepath.Join(dir, "new")
+	write(t, created, "new file")
+	changedTree, _, err := isolation.SnapshotPathsTiered(paths, []string{authDir}, opts)
+	if diff := isolation.DiffSnapshots(after, changedTree); err != nil || !slices.Equal(diff.Unexpected, []string{overBudget, created}) {
+		t.Fatalf("create/delete mutations = %+v, %v", diff, err)
+	}
+	opts.MaxEntries--
+	if _, _, err := isolation.SnapshotPathsTiered(paths, nil, opts); !errors.Is(err, isolation.ErrSnapshotLimitExceeded) {
+		t.Fatalf("entry limit = %v", err)
+	}
+}
+
+func TestSnapshotPathsTieredDepthAndUnsupportedEntries(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "deep")
+	deep := filepath.Join(root, strings.Repeat("d/", 129), "d")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts := isolation.TieredSnapshotOptions{MaxEntries: 1024}
+	if _, _, err := isolation.SnapshotPathsTiered([]string{root}, nil, opts); !errors.Is(err, isolation.ErrSnapshotLimitExceeded) || !strings.Contains(err.Error(), "depth") {
+		t.Fatalf("depth limit = %v", err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := isolation.SnapshotPathsTiered([]string{fifo}, nil, opts); err == nil || errors.Is(err, isolation.ErrSnapshotLimitExceeded) {
+		t.Fatalf("unsupported entry = %v", err)
 	}
 }
 

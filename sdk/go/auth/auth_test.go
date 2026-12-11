@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,11 +15,12 @@ import (
 
 	"github.com/GilbertXD/CSM/sdk/go/auth"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 func TestRedactingWriterChunkBoundaries(t *testing.T) {
-	r := auth.NewRedactorForValues([]string{"tok", "token", "token_12345", "aba", "bab", "12345more", "[]"})
-	input := "tok token token_12345 token_12345more ababa bababa [] partial toke"
+	r := auth.NewRedactorForValues([]string{"tok", "token", "token_12345", "aba", "bab", "12345more", "[]", "first\nsecond", "first\nsecond\nthird"})
+	input := "tok token token_12345 token_12345more ababa bababa [] first\nsecond\nthird first\nsecond partial toke"
 	want := r.String(input)
 	for width := 1; width <= len(input); width++ {
 		var buf bytes.Buffer
@@ -47,6 +49,85 @@ func TestRedactingWriterChunkBoundaries(t *testing.T) {
 	}
 }
 
+func TestRedactingWriterDeliversJSONLImmediately(t *testing.T) {
+	secret := "eyJ" + strings.Repeat("x", 2045)
+	line := `{"kind":"progress","text":"` + strings.Repeat("z", 30) + "\"}\n"
+	if len(line) != 60 {
+		t.Fatalf("expected a 60-byte JSONL line, got %d bytes", len(line))
+	}
+	var dst bytes.Buffer
+	w := auth.NewRedactingWriter(&dst, auth.NewRedactorForValues([]string{secret}))
+	if n, err := io.WriteString(w, line); err != nil || n != len(line) || dst.String() != line {
+		t.Fatalf("JSONL delivery: wrote %d, output %q, error %v", n, dst.String(), err)
+	}
+	if _, err := io.WriteString(w, secret[:1024]); err != nil || dst.String() != line {
+		t.Fatalf("credential prefix escaped redaction: output size %d, error %v", dst.Len(), err)
+	}
+	if _, err := io.WriteString(w, secret[1024:]); err != nil || dst.String() != line+"[REDACTED]" {
+		t.Fatalf("completed credential was buffered or exposed: output size %d, error %v", dst.Len(), err)
+	}
+}
+
+func TestRedactingWriterRandomChunks(t *testing.T) {
+	rng := rand.New(rand.NewSource(29))
+	randomText := func(size int) string {
+		const alphabet = "abcz\n\x00"
+		data := make([]byte, size)
+		for i := range data {
+			data[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		return string(data)
+	}
+	for range 600 {
+		secrets := make([]string, rng.Intn(16))
+		var input strings.Builder
+		for i := range secrets {
+			secrets[i] = randomText(rng.Intn(24))
+			input.WriteString(randomText(rng.Intn(35)))
+			input.WriteString(secrets[i])
+		}
+		input.WriteString(randomText(rng.Intn(50)))
+		checkStreamingRedaction(t, secrets, input.String(), func() int { return 1 + rng.Intn(40) })
+	}
+}
+
+func FuzzRedactingWriter(f *testing.F) {
+	f.Add("ab", "abc\nabc", "bc", "ababc\nabc bc ab", []byte{0, 2, 1})
+	f.Add("\x00\xff", "\x00", "\xff\n", "\x00\xff\n\x00", []byte{0})
+	f.Add("", "", "", "unchanged", []byte{})
+	f.Fuzz(func(t *testing.T, first, second, third, input string, cuts []byte) {
+		i := 0
+		checkStreamingRedaction(t, []string{first, second, third}, input, func() int {
+			if len(cuts) == 0 {
+				return max(1, len(input))
+			}
+			width := 1 + int(cuts[i%len(cuts)])
+			i++
+			return width
+		})
+	})
+}
+
+func checkStreamingRedaction(t *testing.T, secrets []string, input string, nextWidth func() int) {
+	t.Helper()
+	r := auth.NewRedactorForValues(secrets)
+	var output bytes.Buffer
+	w := auth.NewRedactingWriter(&output, r)
+	for offset := 0; offset < len(input); {
+		end := min(offset+nextWidth(), len(input))
+		if n, err := io.WriteString(w, input[offset:end]); err != nil || n != end-offset {
+			t.Fatalf("write returned %d, %v", n, err)
+		}
+		offset = end
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if want := r.String(input); output.String() != want {
+		t.Fatalf("streamed %q, want %q", output.String(), want)
+	}
+}
+
 type brokenWriter struct {
 	calls int
 	err   error
@@ -61,7 +142,7 @@ func TestRedactingWriterFailureAndConcurrentClose(t *testing.T) {
 	for _, failure := range []error{io.ErrUnexpectedEOF, nil} {
 		dst := &brokenWriter{err: failure}
 		w := auth.NewRedactingWriter(dst, auth.NewRedactorForValues([]string{"credential"}))
-		if _, err := io.WriteString(w, "tail"); err != nil {
+		if _, err := io.WriteString(w, "cred"); err != nil {
 			t.Fatal(err)
 		}
 		want := failure
@@ -105,6 +186,30 @@ func TestRedactingWriterFailureAndConcurrentClose(t *testing.T) {
 	writers.Go(func() { _, _ = io.WriteString(w, "credential") })
 	writers.Go(func() { _ = w.Flush() })
 	writers.Wait()
+}
+
+func TestLaunchRedactorProxyExemptionsAndJSONOptions(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(source, []byte(`{"auth_mode":"device","token":"private-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		clean = "http://proxy.example:3128"
+		dirty = "https://user:pass@proxy.example:3128"
+	)
+	env := map[string]string{"HTTP_PROXY": clean, "https_proxy": dirty, "NO_PROXY": "localhost", "Http_Proxy": "not-standard"}
+	redactor, err := auth.NewLaunchRedactorWithOptions(env, source, isolation.SecretExtractOptions{ExcludeJSONPaths: []string{"auth_mode"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := clean + " " + dirty + " localhost not-standard device private-token"
+	if got, want := redactor.String(input), clean+" [REDACTED] localhost [REDACTED] device [REDACTED]"; got != want {
+		t.Fatalf("launch redaction: %q, want %q", got, want)
+	}
+	defaultRedactor, err := auth.NewLaunchRedactor(env, source, clean)
+	if err != nil || defaultRedactor.String(clean+" device") != "[REDACTED] [REDACTED]" {
+		t.Fatalf("default redactor omitted a registered secret: %v", err)
+	}
 }
 
 func TestAgentOutputAndAuthFiles(t *testing.T) {

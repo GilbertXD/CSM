@@ -16,8 +16,9 @@ import (
 )
 
 type targetInput struct {
-	Prompt  string
-	Session cepp.SessionRef
+	Prompt        string
+	Session       cepp.SessionRef
+	NativeAmbient bool
 }
 
 func (r reference) Execute(ctx context.Context, p cepp.ExecuteRunParams, emitter *plugin.EventEmitter) (cepp.ExecuteRunResult, error) {
@@ -98,7 +99,7 @@ func (r reference) Execute(ctx context.Context, p cepp.ExecuteRunParams, emitter
 		return fail(blocked("Unsupported session action."))
 	}
 	session.RecoveryKind = "reference_turn"
-	input, err := json.Marshal(targetInput{Prompt: p.Prompt, Session: session})
+	input, err := json.Marshal(targetInput{Prompt: p.Prompt, Session: session, NativeAmbient: p.Auth.Mode == cepp.AuthNativeAmbient})
 	if err != nil {
 		return cepp.ExecuteRunResult{}, err
 	}

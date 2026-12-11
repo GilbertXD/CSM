@@ -7,25 +7,37 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
+
+const proxyConfigKey = "proxy"
 
 type runtimeConfig struct {
 	DefaultModel  string
 	DefaultEffort string
+	Proxy         *executor.ProxyConfig
 	Executors     map[string]json.RawMessage
 }
 
 func (cfg runtimeConfig) MarshalJSON() ([]byte, error) {
-	fields := make(map[string]any, len(cfg.Executors)+2)
+	fields := make(map[string]any, len(cfg.Executors)+3)
 	for name, raw := range cfg.Executors {
-		fields[name] = raw
+		if name != proxyConfigKey {
+			fields[name] = raw
+		}
 	}
 	fields["default_model"], fields["default_effort"] = cfg.DefaultModel, cfg.DefaultEffort
+	if cfg.Proxy != nil {
+		fields[proxyConfigKey] = cfg.Proxy
+	}
 	return json.Marshal(fields)
 }
 
@@ -91,11 +103,11 @@ func (app application) loadRuntimeConfig(flags *flag.FlagSet) (runtimeConfig, co
 		return cfg, location, nil
 	}
 	if err != nil {
-		return cfg, location, configReadError(err)
+		return cfg, location, configReadError(location.ConfigPath, err)
 	}
 	location.ConfigFound = true
 	if !info.Mode().IsRegular() {
-		return cfg, location, errors.New("CSM configuration must be a regular JSON file")
+		return cfg, location, fmt.Errorf("CSM configuration %q must be a regular JSON file", location.ConfigPath)
 	}
 	data, err := os.ReadFile(location.ConfigPath)
 	if err != nil {
@@ -103,16 +115,35 @@ func (app application) loadRuntimeConfig(flags *flag.FlagSet) (runtimeConfig, co
 			location.ConfigFound = false
 			return cfg, location, nil
 		}
-		return cfg, location, configReadError(err)
+		return cfg, location, configReadError(location.ConfigPath, err)
 	}
-	err = app.decodeRuntimeConfig(data, &cfg)
+	err = app.decodeRuntimeConfig(location.ConfigPath, data, &cfg)
 	return cfg, location, err
 }
 
-func (app application) decodeRuntimeConfig(data []byte, cfg *runtimeConfig) error {
+func (app application) decodeRuntimeConfig(path string, data []byte, cfg *runtimeConfig) error {
 	var fields map[string]json.RawMessage
 	if err := registry.DecodeConfig(data, &fields); err != nil {
-		return errors.New("invalid CSM configuration JSON or unknown field")
+		return fmt.Errorf("CSM configuration %q must contain a valid JSON object with unique keys", path)
+	}
+	registrations := app.registry.List()
+	known := map[string]bool{"default_model": true, "default_effort": true, proxyConfigKey: true}
+	for _, reg := range registrations {
+		known[reg.Name] = true
+	}
+	for _, diagnostic := range app.pluginDiagnostics {
+		// Keep other executors usable when a configured plugin fails discovery.
+		known[diagnostic.Name] = true
+	}
+	var unknown []string
+	for name := range fields {
+		if !known[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) != 0 {
+		slices.Sort(unknown)
+		return fmt.Errorf("CSM configuration %q has unknown fields at the top level %q", path, unknown)
 	}
 	for _, option := range []struct {
 		name   string
@@ -121,36 +152,86 @@ func (app application) decodeRuntimeConfig(data []byte, cfg *runtimeConfig) erro
 		if field, ok := fields[option.name]; ok {
 			field = bytes.TrimSpace(field)
 			if len(field) == 0 || field[0] != '"' || json.Unmarshal(field, option.target) != nil {
-				return fmt.Errorf("%s must be a string", option.name)
+				return fmt.Errorf("CSM configuration %q field %s must be a string", path, option.name)
 			}
-			delete(fields, option.name)
 		}
 	}
-	for _, reg := range app.registry.List() {
+	if raw, ok := fields[proxyConfigKey]; ok {
+		proxy, err := decodeProxyConfig(raw)
+		if err != nil {
+			return fmt.Errorf("CSM configuration %q: %w", path, err)
+		}
+		cfg.Proxy = proxy
+	}
+	for _, reg := range registrations {
+		if reg.Name == proxyConfigKey {
+			continue // The top-level proxy object is reserved for transport settings.
+		}
 		if raw, ok := fields[reg.Name]; ok {
 			if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
-				return fmt.Errorf("%s executor configuration must be a JSON object", reg.Name)
+				return fmt.Errorf("CSM configuration %q field %s must be a JSON object", path, reg.Name)
 			}
 			cfg.Executors[reg.Name] = raw
-			delete(fields, reg.Name)
 		}
-	}
-	for _, diagnostic := range app.pluginDiagnostics {
-		// Keep other executors usable when a configured plugin fails discovery.
-		delete(fields, diagnostic.Name)
-	}
-	if len(fields) != 0 {
-		return errors.New("invalid CSM configuration JSON or unknown field")
 	}
 	return nil
 }
 
-func configReadError(err error) error {
+type proxyConfigField struct {
+	name  string
+	value *string
+}
+
+func proxyConfigFields(proxy *executor.ProxyConfig) []proxyConfigField {
+	return []proxyConfigField{
+		{"http_proxy", &proxy.HTTPProxy}, {"https_proxy", &proxy.HTTPSProxy},
+		{"all_proxy", &proxy.ALLProxy}, {"no_proxy", &proxy.NOProxy},
+	}
+}
+
+func decodeProxyConfig(raw json.RawMessage) (*executor.ProxyConfig, error) {
+	var fields map[string]json.RawMessage
+	if err := registry.DecodeConfig(raw, &fields); err != nil {
+		return nil, errors.New("proxy must be a JSON object with unique keys")
+	}
+	var proxy executor.ProxyConfig
+	for _, field := range proxyConfigFields(&proxy) {
+		if value, ok := fields[field.name]; ok {
+			value = bytes.TrimSpace(value)
+			if len(value) == 0 || value[0] != '"' || json.Unmarshal(value, field.value) != nil {
+				return nil, fmt.Errorf("proxy.%s must be a string", field.name)
+			}
+			if err := isolation.ValidateSafeProxyEnvValue(field.name, *field.value); err != nil {
+				return nil, fmt.Errorf("proxy.%s: %w", field.name, err)
+			}
+			delete(fields, field.name)
+		}
+	}
+	if len(fields) != 0 {
+		return nil, fmt.Errorf("proxy has unknown keys %q", slices.Sorted(maps.Keys(fields)))
+	}
+	return &proxy, nil
+}
+
+func (cfg runtimeConfig) proxyEnv() map[string]string {
+	if cfg.Proxy == nil {
+		return nil
+	}
+	env := make(map[string]string, 8)
+	for _, field := range proxyConfigFields(cfg.Proxy) {
+		if value := *field.value; value != "" {
+			env[field.name], env[strings.ToUpper(field.name)] = value, value
+		}
+	}
+	return env
+}
+
+func configReadError(path string, err error) error {
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) {
 		err = pathErr.Err
 	}
-	return fmt.Errorf("read CSM configuration: %w", err)
+	return fmt.Errorf("read CSM configuration %q: %w", path, err)
 }
 
 // overlayConfig merges object fields recursively. Scalar values and arrays
@@ -219,7 +300,7 @@ func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfi
 }
 
 func (app application) effectiveConfig(cfg runtimeConfig) (runtimeConfig, error) {
-	effective := runtimeConfig{DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort, Executors: make(map[string]json.RawMessage)}
+	effective := runtimeConfig{DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort, Proxy: cfg.Proxy, Executors: make(map[string]json.RawMessage)}
 	for _, reg := range app.registry.List() {
 		raw, err := cfg.executorConfig(reg, nil, nil)
 		if err != nil {
@@ -263,11 +344,14 @@ func (app application) runConfig(action string, flags *flag.FlagSet, args []stri
 	if action == "validate" {
 		report := struct {
 			configLocation
-			Valid  bool     `json:"valid"`
-			Errors []string `json:"errors"`
+			Valid  bool                  `json:"valid"`
+			Errors []string              `json:"errors"`
+			Proxy  *executor.ProxyConfig `json:"proxy,omitempty"`
 		}{configLocation: location, Valid: err == nil, Errors: []string{}}
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())
+		} else {
+			report.Proxy = cfg.Proxy
 		}
 		if !writeJSON(stdout, stderr, report) || !report.Valid {
 			return 1

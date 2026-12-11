@@ -11,7 +11,7 @@ Use the installed CSM CLI and CEPP v2. Never edit CSM Core or read credential pl
 
 ## Stage 1 — Read-only diagnosis (default)
 
-This stage performs zero writes, live calls, and auth refresh. Run `csm version`, `csm plugins inspect <name>`, `csm plugins verify <name>`, `csm executors inspect <name>` (or `csm instances inspect <inst>`), and `csm executors check <name> --workspace "$tmp"` without `--live-auth`. If a run is affected, also run `csm runs inspect --run-id <id>`. Compare target CLI `--version` and `--help` in a disposable isolated directory against plugin assumptions.
+Run `csm config validate` and `csm version`. Inspect the installed plugin with `csm plugins inspect <name>` and `csm plugins verify <name>`. Use `csm executors inspect <name>` (or `csm instances inspect <inst>`) and local readiness with `csm executors check <name> --workspace "$tmp"`. For a connectivity failure, check the explicit `proxy` object in `~/.csm/config.json`. If a run is affected, use `csm runs inspect --run-id <id>`. Compare target CLI `--version` and `--help` in a disposable isolated directory. Keep diagnosis read-only and use local probes with auth refresh disabled.
 
 Locate source read-only in this order: user-specified path; `~/.csm/plugin-src/<name>`; path in `~/.csm/plugin-src/<name>.source`; current directory if it matches `<name>`; otherwise stop and ask. Verify `manifest.name` matches `csm plugins inspect <name>` before editing. Never change installed plugins during diagnosis.
 
@@ -19,18 +19,18 @@ Return a structured diagnosis and repair proposal, then stop for explicit user a
 
 ## Stage 2 — Authorized repair and offline regression
 
-After authorization, work on branch `maintain/<name>-v<version>` in the plugin source repository when Git-backed. If CLI security/isolation regressed, set the affected capability to `false` and fail closed. If a Core or CEPP v2 contract gap prevents repair, stop and report the exact gap. Add offline `FakeCLI` regression coverage; run `GOWORK=off go vet ./...` and `GOWORK=off go test -race -count=1 ./...`.
+After authorization, work on branch `maintain/<name>-v<version>` in the plugin source repository when Git-backed. If CLI security or isolation regressed, set the affected capability to `false` and fail closed. If a Core or CEPP v2 contract gap prevents repair, stop and report the exact gap. Add offline `FakeCLI` regression coverage. For delayed streaming output, check that the adapter uses the prefix-aware `auth.RedactingWriter`, which releases bytes that cannot be part of an unfinished match. Run `GOWORK=off go vet ./...` and `GOWORK=off go test -race -count=1 ./...`.
 
 ## Stage 3 — Scratch checks, backup, upgrade, rollback
 
-Bump `plugin_version`, rebuild `<pkg>/bin/<name>`, and regenerate `plugin.json` via `--write-manifest`. Pass scratch offline checks first: `csm plugins install --from "$pkg" --plugins-dir "$scratch/plugins"`, `csm plugins verify <name> --plugins-dir "$scratch/plugins"`, `csm executors check <name> --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"`, then `csm executors verify <name> --mode offline --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"`. Inspect JSON and require `failed_gates: []`; non-simulated runtime gates remain unverified, `summary.ok: false`, exit 1.
+Bump `plugin_version`, compile the entry, and use `cepp.StagePackage` or equivalent to stage a fresh private package. Run `csm plugins install --from "$pkg" --plugins-dir "$scratch/plugins"`, then `csm plugins verify <name> --plugins-dir "$scratch/plugins"`. Use `--config "$scratch/config.json"` with `csm executors check <name> --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"` and `csm executors verify <name> --mode offline --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"`. Require `failed_gates: []`. For a non-simulated adapter, the offline report can still exit 1 with `summary.ok: false` and unverified runtime gates.
 
-Before touching `~/.csm/plugins/<name>`, snapshot a restorable clean package (`plugin.json` and `bin/...`) into a private scratch backup directory. Never hand-edit the installed directory. Minimize live calls according to formal status:
+Before touching `~/.csm/plugins/<name>`, snapshot a restorable clean package (`plugin.json` and `bin/...`) into private scratch storage. Use the installer for replacements. One live verification can execute multiple real model turns across G2, G4, G5, G6, and G7. `--timeout` sets the overall deadline and `--step-timeout` sets the per-turn budget (`90s` live or `15s` offline by default). Minimize live verification runs according to formal status.
 
 - If formal `verification_status` is `stale` or `cli_version.status != verified` on the upgraded CLI, with explicit authorization run `csm plugins install --from "$pkg" --upgrade`, `csm plugins verify <name>`, and one `csm executors verify <name> --mode live` in the formal store.
 - If a valid formal `VerificationRecord` must remain untouched during candidate proof, first run one live verify in scratch. After confirmation, upgrade and run formal `--mode live` to bind the formal store record.
 
-On formal verification failure, restore using `csm plugins install --from "$backup_pkg" --upgrade`, run `csm plugins verify <name>`, then inspect `csm executors inspect <name>` and `csm executors check <name>` to assess restored `verification_status`. Core intentionally overwrites `.verifications/<name>.json` after failed verify, so old approvals cannot mask failure. Never hand-copy `.verifications/`; re-verify the restored plugin if formal runs need it.
+Save the verification JSON on failure. For G3, inspect the full synthetic and real auth checks and the tiered real protected-tree counts. A limit or unreadable protected entry leaves G3 unverified and `summary.ok: false` when there is no separate integrity failure. Restore using `csm plugins install --from "$backup_pkg" --upgrade`, run `csm plugins verify <name>`, then use `csm executors inspect <name>` and `csm executors check <name>` to assess restored `verification_status`. Failed verification replaces the saved record. Re-verify the restored plugin if formal runs need an accepted record.
 
 ## Stage 4 — Re-check instances and report
 

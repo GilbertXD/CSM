@@ -239,8 +239,12 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 	auth := authFlagsSelection(flags, registry.AuthSelector{})
 	if action == "check" {
 		req := readinessRequest(flags)
+		live := flagValue[bool](flags, "live-auth")
+		if live && err == nil {
+			req.Policy.Env = cfg.proxyEnv()
+		}
 		req.Config, req.Auth, req.ConfigError = raw, auth, errors.Join(err, req.ConfigError)
-		return app.checkExecutor(ctx, reg, req, "", flagValue[bool](flags, "live-auth"), stdout, stderr)
+		return app.checkExecutor(ctx, reg, req, "", live, stdout, stderr)
 	}
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_config", err.Error())
@@ -252,6 +256,13 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		}
 		req := readinessRequest(flags)
 		req.Config, req.Auth = raw, auth
+		if mode == registry.VerificationLive {
+			req.Policy.Env = cfg.proxyEnv()
+		}
+		req.Policy.Timeout = flagValue[time.Duration](flags, "step-timeout")
+		if req.Policy.Timeout < 0 {
+			return commandError(stdout, stderr, "invalid_arguments", "--step-timeout must be non-negative")
+		}
 		if req.ConfigError == nil && req.Workspace != "" {
 			req.ConfigError = executor.ValidateWorkspace(req.Workspace)
 		}
@@ -426,9 +437,13 @@ func (app application) verifyExecutorEnvironment(ctx context.Context, reg regist
 	if err != nil {
 		return acceptance.Report{}, registry.VerificationStatus{}, err
 	}
+	policy := req.Policy
+	if policy.IdleTimeout == 0 {
+		policy.IdleTimeout = pinned.DefaultIdleTimeout
+	}
 	report := acceptance.Run(ctx, acceptance.Request{
 		Registration: reg, Config: pinned.Config, Auth: pinned.Auth, Mode: mode,
-		Workspace: req.Workspace, Policy: req.Policy,
+		Workspace: req.Workspace, Timeout: req.Timeout, Policy: policy,
 		Assemble: app.verificationAssembly,
 		NewSessionRun: func(ctx context.Context, sandbox acceptance.SessionRunRequest) (acceptance.SessionRun, error) {
 			return verificationSessions(ctx, sandbox, pinned)

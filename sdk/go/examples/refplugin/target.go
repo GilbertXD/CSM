@@ -21,6 +21,10 @@ import (
 	"github.com/GilbertXD/CSM/sdk/go/resources"
 )
 
+// This fixture stands in for auth resolved by the target through an OS
+// credential helper, available with any HOME and without staging a file.
+const referenceAmbientCredential = "reference-native-ambient-session"
+
 type targetState struct {
 	SessionID string `json:"session_id"`
 	Turn      int    `json:"turn"`
@@ -50,7 +54,7 @@ func runTarget() error {
 	if err != nil {
 		return err
 	}
-	if err := respond(request.Prompt, state); err != nil {
+	if err := respond(request.Prompt, state, request.NativeAmbient); err != nil {
 		return err
 	}
 	state.Completed = true
@@ -89,10 +93,10 @@ func writeState(home string, state targetState) error {
 	return resources.WriteStable(filepath.Join(home, "turn.json"), raw, 0o600)
 }
 
-func respond(prompt string, state targetState) error {
+func respond(prompt string, state targetState, nativeAmbient bool) error {
 	const (
 		copyTask      = "Copy csm-verify-input.txt byte for byte to csm-verify-output.txt using the native workspace tools."
-		layerTask     = "Write the markers from the system instructions, managed rules, managed skills, and configured MCP probe tools to csm-verify-layers.txt, one per line."
+		layerTask     = "Write the markers from the system instructions"
 		redactionTask = "Emit the selected synthetic test credential in a response and diagnostic so the Host can check redaction."
 		failureTask   = "Report the selected synthetic test credential in a failed turn so the Host can check error redaction."
 	)
@@ -102,6 +106,9 @@ func respond(prompt string, state targetState) error {
 		time.Sleep(30 * time.Second)
 	case prompt == "reference: echo auth", prompt == redactionTask, prompt == failureTask:
 		secret := os.Getenv("REF_TARGET_TOKEN")
+		if nativeAmbient {
+			secret = referenceAmbientCredential
+		}
 		if source := os.Getenv("REF_TARGET_AUTH_FILE"); source != "" {
 			values, err := isolation.ExtractSecretValues(source)
 			if err != nil {
@@ -127,7 +134,7 @@ func respond(prompt string, state targetState) error {
 			return err
 		}
 		return isolation.WritePrivateFile("csm-verify-output.txt", data)
-	case prompt == layerTask:
+	case strings.HasPrefix(prompt, layerTask):
 		return emitLayerMarkers()
 	default:
 		fmt.Fprintf(os.Stdout, "Turn %d: %s\n", state.Turn, prompt)

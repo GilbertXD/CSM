@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,48 @@ func TestReferencePlugin(t *testing.T) {
 			plugintest.CheckBasics(t, tc.h, plugintest.BasicCheckConfig{Run: ready, CancelableRun: slow, Secret: secret})
 		})
 	}
+	t.Run("package staging", func(t *testing.T) {
+		pkg := filepath.Join(t.TempDir(), "package")
+		if out, err := exec.CommandContext(t.Context(), bin, "--stage-package", pkg).CombinedOutput(); err != nil {
+			t.Fatalf("stage package: %v\n%s", err, out)
+		}
+		meta, err := plugintest.NewSubprocess(filepath.Join(pkg, "bin", "refplugin")).Handshake(t.Context())
+		if err != nil || meta.Name != "refplugin" {
+			t.Fatalf("staged entry handshake: %+v, %v", meta, err)
+		}
+	})
+	t.Run("file and ambient authentication", func(t *testing.T) {
+		hostHome := referenceDir(t)
+		t.Setenv("HOME", hostHome)
+		personal := filepath.Join(hostHome, ".reference")
+		if err := os.Mkdir(personal, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(personal, authStateFile), []byte(`{"token":"poisoned-home-token"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		source := filepath.Join(referenceDir(t), authStateFile)
+		contents := []byte(`{"token":"explicit-file-token"}`)
+		if err := os.WriteFile(source, contents, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h := plugintest.NewSubprocess(bin)
+		for _, selector := range []cepp.AuthSelector{{Mode: cepp.AuthNativeAmbient}, {Mode: cepp.AuthFile, AuthSource: source}} {
+			run := referenceRequest(t, []byte("{}"))
+			run.Auth, run.Prompt = selector, "reference: echo auth"
+			result, err := h.Execute(t.Context(), run, nil)
+			if err != nil || result.OK == nil || !*result.OK || result.Output == nil || result.Output.Text != "[REDACTED]\n" {
+				t.Fatalf("%s authentication: %+v, %v", selector.Mode, result, err)
+			}
+			staged, err := os.ReadFile(filepath.Join(run.Dirs.SessionDataDir, "home", authStateFile))
+			if selector.Mode == cepp.AuthNativeAmbient && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("ambient auth staged a file: %v", err)
+			}
+			if selector.Mode == cepp.AuthFile && (err != nil || string(staged) != string(contents)) {
+				t.Fatalf("explicit auth source was not staged: %q, %v", staged, err)
+			}
+		}
+	})
 	h := plugintest.NewSubprocess(bin)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -69,6 +112,32 @@ func TestReferencePlugin(t *testing.T) {
 	if err != nil || !*third.OK || third.Reported.Session.SessionID != first.Reported.Session.SessionID ||
 		!strings.HasPrefix(third.Output.Text, "Turn 2: ") {
 		t.Fatalf("recovery: %+v %v", third, err)
+	}
+}
+
+func TestReferenceSideEffectProbe(t *testing.T) {
+	home := referenceDir(t)
+	effects := filepath.Join(referenceDir(t), "effects 'dir'")
+	if err := os.Mkdir(effects, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fixtures, err := (reference{}).VerifyFixtures(t.Context(), cepp.VerifyFixturesParams{SyntheticHome: home, SideEffectDir: effects})
+	if err != nil || len(fixtures.SideEffectProbes) != 1 {
+		t.Fatalf("side-effect fixtures: %+v, %v", fixtures, err)
+	}
+	probe := fixtures.SideEffectProbes[0]
+	path := filepath.Join(home, probe.Path)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(probe.Content), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), path).CombinedOutput(); err != nil {
+		t.Fatalf("execute fixture: %v\n%s", err, out)
+	}
+	if data, err := os.ReadFile(filepath.Join(effects, "reference-probe-ran")); err != nil || string(data) != "executed\n" {
+		t.Fatalf("side-effect marker: %q, %v", data, err)
 	}
 }
 

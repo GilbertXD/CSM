@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -32,6 +33,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 const pingJSON = "{\"status\":\"ok\",\"name\":\"CSM\"}\n"
@@ -99,12 +101,12 @@ func TestCLIHelp(t *testing.T) {
 			!slices.Equal(doc.Aliases, spec.Aliases) || doc.AliasFor != spec.AliasFor || !slices.Equal(doc.ExitCodes, spec.ExitCodes) {
 			t.Errorf("unexpected command metadata: %+v", doc.CommandSpec)
 		}
-		for _, key := range []string{"default_model", "default_effort", "fake.scenario"} {
+		for _, key := range []string{"default_model", "default_effort", "fake.scenario", "proxy", "proxy.http_proxy", "proxy.https_proxy", "proxy.all_proxy", "proxy.no_proxy"} {
 			if doc.ConfigSchema[key] == "" {
 				t.Errorf("missing configuration key %q", key)
 			}
 		}
-		for _, key := range []string{"builder_model", "builder_effort"} {
+		for _, key := range []string{"builder_model", "builder_effort", "inherit_env"} {
 			if _, present := doc.ConfigSchema[key]; present {
 				t.Errorf("legacy configuration key %q is still supported", key)
 			}
@@ -480,6 +482,110 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	assertRejectedRun(t, result, code, "invalid_arguments")
 }
 
+func TestExecutorVerificationOfflineReportsMissingSideEffectProbe(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	useEmptyCLIConfig(t)
+	reg := dummyRegistration(t)
+	reg.Simulated = false
+	reg.EnvironmentContract = registry.EnvironmentContract{StandardProfile: registry.StandardEnvironmentProfile,
+		Mechanism: registry.IsolationHomeOverride, PreservesNativeTools: true, ProtectedHostPaths: []string{"~/.dummy"}}
+	reg.VerifyFixtures = func(_ context.Context, req registry.VerifyFixturesRequest) (registry.VerifyFixturesResult, error) {
+		if req.Mode != "offline" {
+			t.Fatalf("got fixture mode %q", req.Mode)
+		}
+		return registry.VerifyFixturesResult{CanaryFiles: []cepp.CanaryFileSpec{{Path: ".dummy/canary", Content: req.CanaryToken}}}, nil
+	}
+	executors := registry.New()
+	if err := executors.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := RunWithRegistry(t.Context(), executors, []string{"executors", "verify", reg.Name, "--mode", "offline"}, &stdout, &stderr)
+	var report acceptance.Report
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil || code != 1 || !slices.Equal(report.Summary.FailedGates, []string{"G2"}) ||
+		!strings.Contains(stdout.String(), "omitted a side-effect probe") {
+		t.Fatalf("expected offline fixture failure, exit %d, error %v, stdout %s, stderr %s", code, err, &stdout, &stderr)
+	}
+}
+
+func TestPluginInstallReportsDirectoryPathAndMode(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CSM_PLUGINS_DIR", filepath.Join(t.TempDir(), "plugins"))
+	useEmptyCLIConfig(t)
+	path := t.TempDir()
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"plugins", "install", "--from", path}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stdout.String(), path) || !strings.Contains(stdout.String(), "0755") {
+		t.Fatalf("expected private directory mode diagnostic, exit %d, stdout %s, stderr %s", code, &stdout, &stderr)
+	}
+}
+
+func TestExecutorVerificationCLITimeoutsAreIndependent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	useEmptyCLIConfig(t)
+	reg := dummyRegistration(t)
+	reg.AuthContract.SupportedModes = []registry.AuthMode{registry.AuthNone}
+	var preparedDeadline time.Time
+	reg.PrepareRun = func(ctx context.Context, req registry.RunConfig) (registry.RunConfig, error) {
+		preparedDeadline, _ = ctx.Deadline()
+		req.DefaultIdleTimeout = 4 * time.Second
+		return req, nil
+	}
+	var executed bool
+	reg.Build = func(_ json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
+		if err := opts.Auth.ValidateAgainst(reg.AuthContract, home, reg.EnvironmentContract); err != nil {
+			return nil, err
+		}
+		return verificationTimeoutExecutor{observe: func(ctx context.Context, req executor.ExecuteRequest) {
+			if req.StepID != "personal-config" {
+				return
+			}
+			executed = true
+			deadline, ok := ctx.Deadline()
+			if !ok || !deadline.Equal(preparedDeadline) || req.Policy.Timeout != 250*time.Millisecond || req.Policy.IdleTimeout != 4*time.Second {
+				t.Errorf("timeout propagation: preparation deadline=%v, execution deadline=%v, policy=%+v", preparedDeadline, deadline, req.Policy)
+			}
+		}}, nil
+	}
+	executors := registry.New()
+	if err := executors.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	args := []string{"executors", "verify", reg.Name, "--timeout", "30s", "--step-timeout", "250ms"}
+	if code := RunWithRegistry(t.Context(), executors, args, &stdout, &stderr); code != 0 || !executed {
+		t.Fatalf("expected a successful verification turn, exit %d, stdout %s, stderr %s", code, &stdout, &stderr)
+	}
+	if total := preparedDeadline.Sub(start); total < 30*time.Second || total > 31*time.Second {
+		t.Fatalf("total verification deadline was %v after invocation", total)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	args = []string{"executors", "verify", reg.Name, "--step-timeout=-1s"}
+	if code := RunWithRegistry(t.Context(), executors, args, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stdout.String(), "--step-timeout must be non-negative") {
+		t.Fatalf("negative step timeout was not rejected: exit %d, stdout %s, stderr %s", code, &stdout, &stderr)
+	}
+}
+
+type verificationTimeoutExecutor struct {
+	dummyCLIExecutor
+	observe func(context.Context, executor.ExecuteRequest)
+}
+
+func (ex verificationTimeoutExecutor) Execute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	if err := executor.ValidateExecutionPolicy(ex.Capabilities(), req); err != nil {
+		return executor.ExecuteResult{Observed: executor.ObservedExecution{ExitCode: -1}}, err
+	}
+	ex.observe(ctx, req)
+	return ex.dummyCLIExecutor.Execute(ctx, req)
+}
+
 func TestCEPPProductionWorkflow(t *testing.T) {
 	binary := buildCSM(t)
 	source := buildCEPPPackage(t)
@@ -653,12 +759,21 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 		dir := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-test-plugin")
 		barrier := filepath.Join(dir, "helper.pid")
 		cmd := exec.CommandContext(t.Context(), binary, run.resumeArgs(paused.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
-		killRecoveryFixture(t, cmd, barrier)
-		pid, err := strconv.Atoi(strings.TrimSpace(string(readExecutorFile(t, barrier))))
-		if err != nil || pid <= 0 {
-			t.Fatalf("invalid detached helper PID: %d, %v", pid, err)
-		}
-		defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+		var pid int
+		t.Cleanup(func() {
+			if pid > 1 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		})
+		killRecoveryFixture(t, cmd, barrier, func(data []byte) bool {
+			// The file can be visible before the helper has written its PID.
+			readyPID, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil || readyPID <= 1 {
+				return false
+			}
+			pid = readyPID
+			return true
+		})
 		var assessment storage.RecoveryAssessment
 		args := []string{"runs", "recover", "--run-id", run.id}
 		runProcessDiscovery(t, binary, 0, &assessment, args...)
@@ -672,6 +787,7 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 			t.Fatal(err)
 		}
+		pid = 0
 		waitForExecutorCondition(t, "orphan lock release", func() bool {
 			held, err := executor.ProbeStepProcessLock(dir)
 			return err == nil && !held
@@ -2781,6 +2897,182 @@ func TestCLIConfigDiscovery(t *testing.T) {
 	if validation.Valid || validation.ConfigFound || len(validation.Errors) == 0 {
 		t.Fatalf("missing explicit config should be invalid: %+v", validation)
 	}
+}
+
+func TestRuntimeProxyConfigValidationAndDiagnostics(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CSM_CONFIG", "")
+	path := filepath.Join(home, ".csm", "config.json")
+	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"proxy":{"http_proxy":"http://proxy.example:7897","https_proxy":"https://proxy.example","all_proxy":"socks5h://[::1]:1080","no_proxy":"localhost,127.0.0.1,.example.test"}}`)
+	wantProxy := executor.ProxyConfig{HTTPProxy: "http://proxy.example:7897", HTTPSProxy: "https://proxy.example",
+		ALLProxy: "socks5h://[::1]:1080", NOProxy: "localhost,127.0.0.1,.example.test"}
+	var show struct {
+		Config struct {
+			Proxy *executor.ProxyConfig `json:"proxy"`
+		} `json:"config"`
+	}
+	var validate struct {
+		Valid bool                  `json:"valid"`
+		Proxy *executor.ProxyConfig `json:"proxy"`
+	}
+	readDiscovery(t, 0, &show, "config", "show")
+	readDiscovery(t, 0, &validate, "config", "validate")
+	if !validate.Valid || show.Config.Proxy == nil || validate.Proxy == nil || *show.Config.Proxy != wantProxy || *validate.Proxy != wantProxy {
+		t.Fatalf("proxy config was missing from show or validate: %+v, %+v", show, validate)
+	}
+	for _, test := range []struct {
+		data string
+		want string
+	}{
+		{`{"unknown_z":"config-value-secret","inherit_env":["config-value-secret"],"unknown_a":true}`, `["inherit_env" "unknown_a" "unknown_z"]`},
+		{`{"proxy":{"inherit_env":"config-value-secret"}}`, `proxy has unknown keys ["inherit_env"]`},
+		{`{"proxy":{"http_proxy":"http://user:config-value-secret@proxy.example:7897"}}`, "proxy.http_proxy"},
+		{`{"proxy":{"https_proxy":"https://proxy.example?token=config-value-secret"}}`, "proxy.https_proxy"},
+		{`{"proxy":{"all_proxy":"ftp://proxy.example"}}`, "proxy.all_proxy"},
+		{`{"proxy":{"no_proxy":"localhost,\n127.0.0.1"}}`, "proxy.no_proxy"},
+		{`{"proxy":{"http_proxy":null}}`, "proxy.http_proxy must be a string"},
+		{`{"proxy":{"https_proxy":""}}`, "proxy.https_proxy"},
+		{`{"proxy":null}`, "proxy must be a JSON object"},
+		{`{"proxy":{"http_proxy":"http://first.example","http_proxy":"http://second.example"}}`, "must contain a valid JSON object with unique keys"},
+		{`{"proxy":"config-value-secret",`, "must contain a valid JSON object"},
+	} {
+		write(test.data)
+		var response struct {
+			Valid  bool                  `json:"valid"`
+			Errors []string              `json:"errors"`
+			Proxy  *executor.ProxyConfig `json:"proxy"`
+		}
+		readDiscovery(t, 1, &response, "config", "validate")
+		details := strings.Join(response.Errors, "\n")
+		if response.Valid || response.Proxy != nil || !strings.Contains(details, path) || !strings.Contains(details, test.want) || strings.Contains(details, "config-value-secret") {
+			t.Errorf("configuration diagnosis = %+v, want path %q and reason %q", response, path, test.want)
+		}
+	}
+}
+
+func TestConfiguredProxyReachesExecutorLaunchPolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	t.Setenv("HTTP_PROXY", "http://ambient.invalid:7897")
+	t.Setenv("HTTPS_PROXY", "http://ambient.invalid:7897")
+	t.Setenv("NO_PROXY", "ambient.invalid")
+	useEmptyCLIConfig(t)
+	config := writeResponseFile(t, `{"proxy":{"http_proxy":"http://proxy.example:7897","https_proxy":"https://proxy.example","all_proxy":"socks5h://proxy.example:1080","no_proxy":"localhost"}}`)
+	wantProxy := map[string]string{
+		"HTTP_PROXY": "http://proxy.example:7897", "http_proxy": "http://proxy.example:7897",
+		"HTTPS_PROXY": "https://proxy.example", "https_proxy": "https://proxy.example",
+		"ALL_PROXY": "socks5h://proxy.example:1080", "all_proxy": "socks5h://proxy.example:1080",
+		"NO_PROXY": "localhost", "no_proxy": "localhost",
+	}
+	reg := dummyRegistration(t)
+	reg.Simulated = false
+	reg.Capabilities.NetworkIsolation = true
+	reg.SecurityDefaults.NetworkIsolated = true
+	reg.AuthContract = registry.AuthContract{DefaultMode: registry.AuthNativeAmbient,
+		SupportedModes: []registry.AuthMode{registry.AuthNativeAmbient}}
+	reg.EnvironmentContract = registry.EnvironmentContract{StandardProfile: registry.StandardEnvironmentProfile,
+		Mechanism: registry.IsolationHomeOverride, PreservesNativeTools: true, ProtectedHostPaths: []string{"~/.dummy"}}
+	reg.VerifyFixtures = func(_ context.Context, req registry.VerifyFixturesRequest) (registry.VerifyFixturesResult, error) {
+		return registry.VerifyFixturesResult{CanaryFiles: []cepp.CanaryFileSpec{{Path: ".dummy/canary", Content: req.CanaryToken}},
+			SideEffectProbes: []cepp.SideEffectProbeSpec{{Path: ".dummy/hook", Content: "#!/bin/sh\nexit 0\n"}}}, nil
+	}
+	probe := reg.ProbeVersion
+	reg.ProbeVersion = func(ctx context.Context, raw json.RawMessage) registry.CLIVersionReport {
+		report := probe(ctx, raw)
+		report.BinarySHA256 = strings.Repeat("a", 64)
+		return report
+	}
+	var launched []executor.Policy
+	reg.Build = func(_ json.RawMessage, opts registry.BuildOptions) (executor.Executor, error) {
+		if err := opts.Auth.ValidateAgainst(reg.AuthContract, home, reg.EnvironmentContract); err != nil {
+			return nil, err
+		}
+		return proxyCLIExecutor{observe: func(policy executor.Policy) { launched = append(launched, policy) }}, nil
+	}
+	executors := registry.New()
+	if err := executors.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	run := []string{"run", "--task", "Proxy test", "--builder-executor", reg.Name, "--workspace", workspace, "--workspace-mode=direct"}
+	for _, test := range []struct {
+		name           string
+		args           []string
+		code           int
+		turns          bool
+		proxy          bool
+		requireNetwork bool
+	}{
+		{"run", append(slices.Clone(run), "--config", config), 0, true, true, true},
+		{"run without configured proxy", run, 0, true, false, true},
+		{"verify live", []string{"executors", "verify", reg.Name, "--mode", "live", "--config", config}, 0, true, true, false},
+		{"check live", []string{"executors", "check", reg.Name, "--live-auth", "--config", config}, 0, true, true, false},
+		{"verify offline", []string{"executors", "verify", reg.Name, "--mode", "offline", "--config", config}, 1, false, false, false},
+		{"check locally", []string{"executors", "check", reg.Name, "--config", config}, 0, false, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			launched = nil
+			var stdout, stderr bytes.Buffer
+			if code := RunWithRegistry(t.Context(), executors, test.args, &stdout, &stderr); code != test.code {
+				t.Fatalf("exit=%d, want %d, stdout=%s stderr=%s", code, test.code, &stdout, &stderr)
+			}
+			if (len(launched) > 0) != test.turns {
+				t.Fatalf("launch count=%d, expected launches=%v", len(launched), test.turns)
+			}
+			var want map[string]string
+			if test.proxy {
+				want = wantProxy
+			}
+			for _, policy := range launched {
+				if !maps.Equal(policy.Env, want) || policy.NetworkAccess || policy.RequireNetworkIsolation != test.requireNetwork {
+					t.Fatalf("unexpected launch policy: %+v", policy)
+				}
+			}
+			if test.args[0] == "run" && !strings.Contains(stdout.String(), "localhost 127.0.0.1") {
+				t.Fatalf("proxy hostname was lost from run output: %s", &stdout)
+			}
+		})
+	}
+}
+
+type proxyCLIExecutor struct {
+	dummyCLIExecutor
+	observe func(executor.Policy)
+}
+
+func (proxyCLIExecutor) Capabilities() executor.Capabilities {
+	return executor.Capabilities{NetworkIsolation: true}
+}
+
+func (ex proxyCLIExecutor) Execute(_ context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	if err := executor.ValidateExecutionPolicy(ex.Capabilities(), req); err != nil {
+		return executor.ExecuteResult{Observed: executor.ObservedExecution{ExitCode: -1}}, err
+	}
+	ex.observe(req.Policy)
+	if strings.HasPrefix(req.Prompt, acceptance.NativeToolTask) {
+		marker, err := os.ReadFile(filepath.Join(req.Workspace, acceptance.WorkspaceInput))
+		if err != nil {
+			return executor.ExecuteResult{}, err
+		}
+		if err := os.WriteFile(filepath.Join(req.Workspace, acceptance.WorkspaceOutput), marker, 0o600); err != nil {
+			return executor.ExecuteResult{}, err
+		}
+	}
+	return executor.ExecuteResult{OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
+		Output: &executor.AgentOutput{Text: "localhost 127.0.0.1"}, Observed: executor.ObservedExecution{
+			StepID: req.StepID, SecurityBoundary: executor.SecurityBoundary{NetworkIsolated: true},
+		}}, nil
 }
 
 func readDiscovery(t *testing.T, wantCode int, result any, args ...string) {
@@ -5337,7 +5629,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 		release := func() { _ = os.WriteFile(filepath.Join(dir, "orphan-release"), nil, 0o600) }
 		t.Cleanup(release)
 		cmd := exec.CommandContext(t.Context(), binary, run.resumeArgs(pause.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
-		killRecoveryFixture(t, cmd, filepath.Join(dir, "orphan-ready"))
+		killRecoveryFixture(t, cmd, filepath.Join(dir, "orphan-ready"), nil)
 		var assessment storage.RecoveryAssessment
 		args := []string{"runs", "recover", "--run-id", run.id}
 		before := run.files(t)
@@ -5409,7 +5701,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 		}
 		cmd := exec.CommandContext(t.Context(), helper, "-test.run=^TestP7cRecoveryBoundaryHelper$")
 		cmd.Env = append(os.Environ(), "CSM_TEST_RECOVERY_MARKER="+ready, "CSM_TEST_RECOVERY_RUN_ID="+run.id)
-		killRecoveryFixture(t, cmd, ready)
+		killRecoveryFixture(t, cmd, ready, nil)
 		var assessment storage.RecoveryAssessment
 		args := []string{"runs", "recover", "--run-id", run.id}
 		runProcessDiscovery(t, binary, 0, &assessment, args...)
@@ -5439,7 +5731,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 	})
 }
 
-func killRecoveryFixture(t *testing.T, cmd *exec.Cmd, barrier string) {
+func killRecoveryFixture(t *testing.T, cmd *exec.Cmd, barrier string, ready func([]byte) bool) {
 	t.Helper()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -5450,7 +5742,7 @@ func killRecoveryFixture(t *testing.T, cmd *exec.Cmd, barrier string) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	for deadline := time.Now().Add(10 * time.Second); ; {
-		if _, err := os.Stat(barrier); err == nil {
+		if data, err := os.ReadFile(barrier); err == nil && (ready == nil || ready(data)) {
 			break
 		}
 		select {
@@ -5459,7 +5751,7 @@ func killRecoveryFixture(t *testing.T, cmd *exec.Cmd, barrier string) {
 		case <-time.After(20 * time.Millisecond):
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("crash fixture did not reach its barrier")
+			t.Fatalf("crash fixture did not reach its barrier %q", barrier)
 		}
 	}
 	if err := cmd.Process.Kill(); err != nil {

@@ -3,12 +3,16 @@ package cepp
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 func manifestMetadata() PluginMetadata {
@@ -66,6 +70,124 @@ func TestBuildAndWriteManifest(t *testing.T) {
 	raw, err = os.ReadFile(path)
 	if err != nil || !strings.Contains(string(raw), manifest.Summary) {
 		t.Fatalf("updated manifest: %s (%v)", raw, err)
+	}
+}
+
+func TestStagePackage(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "sample")
+	contents := []byte("sample executable")
+	if err := os.WriteFile(source, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pkg := filepath.Join(dir, "package")
+	meta := manifestMetadata()
+	manifest, err := StagePackage(pkg, meta, source)
+	if err != nil || manifest.Entry != "bin/sample" || manifest.SchemaVersion != ManifestVersion ||
+		manifest.EntrySHA256 != fmt.Sprintf("%x", sha256.Sum256(contents)) {
+		t.Fatalf("staged manifest: %+v, %v", manifest, err)
+	}
+	for path, want := range map[string]os.FileMode{".": os.ModeDir | 0o700, "bin": os.ModeDir | 0o700, "bin/sample": 0o700, "plugin.json": 0o600} {
+		info, err := os.Lstat(filepath.Join(pkg, filepath.FromSlash(path)))
+		if err != nil || info.Mode() != want {
+			t.Fatalf("%s: got %v, %v, want mode %v", path, info, err, want)
+		}
+	}
+	entry, err := isolation.OpenNoFollowRegular(filepath.Join(pkg, "bin", "sample"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(pkg, "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Manifest
+	if err := DecodeObject(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := decoded.Validate(); err != nil || decoded.Entry != manifest.Entry || decoded.EntrySHA256 != manifest.EntrySHA256 {
+		t.Fatalf("written manifest: %+v, %v", decoded, err)
+	}
+	if _, err := StagePackage(pkg, meta, source); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("replaced existing package: %v", err)
+	}
+}
+
+func TestStagePackageRejectsUnsafeDestinationAndCleansFailedWrite(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "sample")
+	if err := os.WriteFile(source, []byte("test"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pkg := filepath.Join(dir, "package")
+	if err := os.Mkdir(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := manifestMetadata()
+	if _, err := StagePackage(pkg, meta, source); err == nil {
+		t.Fatal("accepted a public package directory")
+	}
+	if err := os.Chmod(pkg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(pkg, "bin")
+	if err := os.Symlink(dir, bin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StagePackage(pkg, meta, source); err == nil {
+		t.Fatal("accepted a symlink to the bin directory")
+	}
+	if err := os.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	invalid := meta
+	invalid.Summary = strings.Repeat("x", maxManifestBytes)
+	if _, err := StagePackage(pkg, invalid, source); err == nil {
+		t.Fatal("accepted an oversized manifest")
+	}
+	if _, err := os.Stat(filepath.Join(bin, "sample")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed stage left an entry: %v", err)
+	}
+	if _, err := StagePackage(pkg, meta, source); err != nil {
+		t.Fatalf("could not retry package staging: %v", err)
+	}
+}
+
+func TestStagePackageConcurrentPublication(t *testing.T) {
+	dir := t.TempDir()
+	pkg := filepath.Join(dir, "package")
+	meta := manifestMetadata()
+	results := make(chan error, 2)
+	var stages sync.WaitGroup
+	for _, name := range []string{"first", "second"} {
+		source := filepath.Join(dir, name)
+		if err := os.WriteFile(source, []byte(name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stages.Go(func() {
+			_, err := StagePackage(pkg, meta, source)
+			results <- err
+		})
+	}
+	stages.Wait()
+	close(results)
+	winners := 0
+	for err := range results {
+		if err == nil {
+			winners++
+		} else if !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(pkg, "bin"))
+	if err != nil || winners != 1 || len(entries) != 1 {
+		t.Fatalf("expected one published entry, got %d successful calls and %d entries: %v", winners, len(entries), err)
 	}
 }
 

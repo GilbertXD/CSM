@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
@@ -27,6 +28,58 @@ type Manifest struct {
 	PluginMetadata `json:",embed"`
 	Entry          string `json:"entry"`
 	EntrySHA256    string `json:"entry_sha256"`
+}
+
+// StagePackage copies an entry into a private plugin package and writes its
+// manifest. The parent of pkgDir must exist. Existing entries are preserved.
+func StagePackage(pkgDir string, meta PluginMetadata, entryBinaryPath string) (Manifest, error) {
+	base := filepath.Base(entryBinaryPath)
+	entry := "bin/" + base
+	if err := validateEntryPath(entry); err != nil {
+		return Manifest{}, err
+	}
+	if err := meta.Validate(); err != nil {
+		return Manifest{}, err
+	}
+	if err := isolation.EnsurePrivateDir(pkgDir); err != nil {
+		return Manifest{}, err
+	}
+	pkgDir = filepath.Clean(pkgDir)
+	// Serialize publication so two callers cannot both stage different entries
+	// into the same package and overwrite each other's manifest.
+	lock, err := os.OpenFile(pkgDir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return Manifest{}, fmt.Errorf("lock plugin package: %w", err)
+	}
+	binDir := filepath.Join(pkgDir, "bin")
+	if err := isolation.EnsurePrivateDir(binDir); err != nil {
+		return Manifest{}, err
+	}
+	manifestPath := filepath.Join(pkgDir, "plugin.json")
+	if _, err := os.Lstat(manifestPath); err == nil {
+		return Manifest{}, fmt.Errorf("plugin manifest %q already exists: %w", manifestPath, fs.ErrExist)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return Manifest{}, err
+	}
+	destination := filepath.Join(binDir, base)
+	if err := isolation.CopyPrivateFile(entryBinaryPath, destination); err != nil {
+		return Manifest{}, fmt.Errorf("copy plugin entry: %w", err)
+	}
+	if err := os.Chmod(destination, 0o700); err != nil {
+		return Manifest{}, errors.Join(err, os.Remove(destination))
+	}
+	manifest, err := BuildManifest(meta, entry, destination)
+	if err == nil {
+		err = WriteManifest(manifestPath, manifest)
+	}
+	if err != nil {
+		return Manifest{}, errors.Join(err, os.Remove(destination))
+	}
+	return manifest, nil
 }
 
 // BuildManifest hashes the executable and validates the declaration. The

@@ -15,7 +15,7 @@ var ErrWriterClosed = errors.New("redacting writer is closed")
 // RedactingWriter replaces exact literal substrings, including matches split
 // across writes. At each position the longest match wins. Encoded or escaped
 // variants (including base64 and URL encodings) require separate registration.
-// The writer retains at most maxSecretLen-1 unprocessed bytes between writes.
+// The writer retains only trailing bytes that could start an unfinished match.
 // Call Flush or Close, typically via defer, to emit trailing bytes on success
 // or error. Flush ends the current segment, so flush only at boundaries that
 // cannot bisect a secret. Close leaves the underlying writer open. A downstream
@@ -51,13 +51,28 @@ func (w *RedactingWriter) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		size := min(len(p), blockSize)
 		w.tail = append(w.tail, p[:size]...)
-		if err := w.drain(max(0, len(w.tail)-w.redactor.maxSecretLen+1)); err != nil {
+		if err := w.drain(w.safeLimit()); err != nil {
 			return written, err
 		}
 		p = p[size:]
 		written += size
 	}
 	return written, nil
+}
+
+func (w *RedactingWriter) safeLimit() int {
+	for i := max(0, len(w.tail)-w.redactor.maxSecretLen+1); i < len(w.tail); i++ {
+		suffix := w.tail[i:]
+		for _, secret := range w.redactor.matches[suffix[0]] {
+			if len(secret) <= len(suffix) {
+				break
+			}
+			if bytes.HasPrefix([]byte(secret), suffix) {
+				return i
+			}
+		}
+	}
+	return len(w.tail)
 }
 
 func (w *RedactingWriter) drain(limit int) error {

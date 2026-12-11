@@ -4,8 +4,8 @@ The SDK implements CEPP v2 in a standalone, standard-library-only Go module. It 
 
 | Package | High-level helpers | Composable primitives |
 | --- | --- | --- |
-| `cepp` | Build and write a manifest, validate metadata | Wire types, strict JSON objects, bounded NDJSON framing, SemVer |
-| `isolation` | Build a minimal environment, create a private step temp directory | Path overlap checks, no-follow file reads, private writes, integrity snapshots and diffs |
+| `cepp` | Stage a private package with `cepp.StagePackage`, build and write a manifest | Wire types, strict JSON objects, bounded NDJSON framing, SemVer |
+| `isolation` | Build a minimal environment, create a private step temp directory | Path overlap checks, no-follow file reads, private writes, `isolation.SnapshotPathsTiered` and diffs |
 | `auth` | Inspect local prerequisites, create a launch redactor, stage initial auth | Bounded file reads, dotenv filtering, literal text and JSON redaction, streaming writes |
 | `resources` | Verify a snapshot and stage private session copies | Per-file and per-tree digest verification, MCP decoding, atomic writes |
 | `plugin` | Serve a handler over stdio, run a target CLI, probe its version | Strict config decoding, cancellation listening, event emission, inherited lock access |
@@ -15,23 +15,40 @@ Plugins implement [CEPP v2](../../docs/cepp-v2.md). The SDK helpers are optional
 
 ## Reference plugin
 
-The [reference plugin](examples/refplugin) is a simulated offline target that demonstrates all five auth modes, verified resource staging, streaming output, and the three CEPP session actions. Build the entry under the package's `bin/` directory and generate its manifest with that executable.
+The [reference plugin](examples/refplugin) is a simulated offline target that demonstrates all five auth modes, verified resource staging, streaming output, and the three CEPP session actions. `--stage-package` uses `cepp.StagePackage` to create or check `0700` package directories, install the entry as a `0700` single-link regular file, and write the `0600` manifest. Stage into a fresh package under an existing parent. `--write-manifest` is available when the executable is already in the package's `bin/` directory.
 
 ```sh
 cd sdk/go
-pkg="$(mktemp -d)"
-mkdir -m 700 "$pkg/bin"
-GOWORK=off go build -o "$pkg/bin/refplugin" ./examples/refplugin
-"$pkg/bin/refplugin" --write-manifest "$pkg/plugin.json"
-csm plugins install --from "$pkg"
-csm plugins verify refplugin
+scratch="$(mktemp -d)"
+GOWORK=off go build -o "$scratch/refplugin" ./examples/refplugin
+"$scratch/refplugin" --stage-package "$scratch/package"
+csm plugins install --from "$scratch/package" --plugins-dir "$scratch/plugins"
+csm plugins verify refplugin --plugins-dir "$scratch/plugins"
 ```
 
-The reference login command creates local sample state. For CLI-only offline verification, build with `-ldflags='-X main.authProfile=none'` to declare only credential-free execution. The full auth profile uses a caller-supplied synthetic credential for controlled acceptance tests.
+The reference login command creates local sample state. For CLI-only offline verification, build with `-ldflags='-X main.authProfile=none'` to declare only credential-free execution. The full profile illustrates `auth_file` with an explicit source and simulates an OS credential helper with a HOME-independent `native_ambient` fixture. Its executable `SideEffectProbes` fixture writes a marker to `SideEffectDir` if executed.
+
+## Auth selection and proxy transport
+
+Choose `auth_file` when reusing CLI auth requires staging a host credential file into the isolated config home. A file-based adapter can declare:
+
+```go
+cepp.AuthContract{
+    SupportedModes:      []cepp.AuthMode{cepp.AuthFile},
+    DefaultMode:         cepp.AuthFile,
+    DefaultAuthFileHint: "~/.<cli>/auth.json",
+}
+```
+
+Core expands `~/` against the real home and passes the absolute `AuthSource`. Use it even when the adapter is running in a synthetic `VerificationHome`. Use `native_ambient` only when the target can reuse auth through an OS keychain, credential helper, or another mechanism that survives `HOME` and config-home redirection without reading the redirected personal config directory. The selected auth mode applies to both synthetic-home and real-home verification turns.
+
+CSM can pass an explicit top-level `proxy` object from `~/.csm/config.json` through `LaunchEnv` on a run or live executor verification. Those settings are `proxy.http_proxy`, `proxy.https_proxy`, `proxy.all_proxy`, and `proxy.no_proxy`. `isolation.IsProxyEnvName` and `isolation.ValidateSafeProxyEnvValue` identify credential-free proxy entries. CSM tool network restrictions still apply.
 
 ## Redacting logs and events
 
-Register every credential the target can echo, including values read from staged auth or granted in `launch_env`. `RedactingWriter` matches literal substrings across writes. At each position the longest match wins. Register any base64, URL-encoded or escaped variants separately if the target can emit them. Buffering retains at most the longest secret length minus one unprocessed bytes between writes. Call `Close` (often via `defer`) or `Flush` on successful and error exits to emit trailing bytes. A flush ends the current input segment. Flush only at boundaries where a secret cannot span two segments.
+Register every credential the target can echo, including values read from staged auth or granted in `launch_env`. `auth.NewLaunchRedactor` treats launch values as secrets unless the key is a standard proxy name and its value passes `isolation.ValidateSafeProxyEnvValue`. `isolation.ExtractSecretValues` collects all nonempty JSON string values by default. When a known credential format contains confirmed non-secret fields, use `isolation.ExtractSecretValuesWithOptions` or `auth.NewLaunchRedactorWithOptions` with exact root-relative dotted `ExcludeJSONPaths`, such as `auth_mode` or `entries.0.label`. Exclusions apply only to the selected string values.
+
+`auth.RedactingWriter` matches literal substrings across writes and chooses the longest match at each position. It retains only the longest trailing suffix that is a proper prefix of a registered secret. A complete JSONL line with no unfinished credential match is emitted immediately, even with long credentials registered. Register any base64, URL-encoded, or escaped variants that the target can emit. Call `Close` (often via `defer`) or `Flush` on success and error exits. Flush ends the current input segment, so use it only at boundaries where a secret cannot span two segments.
 
 `plugin.RunCLI` redacts stdout and stderr before sending bytes to private log files, callbacks, or returned tails. `EventEmitter` redacts message fields and serializes events with the final result. Use `auth.Redactor.AgentOutput` for handler-generated text and structured output. A process killed with `SIGKILL` cannot flush its tail.
 
@@ -53,4 +70,12 @@ replace github.com/GilbertXD/CSM/sdk/go => /absolute/path/to/CSM/sdk/go
 
 The external consumer test uses this local replace workflow. Release publication uses the module tag.
 
-`plugintest` is a developer-side convenience. CSM Core owns admission, compatibility decisions, acceptance, and signed verification records. The SDK harness has no admission authority and never writes verification records.
+`plugintest` is a developer-side convenience. CSM Core owns admission, compatibility decisions, acceptance, and verification records.
+
+Return `CLIVersion` evidence from `CheckReadiness` by probing the available target binary. Use nonempty executable `SideEffectProbes` and token-bearing canaries in `VerifyFixtures` when onboarding a non-simulated plugin. `plugintest.CheckBasics` probes readiness, version, run preparation, and fixtures. It exercises `SessionContinue` in the original `SessionDataDir` when the adapter supports resume and returns a session ID. Use `resources.WriteStable` for files that are staged on repeated turns.
+
+## Host acceptance
+
+Use scratch offline verification to catch invalid fixtures and conflicts between instance and run resources before any model turn. One `csm executors verify <name> --mode live` invocation can execute multiple real model turns across G2, G4, G5, G6, and G7. `--timeout` controls the overall deadline, `--step-timeout` controls each turn (`90s` live or `15s` offline by default), and `Policy.IdleTimeout` is independent.
+
+G3 fully snapshots the declared synthetic protected paths with SHA-256 content hashes and mode checks for regular files. Live verification also fully hashes declared and selected real auth state and uses `isolation.SnapshotPathsTiered` for the real protected tree. Regular files up to `256 KiB` are eligible for content hashing within the `64 MiB` budget. Other regular files receive POSIX metadata fingerprints, and symlinks record link targets. Required auth state is hashed regardless of the budget. Core reports coverage counts and the observation window. A protected-tree traversal limit or unreadable entry leaves the check `unverified` and prevents an OK summary.

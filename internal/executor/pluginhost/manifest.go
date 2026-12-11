@@ -175,9 +175,11 @@ func openEntry(root *os.Root, entry string) (*os.File, error) {
 
 // openDir compares a no-follow directory descriptor with the rooted handle.
 func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
+	path := name
 	lstat := os.Lstat
 	openFile, openRoot := os.OpenFile, os.OpenRoot
 	if parent != nil {
+		path = filepath.Join(parent.Name(), name)
 		lstat = parent.Lstat
 		openFile, openRoot = parent.OpenFile, parent.OpenRoot
 	}
@@ -186,7 +188,7 @@ func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
 		return nil, err
 	}
 	if !expected.IsDir() {
-		return nil, errors.New("plugin directory must be a directory without symlinks")
+		return nil, fmt.Errorf("plugin directory %q has mode %04o and must be a directory without symlinks", path, directoryMode(expected))
 	}
 	f, err := openFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
 	if err != nil {
@@ -201,10 +203,10 @@ func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
 		return nil, errors.New("plugin directory changed while opening")
 	}
 	if private && info.Mode() != os.ModeDir|0o700 {
-		return nil, errors.New("plugin directories must be private 0700 directories")
+		return nil, fmt.Errorf("plugin directory %q has mode %04o and must be private 0700", path, directoryMode(info))
 	}
 	if info.Mode().Perm()&0o022 != 0 {
-		return nil, errors.New("plugins directory must prohibit group and other writes")
+		return nil, fmt.Errorf("plugins directory %q has mode %04o and must prohibit group and other writes", path, directoryMode(info))
 	}
 	root, err := openRoot(name)
 	if err != nil {
@@ -216,6 +218,10 @@ func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
 		return nil, errors.New("plugin directory changed while opening")
 	}
 	return root, nil
+}
+
+func directoryMode(info os.FileInfo) uint32 {
+	return uint32(info.Sys().(*syscall.Stat_t).Mode) & 0o7777
 }
 
 func openRegular(root *os.Root, name string, valid func(os.FileInfo) bool) (*os.File, error) {

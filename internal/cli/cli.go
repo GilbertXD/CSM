@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -341,6 +342,9 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	ex, err := app.selectedBuilder(req)
 	if err != nil {
 		return app.cliFailure(req, "invalid_request", err, stderr)
+	}
+	if proxyEnv := runtimeCfg.proxyEnv(); ex != nil && len(proxyEnv) != 0 {
+		ex = proxyExecutor{Executor: ex, env: proxyEnv}
 	}
 	if ex != nil || req.RoleModes.Verifier == workflow.RoleModeCommand {
 		req.Workspace, err = filepath.Abs(req.Workspace)
@@ -804,6 +808,21 @@ func (app application) executorBuilder(req workflow.RunRequest, ex executor.Exec
 			return store.RecordStepUsage(req.RunID, stepID, name, mode, ok, usage)
 		},
 	}
+}
+
+// proxyExecutor grants validated proxy settings at launch. The Builder's
+// diagnostic redactor treats policy environment values as credentials.
+type proxyExecutor struct {
+	executor.Executor
+	env map[string]string
+}
+
+func (ex proxyExecutor) Execute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	env := make(map[string]string, len(req.Policy.Env)+len(ex.env))
+	maps.Copy(env, req.Policy.Env)
+	maps.Copy(env, ex.env)
+	req.Policy.Env = env
+	return ex.Executor.Execute(ctx, req)
 }
 
 func runAssemblyInput(flags *flag.FlagSet) (instance.RunAssemblyInput, error) {

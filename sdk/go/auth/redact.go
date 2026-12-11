@@ -57,12 +57,23 @@ func NewRedactorFromEnv(env map[string]string) Redactor {
 	return NewRedactorForValues(secrets)
 }
 
-// NewLaunchRedactor treats every value granted to the adapter via launch_env
-// as sensitive. When provided, authSource supplies additional credential values.
+// NewLaunchRedactor treats launch_env values as sensitive except for validated
+// credential-free proxy settings. It collects all string values from authSource.
 func NewLaunchRedactor(launchEnv map[string]string, authSource string, extra ...string) (Redactor, error) {
-	secrets := append(slices.Collect(maps.Values(launchEnv)), extra...)
+	return NewLaunchRedactorWithOptions(launchEnv, authSource, isolation.SecretExtractOptions{}, extra...)
+}
+
+// NewLaunchRedactorWithOptions applies explicit JSON path exclusions to authSource.
+func NewLaunchRedactorWithOptions(launchEnv map[string]string, authSource string, opts isolation.SecretExtractOptions, extra ...string) (Redactor, error) {
+	secrets := slices.Clone(extra)
+	for name, value := range launchEnv {
+		if isolation.IsProxyEnvName(name) && isolation.ValidateSafeProxyEnvValue(name, value) == nil {
+			continue
+		}
+		secrets = append(secrets, value)
+	}
 	if authSource != "" {
-		values, err := isolation.ExtractSecretValues(authSource)
+		values, err := isolation.ExtractSecretValuesWithOptions(authSource, opts)
 		if err != nil {
 			return Redactor{}, err
 		}

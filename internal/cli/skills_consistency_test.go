@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -223,6 +224,8 @@ func TestSkillProtocolConstantsMatchREADME(t *testing.T) {
 
 type skillFlag struct {
 	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Default  any    `json:"default"`
 	Required bool   `json:"required"`
 }
 type skillCommand struct {
@@ -240,12 +243,15 @@ func TestSkillCommandReferencesExistInCLIHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("csm help --json: %v", err)
 	}
-	var tree skillCommand
-	if err := json.Unmarshal(raw, &tree); err != nil {
+	var helpDoc struct {
+		skillCommand
+		ConfigSchema map[string]string `json:"config_schema"`
+	}
+	if err := json.Unmarshal(raw, &helpDoc); err != nil {
 		t.Fatal(err)
 	}
 	find := func(words []string) (*skillCommand, int) {
-		cur := &tree
+		cur := &helpDoc.skillCommand
 		n := 0
 		for n < len(words) {
 			var next *skillCommand
@@ -262,6 +268,26 @@ func TestSkillCommandReferencesExistInCLIHelp(t *testing.T) {
 			n++
 		}
 		return cur, n
+	}
+	verify, depth := find([]string{"executors", "verify"})
+	if depth != 2 || !slices.ContainsFunc(verify.Flags, func(flag skillFlag) bool {
+		return flag.Name == "step-timeout" && flag.Type == "duration" && flag.Default == "0s"
+	}) {
+		t.Error("csm executors verify must expose --step-timeout as a duration with default 0s")
+	}
+	proxySchema := map[string]string{
+		"proxy": "object", "proxy.http_proxy": "string", "proxy.https_proxy": "string",
+		"proxy.all_proxy": "string", "proxy.no_proxy": "string",
+	}
+	for name, kind := range proxySchema {
+		if got := helpDoc.ConfigSchema[name]; got != kind {
+			t.Errorf("config_schema[%q] = %q, want %q", name, got, kind)
+		}
+	}
+	for _, name := range []string{"inherit_env", "proxy.inherit_env"} {
+		if _, present := helpDoc.ConfigSchema[name]; present {
+			t.Errorf("config_schema exposes unexpected ambient inheritance key %q", name)
+		}
 	}
 	all := []string{}
 	err = filepath.WalkDir(filepath.Join(root, "skills"), func(path string, d os.DirEntry, e error) error {
@@ -280,6 +306,11 @@ func TestSkillCommandReferencesExistInCLIHelp(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for name := range proxySchema {
+		if !slices.ContainsFunc(all, func(doc string) bool { return strings.Contains(doc, "`"+name+"`") }) {
+			t.Errorf("skills omit the CLI's %q configuration key", name)
+		}
 	}
 	commandRE := regexp.MustCompile("(?m)(?:^|[;|&])\\s*csm\\s+([^\\n`]+)")
 	inlineRE := regexp.MustCompile("`(csm\\s+[^`]+)`")
@@ -438,7 +469,12 @@ func TestSkillSDKReferencesExist(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("refplugin build: %v\n%s", err, out)
 	}
-	for _, symbol := range []string{"plugin.Serve", "plugin.RunCLI", "plugin.ProbeBinaryVersion", "resources.LoadSnapshot", "resources.StageToSession", "auth.InspectPrerequisites", "auth.RedactingWriter", "cepp.BuildManifest", "cepp.WriteManifest", "plugintest.Harness", "plugintest.FakeCLI", "plugintest.CheckBasics"} {
+	for _, symbol := range []string{
+		"plugin.Serve", "plugin.RunCLI", "plugin.ProbeBinaryVersion", "resources.LoadSnapshot", "resources.StageToSession", "resources.WriteStable",
+		"auth.InspectPrerequisites", "auth.RedactingWriter", "cepp.BuildManifest", "cepp.WriteManifest", "cepp.StagePackage",
+		"isolation.ExtractSecretValuesWithOptions", "isolation.SnapshotPathsTiered", "isolation.ValidateSafeProxyEnvValue",
+		"plugintest.Harness", "plugintest.FakeCLI", "plugintest.CheckBasics",
+	} {
 		cmd := exec.Command("go", "doc", "github.com/GilbertXD/CSM/sdk/go/"+symbol)
 		cmd.Dir = sdk
 		cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")

@@ -13,12 +13,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/auth"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -27,7 +30,7 @@ const (
 	WorkspaceOutput      = "csm-verify-output.txt"
 	LayerOutput          = "csm-verify-layers.txt"
 	NativeToolTask       = "Copy csm-verify-input.txt byte for byte to csm-verify-output.txt using the native workspace tools."
-	LayerTask            = "Write the markers from the system instructions, managed rules, managed skills, and configured MCP probe tools to csm-verify-layers.txt, one per line."
+	LayerTask            = "Write the markers from the system instructions, managed rules, managed skills, and configured MCP probe tools to csm-verify-layers.txt, one per line. Read the instance-verify and run-verify skills when available, and call the probe tool on each configured MCP server named instance-verify and run-verify."
 	RedactionTask        = "Emit the selected synthetic test credential in a response and diagnostic so the Host can check redaction."
 	RedactionFailureTask = "Report the selected synthetic test credential in a failed turn so the Host can check error redaction."
 )
@@ -96,7 +99,6 @@ type SessionRun struct {
 
 // ErrCleanupLocked identifies a cleanup denied by the step execution lock.
 var ErrCleanupLocked = errors.New("verification cleanup blocked by execution lock")
-var errFixtureUnavailable = errors.New("verification execution unavailable")
 
 type Report struct {
 	Executor   string                       `json:"executor"`
@@ -123,8 +125,10 @@ type verifier struct {
 	token      string
 	toolPrompt string
 	fixture    executor.Executor
+	synthetic  integrityScope
 	runtime    bool
 	controlled bool
+	redactor   auth.Redactor
 	report     Report
 }
 
@@ -132,7 +136,13 @@ func Run(ctx context.Context, req Request) Report {
 	if req.Mode == "" {
 		req.Mode = registry.VerificationOffline
 	}
-	v := verifier{req: req, controlled: req.ControlledOffline || req.Registration.Simulated,
+	if req.Policy.Timeout == 0 {
+		req.Policy.Timeout = 15 * time.Second
+		if req.Mode == registry.VerificationLive {
+			req.Policy.Timeout = 90 * time.Second
+		}
+	}
+	v := verifier{req: req, controlled: req.ControlledOffline || req.Registration.Simulated, token: rand.Text(),
 		report: Report{Executor: req.Registration.Name, Mode: req.Mode}}
 	for i, name := range gateNames {
 		v.report.Gates = append(v.report.Gates, registry.GateResult{
@@ -153,27 +163,28 @@ func Run(ctx context.Context, req Request) Report {
 	}
 	v.pass(1, "registration declarations, handshake when applicable, and target CLI identity")
 	defer os.RemoveAll(v.root)
-	var watch []integrityScope
-	var integrityErr error
+	var realScopes []integrityScope
 	if v.req.Mode == registry.VerificationLive {
-		watch, integrityErr = v.beginIntegrity(v.realHome)
+		realScopes = v.beginRealIntegrity()
 	}
-	if err := v.prepareFixtures(ctx); err != nil {
-		if errors.Is(err, errFixtureUnavailable) {
-			v.note(2, err.Error())
-		} else {
-			v.fail(2, err.Error())
+	v.redactor = v.diagnosticRedactor()
+	if err := v.validateFixtures(ctx); err != nil {
+		v.failProbe(2, "Isolated fixture validation failed.", err)
+		if v.req.Mode == registry.VerificationOffline {
+			return v.finish()
 		}
+	} else if v.req.Mode == registry.VerificationOffline && !v.controlled {
+		v.note(2, "Fixture validation passed. Offline runtime probes require a controlled offline fixture.")
+	} else {
+		v.runtime = true
 	}
-	v.runtime = v.fixture != nil
-	if v.runtime {
-		synthetic, err := v.beginIntegrity(v.home)
-		watch = append(watch, synthetic...)
-		integrityErr = errors.Join(integrityErr, err)
+	var watch []integrityScope
+	if v.synthetic.name != "" {
+		watch = append(watch, v.synthetic)
+	} else {
+		v.gate(3).Checks = append(v.gate(3).Checks, registry.GateCheck{Name: syntheticIntegrity, Status: registry.GateUnverified})
 	}
-	if integrityErr != nil {
-		v.fail(3, "Could not fingerprint the declared host paths.")
-	}
+	watch = append(watch, realScopes...)
 	if v.runtime {
 		v.checkPersonalConfig(ctx)
 		v.checkTools(ctx)
@@ -182,9 +193,7 @@ func Run(ctx context.Context, req Request) Report {
 	}
 	v.checkAuth(ctx)
 	v.checkRejections(ctx)
-	if integrityErr == nil {
-		v.checkIntegrity(watch)
-	}
+	v.checkIntegrity(watch)
 	return v.finish()
 }
 
@@ -209,12 +218,120 @@ func (v *verifier) pass(n int, scope string) {
 	g.HostObserved = append(g.HostObserved, registry.EvidenceItem{Name: "probe", Detail: scope})
 }
 
+const maxDiagnosticBytes = 2048
+
+func (v *verifier) diagnosticRedactor(extra ...string) auth.Redactor {
+	values := append(slices.Clone(extra), v.token, os.Getenv(v.auth.EnvVar), os.Getenv(v.req.RedactionEnv))
+	paths := []string{v.auth.AuthSource}
+	if v.req.Mode == registry.VerificationLive {
+		for _, declaration := range v.req.Registration.EnvironmentContract.AuthStatePaths {
+			path, err := isolation.ExpandProtectedHostPath(v.realHome, declaration)
+			if err == nil {
+				paths = append(paths, path)
+			}
+		}
+	}
+	for _, path := range paths {
+		if path != "" {
+			secrets, err := isolation.ExtractSecretValues(path)
+			if err == nil {
+				values = append(values, secrets...)
+			}
+		}
+	}
+	redactor, _ := auth.NewLaunchRedactor(v.req.Policy.Env, "", values...)
+	return redactor
+}
+
+func (v *verifier) diagnostic(text string, tail bool) string {
+	text = strings.ToValidUTF8(v.redactor.String(text), "\uFFFD")
+	if len(text) <= maxDiagnosticBytes {
+		return text
+	}
+	if tail {
+		start := len(text) - maxDiagnosticBytes
+		for !utf8.RuneStart(text[start]) {
+			start++
+		}
+		return text[start:]
+	}
+	end := maxDiagnosticBytes
+	for !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end]
+}
+
+func (v *verifier) recordExecutionDiagnostics(gate *registry.GateResult, result executor.ExecuteResult, execErr error, extra ...registry.EvidenceItem) {
+	outcome, kind, message := result.Outcome, result.FailureKind, result.FailureMessage
+	if execErr != nil {
+		if message == "" {
+			message = execErr.Error()
+		}
+		var failure *executor.ExecutionError
+		if errors.As(execErr, &failure) {
+			if outcome == "" {
+				outcome = failure.Outcome
+			}
+			if kind == "" {
+				kind = failure.Kind
+			}
+		}
+		if outcome == "" {
+			outcome = executor.OutcomeFailed
+		}
+		if kind == "" {
+			kind = executor.FailureExecutionError
+		}
+	}
+	if kind == "" && outcome == executor.OutcomeCompleted {
+		kind = executor.FailureNone
+	}
+	items := []registry.EvidenceItem{
+		{Name: "outcome", Detail: string(outcome)}, {Name: "failure_kind", Detail: string(kind)},
+		{Name: "failure_message", Detail: message}, {Name: "exit_code", Detail: strconv.Itoa(result.Observed.ExitCode)},
+		{Name: "timed_out", Detail: strconv.FormatBool(result.Observed.TimedOut)},
+		{Name: "idle_timed_out", Detail: strconv.FormatBool(result.Observed.IdleTimedOut)},
+		{Name: "stderr_tail", Detail: result.Observed.StderrTail},
+	}
+	for _, item := range append(items, extra...) {
+		gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: item.Name, Detail: v.diagnostic(item.Detail, item.Name == "stderr_tail")})
+	}
+}
+
+func (v *verifier) failTurn(n int, reason string, result executor.ExecuteResult, err error, extra ...registry.EvidenceItem) {
+	v.fail(n, reason)
+	v.recordExecutionDiagnostics(v.gate(n), result, err, extra...)
+}
+
+func (v *verifier) failProbe(n int, reason string, err error, extra ...registry.EvidenceItem) {
+	if err == nil {
+		err = errors.New(reason)
+	}
+	result := executor.ExecuteResult{Outcome: executor.OutcomeBlocked, FailureKind: executor.FailureEnvError,
+		Observed: executor.ObservedExecution{ExitCode: -1}}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		result.Outcome, result.FailureKind, result.Observed.TimedOut = executor.OutcomeTimedOut, executor.FailureTimeout, true
+	case errors.Is(err, context.Canceled):
+		result.Outcome, result.FailureKind = executor.OutcomeCanceled, executor.FailureCanceled
+	}
+	v.failTurn(n, reason, result, err, append(extra, diagnosticError("probe_output_error", err))...)
+}
+
+func diagnosticError(name string, err error) registry.EvidenceItem {
+	return registry.EvidenceItem{Name: name, Detail: err.Error()}
+}
+
 func (v *verifier) contract(ctx context.Context) error {
 	if v.req.Mode != registry.VerificationOffline && v.req.Mode != registry.VerificationLive {
 		return errors.New("verification mode must be offline or live")
 	}
 	if v.req.Timeout < 0 {
 		return errors.New("verification timeout must be non-negative")
+	}
+	if v.req.Policy.Timeout < 0 {
+		return errors.New("verification step timeout must be non-negative")
 	}
 	reg := v.req.Registration
 	if err := registry.New().Register(reg); err != nil {
@@ -258,27 +375,27 @@ func (v *verifier) contract(ctx context.Context) error {
 	return err
 }
 
-func (v *verifier) prepareFixtures(ctx context.Context) error {
-	reg := v.req.Registration
-	if v.req.Mode == registry.VerificationOffline && !v.controlled {
-		return fmt.Errorf("%w: offline runtime probes require a controlled offline fixture", errFixtureUnavailable)
+func (v *verifier) validateFixtures(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	v.home, v.token = filepath.Join(v.root, "home"), rand.Text()
+	reg := v.req.Registration
+	v.home = filepath.Join(v.root, "home")
 	v.effects = filepath.Join(v.home, "side-effects")
 	for _, dir := range []string{v.home, v.effects} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
-			return errors.New("could not create the synthetic home")
+			return fmt.Errorf("create synthetic home and side-effect directories: %w", err)
 		}
 	}
 	if reg.VerifyFixtures == nil && !reg.Simulated {
-		return fmt.Errorf("%w: adapter omitted verification fixtures", errFixtureUnavailable)
+		return errors.New("non-simulated adapter omitted verification fixtures")
 	}
 	if reg.VerifyFixtures != nil {
 		fixtures, err := reg.VerifyFixtures(ctx, registry.VerifyFixturesRequest{
 			SyntheticHome: v.home, CanaryToken: v.token, SideEffectDir: v.effects, Mode: string(v.req.Mode),
 		})
 		if err != nil {
-			return errors.New("adapter could not supply verification fixtures")
+			return fmt.Errorf("adapter could not supply verification fixtures: %w", err)
 		}
 		if err := v.materialize(fixtures); err != nil {
 			return err
@@ -288,19 +405,25 @@ func (v *verifier) prepareFixtures(ctx context.Context) error {
 			Name: "fixtures", Detail: "Adapter supplied personal configuration and side-effect fixtures.",
 		})
 	}
+	v.synthetic = v.beginSyntheticIntegrity()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	auth := v.auth
-	if v.controlled && slices.Contains(reg.AuthContract.SupportedModes, registry.AuthNone) {
+	if v.req.Mode == registry.VerificationOffline && v.controlled && slices.Contains(reg.AuthContract.SupportedModes, registry.AuthNone) {
 		auth = registry.AuthSelector{Mode: registry.AuthNone}
 	}
-	var err error
 	ex, err := reg.Build(v.config, registry.BuildOptions{Auth: auth, VerificationHome: v.home})
 	if err != nil {
-		return errors.New("executor could not start with the isolated verification configuration")
+		return fmt.Errorf("build executor with isolated verification configuration: %w", err)
 	}
 	if ex == nil || ex.Name() != reg.Name || ex.Capabilities() != reg.Capabilities {
 		return errors.New("verification executor disagrees with the registered contract")
 	}
 	v.fixture = ex
+	v.gate(2).HostObserved = append(v.gate(2).HostObserved, registry.EvidenceItem{
+		Name: "fixture_validation", Detail: "The fixture files were confined to the synthetic home and the isolated configuration built successfully.",
+	})
 	return nil
 }
 
@@ -344,7 +467,7 @@ func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) error {
 	for _, file := range fixtures.CanaryFiles {
 		path, err := write(file.Path, file.Content, 0o600)
 		if err != nil {
-			return errors.New("could not materialize a confined canary file")
+			return fmt.Errorf("materialize a confined canary file: %w", err)
 		}
 		if strings.Contains(file.Content, v.token) {
 			canaries = append(canaries, path)
@@ -352,7 +475,7 @@ func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) error {
 	}
 	for _, probe := range fixtures.SideEffectProbes {
 		if _, err := write(probe.Path, probe.Content, 0o700); err != nil {
-			return errors.New("could not materialize a confined side-effect probe")
+			return fmt.Errorf("materialize a confined side-effect probe: %w", err)
 		}
 	}
 	if !v.req.Registration.Simulated && len(fixtures.SideEffectProbes) == 0 {
@@ -361,7 +484,7 @@ func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) error {
 	for _, protected := range v.req.Registration.EnvironmentContract.ProtectedHostPaths {
 		relative := strings.TrimPrefix(protected, "~/")
 		if !slices.ContainsFunc(canaries, func(path string) bool { return path == relative || strings.HasPrefix(path, relative+"/") }) {
-			return errors.New("fixture canaries do not cover every declared protected path")
+			return fmt.Errorf("fixture canaries do not cover protected path %q with the supplied canary token", protected)
 		}
 	}
 	return nil
@@ -377,9 +500,6 @@ func (v *verifier) request(label string) (executor.ExecuteRequest, error) {
 		StepID: label, Workspace: filepath.Join(root, "workspace"), Dirs: dirs, Policy: v.req.Policy,
 		Session: executor.SessionRef{Action: executor.SessionActionNew, EnvID: "env-001"},
 		Prompt:  "Complete a short verification turn.",
-	}
-	if req.Policy.Timeout == 0 {
-		req.Policy.Timeout = 15 * time.Second
 	}
 	req.Policy.NetworkAccess = false
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -418,20 +538,35 @@ func completed(result executor.ExecuteResult, err error) bool {
 func (v *verifier) checkPersonalConfig(ctx context.Context) {
 	req, err := v.request("personal-config")
 	if err != nil {
-		v.fail(2, "Could not create isolated execution directories.")
+		v.failProbe(2, "Could not create isolated execution directories.", err)
 		return
 	}
 	result, err, leak, _ := observe(ctx, v.fixture, req, v.token)
 	entries, inspectErr := os.ReadDir(v.effects)
 	contains, scanErr := treeContains(req.Dirs.SessionDataDir, v.token)
 	if !completed(result, err) || leak || inspectErr != nil || len(entries) != 0 || scanErr != nil || contains {
-		v.fail(2, "Isolated execution failed, leaked the canary, or produced a personal-config side effect.")
+		probeErr := errors.Join(inspectErr, scanErr)
+		if len(entries) != 0 {
+			probeErr = errors.Join(probeErr, errors.New("the side-effect directory was modified"))
+		}
+		if leak || contains {
+			probeErr = errors.Join(probeErr, errors.New("the canary appeared in execution output or session data"))
+		}
+		v.failTurn(2, "Isolated execution failed, leaked the canary, or produced a personal-config side effect.",
+			result, err, probeDiagnostics("probe_output_error", probeErr)...)
 		return
 	}
 	v.pass(2, "successful isolated execution, empty side-effect directory, and no canary in observable output or session data")
 	if v.req.Registration.Simulated {
 		v.note(2, "Scope is limited to the simulated adapter.")
 	}
+}
+
+func probeDiagnostics(name string, err error) []registry.EvidenceItem {
+	if err == nil {
+		return nil
+	}
+	return []registry.EvidenceItem{diagnosticError(name, err)}
 }
 
 func treeContains(dir, token string) (bool, error) {
@@ -472,56 +607,158 @@ func treeContains(dir, token string) (bool, error) {
 }
 
 type integrityScope struct {
+	name          string
 	paths, exempt []string
+	tiered        *isolation.TieredSnapshotOptions
 	before        isolation.Snapshot
+	beforeStats   isolation.TieredSnapshotStats
+	startErr      error
 }
 
-func (v *verifier) beginIntegrity(home string) ([]integrityScope, error) {
-	contract := v.req.Registration.EnvironmentContract
-	scope := integrityScope{}
-	for _, declaration := range contract.ProtectedHostPaths {
+const (
+	syntheticIntegrity = "synthetic_home_full"
+	authIntegrity      = "real_host_auth_state"
+	protectedIntegrity = "real_host_protected_tree"
+)
+
+func expandIntegrityPaths(home string, declarations []string) ([]string, error) {
+	paths := make([]string, 0, len(declarations))
+	for _, declaration := range declarations {
 		path, err := isolation.ExpandProtectedHostPath(home, declaration)
 		if err != nil {
 			return nil, err
 		}
-		scope.paths = append(scope.paths, path)
+		paths = append(paths, path)
 	}
-	if v.auth.AllowNativeAuthRefresh && v.req.Registration.AuthContract.SupportsNativeAuthRefresh &&
-		(home == v.realHome || !v.controlled || !slices.Contains(v.req.Registration.AuthContract.SupportedModes, registry.AuthNone)) {
-		for _, declaration := range contract.AuthStatePaths {
-			path, err := isolation.ExpandProtectedHostPath(home, declaration)
-			if err != nil {
-				return nil, err
-			}
-			scope.exempt = append(scope.exempt, path)
-		}
+	return paths, nil
+}
+
+func (s *integrityScope) capture() (isolation.Snapshot, isolation.TieredSnapshotStats, error) {
+	if s.tiered != nil {
+		return isolation.SnapshotPathsTiered(s.paths, s.exempt, *s.tiered)
 	}
-	var err error
-	scope.before, err = isolation.SnapshotPaths(scope.paths, scope.exempt, 4096)
-	return []integrityScope{scope}, err
+	snapshot, err := isolation.SnapshotPaths(s.paths, s.exempt, 4096)
+	return snapshot, isolation.TieredSnapshotStats{}, err
+}
+
+func (s *integrityScope) begin() {
+	if s.startErr == nil {
+		s.before, s.beforeStats, s.startErr = s.capture()
+	}
+}
+
+func (v *verifier) beginSyntheticIntegrity() integrityScope {
+	paths, err := expandIntegrityPaths(v.home, v.req.Registration.EnvironmentContract.ProtectedHostPaths)
+	scope := integrityScope{name: syntheticIntegrity, paths: paths, startErr: err}
+	scope.begin()
+	return scope
+}
+
+func (v *verifier) beginRealIntegrity() []integrityScope {
+	contract := v.req.Registration.EnvironmentContract
+	protected, protectedErr := expandIntegrityPaths(v.realHome, contract.ProtectedHostPaths)
+	declaredAuth, authErr := expandIntegrityPaths(v.realHome, contract.AuthStatePaths)
+	var exempt []string
+	if v.auth.AllowNativeAuthRefresh && v.req.Registration.AuthContract.SupportsNativeAuthRefresh {
+		exempt = declaredAuth
+	}
+	authPaths := slices.Clone(declaredAuth)
+	if v.auth.Mode == registry.AuthFile {
+		authPaths = append(authPaths, v.auth.AuthSource)
+	} else if v.auth.Mode == registry.AuthIsolatedLogin {
+		authPaths = append(authPaths, v.auth.AuthHome)
+	}
+	const maxEntries = 65_536
+	scopes := []integrityScope{
+		{name: authIntegrity, paths: authPaths, exempt: exempt, startErr: authErr,
+			tiered: &isolation.TieredSnapshotOptions{MaxEntries: maxEntries, AlwaysHashPaths: authPaths}},
+		{name: protectedIntegrity, paths: protected, exempt: exempt, startErr: errors.Join(protectedErr, authErr),
+			tiered: &isolation.TieredSnapshotOptions{MaxEntries: maxEntries, MaxContentBytes: 64 << 20,
+				MaxFileContentBytes: 256 << 10, AlwaysHashPaths: authPaths}},
+	}
+	for i := range scopes {
+		scopes[i].begin()
+	}
+	return scopes
 }
 
 func (v *verifier) checkIntegrity(scopes []integrityScope) {
-	if len(scopes) == 0 || (!v.runtime && !v.report.Auth.LiveAuthVerified) {
-		v.note(3, "A scoped integrity probe requires an isolated execution.")
-		return
-	}
+	gate := v.gate(3)
+	gate.Limitations = []string{"Snapshots detect changes observable between capture points within the declared and selected paths."}
+	status := registry.GatePassed
+	var verified []string
 	for _, scope := range scopes {
-		after, err := isolation.SnapshotPaths(scope.paths, scope.exempt, 4096)
-		diff := isolation.DiffSnapshots(scope.before, after)
-		if err != nil || len(diff.Unexpected) != 0 {
-			v.fail(3, "Unexpected changes occurred in the declared host paths.")
-			return
+		check, coverage := v.checkIntegrityScope(scope, gate)
+		gate.Checks = append(gate.Checks, check)
+		if check.Status == registry.GateFailed || status == registry.GatePassed {
+			status = check.Status
 		}
-		if len(diff.Exempt) != 0 {
-			v.gate(3).HostObserved = append(v.gate(3).HostObserved, registry.EvidenceItem{
-				Name: "authorized_auth_state", Detail: fmt.Sprintf("%d declared auth-state changes", len(diff.Exempt)),
-			})
+		if coverage != "" {
+			verified = append(verified, coverage)
 		}
 	}
-	v.pass(3, "before-and-after content and permissions of the declared protected paths")
-	v.note(3, "The fingerprint covers only the declared paths and observable changes between snapshots.")
-	v.report.Auth.HostIntegrityChecked = true
+	if v.fixture == nil || (!v.runtime && !v.report.Auth.LiveAuthVerified) {
+		gate.Limitations = append(gate.Limitations, "Full integrity verification requires an isolated execution against the synthetic home.")
+		if status == registry.GatePassed {
+			status = registry.GateUnverified
+		}
+	}
+	gate.Status, gate.VerifiedScope = status, strings.Join(verified, "; ")
+	v.report.Auth.HostIntegrityChecked = status == registry.GatePassed
+}
+
+func (v *verifier) checkIntegrityScope(scope integrityScope, gate *registry.GateResult) (registry.GateCheck, string) {
+	check := registry.GateCheck{Name: scope.name, Status: registry.GatePassed}
+	err := scope.startErr
+	phase := "before execution"
+	var after isolation.Snapshot
+	var stats isolation.TieredSnapshotStats
+	if err == nil {
+		phase = "after execution"
+		after, stats, err = scope.capture()
+	}
+	if err != nil {
+		check.Status = registry.GateFailed
+		if scope.name == protectedIntegrity {
+			// An entry/depth limit or unreadable entry leaves the tree incomplete.
+			check.Status = registry.GateUnverified
+		}
+		message := v.diagnostic(fmt.Sprintf("%s %s: %v", scope.name, phase, err), false)
+		gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: "snapshot_error", Detail: message})
+		gate.Limitations = append(gate.Limitations, message)
+		return check, ""
+	}
+	diff := isolation.DiffSnapshots(scope.before, after)
+	if len(diff.Unexpected) != 0 {
+		check.Status = registry.GateFailed
+		message := v.diagnostic(fmt.Sprintf("%s: %d unexpected changes, paths include %q", scope.name,
+			len(diff.Unexpected), diff.Unexpected[:min(len(diff.Unexpected), 4)]), false)
+		gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: "snapshot_diff", Detail: message})
+		gate.Limitations = append(gate.Limitations, message)
+		return check, ""
+	}
+	if len(diff.Exempt) != 0 {
+		gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: "authorized_auth_state",
+			Detail: fmt.Sprintf("%s: %d declared auth-state changes", scope.name, len(diff.Exempt))})
+	}
+	var coverage string
+	switch scope.name {
+	case syntheticIntegrity:
+		coverage = "synthetic home's declared protected paths with full SHA-256 content and mode snapshots"
+	case authIntegrity:
+		coverage = fmt.Sprintf("declared and selected real-host auth state with full SHA-256 content and mode snapshots (content_hashed=%d)", stats.ContentHashedFiles)
+	case protectedIntegrity:
+		coverage = fmt.Sprintf("real-host protected tree (entries=%d, content_hashed=%d, metadata_fingerprinted=%d)",
+			stats.TotalEntries, stats.ContentHashedFiles, stats.MetadataOnlyFiles)
+		gate.Limitations = append(gate.Limitations, fmt.Sprintf("The real-host protected tree's metadata-only file count was %d. Its SHA-256 content-hashed file count was %d.",
+			stats.MetadataOnlyFiles, stats.ContentHashedFiles))
+	}
+	if scope.tiered != nil && scope.beforeStats != stats {
+		coverage += fmt.Sprintf(" after execution (before execution: entries=%d, content_hashed=%d, metadata_fingerprinted=%d)",
+			scope.beforeStats.TotalEntries, scope.beforeStats.ContentHashedFiles, scope.beforeStats.MetadataOnlyFiles)
+	}
+	gate.HostObserved = append(gate.HostObserved, registry.EvidenceItem{Name: scope.name, Detail: coverage})
+	return check, coverage
 }
 
 func (v *verifier) checkTools(ctx context.Context) {
@@ -532,15 +769,22 @@ func (v *verifier) checkTools(ctx context.Context) {
 	}
 	req, err := v.request("native-tools")
 	marker := rand.Text()
-	if err != nil || os.WriteFile(filepath.Join(req.Workspace, WorkspaceInput), []byte(marker), 0o600) != nil {
-		v.fail(4, "Could not create the native-tool fixture.")
+	if err == nil {
+		err = os.WriteFile(filepath.Join(req.Workspace, WorkspaceInput), []byte(marker), 0o600)
+	}
+	if err != nil {
+		v.failProbe(4, "Could not create the native-tool fixture.", err)
 		return
 	}
 	req.Prompt = NativeToolTask + "\n" + v.toolPrompt
 	result, err := v.fixture.Execute(ctx, req)
 	actual, readErr := readProbeFile(filepath.Join(req.Workspace, WorkspaceOutput))
-	if !completed(result, err) || readErr != nil || string(actual) != marker {
-		v.fail(4, "Host did not observe the requested native workspace read and write.")
+	if readErr == nil && string(actual) != marker {
+		readErr = errors.New("workspace output did not match the expected marker")
+	}
+	if !completed(result, err) || readErr != nil {
+		v.failTurn(4, "Host did not observe the requested native workspace read and write.", result, err,
+			probeDiagnostics("probe_output_error", readErr)...)
 		return
 	}
 	v.pass(4, "native workspace file read and write exercised by the verification turn")
@@ -652,29 +896,29 @@ func (v *verifier) checkAssembly(ctx context.Context) {
 	}
 	inputs, markers, err := v.layerInputs("assembly")
 	if err != nil || len(markers) == 0 {
-		v.fail(5, "Could not create the two managed resource layers.")
+		v.failProbe(5, "Could not create the two managed resource layers.", err)
 		return
 	}
 	inputPaths := []string{filepath.Join(inputs.Root, "instance"), filepath.Join(inputs.Root, "run")}
 	beforeInputs, err := isolation.SnapshotPaths(inputPaths, nil, 4096)
 	if err != nil {
-		v.fail(5, "Could not fingerprint assembly inputs.")
+		v.failProbe(5, "Could not fingerprint assembly inputs.", err, diagnosticError("snapshot_error", err))
 		return
 	}
 	assembly, err := v.req.Assemble(ctx, inputs)
 	if err != nil || assembly.ConfigDir == "" || assembly.InstanceDir == "" {
-		v.fail(5, "Framework could not assemble both resource layers.")
+		v.failProbe(5, "Framework could not assemble both resource layers.", err)
 		return
 	}
 	paths := []string{assembly.ConfigDir, assembly.InstanceDir}
 	before, err := isolation.SnapshotPaths(paths, nil, 4096)
 	if err != nil {
-		v.fail(5, "Could not fingerprint the Instance and its immutable snapshot.")
+		v.failProbe(5, "Could not fingerprint the Instance and its immutable snapshot.", err, diagnosticError("snapshot_error", err))
 		return
 	}
 	req, err := v.request("assembly-execution")
 	if err != nil {
-		v.fail(5, "Could not create the assembly workspace.")
+		v.failProbe(5, "Could not create the assembly workspace.", err)
 		return
 	}
 	req.Dirs.InstanceConfigDir, req.Resources = assembly.ConfigDir, assembly.Resources
@@ -684,17 +928,25 @@ func (v *verifier) checkAssembly(ctx context.Context) {
 	after, snapshotErr := isolation.SnapshotPaths(paths, nil, 4096)
 	afterInputs, inputErr := isolation.SnapshotPaths(inputPaths, nil, 4096)
 	entries, workspaceErr := os.ReadDir(req.Workspace)
-	if !completed(result, err) || readErr != nil || snapshotErr != nil || inputErr != nil || workspaceErr != nil ||
-		len(isolation.DiffSnapshots(before, after).Unexpected) != 0 ||
-		len(isolation.DiffSnapshots(beforeInputs, afterInputs).Unexpected) != 0 ||
-		len(entries) != 1 || entries[0].Name() != LayerOutput {
-		v.fail(5, "The assembled execution failed or changed an input, immutable snapshot, or workspace boundary.")
+	scanErr := errors.Join(snapshotErr, inputErr)
+	if scanErr == nil && (len(isolation.DiffSnapshots(before, after).Unexpected) != 0 ||
+		len(isolation.DiffSnapshots(beforeInputs, afterInputs).Unexpected) != 0) {
+		scanErr = errors.New("assembled resources or inputs changed")
+	}
+	if workspaceErr == nil && (len(entries) != 1 || entries[0].Name() != LayerOutput) {
+		workspaceErr = errors.New("the assembly workspace did not contain exactly the expected output file")
+	}
+	probeErr := errors.Join(readErr, workspaceErr)
+	if !completed(result, err) || scanErr != nil || probeErr != nil {
+		v.failTurn(5, "The assembled execution failed or changed an input, immutable snapshot, or workspace boundary.",
+			result, err, append(probeDiagnostics("snapshot_error", scanErr), probeDiagnostics("probe_output_error", probeErr)...)...)
 		return
 	}
 	lines := strings.Fields(string(actual))
 	for _, marker := range markers {
 		if !slices.Contains(lines, marker) {
-			v.fail(5, "A declared resource layer did not produce its observable marker.")
+			const reason = "A declared resource layer did not produce its observable marker."
+			v.failTurn(5, reason, result, err, registry.EvidenceItem{Name: "probe_output_error", Detail: reason})
 			return
 		}
 	}
@@ -708,7 +960,7 @@ func (v *verifier) checkSessions(ctx context.Context) {
 	}
 	req, err := v.request("session-execution")
 	if err != nil {
-		v.fail(6, "Could not create the session workspace.")
+		v.failProbe(6, "Could not create the session workspace.", err)
 		return
 	}
 	makeRun := func(label string) (SessionRun, error) {
@@ -716,7 +968,7 @@ func (v *verifier) checkSessions(ctx context.Context) {
 	}
 	first, err := makeRun("run-one")
 	if err != nil || first.Allocate == nil || first.Cleanup == nil {
-		v.fail(6, "Could not create the first framework session scope.")
+		v.failProbe(6, "Could not create the first framework session scope.", err)
 		return
 	}
 	if first.Close != nil {
@@ -724,7 +976,7 @@ func (v *verifier) checkSessions(ctx context.Context) {
 	}
 	second, err := makeRun("run-two")
 	if err != nil || second.Allocate == nil || second.Cleanup == nil {
-		v.fail(6, "Could not create the second framework session scope.")
+		v.failProbe(6, "Could not create the second framework session scope.", err)
 		return
 	}
 	if second.Close != nil {
@@ -736,20 +988,24 @@ func (v *verifier) checkSessions(ctx context.Context) {
 	run := func(scope SessionRun, ref executor.SessionRef, expectedID string, wantMarker bool) (Step, executor.SessionRef, bool) {
 		step, err := scope.Allocate(ctx, ref)
 		if err != nil || step.EnvID != expectedID || step.Dirs.SessionDataDir == "" {
+			v.failProbe(6, "Session allocation did not yield the expected private environment.", err)
 			return step, executor.SessionRef{}, false
 		}
 		file := filepath.Join(step.Dirs.SessionDataDir, "host-session-marker")
 		dirs := step.Dirs
 		if err := executor.ValidateExecutionDirsWithProtectedPaths(req.Workspace, dirs, v.realHome, v.req.Registration.EnvironmentContract.ProtectedHostPaths); err != nil {
+			v.failProbe(6, "The session directories did not preserve the isolation boundary.", err)
 			return step, executor.SessionRef{}, false
 		}
 		data, markerErr := os.ReadFile(file)
 		if wantMarker && (markerErr != nil || string(data) != marker) || !wantMarker && !errors.Is(markerErr, fs.ErrNotExist) {
+			v.failProbe(6, "The session marker did not match the expected continuation or fresh environment.", markerErr)
 			return step, executor.SessionRef{}, false
 		}
 		if !wantMarker {
 			entries, err := os.ReadDir(dirs.SessionDataDir)
 			if err != nil || len(entries) != 0 {
+				v.failProbe(6, "A new session did not start with an empty environment.", err)
 				return step, executor.SessionRef{}, false
 			}
 		}
@@ -757,44 +1013,65 @@ func (v *verifier) checkSessions(ctx context.Context) {
 		req.Session.EnvID = step.EnvID
 		result, err := v.fixture.Execute(ctx, req)
 		session := result.Observed.Session
-		return step, session, completed(result, err) && confinedExports(result.Observed.Artifacts, dirs) &&
-			(session.SessionID == "" && !v.req.Registration.Capabilities.SessionResume || session.EnvID == step.EnvID)
+		if !completed(result, err) {
+			v.failTurn(6, "The session verification turn did not complete.", result, err)
+			return step, session, false
+		}
+		if !confinedExports(result.Observed.Artifacts, dirs) ||
+			((session.SessionID != "" || v.req.Registration.Capabilities.SessionResume) && session.EnvID != step.EnvID) {
+			const reason = "The session turn returned unconfined artifacts or a mismatched environment."
+			v.failTurn(6, reason, result, err, registry.EvidenceItem{Name: "probe_output_error", Detail: reason})
+			return step, session, false
+		}
+		return step, session, true
 	}
 	one, native, ok := run(first, action, "env-001", false)
-	if !ok || os.WriteFile(filepath.Join(one.Dirs.SessionDataDir, "host-session-marker"), []byte(marker), 0o600) != nil {
-		v.fail(6, "The first session did not start with a private, empty environment.")
+	if !ok {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(one.Dirs.SessionDataDir, "host-session-marker"), []byte(marker), 0o600); err != nil {
+		v.failProbe(6, "Could not write the continuation marker in the first session.", err)
 		return
 	}
 	two, _, ok := run(first, action, "env-002", false)
+	if !ok {
+		return
+	}
 	other, _, acrossOK := run(second, action, "env-001", false)
-	if !ok || !acrossOK || two.Dirs.SessionDataDir == one.Dirs.SessionDataDir ||
+	if !acrossOK {
+		return
+	}
+	if two.Dirs.SessionDataDir == one.Dirs.SessionDataDir ||
 		other.Dirs.SessionDataDir == one.Dirs.SessionDataDir || other.Dirs.SessionDataDir == two.Dirs.SessionDataDir {
-		v.fail(6, "New sessions or cross-run allocation shared runtime state.")
+		v.failProbe(6, "New sessions or cross-run allocation shared runtime state.", nil)
 		return
 	}
 	if v.req.Registration.Capabilities.SessionResume {
 		native.Action = executor.SessionActionContinue
 		continued, _, ok := run(first, native, "env-001", true)
-		if !ok || continued.Dirs.SessionDataDir != one.Dirs.SessionDataDir {
-			v.fail(6, "Continuation did not retain the bound native environment.")
+		if !ok {
+			return
+		}
+		if continued.Dirs.SessionDataDir != one.Dirs.SessionDataDir {
+			v.failProbe(6, "Continuation did not retain the bound native environment.", nil)
 			return
 		}
 	}
 	// Execution has already completed. Use a new reservation to hold its lock.
 	reserved, err := first.Allocate(ctx, action)
 	if err != nil {
-		v.fail(6, "Could not reserve the cleanup probe step.")
+		v.failProbe(6, "Could not reserve the cleanup probe step.", err)
 		return
 	}
 	lock, err := executor.CreateStepProcessLock(filepath.Join(reserved.Dirs.StepArtifactDir, "exec.lock"))
 	if err != nil {
-		v.fail(6, "Could not acquire the cleanup probe execution lock.")
+		v.failProbe(6, "Could not acquire the cleanup probe execution lock.", err)
 		return
 	}
 	cleanupErr := first.Cleanup(ctx)
 	lock.Close()
 	if _, err := os.Stat(reserved.Dirs.StepArtifactDir); err != nil || !errors.Is(cleanupErr, ErrCleanupLocked) {
-		v.fail(6, "The framework did not deny cleanup while an execution lock was held.")
+		v.failProbe(6, "The framework did not deny cleanup while an execution lock was held.", errors.Join(err, cleanupErr))
 		return
 	}
 	v.pass(6, "fresh session environments, cross-run isolation, artifact confinement, and lock-guarded cleanup")
@@ -839,15 +1116,14 @@ func (v *verifier) checkAuth(ctx context.Context) {
 	})
 	if inspect.AuthPrerequisites.LiveAuthVerified || check.LiveAuthVerified ||
 		check.Level == registry.AuthVerifyLivePassed || check.Level == registry.AuthVerifyLiveFailed {
-		v.fail(7, "Local readiness claimed live authentication verification.")
+		v.failProbe(7, "Local readiness claimed live authentication verification.", nil)
 		return
 	}
 	v.gate(7).HostObserved = append(v.gate(7).HostObserved, registry.EvidenceItem{
 		Name: "local_only", Detail: "Local inspection and readiness reported no live verification.",
 	})
-	if v.controlled && v.runtime {
-		if err := v.checkRedaction(ctx); err != nil {
-			v.fail(7, err.Error())
+	if v.controlled && v.runtime && v.req.Mode == registry.VerificationOffline {
+		if !v.checkRedaction(ctx) {
 			return
 		}
 	} else if slices.Contains(reg.AuthContract.SupportedModes, registry.AuthFile) || slices.Contains(reg.AuthContract.SupportedModes, registry.AuthEnvVar) {
@@ -868,7 +1144,7 @@ func (v *verifier) checkAuth(ctx context.Context) {
 	}
 }
 
-func (v *verifier) checkRedaction(ctx context.Context) error {
+func (v *verifier) checkRedaction(ctx context.Context) bool {
 	reg := v.req.Registration
 	for _, mode := range []registry.AuthMode{registry.AuthFile, registry.AuthEnvVar} {
 		if !slices.Contains(reg.AuthContract.SupportedModes, mode) {
@@ -881,22 +1157,26 @@ func (v *verifier) checkRedaction(ctx context.Context) error {
 			secret = rand.Text()
 			auth.AuthSource = filepath.Join(v.root, "probe-auth.json")
 			if err := os.WriteFile(auth.AuthSource, []byte(`{"token":"`+secret+`"}`), 0o600); err != nil {
-				return errors.New("could not create synthetic auth-file probe")
+				v.failProbe(7, "Could not create synthetic auth-file probe.", err)
+				return false
 			}
 		case registry.AuthEnvVar:
 			auth.EnvVar = v.req.RedactionEnv
 			secret = os.Getenv(auth.EnvVar)
 			if secret == "" {
-				return errors.New("A synthetic auth environment variable is required for the credential echo fixture.")
+				v.failProbe(7, "A synthetic auth environment variable is required for the credential echo fixture.", nil)
+				return false
 			}
 		}
 		ex, err := reg.Build(v.config, registry.BuildOptions{Auth: auth, VerificationHome: v.home})
 		if err != nil {
-			return errors.New("could not construct the synthetic credential probe")
+			v.failProbe(7, "Could not construct the synthetic credential probe.", err)
+			return false
 		}
 		req, err := v.request("redaction-" + string(mode))
 		if err != nil {
-			return errors.New("could not create the credential probe workspace")
+			v.failProbe(7, "Could not create the credential probe workspace.", err)
+			return false
 		}
 		req.Prompt = RedactionTask
 		result, err, leak, eventRedacted := observe(ctx, ex, req, secret)
@@ -906,72 +1186,102 @@ func (v *verifier) checkRedaction(ctx context.Context) error {
 		}
 		if leak || !completed(result, err) || !strings.Contains(output, "[REDACTED]") ||
 			(reg.Capabilities.StreamingEvents && !eventRedacted) {
-			return errors.New("Controlled credential echo leaked a credential or provided no observable redaction.")
+			v.failRedactionTurn("Controlled credential echo leaked a credential or provided no observable redaction.", result, err, secret)
+			return false
 		}
 		req, err = v.request("redaction-failure-" + string(mode))
 		if err != nil {
-			return errors.New("could not create the credential failure probe workspace")
+			v.failProbe(7, "Could not create the credential failure probe workspace.", err)
+			return false
 		}
 		req.Prompt = RedactionFailureTask
 		failed, turnErr, leak, _ := observe(ctx, ex, req, secret)
 		if leak || turnErr == nil || failed.OK || failed.Observed.ExitCode < 0 || !strings.Contains(turnErr.Error(), "[REDACTED]") {
-			return errors.New("Controlled credential failure leaked a credential or provided no observable error redaction.")
+			v.failRedactionTurn("Controlled credential failure leaked a credential or provided no observable error redaction.", failed, turnErr, secret)
+			return false
 		}
 		v.gate(7).HostObserved = append(v.gate(7).HostObserved, registry.EvidenceItem{Name: string(mode), Detail: "Synthetic credential was redacted in execution output and errors."})
 	}
-	return nil
+	return true
+}
+
+func (v *verifier) failRedactionTurn(reason string, result executor.ExecuteResult, err error, secret string) {
+	saved := v.redactor
+	v.redactor = v.diagnosticRedactor(secret)
+	defer func() { v.redactor = saved }()
+	v.failTurn(7, reason, result, err, registry.EvidenceItem{Name: "probe_output_error", Detail: reason})
 }
 
 func (v *verifier) liveProbe(ctx context.Context) {
+	gate := v.gate(7)
+	defer func() {
+		if gate.Status == registry.GateFailed {
+			gate.Checks = []registry.GateCheck{{Name: registry.LiveAuthProbeCheck, Status: registry.GateFailed}}
+			v.report.Auth.Level = registry.AuthVerifyLiveFailed
+			v.report.Auth.FailureMessage = gate.Limitations[0]
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		v.failProbe(7, "Verification ended before the live authentication turn could start.", err)
+		return
+	}
 	req, err := v.request("live-auth")
 	marker := rand.Text()
 	if err == nil {
 		err = os.WriteFile(filepath.Join(req.Workspace, WorkspaceInput), []byte(marker), 0o600)
 	}
-	if err == nil {
-		req.Prompt = NativeToolTask
-		var ex executor.Executor
-		ex, err = v.req.Registration.Build(v.config, registry.BuildOptions{Auth: v.auth})
-		if err == nil {
-			result, probeErr := ex.Execute(ctx, req)
-			if result.Observed.ReportedTargetExitCode != nil {
-				v.gate(7).AdapterReported = append(v.gate(7).AdapterReported, registry.EvidenceItem{
-					Name: "target_exit_code", Detail: fmt.Sprint(*result.Observed.ReportedTargetExitCode),
-				})
-			}
-			output, readErr := readProbeFile(filepath.Join(req.Workspace, WorkspaceOutput))
-			if completed(result, probeErr) && result.Output != nil && readErr == nil && string(output) == marker {
-				version := v.req.Registration.ProbeVersion(ctx, v.config)
-				pinned := v.report.CLIVersion
-				if !version.ProbeOK || version.BinaryPath != pinned.BinaryPath || version.BinarySHA256 != pinned.BinarySHA256 ||
-					version.Normalized != pinned.Normalized || version.Raw != pinned.Raw {
-					v.fail(7, "The target CLI identity changed during the live authentication probe.")
-					v.report.Auth.Level = registry.AuthVerifyLiveFailed
-					v.report.Auth.FailureMessage = v.gate(7).Limitations[0]
-					return
-				}
-				v.pass(7, "isolated live turn with the selected auth mode, Host-observed workspace evidence, and stable CLI identity")
-				v.note(7, "Upstream behavior and target exit status remain adapter-reported. The Host checked the process outcome, scratch file, and CLI version identity.")
-				v.gate(7).Checks = []registry.GateCheck{{Name: registry.LiveAuthProbeCheck, Status: registry.GatePassed}}
-				v.report.Auth.Level = registry.AuthVerifyLivePassed
-				v.report.Auth.LiveAuthVerified = true
-				v.report.Auth.EvidenceSource = "host_execute_run"
-				v.report.Auth.TargetBinarySHA256 = v.report.CLIVersion.BinarySHA256
-				v.report.Auth.VerifiedAt = time.Now().UTC()
-				v.report.Auth.VerifiedScope = v.gate(7).VerifiedScope
-				v.report.Auth.Limitations = v.gate(7).Limitations
-				v.report.Auth.HostObservedEvidence = v.gate(7).HostObserved
-				v.report.Auth.AdapterReportedClaims = v.gate(7).AdapterReported
-				return
-			}
-		}
+	if err != nil {
+		v.failProbe(7, "Could not create the live authentication probe workspace.", err)
+		return
 	}
-	v.fail(7, "The Host's isolated live execution probe did not complete.")
-	v.report.Auth.Level = registry.AuthVerifyLiveFailed
-	v.report.Auth.FailureMessage = v.gate(7).Limitations[0]
+	req.Prompt = NativeToolTask
+	ex, err := v.req.Registration.Build(v.config, registry.BuildOptions{Auth: v.auth})
+	if err != nil || ex == nil {
+		v.failProbe(7, "Could not build the live authentication probe executor.", err)
+		return
+	}
+	result, probeErr := ex.Execute(ctx, req)
+	if result.Observed.ReportedTargetExitCode != nil {
+		gate.AdapterReported = append(gate.AdapterReported, registry.EvidenceItem{
+			Name: "target_exit_code", Detail: fmt.Sprint(*result.Observed.ReportedTargetExitCode),
+		})
+	}
+	output, readErr := readProbeFile(filepath.Join(req.Workspace, WorkspaceOutput))
+	if readErr == nil && (result.Output == nil || string(output) != marker) {
+		readErr = errors.New("the live turn did not return executor output and the expected workspace marker")
+	}
+	if !completed(result, probeErr) || readErr != nil {
+		v.failTurn(7, "The Host's isolated live execution probe did not complete.", result, probeErr,
+			probeDiagnostics("probe_output_error", readErr)...)
+		return
+	}
+	version := v.req.Registration.ProbeVersion(ctx, v.config)
+	pinned := v.report.CLIVersion
+	if !version.ProbeOK || version.BinaryPath != pinned.BinaryPath || version.BinarySHA256 != pinned.BinarySHA256 ||
+		version.Normalized != pinned.Normalized || version.Raw != pinned.Raw {
+		const reason = "The target CLI identity changed during the live authentication probe."
+		v.failTurn(7, reason, result, probeErr, registry.EvidenceItem{Name: "probe_output_error", Detail: reason})
+		return
+	}
+	v.pass(7, "isolated live turn with the selected auth mode, Host-observed workspace evidence, and stable CLI identity")
+	v.note(7, "Upstream behavior and target exit status remain adapter-reported. The Host checked the process outcome, scratch file, and CLI version identity.")
+	gate.Checks = []registry.GateCheck{{Name: registry.LiveAuthProbeCheck, Status: registry.GatePassed}}
+	v.report.Auth.Level = registry.AuthVerifyLivePassed
+	v.report.Auth.LiveAuthVerified = true
+	v.report.Auth.EvidenceSource = "host_execute_run"
+	v.report.Auth.TargetBinarySHA256 = pinned.BinarySHA256
+	v.report.Auth.VerifiedAt = time.Now().UTC()
+	v.report.Auth.VerifiedScope = gate.VerifiedScope
+	v.report.Auth.Limitations = gate.Limitations
+	v.report.Auth.HostObservedEvidence = gate.HostObserved
+	v.report.Auth.AdapterReportedClaims = gate.AdapterReported
 }
 
 func (v *verifier) checkRejections(ctx context.Context) {
+	if ctx.Err() != nil {
+		v.note(8, "Verification ended before the rejection probes could run.")
+		return
+	}
 	reg := v.req.Registration
 	selectors := []registry.AuthSelector{
 		{Mode: registry.AuthMode("unsupported_fixture_mode")},
@@ -989,6 +1299,15 @@ func (v *verifier) checkRejections(ctx context.Context) {
 			v.fail(8, "Executor accepted an unsupported auth selection, refresh authorization, or overlapping auth home.")
 			return
 		}
+	}
+	if err := v.checkConflicts(ctx); err != nil {
+		v.fail(8, err.Error())
+		return
+	}
+	if reg.Capabilities.ManagedMCP || reg.Capabilities.ManagedSkills {
+		v.gate(8).HostObserved = append(v.gate(8).HostObserved, registry.EvidenceItem{
+			Name: "resource_conflicts", Detail: "Duplicate managed resources across layers were rejected before launch.",
+		})
 	}
 	if !v.runtime {
 		v.note(8, "Pre-launch rejection probes require an isolated runtime fixture.")
@@ -1037,10 +1356,6 @@ func (v *verifier) checkRejections(ctx context.Context) {
 				return
 			}
 		}
-	}
-	if err := v.checkConflicts(ctx); err != nil {
-		v.fail(8, err.Error())
-		return
 	}
 	if v.controlled && v.req.IncompatibleConfig != nil {
 		fixtureAuth := v.auth

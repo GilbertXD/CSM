@@ -27,6 +27,13 @@ func main() {
 
 func runMain(args []string) error {
 	switch {
+	case len(args) == 2 && args[0] == "--stage-package":
+		executable, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		_, err = cepp.StagePackage(args[1], reference{}.Metadata(), executable)
+		return err
 	case len(args) == 2 && args[0] == "--write-manifest":
 		executable, err := os.Executable()
 		if err != nil {
@@ -61,7 +68,7 @@ func runMain(args []string) error {
 	case len(args) == 0:
 		return plugin.Serve(reference{})
 	default:
-		return fmt.Errorf("usage: refplugin [--write-manifest PATH | --login AUTH_HOME]")
+		return fmt.Errorf("usage: refplugin [--stage-package DIR | --write-manifest PATH | --login AUTH_HOME]")
 	}
 }
 

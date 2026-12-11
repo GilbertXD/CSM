@@ -10,13 +10,19 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -235,6 +241,7 @@ func EnsurePrivateDir(path string) error {
 var (
 	envVarName          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	inlineDotenvComment = regexp.MustCompile("[ \t]+#")
+	proxyHostLabel      = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 )
 
 func ValidateEnvVarName(name string) error {
@@ -268,6 +275,91 @@ func ValidateEnvVar(name string, reserved ...string) error {
 	return nil
 }
 
+// IsProxyEnvName recognizes the standard upper- and lowercase proxy names.
+func IsProxyEnvName(name string) bool {
+	switch name {
+	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy":
+		return true
+	}
+	return false
+}
+
+// ValidateSafeProxyEnvValue accepts credential-free proxy URLs and no_proxy
+// lists. Errors never include the supplied value.
+func ValidateSafeProxyEnvValue(name, value string) error {
+	if !IsProxyEnvName(name) {
+		return errors.New("unrecognized proxy environment variable")
+	}
+	if value == "" || strings.ContainsAny(value, "%?#@\\") || strings.ContainsFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) {
+		return errors.New("proxy value is empty or contains unsafe characters")
+	}
+	if strings.EqualFold(name, "NO_PROXY") {
+		for token := range strings.SplitSeq(value, ",") {
+			if !validNoProxyToken(token) {
+				return errors.New("no_proxy must be a comma-separated list of hosts, IP addresses, CIDR prefixes or wildcards")
+			}
+		}
+		return nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") ||
+		!validProxyHost(parsed.Hostname()) || strings.HasSuffix(parsed.Host, ":") ||
+		strings.Contains(parsed.Hostname(), ":") != strings.HasPrefix(parsed.Host, "[") ||
+		(parsed.Port() != "" && !validProxyPort(parsed.Port())) {
+		return errors.New("proxy URL must contain a valid host and optional port without credentials")
+	}
+	switch parsed.Scheme {
+	case "http", "https", "socks5", "socks5h":
+		return nil
+	}
+	return errors.New("proxy URL scheme must be http, https, socks5 or socks5h")
+}
+
+func validNoProxyToken(token string) bool {
+	if token == "*" {
+		return true
+	}
+	if strings.HasPrefix(token, "*.") {
+		token = token[1:]
+	}
+	if _, err := netip.ParsePrefix(token); err == nil {
+		return true
+	}
+	if host, port, err := net.SplitHostPort(token); err == nil {
+		return strings.Contains(host, ":") == strings.HasPrefix(token, "[") &&
+			validProxyHost(strings.TrimPrefix(host, ".")) && validProxyPort(port)
+	}
+	if address, ok := strings.CutPrefix(token, "["); ok {
+		address, ok = strings.CutSuffix(address, "]")
+		ip, err := netip.ParseAddr(address)
+		return ok && err == nil && ip.Is6()
+	}
+	return validProxyHost(strings.TrimPrefix(token, "."))
+}
+
+func validProxyHost(host string) bool {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !proxyHostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func validProxyPort(port string) bool {
+	number, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && number > 0
+}
+
 const (
 	maxSecretFileBytes = 256 << 10
 	maxSecretValues    = 1024
@@ -277,6 +369,18 @@ const (
 // dotenv file. It never expands substitutions or includes file contents in
 // errors. Bounding the file and the number of values also bounds the redactor.
 func ExtractSecretValues(path string) ([]string, error) {
+	return ExtractSecretValuesWithOptions(path, SecretExtractOptions{})
+}
+
+// SecretExtractOptions controls optional exclusions of JSON string values.
+type SecretExtractOptions struct {
+	// ExcludeJSONPaths matches exact root-relative dotted paths. Array indexes
+	// are zero-based path components. Dotenv extraction ignores these paths.
+	ExcludeJSONPaths []string
+}
+
+// ExtractSecretValuesWithOptions collects credentials with explicit exclusions.
+func ExtractSecretValuesWithOptions(path string, opts SecretExtractOptions) ([]string, error) {
 	file, err := OpenNoFollowRegular(path)
 	if err != nil {
 		return nil, err
@@ -306,8 +410,8 @@ func ExtractSecretValues(path string) ([]string, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	if data[0] == '{' || data[0] == '[' || strings.EqualFold(filepath.Ext(path), ".json") {
-		err = collectJSONStrings(data, add)
+	if data[0] == '{' || data[0] == '[' || data[0] == '"' || strings.EqualFold(filepath.Ext(path), ".json") {
+		err = collectJSONStrings(data, opts.ExcludeJSONPaths, add)
 	} else {
 		err = collectDotenvValues(string(data), add)
 	}
@@ -322,10 +426,18 @@ func ExtractSecretValues(path string) ([]string, error) {
 	return result, nil
 }
 
-func collectJSONStrings(data []byte, add func(string) error) error {
+func collectJSONStrings(data []byte, excludedPaths []string, add func(string) error) error {
 	const invalid = "invalid JSON credential file"
+	excluded := make(map[jsontext.Pointer]bool, len(excludedPaths))
+	for _, path := range excludedPaths {
+		var pointer jsontext.Pointer
+		for part := range strings.SplitSeq(path, ".") {
+			pointer = pointer.AppendToken(part)
+		}
+		excluded[pointer] = true
+	}
 	decoder := jsontext.NewDecoder(bytes.NewReader(data))
-	if kind := decoder.PeekKind(); kind != '{' && kind != '[' {
+	if kind := decoder.PeekKind(); kind != '{' && kind != '[' && kind != '"' {
 		return errors.New(invalid)
 	}
 	for {
@@ -336,7 +448,7 @@ func collectJSONStrings(data []byte, add func(string) error) error {
 		if err != nil {
 			return errors.New(invalid)
 		}
-		if token.Kind() == '"' && !isKey {
+		if token.Kind() == '"' && !isKey && (len(excluded) == 0 || !excluded[decoder.StackPointer()]) {
 			if err := add(token.String()); err != nil {
 				return err
 			}
@@ -428,6 +540,12 @@ type Snapshot struct {
 type fingerprint struct {
 	mode   fs.FileMode
 	digest [sha256.Size]byte
+	stat   statFingerprint
+}
+
+type statFingerprint struct {
+	device, inode, links uint64
+	size, mtime, ctime   int64
 }
 
 type SnapshotDiff struct {
@@ -440,12 +558,66 @@ const (
 	maxSnapshotDepth = 128
 )
 
+// ErrSnapshotLimitExceeded indicates a snapshot could not cover the entire scope.
+var ErrSnapshotLimitExceeded = errors.New("snapshot limit exceeded")
+
+// TieredSnapshotOptions bounds tree coverage and content reads. AlwaysHashPaths
+// selects absolute paths and descendants whose content is hashed independently
+// of the content budget. The entry and depth limits still apply to those paths.
+type TieredSnapshotOptions struct {
+	MaxEntries          int
+	MaxContentBytes     int64
+	MaxFileContentBytes int64
+	AlwaysHashPaths     []string
+}
+
+// TieredSnapshotStats describes the coverage of a successful tiered snapshot.
+type TieredSnapshotStats struct {
+	TotalEntries       int
+	ContentHashedFiles int
+	MetadataOnlyFiles  int
+}
+
+// SnapshotPathsTiered records SHA-256 and metadata for regular files within
+// the supplied content limits and metadata alone for other regular files.
+// Directories record their mode and symlinks record metadata and link text.
+// A limit or read error invalidates the snapshot. The returned stats on error
+// count only the entries recorded before the failure.
+func SnapshotPathsTiered(paths, exempt []string, opts TieredSnapshotOptions) (Snapshot, TieredSnapshotStats, error) {
+	if opts.MaxContentBytes < 0 || opts.MaxFileContentBytes < 0 {
+		return Snapshot{}, TieredSnapshotStats{}, errors.New("snapshot content limits must be nonnegative")
+	}
+	opts.AlwaysHashPaths = slices.Clone(opts.AlwaysHashPaths)
+	for i, path := range opts.AlwaysHashPaths {
+		abs, err := snapshotPath(path)
+		if err != nil {
+			return Snapshot{}, TieredSnapshotStats{}, err
+		}
+		opts.AlwaysHashPaths[i] = abs
+	}
+	walker := snapshotWalker{filesLeft: opts.MaxEntries, bytesLeft: opts.MaxContentBytes, tiered: &opts}
+	// Walk ancestors before overlapping descendants so each entry is covered once.
+	paths = slices.Clone(paths)
+	for i, path := range paths {
+		paths[i] = filepath.Clean(path)
+	}
+	slices.Sort(paths)
+	snapshot, err := walker.snapshot(paths, exempt)
+	return snapshot, walker.stats, err
+}
+
 // SnapshotPaths fingerprints only the listed roots and their children.
 // Symlinks are recorded by link text. maxFiles bounds all visited entries,
 // including directories and missing roots. A limit or read error invalidates
 // the entire snapshot.
 func SnapshotPaths(paths, exempt []string, maxFiles int) (Snapshot, error) {
+	walker := snapshotWalker{filesLeft: maxFiles, bytesLeft: maxSnapshotBytes}
+	return walker.snapshot(paths, exempt)
+}
+
+func (w *snapshotWalker) snapshot(paths, exempt []string) (Snapshot, error) {
 	snapshot := Snapshot{entries: make(map[string]fingerprint)}
+	w.entries = snapshot.entries
 	for _, path := range exempt {
 		abs, err := snapshotPath(path)
 		if err != nil {
@@ -453,7 +625,6 @@ func SnapshotPaths(paths, exempt []string, maxFiles int) (Snapshot, error) {
 		}
 		snapshot.exempt = append(snapshot.exempt, abs)
 	}
-	walker := snapshotWalker{snapshot.entries, maxFiles, maxSnapshotBytes}
 	home, _ := os.UserHomeDir()
 	for _, path := range paths {
 		abs, err := snapshotPath(path)
@@ -463,8 +634,8 @@ func SnapshotPaths(paths, exempt []string, maxFiles int) (Snapshot, error) {
 		if filepath.IsAbs(home) && pathContains(abs, filepath.Clean(home), equalPath) {
 			return Snapshot{}, errors.New("snapshot cannot cover the home directory")
 		}
-		if err := walker.walkPath(abs); err != nil {
-			return Snapshot{}, err
+		if err := w.walkPath(abs); err != nil {
+			return Snapshot{}, fmt.Errorf("snapshot %q: %w", abs, err)
 		}
 	}
 	return snapshot, nil
@@ -485,6 +656,8 @@ type snapshotWalker struct {
 	entries   map[string]fingerprint
 	filesLeft int
 	bytesLeft int64
+	tiered    *TieredSnapshotOptions
+	stats     TieredSnapshotStats
 }
 
 func (w *snapshotWalker) walkPath(path string) error {
@@ -504,10 +677,11 @@ func (w *snapshotWalker) add(path string, value fingerprint) error {
 		return nil
 	}
 	if w.filesLeft <= 0 {
-		return errors.New("snapshot exceeds entry limit")
+		return fmt.Errorf("%w: entry limit", ErrSnapshotLimitExceeded)
 	}
 	w.filesLeft--
 	w.entries[path] = value
+	w.stats.TotalEntries++
 	return nil
 }
 
@@ -515,8 +689,11 @@ func (w *snapshotWalker) walk(parent *os.Root, name, path string, depth int) err
 	if _, exists := w.entries[path]; exists {
 		return nil
 	}
-	if w.filesLeft <= 0 || depth > maxSnapshotDepth {
-		return errors.New("snapshot exceeds entry or depth limit")
+	if w.filesLeft <= 0 {
+		return fmt.Errorf("%w: entry limit at %q", ErrSnapshotLimitExceeded, path)
+	}
+	if depth > maxSnapshotDepth {
+		return fmt.Errorf("%w: depth limit of %d at %q", ErrSnapshotLimitExceeded, maxSnapshotDepth, path)
 	}
 	info, err := parent.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) && depth == 0 {
@@ -528,11 +705,21 @@ func (w *snapshotWalker) walk(parent *os.Root, name, path string, depth int) err
 	entry := fingerprint{mode: info.Mode()}
 	switch {
 	case info.Mode().IsRegular():
-		entry.digest, err = w.hashFile(parent, name, info)
+		if w.tiered == nil {
+			entry.digest, err = w.hashFile(parent, name, info)
+		} else {
+			err = w.tierFile(parent, name, path, info, &entry)
+		}
 	case info.Mode()&fs.ModeSymlink != 0:
 		var target string
 		target, err = parent.Readlink(name)
 		entry.digest = sha256.Sum256([]byte(target))
+		if err == nil && w.tiered != nil {
+			entry.stat = snapshotStat(info)
+			if current, statErr := parent.Lstat(name); statErr != nil || !sameTieredSnapshotFile(info, current) {
+				err = fmt.Errorf("symlink %q changed during snapshot", path)
+			}
+		}
 	case info.IsDir():
 		if err := w.add(path, entry); err != nil {
 			return err
@@ -545,6 +732,51 @@ func (w *snapshotWalker) walk(parent *os.Root, name, path string, depth int) err
 		return err
 	}
 	return w.add(path, entry)
+}
+
+func (w *snapshotWalker) tierFile(parent *os.Root, name, path string, info fs.FileInfo, entry *fingerprint) error {
+	// Open even large files so unreadable entries invalidate the snapshot.
+	file, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if opened, err := file.Stat(); err != nil || !sameTieredSnapshotFile(info, opened) {
+		return fmt.Errorf("file %q changed while opening", path)
+	}
+	entry.stat = snapshotStat(info)
+	alwaysHash := slices.ContainsFunc(w.tiered.AlwaysHashPaths, func(prefix string) bool {
+		return pathContains(prefix, path, equalSpelling)
+	})
+	size := info.Size()
+	hashContent := alwaysHash || (size <= w.tiered.MaxFileContentBytes && size <= w.bytesLeft)
+	if hashContent {
+		hash := sha256.New()
+		var input io.Reader = file
+		if size < math.MaxInt64 {
+			input = io.LimitReader(file, size+1)
+		}
+		read, err := io.Copy(hash, input)
+		if err != nil {
+			return err
+		}
+		if after, err := file.Stat(); err != nil || !sameTieredSnapshotFile(info, after) || read != size {
+			return fmt.Errorf("file %q changed during snapshot", path)
+		}
+		copy(entry.digest[:], hash.Sum(nil))
+	}
+	if current, err := parent.Lstat(name); err != nil || !sameTieredSnapshotFile(info, current) {
+		return fmt.Errorf("file %q changed during snapshot", path)
+	}
+	if hashContent {
+		w.stats.ContentHashedFiles++
+		if !alwaysHash {
+			w.bytesLeft -= size
+		}
+	} else {
+		w.stats.MetadataOnlyFiles++
+	}
+	return nil
 }
 
 func (w *snapshotWalker) hashFile(parent *os.Root, name string, info fs.FileInfo) ([sha256.Size]byte, error) {
@@ -587,12 +819,24 @@ func (w *snapshotWalker) walkDir(parent *os.Root, name, path string, info fs.Fil
 		return err
 	}
 	defer dir.Close()
-	if opened, err := dir.Stat(); err != nil || !sameSnapshotFile(info, opened) {
+	same := sameSnapshotFile
+	if w.tiered != nil {
+		same = sameTieredSnapshotFile
+	}
+	if opened, err := dir.Stat(); err != nil || !same(info, opened) {
 		return fmt.Errorf("directory %q changed during snapshot", path)
 	}
+	var names []string
 	for {
 		entries, err := dir.ReadDir(32)
 		for _, child := range entries {
+			if w.tiered != nil {
+				if len(names) == w.filesLeft {
+					return fmt.Errorf("%w: entry limit in %q", ErrSnapshotLimitExceeded, path)
+				}
+				names = append(names, child.Name())
+				continue
+			}
 			if err := w.walk(root, child.Name(), filepath.Join(path, child.Name()), depth+1); err != nil {
 				return err
 			}
@@ -604,10 +848,21 @@ func (w *snapshotWalker) walkDir(parent *os.Root, name, path string, info fs.Fil
 			return err
 		}
 	}
-	if after, err := parent.Lstat(name); err != nil || !sameSnapshotFile(info, after) {
+	// A stable order keeps an unchanged tree in the same tiers on each walk.
+	slices.Sort(names)
+	for _, child := range names {
+		if err := w.walk(root, child, filepath.Join(path, child), depth+1); err != nil {
+			return err
+		}
+	}
+	if after, err := parent.Lstat(name); err != nil || !same(info, after) {
 		return fmt.Errorf("directory %q changed during snapshot", path)
 	}
 	return nil
+}
+
+func sameTieredSnapshotFile(before, after fs.FileInfo) bool {
+	return before.Mode() == after.Mode() && snapshotStat(before) == snapshotStat(after)
 }
 
 func sameSnapshotFile(before, after fs.FileInfo) bool {

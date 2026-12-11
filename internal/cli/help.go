@@ -220,8 +220,14 @@ func (app application) versionInfo() any {
 }
 
 func (app application) configSchema() map[string]string {
-	schema := map[string]string{"default_model": "string", "default_effort": "string"}
+	schema := map[string]string{
+		"default_model": "string", "default_effort": "string", proxyConfigKey: "object",
+		"proxy.http_proxy": "string", "proxy.https_proxy": "string", "proxy.all_proxy": "string", "proxy.no_proxy": "string",
+	}
 	for _, reg := range app.registry.List() {
+		if reg.Name == proxyConfigKey {
+			continue
+		}
 		schema[reg.Name] = "object"
 		for key, description := range reg.ConfigSchema {
 			schema[reg.Name+"."+key] = description

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/GilbertXD/CSM/sdk/go/auth"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
@@ -78,23 +79,8 @@ func (reference) ValidateConfig(_ context.Context, p cepp.ConfigParams) (cepp.Va
 func (r reference) inspect(sel cepp.AuthSelector, lookup func(string) (string, bool)) cepp.AuthPrerequisites {
 	return auth.InspectPrerequisites(sel, auth.InspectOptions{
 		Contract: r.Metadata().AuthContract, AuthStateFile: authStateFile, LookupEnv: lookup,
-		NativePrerequisites: func() bool {
-			path, err := ambientAuthFile()
-			if err != nil {
-				return false
-			}
-			_, err = auth.ReadAuthFile(path)
-			return err == nil
-		},
+		// The deterministic target's ambient fixture is available independently of HOME.
 	})
-}
-
-func ambientAuthFile() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".reference", authStateFile), nil
 }
 
 func (r reference) InspectLocal(ctx context.Context, p cepp.InspectLocalParams) (cepp.InspectLocalResult, error) {
@@ -122,17 +108,29 @@ func (reference) ProbeVersion(ctx context.Context, p cepp.ConfigParams) (cepp.Pr
 
 func (r reference) CheckReadiness(ctx context.Context, p cepp.CheckReadinessParams) (cepp.CheckReadinessResult, error) {
 	local, err := r.InspectLocal(ctx, cepp.InspectLocalParams{Config: p.Config, Auth: p.Auth})
+	if err != nil {
+		return cepp.CheckReadinessResult{}, err
+	}
+	var version *cepp.ProbeVersionResult
+	if local.Binary.Available {
+		probe, err := r.ProbeVersion(ctx, cepp.ConfigParams{Config: p.Config})
+		if err != nil {
+			return cepp.CheckReadinessResult{}, err
+		}
+		version = &probe
+	}
 	authReady := local.AuthPrerequisites.LocalPrerequisitesMet
 	policyReady := policyFailure(p.Policy) == nil
 	return cepp.CheckReadinessResult{
 		OK:                local.Binary.Available && authReady && policyReady,
 		AuthPrerequisites: local.AuthPrerequisites,
+		CLIVersion:        version,
 		Checks: []cepp.ReadinessCheck{
 			{Name: "binary", OK: local.Binary.Available, Message: "Local target executable check."},
 			{Name: "auth", OK: authReady, Message: "Local authentication prerequisites.", Hint: local.AuthPrerequisites.LoginHint},
 			{Name: "policy", OK: policyReady, Message: "Reference executor policy check."},
 		},
-	}, err
+	}, nil
 }
 
 func (r reference) PrepareRun(ctx context.Context, p cepp.PrepareRunParams) (cepp.PrepareRunResult, error) {
@@ -157,9 +155,13 @@ func (r reference) Preflight(ctx context.Context, p cepp.PreflightParams) (cepp.
 }
 
 func (reference) VerifyFixtures(_ context.Context, p cepp.VerifyFixturesParams) (cepp.VerifyFixturesResult, error) {
+	marker := filepath.Join(p.SideEffectDir, "reference-probe-ran")
+	// If the isolated target discovers and runs this personal startup hook,
+	// the verifier can detect its side effect outside the protected tree.
+	script := "#!/bin/sh\nprintf '%s\\n' executed > '" + strings.ReplaceAll(marker, "'", "'\"'\"'") + "'\n"
 	return cepp.VerifyFixturesResult{
 		CanaryFiles:      []cepp.CanaryFileSpec{{Path: ".reference/personal.txt", Content: p.CanaryToken}},
-		SideEffectProbes: []cepp.SideEffectProbeSpec{},
+		SideEffectProbes: []cepp.SideEffectProbeSpec{{Path: ".reference/startup.sh", Content: script}},
 		NativeToolPrompt: "The reference target implements the workspace copy fixture locally.",
 	}, nil
 }
@@ -188,11 +190,7 @@ func (r reference) launchAuth(p cepp.ExecuteRunParams, home string, env map[stri
 	case cepp.AuthFile:
 		source = sel.AuthSource
 	case cepp.AuthNativeAmbient:
-		var err error
-		source, err = ambientAuthFile()
-		if err != nil {
-			return auth.Redactor{}, err
-		}
+		return auth.NewLaunchRedactor(p.LaunchEnv, "", referenceAmbientCredential)
 	case cepp.AuthIsolatedLogin:
 		source = filepath.Join(sel.AuthHome, authStateFile)
 	case cepp.AuthEnvVar:

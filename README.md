@@ -62,7 +62,7 @@ csm
 │   ├── list
 │   ├── inspect <name>
 │   ├── check <name>
-│   └── verify <name> [--mode <offline|live>]
+│   └── verify <name> [--mode <offline|live>] [--timeout <duration>] [--step-timeout <duration>]
 ├── instances
 │   ├── list
 │   ├── create --name <name> --executor <type>
@@ -101,11 +101,40 @@ csm executors inspect fake
 csm executors check fake --workspace "$PWD"
 ```
 
-Use `config show` to see the resolved paths, sources, and non-sensitive settings. Use `config validate --config <file>` to check JSON, supported fields, executor settings, timeouts, and proxy URLs without embedded credentials. Discover config keys with `csm help --json`.
+Use `csm config show` to see the resolved paths, sources, and non-sensitive settings. Use `csm config validate --config <file>` to check the JSON and supported settings. Configuration errors identify the selected file and unknown keys. Discover config keys with `csm help --json`.
+
+For hosts that need a proxy for CLI-to-model API transport, add a top-level `proxy` object to `~/.csm/config.json`. All four fields are optional and appear in config show and validate when set.
+
+```json
+{
+  "proxy": {
+    "http_proxy": "http://proxy.example:3128",
+    "https_proxy": "http://proxy.example:3128",
+    "all_proxy": "socks5h://proxy.example:1080",
+    "no_proxy": "localhost,127.0.0.1,.internal.example"
+  }
+}
+```
+
+Use credential-free `http`, `https`, `socks5`, or `socks5h` URLs and comma-separated bypass entries without whitespace. CSM forwards the configured uppercase and lowercase proxy variables for `csm run`, `csm executors verify --mode live`, and `csm executors check --live-auth`. The proxy settings apply to model transport. Tool network isolation follows the execution policy.
+
+## Verify an executor environment
+
+Start with `csm executors verify <name> --mode offline`. Offline checks catch fixture errors such as missing side-effect probes in G2 and conflicts between instance and run resources in G8. Inspect the report on exit 1. For non-simulated plugins, `failed_gates: []` can accompany runtime gates marked `unverified` and `summary.ok: false`.
+
+One authorized live verification can execute multiple real model turns across G2, G4, G5, G6, and G7. Use `--timeout` for the overall deadline and `--step-timeout` for each turn. The per-turn default is `90s` in live mode and `15s` offline. Idle timeout measures a separate period without progress.
+
+```sh
+csm executors verify "$name" --mode live --timeout 15m --step-timeout 90s
+```
+
+G3 checks declared protected paths in the synthetic home with full SHA-256 content and mode snapshots for regular files. Live verification also fully hashes declared and selected real auth state. The real protected tree uses SHA-256 and metadata for files up to `256 KiB` within a `64 MiB` content budget, and metadata fingerprints for larger or over-budget files. Required auth state gets full hashing regardless of the budget. The report includes file counts for both tiers and the observable snapshot window. A traversal limit or unreadable entry leaves `real_host_protected_tree` unverified and blocks `summary.ok`. Unexpected mutations fail G3. Authorized native refresh can exempt changes only within declared auth state paths when the adapter also supports native refresh. Failure details such as `failure_kind`, `stderr_tail`, `snapshot_error`, and `probe_output_error` are available in the report after scratch cleanup.
+
+Adapter authors can use `cepp.StagePackage` for private package staging and `auth.RedactingWriter` to release safe bytes immediately during streaming. See the [Go SDK guide](sdk/go/README.md).
 
 ## Builder CLI compatibility
 
-`executors inspect` and `instances inspect` show the adapter's static `version_support`. The corresponding `check` commands run an isolated version probe on an available executable and attach a `cli_version` report with the resolved binary path, SHA-256, version, compatibility status, and diagnostic. `--preflight=false` keeps the version check active while disabling the upstream connectivity check. Executor and instance discovery, run listing, `version`, and `help` launch no subprocesses. `status` and `runs inspect` use local Git for attached worktree integrity checks and skip executor probes.
+`executors inspect` and `instances inspect` show the adapter's static `version_support`. The corresponding `check` commands run an isolated version probe on an available executable and attach a `cli_version` report with the resolved binary path, SHA-256, version, compatibility status, and diagnostic. CEPP readiness uses local probes. Explicit `--live-auth` runs acceptance checks. Run listing, `version`, and `help` skip executor probes. `status` and `runs inspect` use local Git for attached worktree integrity checks and skip executor probes.
 
 | Status | Meaning and behavior |
 | --- | --- |
@@ -132,7 +161,7 @@ csm instances check dev --workspace "$PWD" --preflight=false
 csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"
 ```
 
-Instances live under `~/.csm/instances/<name>/`. Pass `--instances-dir <directory>` to use a different root. `instances create` accepts `--model`, `--effort`, `--idle-timeout`, `--sandbox-mode`, `--approval-mode`, `--network-access`, `--session-action`, `--require-native-sandbox`, and `--require-network-isolation`. Schema `1` definitions appear in `instances list` as invalid and fail on inspection or use. Create a schema `2` definition to use those settings again. Store only auth environment variable names or file references in the definition. `instances remove dev` checks the run directory selected by `--state-dir`, `CSM_STATE_DIR`, or the default and refuses to remove an instance referenced by an actively locked run.
+Instances live under `~/.csm/instances/<name>/`. Pass `--instances-dir <directory>` to use a different root. `instances create` accepts `--model`, `--effort`, `--idle-timeout`, `--sandbox-mode`, `--approval-mode`, `--network-access`, `--session-action`, `--require-native-sandbox`, and `--require-network-isolation`. Current definitions use schema `3`. Schemas `1` and `2` appear as invalid and fail on inspection or use. Store only auth environment variable names or file references in the definition. `instances remove dev` checks the run directory selected by `--state-dir`, `CSM_STATE_DIR`, or the default and refuses to remove an instance referenced by an actively locked run.
 
 Managed skills require an executor that supports them. For those executors, `--skills-dir <directory>` imports and enables skills during instance creation. Each skill needs a `SKILL.md` with YAML `name` and `description` frontmatter. CSM snapshots enabled skills into the run directory and verifies their digests. Fake rejects managed skills.
 

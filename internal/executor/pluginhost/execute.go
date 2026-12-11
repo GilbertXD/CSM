@@ -95,7 +95,12 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	if err != nil {
 		return result, executionFailure(executor.FailureEnvError, err.Error())
 	}
-	secrets = append(secrets, slices.Collect(maps.Values(launchEnv))...)
+	for name, value := range launchEnv {
+		if isolation.IsProxyEnvName(name) && isolation.ValidateSafeProxyEnvValue(name, value) == nil {
+			continue
+		}
+		secrets = append(secrets, value)
+	}
 	sessionDir := filepath.Clean(req.Dirs.SessionDataDir)
 	if req.Session.Action == "" || req.Session.Action == executor.SessionActionNew {
 		err = isolation.EnsurePrivateDir(sessionDir)
