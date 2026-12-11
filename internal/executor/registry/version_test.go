@@ -15,6 +15,11 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	probeRawLimit    = 256
+	probeOutputLimit = 8 << 10
+)
+
 func TestSemVerPrecedence(t *testing.T) {
 	for _, ordered := range [][]string{
 		{"0.174.0-alpha.2", "0.174.0-alpha.17", "0.174.0-beta.1", "0.174.0-rc.1", "0.174.0"},

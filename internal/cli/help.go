@@ -10,11 +10,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func helpRequested(flags *flag.FlagSet, args []string) bool {

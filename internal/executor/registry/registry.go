@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
-	"github.com/GilbertXD/CSM/internal/executor/isolation"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 type AuthMode = cepp.AuthMode

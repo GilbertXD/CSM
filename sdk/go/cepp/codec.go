@@ -188,10 +188,25 @@ func encodeInvocation(id json.RawMessage, method Method, params any) ([]byte, er
 	return encodeFrame(envelope{ID: id, Method: name, Params: body}, method)
 }
 
-func EncodeResult(id int64, responseTo Method, result any) ([]byte, error) {
+// EncodeResult encodes an object reply with a positive integer ID under the
+// control frame limit. Use EncodeResultFor when replying to execute/run.
+func EncodeResult(id any, result any) ([]byte, error) {
+	number, err := replyID(id)
+	if err != nil {
+		return nil, err
+	}
+	return encodeResult(number, "", result)
+}
+
+// EncodeResultFor encodes an object reply using the pending method's limit.
+func EncodeResultFor(id int64, responseTo Method, result any) ([]byte, error) {
 	if id <= 0 || responseTo == "" || responseTo.isNotification() {
 		return nil, ErrInvalidFrame
 	}
+	return encodeResult(id, responseTo, result)
+}
+
+func encodeResult(id int64, responseTo Method, result any) ([]byte, error) {
 	body, err := encodeObject(result)
 	if err != nil {
 		return nil, err
@@ -199,8 +214,31 @@ func EncodeResult(id int64, responseTo Method, result any) ([]byte, error) {
 	return encodeFrame(envelope{ID: strconv.AppendInt(nil, id, 10), Result: body}, responseTo)
 }
 
+// EncodeRPCError encodes a control-size error reply. A nil ID is allowed for
+// parse and invalid-request errors, which can be uncorrelated.
+func EncodeRPCError(id any, code int, message string) ([]byte, error) {
+	var number int64
+	var err error
+	if id != nil {
+		number, err = replyID(id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return encodeError(number, "", RPCError{Code: RPCErrorCode(code), Message: message})
+}
+
+// EncodeError encodes an error reply using the pending method's limit.
+// An ID of zero denotes an uncorrelated error.
 func EncodeError(id int64, responseTo Method, rpcErr RPCError) ([]byte, error) {
-	if (id > 0 && responseTo == "") || responseTo.isNotification() || !rpcErr.valid(id) {
+	if (id > 0 && responseTo == "") || responseTo.isNotification() {
+		return nil, ErrInvalidFrame
+	}
+	return encodeError(id, responseTo, rpcErr)
+}
+
+func encodeError(id int64, responseTo Method, rpcErr RPCError) ([]byte, error) {
+	if !rpcErr.valid(id) {
 		return nil, ErrInvalidFrame
 	}
 	rawID := json.RawMessage("null")
@@ -212,6 +250,18 @@ func EncodeError(id int64, responseTo Method, rpcErr RPCError) ([]byte, error) {
 		return nil, err
 	}
 	return encodeFrame(envelope{ID: rawID, Error: body}, responseTo)
+}
+
+func replyID(id any) (int64, error) {
+	data, err := jsonv2.Marshal(id)
+	if err != nil {
+		return 0, ErrInvalidFrame
+	}
+	var number int64
+	if jsonv2.Unmarshal(data, &number) != nil || number <= 0 {
+		return 0, ErrInvalidFrame
+	}
+	return number, nil
 }
 
 func encodeObject(value any) (json.RawMessage, error) {

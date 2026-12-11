@@ -298,9 +298,16 @@ func TestProductionExecutorDependencyBoundary(t *testing.T) {
 		t.Fatalf("go list -deps ./cmd/csm failed: %v\n%s", err, &stderr)
 	}
 	const executorPrefix = "github.com/GilbertXD/CSM/internal/executor/"
+	const sdkPrefix = "github.com/GilbertXD/CSM/sdk/go/"
 	for _, path := range strings.Fields(string(output)) {
 		if path == "cepp-store-test-plugin" || strings.Contains(path, "/testplugin/") {
 			t.Errorf("cmd/csm depends on %s", path)
+		}
+		if relative, ok := strings.CutPrefix(path, sdkPrefix); ok {
+			name, _, _ := strings.Cut(relative, "/")
+			if name == "plugintest" || name == "examples" {
+				t.Errorf("cmd/csm depends on %s", path)
+			}
 		}
 		relative, ok := strings.CutPrefix(path, executorPrefix)
 		if !ok {
@@ -315,7 +322,7 @@ func TestProductionExecutorDependencyBoundary(t *testing.T) {
 }
 
 func TestNoTestSkips(t *testing.T) {
-	for _, dir := range []string{"cmd", "internal"} {
+	for _, dir := range []string{"cmd", "internal", "sdk"} {
 		err := filepath.WalkDir(filepath.Join("..", "..", dir), func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err

@@ -1,0 +1,224 @@
+package auth_test
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/GilbertXD/CSM/sdk/go/auth"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
+)
+
+func TestRedactingWriterChunkBoundaries(t *testing.T) {
+	r := auth.NewRedactorForValues([]string{"tok", "token", "token_12345", "aba", "bab", "12345more", "[]"})
+	input := "tok token token_12345 token_12345more ababa bababa [] partial toke"
+	want := r.String(input)
+	for width := 1; width <= len(input); width++ {
+		var buf bytes.Buffer
+		w := auth.NewRedactingWriter(&buf, r)
+		for offset := 0; offset < len(input); offset += width {
+			chunk := input[offset:min(offset+width, len(input))]
+			if n, err := io.WriteString(w, chunk); n != len(chunk) || err != nil {
+				t.Fatalf("write: %d %v", n, err)
+			}
+		}
+		if buf.String() == want {
+			t.Fatal("expected outstanding trailing bytes")
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil || buf.String() != want {
+			t.Fatalf("width %d: got %q want %q, flush %v", width, buf.String(), want, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, "after"); !errors.Is(err, auth.ErrWriterClosed) {
+			t.Fatalf("write after close: %v", err)
+		}
+	}
+}
+
+type brokenWriter struct {
+	calls int
+	err   error
+}
+
+func (b *brokenWriter) Write(_ []byte) (int, error) {
+	b.calls++
+	return 0, b.err
+}
+
+func TestRedactingWriterFailureAndConcurrentClose(t *testing.T) {
+	for _, failure := range []error{io.ErrUnexpectedEOF, nil} {
+		dst := &brokenWriter{err: failure}
+		w := auth.NewRedactingWriter(dst, auth.NewRedactorForValues([]string{"credential"}))
+		if _, err := io.WriteString(w, "tail"); err != nil {
+			t.Fatal(err)
+		}
+		want := failure
+		if want == nil {
+			want = io.ErrShortWrite
+		}
+		for _, err := range []error{w.Close(), w.Flush(), w.Close()} {
+			if !errors.Is(err, want) {
+				t.Fatalf("sticky downstream error: %v", err)
+			}
+		}
+		if dst.calls != 1 {
+			t.Fatalf("downstream retries after error: %d", dst.calls)
+		}
+	}
+	var buf bytes.Buffer
+	w := auth.NewRedactingWriter(&buf, auth.NewRedactorForValues([]string{"credential"}))
+	var writers sync.WaitGroup
+	for range 20 {
+		writers.Go(func() {
+			for range 100 {
+				if _, err := io.WriteString(w, "credential "); err != nil && !errors.Is(err, auth.ErrWriterClosed) {
+					t.Error(err)
+				}
+			}
+		})
+		writers.Go(func() {
+			if err := w.Flush(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	writers.Wait()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != strings.Repeat("[REDACTED] ", 2000) {
+		t.Fatalf("unexpected concurrent output of %d bytes", len(got))
+	}
+	writers.Go(func() { _ = w.Close() })
+	writers.Go(func() { _, _ = io.WriteString(w, "credential") })
+	writers.Go(func() { _ = w.Flush() })
+	writers.Wait()
+}
+
+func TestAgentOutputAndAuthFiles(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "auth.json")
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(source, `{"session":{"token":"secret"}}`)
+	r, err := auth.NewLaunchRedactor(map[string]string{"PIN": "12345"}, source, "extra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := r.AgentOutput(cepp.AgentOutput{Text: "extra secret", Structured: []byte(`{"secret":["secret",12345]}`)})
+	if out.Text != "[REDACTED] [REDACTED]" || string(out.Structured) != `{"[REDACTED]":["[REDACTED]","[REDACTED]"]}` {
+		t.Fatalf("unexpected redaction: %+v", out)
+	}
+	for _, data := range []string{`{"secret":1,"extra":2}`, `{"x":1,"x":2}`, `{} {}`, `{"x":"\ud800"}`} {
+		if out := r.AgentOutput(cepp.AgentOutput{Structured: []byte(data)}); out.Structured != nil {
+			t.Fatalf("ambiguous data survived: %q", out.Structured)
+		}
+	}
+	destination := filepath.Join(dir, "staged.json")
+	var results [16]bool
+	var stage sync.WaitGroup
+	for i := range results {
+		stage.Go(func() {
+			var err error
+			results[i], err = auth.StageAuthFileIfMissing(source, destination)
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	stage.Wait()
+	if n := len(slices.DeleteFunc(results[:], func(staged bool) bool { return !staged })); n != 1 {
+		t.Fatalf("staging succeeded %d times", n)
+	}
+	write(destination, `{"token":"refreshed"}`)
+	if staged, err := auth.StageAuthFileIfMissing(source, destination); staged || err != nil {
+		t.Fatalf("refreshed destination: %t %v", staged, err)
+	}
+	if data, err := auth.ReadAuthFile(destination); err != nil || string(data) != `{"token":"refreshed"}` {
+		t.Fatalf("refreshed state: %q %v", data, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(source, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.ReadAuthFile(link); err == nil {
+		t.Fatal("read followed symlink")
+	}
+	dotenv := filepath.Join(dir, ".env")
+	values, err := auth.FilterDotEnv([]byte("export KEEP=\"one\\ntwo\"\nIGNORE=removed"), []string{"KEEP"})
+	if err != nil || len(values) != 1 {
+		t.Fatalf("dotenv: %v %v", values, err)
+	}
+	if err := auth.WriteFilteredDotEnv(dotenv, values); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := auth.ReadAuthFile(dotenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip, err := auth.FilterDotEnv(raw, []string{"KEEP"})
+	if err != nil || roundTrip["KEEP"] != "one\ntwo" {
+		t.Fatalf("round-trip: %v %v", roundTrip, err)
+	}
+}
+
+func TestInspectPrerequisites(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(home, "session.json")
+	if err := os.WriteFile(state, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modes := []cepp.AuthMode{cepp.AuthNone, cepp.AuthNativeAmbient, cepp.AuthFile, cepp.AuthEnvVar, cepp.AuthIsolatedLogin}
+	opts := auth.InspectOptions{
+		Contract: cepp.AuthContract{SupportedModes: modes, DefaultMode: cepp.AuthNone,
+			DefaultEnvVars: []string{"TOKEN"}, IsolatedLoginCommand: "example login --home {{auth_home}}"},
+		AuthStateFile: "session.json", LookupEnv: func(name string) (string, bool) { return "value", name == "TOKEN" },
+	}
+	for _, mode := range modes {
+		p := auth.InspectPrerequisites(cepp.AuthSelector{Mode: mode, AuthSource: state, AuthHome: home}, opts)
+		if !p.IsolationCompatible || !p.LocalPrerequisitesMet {
+			t.Errorf("%s: %+v", mode, p)
+		}
+	}
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	p := auth.InspectPrerequisites(cepp.AuthSelector{Mode: cepp.AuthIsolatedLogin, AuthHome: home}, opts)
+	if !p.LoginRequired || p.LocalPrerequisitesMet || p.LoginHint != "example login --home '"+home+"'" {
+		t.Fatalf("login hint: %+v", p)
+	}
+}
+
+func TestIsolatedLoginHintQuotesLiteralPath(t *testing.T) {
+	const home = "/tmp/home $(unexpected) ' `example`"
+	for _, template := range []string{
+		"printf '%s' <auth_home>",
+		"printf '%s' \"{{auth_home}}\"",
+		"printf '%s' '<auth_home>'",
+	} {
+		hint := auth.RenderIsolatedLoginCommand(template, home)
+		out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", hint).CombinedOutput()
+		if err != nil || string(out) != home {
+			t.Fatalf("template %q: rendered %q, output %q, error %v", template, hint, out, err)
+		}
+	}
+}

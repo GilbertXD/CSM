@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func TestOfflineVerificationDeclinesUncontrolledExecution(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -17,22 +16,17 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 const (
 	manifestFile     = "plugin.json"
-	manifestVersion  = 2
+	manifestVersion  = cepp.ManifestVersion
 	maxManifestBytes = 256 << 10
 )
 
-type Manifest struct {
-	SchemaVersion       int `json:"schema_version"`
-	cepp.PluginMetadata `json:",embed"`
-	Entry               string `json:"entry"`
-	EntrySHA256         string `json:"entry_sha256"`
-}
+type Manifest = cepp.Manifest
 
 type PluginRecord struct {
 	Manifest       Manifest `json:"manifest"`
@@ -57,59 +51,17 @@ func (s *Store) parseManifest(data []byte) (Manifest, error) {
 	if err := (cepp.HandshakeParams{ProtocolVersion: manifest.ProtocolVersion}).Validate(); err != nil {
 		return Manifest{}, err
 	}
-	fields, err := validateMetadataMembers(data)
+	fields, err := cepp.ValidateMetadataMembers(data)
 	if err != nil {
 		return Manifest{}, err
 	}
-	if err := requireMembers(fields, []string{"schema_version", "entry", "entry_sha256"}); err != nil {
+	if err := cepp.RequireMembers(fields, []string{"schema_version", "entry", "entry_sha256"}); err != nil {
 		return Manifest{}, err
 	}
 	if err := s.validateManifest(manifest); err != nil {
 		return Manifest{}, err
 	}
 	return manifest, nil
-}
-
-func validateMetadataMembers(data []byte) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := cepp.DecodeObject(data, &fields); err != nil {
-		return nil, err
-	}
-	if err := requireMembers(fields, []string{"protocol_version", "name", "plugin_version", "simulated", "summary",
-		"capabilities", "security_defaults", "version_support", "config_schema", "default_config", "unsupported_policies",
-		"auth_contract", "environment_contract"}); err != nil {
-		return nil, err
-	}
-	for _, group := range []struct {
-		name string
-		keys []string
-	}{
-		{"capabilities", []string{"native_sandbox", "network_isolation", "output_schema", "session_resume", "interrupted_turn_recovery",
-			"streaming_events", "paused_limit", "system_instruction", "managed_rules", "managed_skills", "managed_mcp"}},
-		{"security_defaults", []string{"native_sandbox_enforced", "sandbox_mode", "network_isolated", "approval_mode"}},
-		{"version_support", []string{"verified_versions"}},
-		{"auth_contract", []string{"supported_modes", "supports_native_auth_refresh"}},
-		{"environment_contract", []string{"standard_profile", "mechanism", "preserves_native_tools", "protected_host_paths"}},
-	} {
-		var object map[string]json.RawMessage
-		if err := cepp.DecodeObject(fields[group.name], &object); err != nil {
-			return nil, err
-		}
-		if err := requireMembers(object, group.keys); err != nil {
-			return nil, err
-		}
-	}
-	return fields, nil
-}
-
-func requireMembers(fields map[string]json.RawMessage, required []string) error {
-	for _, key := range required {
-		kind := jsontext.Value(fields[key]).Kind()
-		if kind == 0 || kind == 'n' {
-			return fmt.Errorf("required plugin member %s is missing or null", key)
-		}
-	}
-	return nil
 }
 
 func (s *Store) validateManifest(m Manifest) error {

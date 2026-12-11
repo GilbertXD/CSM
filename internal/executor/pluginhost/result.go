@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func (e *pluginExecutor) reconcile(result executor.ExecuteResult, req executor.ExecuteRequest,

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func metadata(name, version string) cepp.PluginMetadata {
@@ -36,7 +36,7 @@ func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'
 func responseScript(t *testing.T, meta cepp.PluginMetadata) string {
 	t.Helper()
 	meta.DefaultConfig = json.RawMessage("{\n\t\"other\":9007199254740993,\"number\":1e999999\n}")
-	reply, err := cepp.EncodeResult(1, cepp.MethodHandshake, meta)
+	reply, err := cepp.EncodeResultFor(1, cepp.MethodHandshake, meta)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestFailedHandshakePreservesPublishedPlugin(t *testing.T) {
 	writePackage(t, old, oldMeta, responseScript(t, oldMeta))
 	first, err := s.Install(t.Context(), old)
 	must(t, err)
-	response, err := cepp.EncodeResult(1, cepp.MethodHandshake, oldMeta)
+	response, err := cepp.EncodeResultFor(1, cepp.MethodHandshake, oldMeta)
 	must(t, err)
 	for _, tc := range []struct {
 		name, script, wantErr string

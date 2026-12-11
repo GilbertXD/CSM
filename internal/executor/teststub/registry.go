@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
-	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 const (

@@ -9,8 +9,10 @@
 | `internal/executor` | Role-independent contract, policy and session validation, JSON format and schema checks, subprocess lifetime and streams, and redaction |
 | `internal/executor/fake` | Scripted Fake Executor and built-in subprocess worker |
 | `internal/executor/teststub` | Non-simulated executor for offline tests |
-| `internal/executor/cepp` | CEPP v2 wire types, strict JSON-RPC decoding, and bounded NDJSON framing |
-| `internal/executor/isolation` | Path and environment validation, private file operations, and scoped integrity checks |
+| `sdk/go/cepp` | CEPP v2 wire types, strict JSON-RPC decoding, and bounded NDJSON framing |
+| `sdk/go/isolation` | Path and environment validation, private file operations, and scoped integrity checks |
+| `sdk/go/auth`, `resources`, and `plugin` | Credential handling, verified resources, plugin stdio runtime, and target CLI execution |
+| `sdk/go/plugintest` | Developer-side CEPP harness and self-checks |
 | `internal/executor/acceptance` | Framework-owned environment and auth verification gates |
 | `internal/executor/pluginhost` | Locked plugin store, static discovery, live RPC adapters, and process supervision |
 | `internal/executor/registry` and `internal/executor/builtins` | Executor metadata, version probing and compatibility, adapter hooks, and registration of compiled-in types |
@@ -22,7 +24,7 @@
 | `internal/storage` | Run directories, atomic writes, workflow snapshots, code manifests, process locks, run listing, and step usage |
 | `internal/cli` and `cmd/csm` | Static command specs, plugin discovery, worktree lifecycle, instance management, workflow commands, signal handling, and JSON output |
 
-Eino imports live in `internal/orchestration`. The executor core uses the Go standard library. Its subpackages build on that contract independently of workflow and Eino. The workspace package uses the Go standard library and the local Git CLI. A package import test checks these boundaries.
+Eino imports live in `internal/orchestration`. The executor core uses the Go standard library. Its subpackages build on that contract independently of workflow and Eino. The workspace package uses the Go standard library and the local Git CLI. A package import test checks these boundaries. Core imports CEPP and isolation directly from the standalone SDK and shares credential redaction, SemVer, version probing, and MCP declaration validation. The Host retains plugin admission, compatibility evaluation, acceptance, and verification record signing and persistence. [Go Executor Plugin SDK](../sdk/go/README.md)
 
 ## CLI discovery and versioning
 
@@ -103,9 +105,9 @@ The Unix subprocess runtime streams bounded stdout lines and retains a bounded s
 
 ### Add an executor
 
-1. Implement the CEPP v2 methods using the language and target CLI of your choice. Declare the supported capabilities, security defaults, and verified CLI versions in `plugin.json`.
+1. Implement the CEPP v2 methods using the language and target CLI of your choice. Go adapters can use the standalone SDK and reference plugin. Declare the supported capabilities, security defaults, and verified CLI versions in `plugin.json`.
 2. Build an independent executable or supply an executable script, compute its entry SHA-256, and package it under `bin/` with the manifest.
-3. Install with `csm plugins install`, confirm the live handshake with `csm plugins verify`, and check the target CLI with `csm executors check` before running a workflow. The repository exercises this path with a standalone Go fixture and a Python fixture. [CEPP v2 specification](cepp-v2.md)
+3. Install with `csm plugins install`, confirm the live handshake with `csm plugins verify`, and check the target CLI with `csm executors check` before running a workflow. The repository exercises this path with a standalone SDK consumer and independent Go and Python fixtures. [CEPP v2 specification](cepp-v2.md)
 
 ## Graph and state
 

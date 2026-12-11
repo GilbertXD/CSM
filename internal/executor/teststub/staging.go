@@ -14,8 +14,8 @@ import (
 	"strings"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 func requirePrivateDir(path string) error { return isolation.EnsurePrivateDir(path) }

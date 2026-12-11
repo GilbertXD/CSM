@@ -352,6 +352,12 @@ func collectJSONStrings(data []byte, add func(string) error) error {
 }
 
 func collectDotenvValues(data string, add func(string) error) error {
+	return WalkDotEnv(data, func(_, value string) error { return add(value) })
+}
+
+// WalkDotEnv parses literal dotenv assignments without expanding variables or
+// running shell code. It visits each assignment in source order.
+func WalkDotEnv(data string, visit func(name, value string) error) error {
 	for line := range strings.SplitSeq(data, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -372,7 +378,7 @@ func collectDotenvValues(data string, add func(string) error) error {
 		} else if comment := inlineDotenvComment.FindStringIndex(value); comment != nil {
 			value = value[:comment[0]]
 		}
-		if err := add(value); err != nil {
+		if err := visit(strings.TrimSpace(name), value); err != nil {
 			return err
 		}
 	}

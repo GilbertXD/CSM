@@ -21,9 +21,9 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
-	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 const (
@@ -578,7 +578,7 @@ func decodeRunResult(raw json.RawMessage, result *cepp.ExecuteRunResult) error {
 	if err := cepp.DecodeObject(raw, &fields); err != nil {
 		return err
 	}
-	if err := requireMembers(fields, []string{"ok", "outcome", "failure_kind", "message", "retryable", "reported"}); err != nil {
+	if err := cepp.RequireMembers(fields, []string{"ok", "outcome", "failure_kind", "message", "retryable", "reported"}); err != nil {
 		return err
 	}
 	if fields["output"] == nil {
@@ -588,7 +588,7 @@ func decodeRunResult(raw json.RawMessage, result *cepp.ExecuteRunResult) error {
 	if err := cepp.DecodeObject(fields["reported"], &report); err != nil {
 		return err
 	}
-	if err := requireMembers(report, []string{"stdout_bytes", "stderr_bytes", "stderr_truncated", "artifacts", "security_boundary", "usage"}); err != nil {
+	if err := cepp.RequireMembers(report, []string{"stdout_bytes", "stderr_bytes", "stderr_truncated", "artifacts", "security_boundary", "usage"}); err != nil {
 		return err
 	}
 	if report["target_exit_code"] == nil {

@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 const controlTimeout = 3 * time.Second
@@ -179,7 +179,7 @@ func exchangeControl(stdin *os.File, stdout io.Reader, request []byte, method ce
 
 func validateControlMembers(method cepp.Method, raw json.RawMessage) error {
 	if method == cepp.MethodHandshake {
-		_, err := validateMetadataMembers(raw)
+		_, err := cepp.ValidateMetadataMembers(raw)
 		return err
 	}
 	var fields map[string]json.RawMessage
@@ -208,7 +208,7 @@ func validateControlMembers(method cepp.Method, raw json.RawMessage) error {
 			return cepp.ErrInvalidBody
 		}
 	}
-	if err := requireMembers(fields, nonNull); err != nil {
+	if err := cepp.RequireMembers(fields, nonNull); err != nil {
 		return err
 	}
 	if method == cepp.MethodInspectLocal || method == cepp.MethodCheckReadiness {
@@ -216,7 +216,7 @@ func validateControlMembers(method cepp.Method, raw json.RawMessage) error {
 		if err := cepp.DecodeObject(fields["auth_prerequisites"], &auth); err != nil {
 			return err
 		}
-		return requireMembers(auth, []string{"resolved_mode", "supported_modes", "isolation_compatible", "local_prerequisites_met",
+		return cepp.RequireMembers(auth, []string{"resolved_mode", "supported_modes", "isolation_compatible", "local_prerequisites_met",
 			"env_api_key_set", "auth_file_present", "auth_home_ready", "login_required"})
 	}
 	return nil

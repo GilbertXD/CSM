@@ -18,9 +18,9 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/acceptance"
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/contracttest"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func fixtureRegistration(t *testing.T, source string) registry.Registration {
@@ -773,7 +773,7 @@ func hostFixturePrerequisites(mode cepp.AuthMode, compatible bool) cepp.AuthPrer
 
 func hostFixtureReply(t *testing.T, method cepp.Method, result any, before string) string {
 	t.Helper()
-	reply, err := cepp.EncodeResult(1, method, result)
+	reply, err := cepp.EncodeResultFor(1, method, result)
 	must(t, err)
 	return "*" + string(method) + "*)\n" + before + "printf %s " + shellQuote(string(reply)) + "\n;;\n"
 }

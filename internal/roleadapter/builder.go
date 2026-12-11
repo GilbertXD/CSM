@@ -16,9 +16,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/isolation"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 const maxBuilderOutputBytes = 4 << 20

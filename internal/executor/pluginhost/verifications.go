@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/GilbertXD/CSM/internal/executor/cepp"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 const (

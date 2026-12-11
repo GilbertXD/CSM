@@ -161,7 +161,7 @@ func roundTripRequest[T any](t *testing.T, method Method, params T) {
 
 func roundTripResult[T any](t *testing.T, method Method, result T) {
 	t.Helper()
-	frame, err := EncodeResult(7, method, result)
+	frame, err := EncodeResultFor(7, method, result)
 	if err != nil {
 		t.Fatalf("encode %s result: %v", method, err)
 	}
@@ -329,7 +329,7 @@ func TestEncodeFrameBounds(t *testing.T) {
 	if _, err := EncodeNotification(MethodExecuteEvent, params); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("oversize event: %v", err)
 	}
-	if _, err := EncodeResult(1, MethodExecuteRun, map[string]string{"text": strings.Repeat("x", MaxExecuteFrameBytes)}); !errors.Is(err, ErrFrameTooLarge) {
+	if _, err := EncodeResultFor(1, MethodExecuteRun, map[string]string{"text": strings.Repeat("x", MaxExecuteFrameBytes)}); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("oversize execute result: %v", err)
 	}
 }

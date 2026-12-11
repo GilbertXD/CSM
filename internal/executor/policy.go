@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/GilbertXD/CSM/internal/executor/isolation"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 type Policy struct {
