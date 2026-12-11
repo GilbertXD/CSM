@@ -1,0 +1,473 @@
+package cli
+
+// This suite validates alignment between Skills/docs and live CLI/SDK interfaces,
+// plus installed Skill self-containment. It does not guarantee model compliance
+// with prose instructions; runtime gates are enforced by the Core CLI and SDK.
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func TestInstalledSkillsAreSelfContainedAndListedInREADME(t *testing.T) {
+	root := filepath.Clean(filepath.Join("..", ".."))
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mdInstall := regexp.MustCompile(`skills/[^\s"\\]+\.md`)
+	listed := map[string]bool{}
+	for _, path := range mdInstall.FindAllString(string(readme), -1) {
+		listed[path] = true
+	}
+	if !listed["skills/csm-expand/references/sdk-and-research-guide.md"] || !listed["skills/csm-maintain/references/diagnosis-playbook.md"] {
+		t.Fatalf("README install block omits current references")
+	}
+	installBlock := false
+	cleanupLine := ""
+	readmeLines := strings.Split(string(readme), "\n")
+	cleanupStart, cleanupEnd := -1, -1
+	for i, line := range readmeLines {
+		if strings.Contains(line, "install -m") || strings.Contains(line, "cp -R") {
+			installBlock = true
+		}
+		if strings.Contains(line, "rm -f") {
+			cleanupLine = line
+			cleanupStart, cleanupEnd = i, i
+		}
+		if cleanupStart >= 0 && cleanupEnd == i-1 && strings.HasSuffix(strings.TrimSpace(readmeLines[i-1]), "\\") {
+			cleanupEnd = i
+		}
+		if installBlock && strings.Contains(line, "skills/") && !strings.Contains(line, "rm -f") && cleanupLine == "" {
+			for _, obsolete := range []string{"executor-contract.md", "compatibility-checklist.md"} {
+				if strings.Contains(line, obsolete) {
+					t.Errorf("obsolete file %s appears in install line: %s", obsolete, line)
+				}
+			}
+		}
+	}
+	if cleanupEnd > cleanupStart {
+		cleanupLine = strings.Join(readmeLines[cleanupStart:cleanupEnd+1], " ")
+	}
+	for _, obsolete := range []string{"executor-contract.md", "compatibility-checklist.md"} {
+		if !strings.Contains(cleanupLine, obsolete) {
+			t.Fatalf("README cleanup line must remove stale installed reference %s", obsolete)
+		}
+		for i, line := range readmeLines {
+			if strings.Contains(line, obsolete) && (i < cleanupStart || i > cleanupEnd) {
+				t.Errorf("obsolete file %s appears outside README cleanup: %s", obsolete, line)
+			}
+		}
+	}
+
+	installed := t.TempDir()
+	pluginData, err := os.ReadFile(filepath.Join(root, "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plugin map[string]any
+	if err := json.Unmarshal(pluginData, &plugin); err != nil || plugin["name"] != "csm" {
+		t.Fatalf("plugin.json must be valid JSON with name csm: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(installed, "plugin.json"), pluginData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkRE := regexp.MustCompile(`\[[^]]*\]\(([^)]+)\)`)
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == ".DS_Store" {
+			continue
+		}
+		skillSrc, err := filepath.Abs(filepath.Join(root, "skills", entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(skillSrc, "SKILL.md")); err != nil {
+			t.Fatalf("%s has no SKILL.md", entry.Name())
+		}
+		if !listed[filepath.ToSlash(filepath.Join("skills", entry.Name(), "SKILL.md"))] {
+			t.Fatalf("README omits %s", entry.Name())
+		}
+		linkedReferences := map[string]bool{}
+		pendingLinks := map[string][]string{}
+		if err := filepath.WalkDir(skillSrc, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || d.Name() == ".DS_Store" {
+				return nil
+			}
+			rel, err := filepath.Rel(skillSrc, path)
+			if err != nil {
+				return err
+			}
+			dest := filepath.Join(installed, entry.Name(), rel)
+			if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(dest, data, 0o600); err != nil {
+				return err
+			}
+			if !listed[filepath.ToSlash(filepath.Join("skills", entry.Name(), rel))] {
+				return fmt.Errorf("README omits installed file %s", rel)
+			}
+			if strings.HasSuffix(path, ".md") {
+				for _, match := range linkRE.FindAllStringSubmatch(string(data), -1) {
+					target := strings.SplitN(match[1], "#", 2)[0]
+					if target == "" || strings.HasPrefix(target, "http:") || strings.HasPrefix(target, "https:") {
+						continue
+					}
+					resolved, err := filepath.Abs(filepath.Join(filepath.Dir(dest), filepath.FromSlash(target)))
+					if err != nil {
+						return err
+					}
+					installedSkill := filepath.Join(installed, entry.Name())
+					if !strings.HasPrefix(resolved, installedSkill+string(os.PathSeparator)) {
+						return fmt.Errorf("link escapes skill: %s -> %s", path, target)
+					}
+					pendingLinks[resolved] = append(pendingLinks[resolved], path+" -> "+target)
+					if strings.Contains(filepath.ToSlash(resolved), "/references/") {
+						linkedReferences[resolved] = true
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for target, sources := range pendingLinks {
+			if _, err := os.Stat(target); err != nil {
+				t.Errorf("broken installed skill link %s", strings.Join(sources, ", "))
+			}
+		}
+		refsDir := filepath.Join(installed, entry.Name(), "references")
+		if _, err := os.Stat(refsDir); err == nil {
+			if err := filepath.WalkDir(refsDir, func(path string, d os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if d.IsDir() {
+					return nil
+				}
+				if !linkedReferences[path] {
+					return fmt.Errorf("%s does not link to reference file %s", entry.Name(), path)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		front, err := os.ReadFile(filepath.Join(installed, entry.Name(), "SKILL.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "---\nname: " + entry.Name() + "\ndescription:"
+		if !strings.HasPrefix(string(front), want) || !strings.Contains(string(front), "description: ") {
+			t.Fatalf("invalid frontmatter for %s", entry.Name())
+		}
+	}
+}
+
+func TestSkillProtocolConstantsMatchREADME(t *testing.T) {
+	root := filepath.Clean(filepath.Join("..", ".."))
+	version := exec.Command("go", "run", "./cmd/csm", "version")
+	version.Dir = root
+	version.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")
+	raw, err := version.Output()
+	if err != nil {
+		t.Fatalf("csm version: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, expected := range map[string]string{"skill_protocol_version": "m01.4", "storage_schema_version": "12", "graph_version": "csm-m01.4-v1", "plugin_protocol_version": "cepp/v2"} {
+		if fmt.Sprint(got[key]) != expected {
+			t.Errorf("version %s=%v want %s", key, got[key], expected)
+		}
+		if !strings.Contains(string(readme), expected) {
+			t.Errorf("README does not mention %s", expected)
+		}
+	}
+	for _, skill := range []string{"csm", "csm-expand"} {
+		data, err := os.ReadFile(filepath.Join(root, "skills", skill, "SKILL.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for key, expected := range map[string]string{"skill_protocol_version": "m01.4", "storage_schema_version": "12", "graph_version": "csm-m01.4-v1", "plugin_protocol_version": "cepp/v2"} {
+			if key == "plugin_protocol_version" && skill == "csm" {
+				continue
+			}
+			if !strings.Contains(string(data), expected) {
+				t.Errorf("%s does not mention %s=%s", skill, key, expected)
+			}
+		}
+	}
+}
+
+type skillFlag struct {
+	Name     string `json:"name"`
+	Required bool   `json:"required"`
+}
+type skillCommand struct {
+	Name        string         `json:"name"`
+	Flags       []skillFlag    `json:"flags"`
+	Subcommands []skillCommand `json:"subcommands"`
+}
+
+func TestSkillCommandReferencesExistInCLIHelp(t *testing.T) {
+	root := filepath.Clean(filepath.Join("..", ".."))
+	help := exec.Command("go", "run", "./cmd/csm", "help", "--json")
+	help.Dir = root
+	help.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")
+	raw, err := help.Output()
+	if err != nil {
+		t.Fatalf("csm help --json: %v", err)
+	}
+	var tree skillCommand
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		t.Fatal(err)
+	}
+	find := func(words []string) (*skillCommand, int) {
+		cur := &tree
+		n := 0
+		for n < len(words) {
+			var next *skillCommand
+			for i := range cur.Subcommands {
+				if cur.Subcommands[i].Name == words[n] {
+					next = &cur.Subcommands[i]
+					break
+				}
+			}
+			if next == nil {
+				break
+			}
+			cur = next
+			n++
+		}
+		return cur, n
+	}
+	all := []string{}
+	err = filepath.WalkDir(filepath.Join(root, "skills"), func(path string, d os.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".md") {
+			return nil
+		}
+		data, e := os.ReadFile(path)
+		if e != nil {
+			return e
+		}
+		all = append(all, string(data))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commandRE := regexp.MustCompile("(?m)(?:^|[;|&])\\s*csm\\s+([^\\n`]+)")
+	inlineRE := regexp.MustCompile("`(csm\\s+[^`]+)`")
+	for _, doc := range all {
+		for _, m := range commandRE.FindAllStringSubmatch(doc, -1) {
+			checkSkillInvocation(t, m[1], find, false)
+		}
+		for _, m := range inlineRE.FindAllStringSubmatch(doc, -1) {
+			checkSkillInvocation(t, m[1], find, false)
+		}
+	}
+	// Complete fenced shell commands must supply required flags.
+	for _, doc := range all {
+		lines := strings.Split(doc, "\n")
+		fenced := false
+		var invocation string
+		for _, line := range lines {
+			if strings.HasPrefix(strings.TrimSpace(line), "```") {
+				fenced = !fenced
+				if invocation != "" {
+					checkSkillInvocation(t, invocation, find, true)
+					invocation = ""
+				}
+				continue
+			}
+			if !fenced {
+				continue
+			}
+			trimmed := strings.TrimSpace(line)
+			if invocation != "" {
+				invocation += " " + trimmed
+			} else if strings.Contains(trimmed, "csm ") {
+				invocation = trimmed
+			}
+			if invocation != "" && !strings.HasSuffix(strings.TrimSpace(invocation), "\\") {
+				checkSkillInvocation(t, invocation, find, true)
+				invocation = ""
+			}
+		}
+	}
+}
+
+func checkSkillInvocation(t *testing.T, line string, find func([]string) (*skillCommand, int), required bool) {
+	t.Helper()
+	line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), "\\"))
+	if i := strings.Index(line, " #"); i >= 0 {
+		line = line[:i]
+	}
+	fields := strings.Fields(line)
+	pos := -1
+	for i, f := range fields {
+		if f == "csm" {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 {
+		return
+	}
+	args := fields[pos+1:]
+	if len(args) == 0 {
+		return
+	}
+	words := []string{}
+	for _, x := range args {
+		if strings.HasPrefix(x, "-") {
+			break
+		}
+		words = append(words, strings.Trim(x, "\"'<>[]{}.,"))
+	}
+	if len(words) > 0 && strings.Contains(args[0], "<") {
+		return
+	}
+	cmd, n := find(words)
+	if n == 0 {
+		t.Errorf("unknown csm command in %q", line)
+		return
+	}
+	known := map[string]bool{"-h": true, "--help": true}
+	req := map[string]bool{}
+	for _, f := range cmd.Flags {
+		known["--"+f.Name] = true
+		if len(f.Name) == 1 {
+			known["-"+f.Name] = true
+		}
+		if f.Required {
+			req["--"+f.Name] = false
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		x := strings.Trim(args[i], "\"'<>[]{}.,")
+		if !strings.HasPrefix(x, "-") {
+			continue
+		}
+		name := strings.SplitN(x, "=", 2)[0]
+		if !known[name] {
+			t.Errorf("flag %s is not valid for csm %s", name, strings.Join(words, " "))
+		}
+		if _, ok := req[name]; ok {
+			req[name] = true
+		}
+	}
+	if required {
+		for name, seen := range req {
+			if !seen {
+				t.Errorf("complete invocation %q omits required flag %s", line, name)
+			}
+		}
+	}
+}
+
+func TestSkillGuidanceHasNoObsoleteBuiltinAdapterInstructions(t *testing.T) {
+	root := filepath.Clean(filepath.Join("..", ".."))
+	for _, skill := range []string{"csm-expand", "csm-maintain"} {
+		base := filepath.Join(root, "skills", skill)
+		if err := filepath.WalkDir(base, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() || !strings.HasSuffix(path, ".md") {
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			for _, stale := range []string{"internal/executor/builtins", "contracttest.Run", "contracttest.RunRegistration", "internal/executor/<name>"} {
+				if strings.Contains(string(data), stale) {
+					t.Errorf("%s contains obsolete instruction %q", path, stale)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSkillSDKReferencesExist(t *testing.T) {
+	root := filepath.Clean(filepath.Join("..", ".."))
+	sdk := filepath.Join(root, "sdk", "go")
+	for _, pkg := range []string{"cepp", "isolation", "auth", "resources", "plugin", "plugintest"} {
+		cmd := exec.Command("go", "list", "./"+pkg)
+		cmd.Dir = sdk
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("SDK package %s: %v\n%s", pkg, err, out)
+		}
+	}
+	if info, err := os.Stat(filepath.Join(sdk, "examples", "refplugin")); err != nil || !info.IsDir() {
+		t.Fatalf("refplugin example missing: %v", err)
+	}
+	build := exec.Command("go", "build", "-o", "/dev/null", "./examples/refplugin")
+	build.Dir = sdk
+	build.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("refplugin build: %v\n%s", err, out)
+	}
+	for _, symbol := range []string{"plugin.Serve", "plugin.RunCLI", "plugin.ProbeBinaryVersion", "resources.LoadSnapshot", "resources.StageToSession", "auth.InspectPrerequisites", "auth.RedactingWriter", "cepp.BuildManifest", "cepp.WriteManifest", "plugintest.Harness", "plugintest.FakeCLI", "plugintest.CheckBasics"} {
+		cmd := exec.Command("go", "doc", "github.com/GilbertXD/CSM/sdk/go/"+symbol)
+		cmd.Dir = sdk
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("SDK symbol %s: %v\n%s", symbol, err, out)
+		}
+	}
+	refRE := regexp.MustCompile(`github\.com/GilbertXD/CSM/sdk/go/[A-Za-z0-9_./]+`)
+	if err := filepath.WalkDir(filepath.Join(root, "skills"), func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".md") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, ref := range refRE.FindAllString(string(data), -1) {
+			cmd := exec.Command("go", "doc", ref)
+			cmd.Dir = sdk
+			cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("SDK reference %s in %s: %v\n%s", ref, path, err, out)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,22 +1,37 @@
 ---
 name: csm-maintain
-description: Diagnose compatibility of an existing CSM executor with an installed CLI version and repair its adapter when explicitly authorized.
+description: Diagnose and repair installed CEPP v2 plugins with read-only diagnosis and explicitly authorized upgrades.
 ---
 
-# Maintain a CSM executor
+# Maintain a CSM plugin
 
-Start with read-only diagnosis. Work from the user's selected CSM checkout, executor, and installed binary. Use the [compatibility checklist](references/compatibility-checklist.md) for probes and the report format.
+See [the diagnosis playbook](references/diagnosis-playbook.md) for symptom-to-evidence mapping and recovery guidance.
 
-## Diagnose
+Use the installed CSM CLI and CEPP v2. Never edit CSM Core or read credential plaintext/secret environment values into model context.
 
-Read the static `version_support` with `csm executors inspect <executor>` or `csm instances inspect <name>`. Run the corresponding `check` with `--preflight=false` to get the structured `cli_version` report. Compare the resolved path and SHA-256 with any prior evidence or saved `builder_cli_version`. Inspect the target's version output, help, and protocol evidence to identify which adapter assumptions changed. Use a disposable workspace and isolated config and session directories for probes. Keep code, Git state, existing instances, saved runs, and personal configuration untouched during diagnosis.
+## Stage 1 — Read-only diagnosis (default)
 
-Return the compatibility report and the scope of any proposed repair. Treat live model calls or probes that consume quota as separate actions that require authorization.
+This stage performs zero writes, live calls, and auth refresh. Run `csm version`, `csm plugins inspect <name>`, `csm plugins verify <name>`, `csm executors inspect <name>` (or `csm instances inspect <inst>`), and `csm executors check <name> --workspace "$tmp"` without `--live-auth`. If a run is affected, also run `csm runs inspect --run-id <id>`. Compare target CLI `--version` and `--help` in a disposable isolated directory against plugin assumptions.
 
-## Repair after explicit authorization
+Locate source read-only in this order: user-specified path; `~/.csm/plugin-src/<name>`; path in `~/.csm/plugin-src/<name>.source`; current directory if it matches `<name>`; otherwise stop and ask. Verify `manifest.name` matches `csm plugins inspect <name>` before editing. Never change installed plugins during diagnosis.
 
-Create a dedicated `maintain/<executor>-v<version>` branch for the target SemVer. Fix the adapter and its fixtures within the agreed scope. If a shared contract blocks a safe repair, report the failing interface and evidence. Preserve both `contracttest` suites and the shared contracts. Preserve the isolation and security policy. Record a removed or unverified security capability as `false` and keep requests that require it failing closed.
+Return a structured diagnosis and repair proposal, then stop for explicit user authorization.
 
-Run offline tests and build an experimental CSM binary at a separate path. Use a disposable instance, run state directory, and workspace for authorized real smoke tests. Add the exact version to `VerifiedVersions` only after an isolated real smoke test succeeds against that resolved binary and SHA-256. Recheck readiness and the offline suite after updating the list.
+## Stage 2 — Authorized repair and offline regression
 
-Leave target CLI installation and upgrades to the user. Keep repair commits on the maintenance branch, leave merging to the user, and preserve the stable installed `csm`. Report the branch, evidence, and any remaining gaps.
+After authorization, work on branch `maintain/<name>-v<version>` in the plugin source repository when Git-backed. If CLI security/isolation regressed, set the affected capability to `false` and fail closed. If a Core or CEPP v2 contract gap prevents repair, stop and report the exact gap. Add offline `FakeCLI` regression coverage; run `GOWORK=off go vet ./...` and `GOWORK=off go test -race -count=1 ./...`.
+
+## Stage 3 — Scratch checks, backup, upgrade, rollback
+
+Bump `plugin_version`, rebuild `<pkg>/bin/<name>`, and regenerate `plugin.json` via `--write-manifest`. Pass scratch offline checks first: `csm plugins install --from "$pkg" --plugins-dir "$scratch/plugins"`, `csm plugins verify <name> --plugins-dir "$scratch/plugins"`, `csm executors check <name> --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"`, then `csm executors verify <name> --mode offline --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"`. Inspect JSON and require `failed_gates: []`; non-simulated runtime gates remain unverified, `summary.ok: false`, exit 1.
+
+Before touching `~/.csm/plugins/<name>`, snapshot a restorable clean package (`plugin.json` and `bin/...`) into a private scratch backup directory. Never hand-edit the installed directory. Minimize live calls according to formal status:
+
+- If formal `verification_status` is `stale` or `cli_version.status != verified` on the upgraded CLI, with explicit authorization run `csm plugins install --from "$pkg" --upgrade`, `csm plugins verify <name>`, and one `csm executors verify <name> --mode live` in the formal store.
+- If a valid formal `VerificationRecord` must remain untouched during candidate proof, first run one live verify in scratch. After confirmation, upgrade and run formal `--mode live` to bind the formal store record.
+
+On formal verification failure, restore using `csm plugins install --from "$backup_pkg" --upgrade`, run `csm plugins verify <name>`, then inspect `csm executors inspect <name>` and `csm executors check <name>` to assess restored `verification_status`. Core intentionally overwrites `.verifications/<name>.json` after failed verify, so old approvals cannot mask failure. Never hand-copy `.verifications/`; re-verify the restored plugin if formal runs need it.
+
+## Stage 4 — Re-check instances and report
+
+Run `csm instances check <inst>` on affected instances. Report diagnosis, changes, tests, store and verification status, rollback/rebinding state, and limitations without secret plaintext.

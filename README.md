@@ -2,7 +2,7 @@
 
 CSM runs the Planner, Builder, Verifier, and Reviewer roles in a fixed Eino graph. All roles default to mock mode. Antigravity Desktop (`agy`) is the external Planner and can also act as the external Reviewer. The Fake Executor (`fake`) is the sole built-in executor and runs a simulated agent in a subprocess. The Verifier can run trusted local commands in command mode.
 
-CSM M01.2 uses `StorageSchemaVersion = 10`, `GraphVersion = "csm-m01.2-v1"`, `SkillProtocolVersion = "m01.2"`, and `instance.SchemaVersion = 2`. Run directories from schemas `1` through `9`, including P7c (`csm-p7c-v1`) and M01.1 (`csm-m01-v1`), stay on disk and appear in `csm runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run after upgrading from those schemas.
+CSM M01.4 uses `StorageSchemaVersion = 12`, `GraphVersion = "csm-m01.4-v1"`, `SkillProtocolVersion = "m01.4"`, `instance.SchemaVersion = 3`, and plugin protocol `cepp/v2`. Older run schemas remain on disk and appear in `csm runs list` with `compatible: false`; start a new run after upgrading from an incompatible schema.
 
 ## Install or update
 
@@ -16,7 +16,7 @@ go build -buildvcs=true -o "$HOME/.local/bin/csm" ./cmd/csm
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Sync the Antigravity plugin manifest and all three skills from the same checkout. Use `csm` to operate workflows, `csm-expand` to add and validate executor adapters, and `csm-maintain` to diagnose compatibility and make authorized repairs. The example uses `~/.gemini/config/plugins/csm` as the plugin directory. Use your configured Antigravity plugin directory if it differs.
+Sync the Antigravity plugin manifest and all three skills from the same checkout. Use `csm` to operate workflows, `csm-expand` to build CEPP v2 plugins, and `csm-maintain` to diagnose compatibility and make authorized repairs. The example uses `~/.gemini/config/plugins/csm` as the plugin directory. Use your configured Antigravity plugin directory if it differs.
 
 ```sh
 csm_plugin_dir="$HOME/.gemini/config/plugins/csm"
@@ -25,10 +25,12 @@ mkdir -p "$csm_plugin_dir/skills/csm" "$csm_plugin_dir/skills/csm-expand/referen
 install -m 0644 plugin.json "$csm_plugin_dir/plugin.json"
 install -m 0644 skills/csm/SKILL.md "$csm_plugin_dir/skills/csm/SKILL.md"
 install -m 0644 skills/csm-expand/SKILL.md "$csm_plugin_dir/skills/csm-expand/SKILL.md"
-install -m 0644 skills/csm-expand/references/executor-contract.md \
-  "$csm_plugin_dir/skills/csm-expand/references/executor-contract.md"
+install -m 0644 skills/csm-expand/references/sdk-and-research-guide.md \
+  "$csm_plugin_dir/skills/csm-expand/references/sdk-and-research-guide.md"
 install -m 0644 skills/csm-maintain/SKILL.md "$csm_plugin_dir/skills/csm-maintain/SKILL.md"
-install -m 0644 skills/csm-maintain/references/compatibility-checklist.md \
+install -m 0644 skills/csm-maintain/references/diagnosis-playbook.md \
+  "$csm_plugin_dir/skills/csm-maintain/references/diagnosis-playbook.md"
+rm -f "$csm_plugin_dir/skills/csm-expand/references/executor-contract.md" \
   "$csm_plugin_dir/skills/csm-maintain/references/compatibility-checklist.md"
 ```
 
@@ -41,7 +43,7 @@ csm help --json
 csm executors inspect fake
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.2"` to the installed `csm` skill, and verify that help exposes `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.4"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ## Discover the CLI
 
@@ -50,10 +52,17 @@ csm
 ├── ping
 ├── version
 ├── help [--json] [command [subcommand]]
+├── plugins
+│   ├── list
+│   ├── inspect <name>
+│   ├── verify <name>
+│   ├── install --from <package>
+│   └── remove <name>
 ├── executors
 │   ├── list
 │   ├── inspect <name>
-│   └── check <name>
+│   ├── check <name>
+│   └── verify <name> [--mode <offline|live>]
 ├── instances
 │   ├── list
 │   ├── create --name <name> --executor <type>
@@ -77,7 +86,7 @@ csm
 └── resume --run-id <id> --interrupt-id <id> [--rollback-to <base|cp-XXX>]
 ```
 
-`csm` with no arguments and `csm ping` both print `{"status":"ok","name":"CSM"}` and exit 0. Use `csm --help`, `csm -h`, or help for a specific command such as `csm executors check --help`. Use `csm help --json` for the complete command and configuration contract or `csm help --json run` for a single command. Help describes flags, types, defaults, required values, examples, and exit codes.
+`csm` with no arguments and `csm ping` both print `{"status":"ok","name":"CSM"}` and exit 0. Use `csm --help`, `csm -h`, or help for a specific command such as `csm executors check --help`. Use `csm help --json` for the complete command and configuration contract or `csm help --json run` for a single command. See [the Go SDK guide](sdk/go/README.md) and [CEPP v2 protocol](docs/cepp-v2.md) for plugin implementation details. Help describes flags, types, defaults, required values, examples, and exit codes.
 
 ## Configure executor defaults
 

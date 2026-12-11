@@ -401,8 +401,13 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	var offline acceptance.Report
 	runProcessDiscovery(t, binary, 1, &offline, append([]string{"executors", "verify", name}, auth...)...)
 	if offline.Mode != registry.VerificationOffline || len(offline.Gates) != 8 || offline.Summary.OK ||
-		offline.Summary.LiveAuthVerified || len(offline.Summary.UnverifiedGates) == 0 {
+		offline.Summary.LiveAuthVerified || len(offline.Summary.UnverifiedGates) == 0 || len(offline.Summary.FailedGates) != 0 {
 		t.Fatalf("offline verification approved unverified runtime gates: %+v", offline)
+	}
+	for _, gate := range []string{"G2", "G3", "G4", "G5", "G6", "G7"} {
+		if !slices.Contains(offline.Summary.UnverifiedGates, gate) {
+			t.Fatalf("offline verification did not leave %s unverified: %+v", gate, offline.Summary)
+		}
 	}
 	run = newProcessRun(t, binary)
 	result, code = start(run, runFlags...)

@@ -5,6 +5,8 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 # CSM
 
+Current plugin protocol: `cepp/v2`.
+
 ## Verify the installed CLI
 
 Run `csm version` first. This skill expects `skill_protocol_version: "m01.4"`, storage schema `12`, and graph `csm-m01.4-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
@@ -15,6 +17,10 @@ Run `csm version` first. This skill expects `skill_protocol_version: "m01.4"`, s
 - Capture stdout, stderr, and exit status separately. Parse structured commands as JSON even when they exit nonzero. Use the error code and diagnostics when available.
 
 Executor and instance inspection expose declared `version_support` and the current binding status of any saved verification. Use `csm executors check <executor> --workspace <directory>` or `csm instances check <name>` for local readiness. These commands probe an available binary and report a structured `cli_version` check. Only `verified` passes. Inspect the reason and hint for `unknown`, `incompatible`, or `probe_failed`. Local readiness reports `live_auth_verified: false`. Use `csm executors verify <executor>` to save a verification record bound to the plugin, CLI, configuration, and auth selection. Add `--mode live` for explicit live probes, or use `--live-auth` with a check.
+
+## Discover and verify plugins
+
+Use `csm plugins list` and `csm plugins inspect <name>` to discover installed CEPP v2 plugins. `csm plugins verify <name>` checks the installed package; install with `csm plugins install --from <package>` and remove with `csm plugins remove <name>` when requested. Use `--plugins-dir` to target a separate store. Non-simulated plugins must declare at least one `VerifiedVersions` SemVer at install time, but this declaration is not Host acceptance. `csm executors verify <name> --mode offline` may report `failed_gates: []` while runtime gates remain `unverified`, `summary.ok: false`, and exit 1. Only `--mode live` can establish runtime acceptance. A verification record is bound to the plugin and current Host context; a failed verification replaces the previous record so old approval cannot mask failure.
 
 ## Select an executor instance
 
