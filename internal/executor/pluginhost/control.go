@@ -105,7 +105,8 @@ func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv
 		defer os.RemoveAll(tmp)
 		scope = &hostScope{writes: []string{tmp}}
 	}
-	cmd, err := guardedCommand(path, record.Manifest.EnvironmentContract.ProtectedHostPaths, scope)
+	protection := homeProtection{protected: record.Manifest.EnvironmentContract.ProtectedHostPaths, verificationHome: homeOverride}
+	cmd, err := protection.command(path, scope)
 	if err != nil {
 		return err
 	}

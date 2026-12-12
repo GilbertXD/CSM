@@ -172,7 +172,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		defer p.write.Close()
 	}
 	scope := e.record.executionScope(req)
-	cmd, err := guardedCommand(e.record.EntryPath, e.record.Manifest.EnvironmentContract.ProtectedHostPaths, scope)
+	cmd, err := e.executionProtection().command(e.record.EntryPath, scope)
 	if err != nil {
 		return result, executionFailure(executor.FailureEnvError, "cannot enforce host isolation: "+err.Error())
 	}

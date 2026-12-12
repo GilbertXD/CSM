@@ -63,11 +63,11 @@ func ValidateIsolatedPath(target, homeDir string, protectedHostPaths []string, f
 	if err != nil {
 		return err
 	}
-	resolved, err := resolvePath(target)
+	resolved, err := ResolvePath(target)
 	if err != nil {
 		return err
 	}
-	home, err := resolvePath(filepath.Clean(homeDir))
+	home, err := ResolvePath(filepath.Clean(homeDir))
 	if err != nil {
 		return err
 	}
@@ -90,7 +90,7 @@ func ValidateIsolatedPath(target, homeDir string, protectedHostPaths []string, f
 		if err != nil {
 			return err
 		}
-		other, err := resolvePath(absolute)
+		other, err := ResolvePath(absolute)
 		if err != nil {
 			return err
 		}
@@ -101,9 +101,9 @@ func ValidateIsolatedPath(target, homeDir string, protectedHostPaths []string, f
 	return nil
 }
 
-// resolvePath resolves all existing components and preserves any missing
+// ResolvePath resolves all existing components and preserves any missing
 // suffix. A dangling symlink fails resolution.
-func resolvePath(path string) (string, error) {
+func ResolvePath(path string) (string, error) {
 	var suffix []string
 	for {
 		resolved, err := filepath.EvalSymlinks(path)

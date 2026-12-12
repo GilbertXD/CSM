@@ -150,7 +150,7 @@ func resolveOverlapPath(path string) (overlapPath, error) {
 	if err != nil {
 		return overlapPath{}, err
 	}
-	resolved, err := resolvePath(absolute)
+	resolved, err := ResolvePath(absolute)
 	if err != nil {
 		return overlapPath{}, err
 	}

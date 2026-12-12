@@ -3,7 +3,6 @@ package pluginhost
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 // This restriction applies to the CEPP entry and descendants, including
@@ -93,12 +93,36 @@ func (s hostScope) restrictions() ([]string, string, error) {
 }
 
 func guardedCommand(path string, protected []string, scope *hostScope) (*exec.Cmd, error) {
+	return homeProtection{protected: protected}.command(path, scope)
+}
+
+// Preserve the preexisting mandatory guard independently of all manifests.
+const mandatoryHomePath = "~/.codex"
+
+type homeProtection struct {
+	protected        []string
+	verificationHome string
+	// Only execute/run can exempt authorized native state. A narrower host
+	// sandbox never acquires an additional writable directory.
+	refresh []string
+}
+
+func (e *pluginExecutor) executionProtection() homeProtection {
+	m := e.record.Manifest
+	p := homeProtection{protected: m.EnvironmentContract.ProtectedHostPaths, verificationHome: e.opts.VerificationHome}
+	if e.opts.Auth.AllowNativeAuthRefresh && m.AuthContract.SupportsNativeAuthRefresh && m.EffectiveSandboxOwner() != cepp.SandboxHost {
+		p.refresh = m.EnvironmentContract.AuthStatePaths
+	}
+	return p
+}
+
+func (p homeProtection) command(path string, scope *hostScope) (*exec.Cmd, error) {
 	if runtime.GOOS != "darwin" {
 		if scope != nil {
 			return nil, errors.New("host sandbox unavailable on this platform")
 		}
-		for _, decl := range protected {
-			if decl == "~/.codex" || strings.HasPrefix(decl, "~/.codex/") {
+		for _, decl := range p.protected {
+			if decl == mandatoryHomePath || strings.HasPrefix(decl, mandatoryHomePath+"/") {
 				return nil, errors.New("this platform lacks the required read-only Codex home enforcement")
 			}
 		}
@@ -112,30 +136,6 @@ func guardedCommand(path string, protected []string, scope *hostScope) (*exec.Cm
 	if err != nil {
 		return nil, err
 	}
-	var paths []string
-	for _, dir := range []string{home, account.HomeDir} {
-		if !filepath.IsAbs(dir) {
-			return nil, errors.New("cannot secure a relative home directory")
-		}
-		real, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			return nil, err
-		}
-		base := filepath.Join(real, ".codex")
-		if slices.Contains(paths, base) {
-			continue
-		}
-		paths = append(paths, base)
-		if target, err := filepath.EvalSymlinks(base); err == nil {
-			if target != base {
-				paths = append(paths, target)
-			}
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		} else if _, err := os.Lstat(base); !errors.Is(err, fs.ErrNotExist) {
-			return nil, errors.New("cannot resolve Codex home")
-		}
-	}
 	var args []string
 	profile := "(version 1)(allow default)"
 	if scope != nil {
@@ -146,12 +146,75 @@ func guardedCommand(path string, protected []string, scope *hostScope) (*exec.Cm
 		args = append(args, flags...)
 		profile += rules
 	}
-	for i, path := range paths {
-		key := fmt.Sprintf("CSM_PROTECTED_%d", i)
-		args = append(args, "-D", key+"="+path)
-		profile += `(deny file-write* (subpath (param "` + key + `")))`
+	var homes []string
+	for _, dir := range []string{home, account.HomeDir, p.verificationHome} {
+		if dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(dir) {
+			return nil, errors.New("cannot secure a relative home directory")
+		}
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(homes, real) {
+			continue
+		}
+		homes = append(homes, real)
+		var refresh []string
+		if dir == home {
+			refresh = p.refresh
+		}
+		for _, decl := range append(slices.Clone(p.protected), mandatoryHomePath) {
+			exemptions := refresh
+			if decl == mandatoryHomePath {
+				exemptions = nil
+			}
+			rules, err := protectedRules(real, decl, exemptions, &args)
+			if err != nil {
+				return nil, err
+			}
+			profile += rules
+		}
 	}
 	return exec.Command("/usr/bin/sandbox-exec", append(args, "-p", profile, path)...), nil
+}
+
+// Exemptions only narrow this denial. They never create an allow rule that
+// could override a higher-priority Host restriction or another declaration.
+func protectedRules(home, decl string, refresh []string, args *[]string) (string, error) {
+	base, err := isolation.ExpandProtectedHostPath(home, decl)
+	if err != nil {
+		return "", err
+	}
+	target, err := isolation.ResolvePath(base)
+	if err != nil {
+		return "", errors.New("cannot resolve a protected home path")
+	}
+	subpath := func(path string) string {
+		key := fmt.Sprintf("CSM_PROTECTED_%d", len(*args))
+		*args = append(*args, "-D", key+"="+path)
+		return `(subpath (param "` + key + `"))`
+	}
+	var rules strings.Builder
+	for _, root := range slices.Compact([]string{base, target}) {
+		filter := subpath(root)
+		for _, auth := range refresh {
+			if auth != decl && !strings.HasPrefix(auth, decl+"/") {
+				continue
+			}
+			sub := strings.TrimPrefix(auth, decl)
+			// Symlinks below this root could redirect a refresh to other data.
+			resolved, err := isolation.ResolvePath(target + sub)
+			if err != nil || resolved != target+sub {
+				return "", errors.New("cannot safely authorize native authentication refresh")
+			}
+			filter = `(require-all ` + filter + ` (require-not ` + subpath(root+sub) + `))`
+		}
+		rules.WriteString(`(deny file-write* ` + filter + `)`)
+	}
+	return rules.String(), nil
 }
 
 // CheckSandboxComposition checks whether the required OS restrictions can coexist.

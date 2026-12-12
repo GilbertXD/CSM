@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -137,5 +138,75 @@ func TestHostNetworkScope(t *testing.T) {
 	scope.proxyEnv["HTTPS_PROXY"] = "https://example.invalid:443"
 	if _, err := guardedCommand(path, nil, scope); err == nil {
 		t.Fatal("remote proxy widened network policy")
+	}
+}
+
+func TestDeclaredHomeBlocksAdapterAndTarget(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	target := t.TempDir()
+	must(t, os.Symlink(target, filepath.Join(home, ".linked")))
+	must(t, os.Mkdir(filepath.Join(home, ".fixture"), 0700))
+	must(t, os.WriteFile(filepath.Join(home, ".fixture", "credentials"), []byte("synthetic-token"), 0600))
+	meta := hostFixtureMetadata()
+	meta.DefaultConfig = metadata(meta.Name, meta.PluginVersion).DefaultConfig
+	meta.EnvironmentContract.ProtectedHostPaths = []string{"~/.fixture", "~/.linked/not-created"}
+	meta.EnvironmentContract.AuthStatePaths = []string{"~/.fixture/credentials"}
+	meta.AuthContract = cepp.AuthContract{SupportedModes: []cepp.AuthMode{cepp.AuthFile}, DefaultAuthFileHint: "~/.fixture/credentials", SupportsNativeAuthRefresh: true}
+	script := `test "$(cat "$HOME/.fixture/credentials")" = synthetic-token || exit 7
+(printf changed > "$HOME/.fixture/credentials") && exit 8
+/bin/sh -c 'touch "$HOME/.fixture/foreign"' && exit 9
+/bin/sh -c 'mkdir "$HOME/.linked/not-created"' && exit 10
+printf ok > "$HOME/sibling" || exit 11
+`
+	pkg := filepath.Join(t.TempDir(), "pkg")
+	writePackage(t, pkg, meta, script+responseScript(t, meta))
+	_, err := newTestStore(t).Install(t.Context(), pkg)
+	must(t, err)
+	data, err := os.ReadFile(filepath.Join(home, ".fixture", "credentials"))
+	must(t, err)
+	if string(data) != "synthetic-token" {
+		t.Fatal("adapter altered protected credentials")
+	}
+	assertMissing(t, filepath.Join(home, ".fixture", "foreign"))
+	assertMissing(t, filepath.Join(target, "not-created"))
+	_, err = os.Stat(filepath.Join(home, "sibling"))
+	must(t, err)
+}
+
+func TestDeclaredHomeRefreshIsScopedToAuthorizedExecution(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	must(t, os.Mkdir(filepath.Join(home, ".fixture"), 0700))
+	creds := filepath.Join(home, ".fixture", "token")
+	must(t, os.WriteFile(creds, []byte("synthetic"), 0600))
+	meta := hostFixtureMetadata()
+	meta.EnvironmentContract.AuthStatePaths = []string{"~/.fixture/token"}
+	meta.AuthContract = cepp.AuthContract{SupportedModes: []cepp.AuthMode{cepp.AuthFile}, SupportsNativeAuthRefresh: true}
+	e := pluginExecutor{record: PluginRecord{Manifest: Manifest{PluginMetadata: meta}}}
+	e.opts.Auth.Mode = cepp.AuthFile
+	e.opts.Auth.AuthSource = creds
+	for _, authorized := range []bool{false, true} {
+		e.opts.Auth.AllowNativeAuthRefresh = authorized
+		cmd, err := e.executionProtection().command("/bin/sh", nil)
+		must(t, err)
+		cmd.Args = append(cmd.Args, "-c", `
+ (printf changed > "$HOME/.fixture/preferences") && exit 22
+ if /bin/sh -c 'printf refreshed > "$HOME/.fixture/token"'; then test "$1" = true; else test "$1" = false; fi
+ `, "test", strconv.FormatBool(authorized))
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("refresh %v: %v %s", authorized, err, b)
+		}
+		data, err := os.ReadFile(creds)
+		must(t, err)
+		if (string(data) == "refreshed") != authorized {
+			t.Fatal("authorization mismatch")
+		}
+	}
+	assertMissing(t, filepath.Join(home, ".fixture", "preferences"))
+	must(t, os.Remove(creds))
+	must(t, os.Symlink("other", creds))
+	if _, err := e.executionProtection().command("/bin/sh", nil); err == nil {
+		t.Fatal("unsafe auth state redirect was accepted")
 	}
 }
