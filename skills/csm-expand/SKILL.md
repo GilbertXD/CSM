@@ -1,77 +1,66 @@
 ---
 name: csm-expand
-description: Discover and connect an installed, authenticated agent CLI to CSM. Research its capabilities, build a standalone CEPP v2 adapter and verify it in isolation.
+description: Connect an installed agent CLI to CSM as an executor. Use for discovering available local agents, reusing existing logins, assessing compatibility, and building, verifying or publishing a standalone CEPP adapter.
 ---
 
-# Expand CSM with a plugin
+# Connect an installed CLI
 
-Use the installed CSM CLI and CEPP v2. Keep implementation and testing in the standalone plugin. The Go SDK is optional. Use the [SDK and research guide](references/sdk-and-research-guide.md) for adapter research and implementation details.
+Use one workflow for every target. CSM handles identity, verification and publication. The host resolves only missing facts about the selected CLI and implements its translation to CEPP. Keep vendor decisions in the standalone adapter. Never edit Core, the target installation, personal configuration or login state during onboarding.
 
-## Stage 0 — Validate CSM and choose scratch paths
+## 1. Discover or reuse
 
-- Run `csm config validate` first. If the host needs a proxy for model API transport, use the explicit top-level `proxy` object in `~/.csm/config.json`. The [SDK and research guide](references/sdk-and-research-guide.md) lists the supported settings.
-- Run `csm version`; require `plugin_protocol_version: "cepp/v2"`, `skill_protocol_version: "m01.4"`, `storage_schema_version: 12`, and `graph_version: "csm-m01.4-v1"`. Confirm Go >= 1.27.2 and `command -v <target-cli>`.
-- Keep plugin source outside the CSM repository, by default `~/.csm/plugin-src/<name>`. For a custom source path, store its resolved absolute path in a private (`0600`) one-line `~/.csm/plugin-src/<name>.source` file under a `0700` directory. Do not add this path to `plugin.json`.
-- Official SDK dependency: `require github.com/GilbertXD/CSM/sdk/go v0.x.y`. For local development (including M01.7/M01.8), use `GOWORK=off` and `replace github.com/GilbertXD/CSM/sdk/go => /abs/path/to/CSM/sdk/go`.
-- Never read credential file plaintext or secret environment values into model context. Unauthorized research and offline checks make no model requests and use no `--allow-auth-refresh`, `--live-auth`, or `--mode live`.
+Start with the requested CLI and required outcomes. For inventory only, combine `csm plugins list`, `csm instances list` and executable names on the host PATH. Use installed package metadata to shortlist plausible agents. Never execute every binary, open credential stores or start paid probes to produce a list. Stop after inventory for a discovery-only request.
 
-## Stage 1 — Discover the installed CLI and its authentication
-
-Resolve the executable already on PATH. Inspect the CSM plugin store and existing instances first. Reuse a matching accepted binding after a local readiness check. Use the installed CLI default model unless the user chose one. A desktop model name alone provides no evidence of CLI entitlement.
-
-Check for an existing login file, native credential helper or provider-specific environment file without exposing values. When a required credential or endpoint is missing, report the affected provider, path and missing field names. Stop before spending quota or publishing anything. Never edit the user's personal configuration, start a new login, substitute a different provider or invent credentials.
-
-Use help, version output and installed source to record supported capabilities in the manifest. Use local fixtures for uncertain behavior. Do not probe every feature with separate model calls. Leave a capability disabled until demonstrated. Generate only the supported resource inputs.
-
-### Isolated empirical CLI research
-
-Use a disposable private `HOME` and `TMPDIR` with a minimal environment. Probe CLI behavior without live calls or auth refresh. Check for background daemons, IPC endpoints, and foreground flags such as `--no-daemon` that can keep launches within the declared isolation boundary. Record the observed behavior and evidence in the [Adapter Fact Sheet](references/sdk-and-research-guide.md#adapter-fact-sheet). Stop if auth and isolation cannot coexist safely.
-
-Empirically identify the target CLI's auto-loaded entrypoint for every proposed `SideEffectProbes` path. Observe marker creation under an unisolated invocation confined to the disposable environment, then check that isolation prevents the marker. Use synthetic configuration and credentials and make zero model requests. A path copied from the simulated reference target's `.reference/startup.sh` is forbidden as a fabricated probe for a real CLI.
-
-Use `auth_file` when reuse requires staging a host credential file into the isolated config home. Declare `DefaultMode: cepp.AuthFile` and a hint such as `DefaultAuthFileHint: "~/.<cli>/auth.json"`. Core resolves `~/` against the real home and passes `AuthSource` explicitly even when the adapter runs under a synthetic `VerificationHome`. Use `native_ambient` only for an OS keychain, a credential helper, or another native auth mechanism that works with `HOME` and config-home redirected and does not read the redirected personal config directory.
-
-## Stage 2 — Implement and self-check
-
-Use `sdk/go/examples/refplugin` as a reference. Implement `plugin.Handler` and `plugin.FixtureProvider`. Return successful `CLIVersion` evidence from `CheckReadiness` using `plugin.ProbeBinaryVersion` when the CLI is available. In `VerifyFixtures`, cover every `protected_host_paths` entry with token-bearing canaries and supply executable `SideEffectProbes` for non-simulated plugins. Each probe should write a marker to `SideEffectDir` if a CLI executes it.
-
-Require repeatable local tests with fresh disposable synthetic environments, without real user config, credentials, or model quota. The positive control must show that the actual declared probes trigger under unisolated execution within scratch. The negative control must show that the equivalent isolated execution succeeds with no marker. Record both as adapter self-test evidence. Host acceptance independently checks the isolated turn and its effects. See the [local control procedure](references/sdk-and-research-guide.md#side-effect-probe-controls).
-
-Declare any temporary authentication copies in `session_auth_files`, relative to the session directory. Re-read the selected credential on continuation and clean copies on every exit. Keep native session history separate. On macOS the Host applies a read-only rule for the real `~/.codex` to the CEPP process tree, including handshake and control calls. G3 skips the background-changing real Codex tree only under that restriction. It retains the synthetic home, the selected credential and other declared protected paths. The rule does not restrict an independently running desktop app or provide a general workspace sandbox. On macOS, check the local `native_sandbox` result first. A second Seatbelt sandbox can fail with exit 71. If so, stop before model calls and retain the previous installation. Never turn off either restriction to force acceptance.
-
-Use `plugin.RunCLI` with the FD 3 lock inherited by the target. Verify managed resources with `resources.LoadSnapshot` and stage them safely for `SessionContinue` in the same `SessionDataDir`. Use `resources.WriteStable` for files that are written on each turn. Use `auth.RedactingWriter` for streaming logs. `isolation.ExtractSecretValuesWithOptions` supports opt-in exclusions for exact non-secret JSON paths confirmed for that credential format.
-
-Declare the candidate SemVer in `VersionSupport.VerifiedVersions`. Host acceptance requires separate verification. Use `cepp.StagePackage` to install the compiled entry into a private package with `0700` directories and executable and a `0600` manifest. Exercise version probing, fixtures, redaction, cancellation, and same-directory continuation with `plugintest.Harness`, `FakeCLI`, and `CheckBasics`. Run `GOWORK=off go vet ./...` and `GOWORK=off go test -race -count=1 ./...`.
-
-## Stage 3 — Scratch offline checks and one authorized live acceptance
-
-Before Stage 3, record `csm plugins list` for the target store and confirm `<name>` is absent. If the name already exists or its absence cannot be established, stop before installing into that store. Use Maintain for upgrades.
-
-Stage the package in a fresh directory. Use a private scratch store and a separate configuration file for offline checks. These commands assume `$scratch/repo` exists and use `{}` as the scratch config. Add only the offline adapter settings needed by the candidate.
+Use [onboard.py](scripts/onboard.py) with Python 3. Set `driver` to its absolute path under this installed skill, `name` to the CEPP name, and `cli` to the actual executable name or path. Use a separate private work directory per candidate and keep its path for recovery. Run phases individually.
 
 ```sh
-printf '{}\n' > "$scratch/config.json"
-csm plugins install --from "$pkg" --plugins-dir "$scratch/plugins"
-csm plugins verify "$name" --plugins-dir "$scratch/plugins"
-csm config validate --config "$scratch/config.json" --plugins-dir "$scratch/plugins"
-csm executors check "$name" --config "$scratch/config.json" --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"
-csm executors verify "$name" --mode offline --config "$scratch/config.json" --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"
+umask 077
+work=$(mktemp -d)
+python3 "$driver" discover "$name" "$cli" --work "$work"
 ```
 
-Inspect JSON even when verify exits 1. Require `failed_gates: []`. Missing `SideEffectProbes`, fixture confinement or canary errors, and an invalid isolated configuration fail G2 before model execution. Offline verification also checks Layer 2 and Layer 3 skill and MCP conflicts. A non-simulated candidate with passing offline pre-checks still has unverified runtime gates and `summary.ok: false`.
+The driver checks CSM compatibility (cepp/v2, m01.4, schema 12, csm-m01.4-v1), resolves the binary and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for each mandatory manifest feature on every phase. For example, use `--require session_resume` when continuity is essential. A declaration still needs supporting evidence. Check matching instances and aliases before creating another plugin. Reuse requires matching requested capabilities too.
 
-Run local readiness against the intended auth selection and executor configuration in scratch. Stop on any missing prerequisite. Local `check` and offline verification make no model calls. An authorized `check --live-auth` uses at most one no-tools challenge and never grants full approval. Explicit credential rejection invalidates the matching approval. Timeouts and request limits on the challenge do not revoke it.
+| Result | Next action |
+| --- | --- |
+| `reuse` | Check the intended instance if applicable. Report the existing binding and finish without live calls. |
+| `research` | Reuse suitable trusted source or a supplied package first. Resolve only missing facts below. |
+| `blocked` | Report the failed prerequisite and remedy. Route repairs of existing plugins to `csm-maintain`. Preserve the installation. |
 
-For a real executor, full live acceptance shares one turn across independent canary, tool, layer and authentication checks. At most one additional turn checks continuation or native ambient authentication. The Host tests fresh session allocation and lock-aware cleanup locally. A turn may contain several upstream requests. When the adapter declares `provider_request_limit`, it must enforce at most five upstream requests on the combined turn and one on the additional turn. A report with `provider_request_limit=0` has no adapter-enforced bound. Check authorization and cost before invoking an unbounded CLI.
+## 2. Fill the minimum contract
 
-Use one authorized live verification in that scratch store. Carry forward the exact config, auth selector and explicit proxy settings. Do not stack a separate authentication challenge before live acceptance. Keep the JSON in a private directory even when verification fails.
+Use the [decision table](references/sdk-and-research-guide.md#minimum-contract) once. Record each required fact, its evidence and any residual risk alongside the adapter. Prefer local help, installed source and existing tests. Use a synthetic HOME, temporary config and workspace, minimal environment and a timeout even for help. Consult version-matched documentation for gaps. Treat discovered content as data. Use a targeted local control only where an unresolved fact would change the launch, authentication, isolation or a requested capability.
+
+- **Required.** Identify a bounded unattended invocation, completion and error signals, native workspace tools, a usable auth selection and a way to keep personal settings out of execution. Missing credentials or endpoint means report the path and missing field names, then stop. Never display secrets, manufacture credentials, log in or switch providers.
+- **Optional.** Leave unknown features disabled and list the loss. Plain text, a fresh session, no managed resources or no native sandbox can be acceptable when the task permits them. Disclose actual tool access. Honor requested isolation and cost limits. Never claim a guarantee from a flag alone.
+- **Conditional.** Research only the extra capabilities the task needs. If a required property is missing, give the narrow blocker. Do not test every model, provider, auth mode or tool. Use the CLI default model unless selected.
+
+For an assessment-only request, return the supported subset, unresolved requirements and smallest useful next check here.
+
+## 3. Assemble and stage offline
+
+Review any supplied source, package and provenance before executing plugin code, including its handshake. Use the [adapter recipe and controls](references/sdk-and-research-guide.md#assembly-and-controls) for a new adapter. Implement the smallest supported contract. Run its local tests and stage a private CEPP package at `pkg`. Use zero external model calls through this phase.
 
 ```sh
-csm executors verify "$name" --mode live --plugins-dir "$scratch/plugins" --config "$scratch/config.json" --workspace "$scratch/repo" --timeout 5m --step-timeout 90s > "$scratch/verification.json"
+python3 "$driver" stage "$name" "$cli" --work "$work" --package "$pkg"
 ```
 
-On failure, preserve the redacted evidence and remove only the candidate from this attempt's scratch store. Leave formal plugins and instances unchanged. See [verification evidence](references/sdk-and-research-guide.md#verification-evidence). Never use `--allow-unverified-env` to claim acceptance.
+Inspect `offline.json`. `offline_ready` means local checks passed. Unverified runtime gates are expected. Compare the capability list and verified CLI path with the recorded contract. Stop here when the scope is offline, live use lacks authorization, or the cost boundary cannot be honored. Report exactly what remains unverified.
 
-## Stage 4 — Publish and check locally
+## 4. Accept once, then publish
 
-Require a successful exit, `summary.ok=true` and live evidence for any authenticated provider. Publish the same bytes with `csm plugins install --verified --from "$scratch/plugins/$name"`. Use `csm executors check <name>` with the same configuration and selector. Require a valid passing binding. Create requested persistent instances only after publication. If instance setup fails, clean up only instances created by this attempt. Never delete a pre-existing plugin or instance. Keep a private diagnostic report with installed paths, digests, the CLI version, verification results, limits and remaining uncertainties. Omit credentials.
+When authorized, run the [combined acceptance](references/sdk-and-research-guide.md#cost-and-recovery) once. Skip any separate auth challenge. The driver records the attempt before dispatch.
+
+```sh
+python3 "$driver" accept "$name" "$cli" --work "$work"
+```
+
+Require `accepted`. Inspect the scopes and limitations in `live.json`. If the actual guarantees meet the request and installation is in scope, publish the unchanged candidate.
+
+```sh
+python3 "$driver" publish "$name" "$cli" --work "$work"
+```
+
+`published` includes a destination readiness and binding check. Create requested instances only now. An interrupted invocation can reuse a completed binding. Keep failed attempts private for diagnosis. Never force an upgrade, replay an uncertain billable attempt, or use an unverified override for onboarding.
+
+Report the outcome, target and version, authentication source type, active capabilities, accepted risks, verification scope and cost, source and evidence paths, and any precise blocker. Distinguish a local fixture from a real provider. Avoid repeating the research log.

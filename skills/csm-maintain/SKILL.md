@@ -23,7 +23,7 @@ For diagnosis alone, report the findings and stop. Proceed with repairs already 
 
 After authorization, work on branch `maintain/<name>-v<version>` in the plugin source repository when Git-backed. If CLI security or isolation regressed, set the affected capability to `false` and fail closed. If a Core or CEPP v2 contract gap prevents repair, stop and report the exact gap. Add offline `FakeCLI` regression coverage. For delayed streaming output, check that the adapter uses the prefix-aware `auth.RedactingWriter`, which releases bytes that cannot be part of an unfinished match. Run `GOWORK=off go vet ./...` and `GOWORK=off go test -race -count=1 ./...`.
 
-When a repair or target CLI change can affect probe discovery or isolation, require repeatable local positive and negative controls for the declared `SideEffectProbes` in disposable synthetic environments. Use no real user config, credentials, or model quota. Record them as adapter self-test evidence and report Host acceptance separately.
+When a repair or target CLI change can affect probe discovery or isolation, require repeatable local positive and negative controls for executable startup probes or the declared `startup_config_path` in disposable synthetic environments. Use no real user config, credentials, or model quota. Record them as adapter self-test evidence and report Host acceptance separately.
 
 ## Stage 3 — Scratch checks, backup, upgrade, rollback
 

@@ -15,6 +15,29 @@ import (
 
 var pluginNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
+// ValidateStartupProbe uses the caller's confined relative paths for
+// materialized canaries containing the host's random token.
+func (f VerifyFixturesResult) ValidateStartupProbe(simulated bool, protected, tokenPaths []string) error {
+	path := f.StartupConfigPath
+	switch {
+	case path == "" && (simulated || len(f.SideEffectProbes) > 0):
+		return nil
+	case path == "":
+		return errors.New("non-simulated adapter omitted a side-effect probe or tested startup configuration")
+	case len(f.SideEffectProbes) != 0:
+		return errors.New("cannot claim both executable and config-only startup")
+	case !slices.Contains(tokenPaths, path):
+		return errors.New("startup configuration must identify a token-bearing canary")
+	}
+	for _, decl := range protected {
+		base := strings.TrimPrefix(decl, "~/")
+		if path == base || strings.HasPrefix(path, base+"/") {
+			return nil
+		}
+	}
+	return errors.New("startup configuration must be a protected path")
+}
+
 // Validate checks the manifest and handshake declarations that are shared by
 // all plugins. The host applies its own installation and admission rules.
 func (m PluginMetadata) Validate() error {

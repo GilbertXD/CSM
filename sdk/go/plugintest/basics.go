@@ -148,9 +148,6 @@ func checkFixtures(t *testing.T, ctx context.Context, h *Harness, meta cepp.Plug
 	if err != nil {
 		t.Fatalf("verification fixtures: %v", err)
 	}
-	if !meta.Simulated && len(fixtures.SideEffectProbes) == 0 {
-		t.Fatal("non-simulated plugin omitted side-effect probes")
-	}
 	var paths, canaries []string
 	validatePath := func(path string) string {
 		t.Helper()
@@ -181,6 +178,9 @@ func checkFixtures(t *testing.T, ctx context.Context, h *Harness, meta cepp.Plug
 	}
 	for _, probe := range fixtures.SideEffectProbes {
 		validatePath(probe.Path)
+	}
+	if err := fixtures.ValidateStartupProbe(meta.Simulated, meta.EnvironmentContract.ProtectedHostPaths, canaries); err != nil {
+		t.Fatal(err)
 	}
 	for _, protected := range meta.EnvironmentContract.ProtectedHostPaths {
 		path := strings.TrimPrefix(protected, "~/")

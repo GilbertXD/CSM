@@ -21,10 +21,12 @@ Sync the Antigravity plugin manifest and all three skills from the same checkout
 ```sh
 csm_plugin_dir="$HOME/.gemini/config/plugins/csm"
 mkdir -p "$csm_plugin_dir/skills/csm" "$csm_plugin_dir/skills/csm-expand/references" \
+  "$csm_plugin_dir/skills/csm-expand/scripts" \
   "$csm_plugin_dir/skills/csm-maintain/references"
 install -m 0644 plugin.json "$csm_plugin_dir/plugin.json"
 install -m 0644 skills/csm/SKILL.md "$csm_plugin_dir/skills/csm/SKILL.md"
 install -m 0644 skills/csm-expand/SKILL.md "$csm_plugin_dir/skills/csm-expand/SKILL.md"
+install -m 0644 skills/csm-expand/scripts/onboard.py "$csm_plugin_dir/skills/csm-expand/scripts/onboard.py"
 install -m 0644 skills/csm-expand/references/sdk-and-research-guide.md \
   "$csm_plugin_dir/skills/csm-expand/references/sdk-and-research-guide.md"
 install -m 0644 skills/csm-maintain/SKILL.md "$csm_plugin_dir/skills/csm-maintain/SKILL.md"
@@ -49,7 +51,7 @@ Confirm that `command -v` resolves the installed binary. Match `skill_protocol_v
 
 Use the same `csm` binary on the host PATH. With a Codex CLI that supports local
 plugin marketplaces, run from the checkout with a new directory under an
-existing parent. The installer copies the three shared skills and their guides.
+existing parent. The installer copies the three shared skills, guides and onboarding script.
 Keep the directory available while the marketplace is registered.
 
 ```sh
@@ -65,6 +67,12 @@ distributes skills only. It does not provision executor instances or credentials
 To uninstall or before staging an updated copy, run `codex plugin remove csm@csm-local`
 and `codex plugin marketplace remove csm-local`. These commands leave CSM run
 history and the original marketplace directory in place.
+
+## Connect an installed agent
+
+Ask the host to use [csm-expand](skills/csm-expand/SKILL.md) with the target CLI, required capabilities, and any cost or isolation constraints. Both hosts use the same workflow. Its Python 3 helper handles discovery and binding reuse, offline staging, one authorized acceptance attempt and verified publication. Each phase is a separate command. Only acceptance may contact a model. The host fills gaps in the [minimum contract](skills/csm-expand/references/sdk-and-research-guide.md#minimum-contract) and keeps target-specific code outside CSM. The guide also covers invoking the CLI directly without Python.
+
+Optional features can stay disabled. A fresh session or plain text output can be sufficient. Check required workspace tools, authentication and isolation before spending quota. Report any limits on enforcement. A configuration-only startup test must identify a real tested file and discloses reduced coverage.
 
 ## Discover the CLI
 
@@ -141,7 +149,7 @@ Use credential-free `http`, `https`, `socks5`, or `socks5h` URLs and comma-separ
 
 ## Verify an executor environment
 
-Start with `csm executors verify <name> --mode offline`. Offline checks catch fixture errors such as missing side-effect probes in G2 and conflicts between instance and run resources in G8. Inspect the report on exit 1. For non-simulated plugins, `failed_gates: []` can accompany runtime gates marked `unverified` and `summary.ok: false`.
+Start with `csm executors verify <name> --mode offline`. Offline checks catch missing startup fixtures in G2 and conflicts between instance and run resources in G8. Inspect the report on exit 1. For non-simulated plugins, `failed_gates: []` can accompany runtime gates marked `unverified` and `summary.ok: false`.
 
 Local `check` and offline verification make no model calls. An authorized `check --live-auth` uses at most one no-tools challenge and never grants full approval. Explicit credential rejection invalidates the matching approval. Timeouts and request limits on the challenge do not revoke it.
 

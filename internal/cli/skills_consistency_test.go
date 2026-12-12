@@ -21,9 +21,9 @@ func TestInstalledSkillsAreSelfContainedAndListedInREADME(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mdInstall := regexp.MustCompile(`skills/[^\s"\\]+\.md`)
+	skillInstall := regexp.MustCompile(`skills/[^\s"\\]+\.(?:md|py)`)
 	listed := map[string]bool{}
-	for _, path := range mdInstall.FindAllString(string(readme), -1) {
+	for _, path := range skillInstall.FindAllString(string(readme), -1) {
 		listed[path] = true
 	}
 	if !listed["skills/csm-expand/references/sdk-and-research-guide.md"] || !listed["skills/csm-maintain/references/diagnosis-playbook.md"] {
@@ -507,4 +507,68 @@ func TestSkillSDKReferencesExist(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Use the standalone CEPP fixture with a real CLI identity. Its native
+// profile exercises acceptance without contacting any provider.
+func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
+	binary := buildCSM(t)
+	pkg := buildCEPPPackage(t, "-ldflags", "-X main.fixtureProfile=native")
+	work := t.TempDir()
+	if err := os.Chmod(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CSM_PLUGINS_DIR", filepath.Join(t.TempDir(), "destination"))
+	useEmptyCLIConfig(t)
+	invoke := func(phase, want string, extra ...string) {
+		t.Helper()
+		args := []string{"../../skills/csm-expand/scripts/onboard.py", phase, "test-plugin", "/bin/sh", "--work", work}
+		cmd := exec.CommandContext(t.Context(), "python3", append(args, extra...)...)
+		output, err := cmd.CombinedOutput()
+		var result struct{ State, Reason string }
+		if json.Unmarshal(output, &result) != nil || result.State == "" {
+			t.Fatalf("%s did not produce JSON: %v %s", phase, err, output)
+		}
+		if result.State == "blocked" {
+			if err == nil || result.Reason != want {
+				t.Fatalf("%s expected %s, got %s", phase, want, output)
+			}
+		} else if err != nil || result.State != want {
+			t.Fatalf("%s expected %s, got %s (%v)", phase, want, output, err)
+		}
+	}
+	invoke("discover", "research")
+	invoke("stage", "required_capability_missing", "--package", pkg, "--require", "native_sandbox")
+	invoke("stage", "offline_ready", "--package", pkg)
+	invoke("publish", "live_acceptance_required")
+	invoke("accept", "stage_required_or_selection_changed", "--auth-mode", "native_ambient")
+	live := filepath.Join(work, "live.json")
+	assertNoFile := func(path string) {
+		t.Helper()
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected side effect at %s: %v", path, err)
+		}
+	}
+	assertNoFile(live)
+	assertNoFile(filepath.Join(os.Getenv("CSM_PLUGINS_DIR"), "test-plugin"))
+	// An interrupted attempt cannot silently spend the budget a second time.
+	if err := os.WriteFile(live, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invoke("accept", "live_attempt_already_started")
+	if err := os.Remove(live); err != nil {
+		t.Fatal(err)
+	}
+	invoke("accept", "accepted")
+	first := string(readExecutorFile(t, live))
+	invoke("accept", "accepted")
+	if first == "" || string(readExecutorFile(t, live)) != first {
+		t.Fatal("repeated acceptance overwrote the original evidence")
+	}
+	invoke("publish", "published")
+	invoke("discover", "reuse")
+	invoke("discover", "required_capability_missing", "--require", "provider_request_limit")
+	invoke("stage", "reuse", "--package", filepath.Join(work, "absent"))
 }

@@ -285,7 +285,10 @@ type SideEffectProbeSpec struct {
 type VerifyFixturesResult struct {
 	CanaryFiles      []CanaryFileSpec      `json:"canary_files"`
 	SideEffectProbes []SideEffectProbeSpec `json:"side_effect_probes"`
-	NativeToolPrompt string                `json:"native_tool_prompt"`
+	// For CLIs with no executable startup hook, identify a tested,
+	// token-bearing startup configuration relative to SyntheticHome.
+	StartupConfigPath string `json:"startup_config_path,omitempty"`
+	NativeToolPrompt  string `json:"native_tool_prompt"`
 }
 
 type PrepareRunParams struct {

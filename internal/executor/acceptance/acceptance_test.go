@@ -42,6 +42,16 @@ func TestOfflineFixtureValidationFailsBeforeExecution(t *testing.T) {
 		want string
 	}{
 		{"missing probe", func(f *registry.VerifyFixturesResult) { f.SideEffectProbes = nil }, "omitted a side-effect probe"},
+		{"ambiguous startup", func(f *registry.VerifyFixturesResult) { f.StartupConfigPath = ".fixture/personal" }, "both"},
+		{"unrelated startup", func(f *registry.VerifyFixturesResult) {
+			f.SideEffectProbes = nil
+			f.StartupConfigPath = ".fixture/unknown"
+		}, "token-bearing"},
+		{"outside protected config", func(f *registry.VerifyFixturesResult) {
+			f.SideEffectProbes = nil
+			f.StartupConfigPath = ".other/settings"
+			f.CanaryFiles = append(f.CanaryFiles, cepp.CanaryFileSpec{Path: f.StartupConfigPath, Content: f.CanaryFiles[0].Content})
+		}, "protected"},
 		{"missing token", func(f *registry.VerifyFixturesResult) { f.CanaryFiles[0].Content = "wrong" }, "supplied canary token"},
 		{"outside home", func(f *registry.VerifyFixturesResult) { f.SideEffectProbes[0].Path = "../hook" }, "escaped its synthetic home"},
 		{"colliding files", func(f *registry.VerifyFixturesResult) { f.SideEffectProbes[0].Path = f.CanaryFiles[0].Path }, "file exists"},
@@ -63,6 +73,40 @@ func TestOfflineFixtureValidationFailsBeforeExecution(t *testing.T) {
 				t.Fatalf("offline fixture failure: %+v", report.Gates[1])
 			}
 		})
+	}
+}
+
+func TestConfigOnlyStartupStillDetectsContamination(t *testing.T) {
+	for _, leak := range []bool{false, true} {
+		reg := acceptanceFixture(t, func(home string, req executor.ExecuteRequest) error {
+			if !leak {
+				return nil
+			}
+			raw, err := os.ReadFile(filepath.Join(home, ".fixture", "personal"))
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(req.Dirs.SessionDataDir, "leak"), raw, 0o600)
+		})
+		fixtures := reg.VerifyFixtures
+		reg.VerifyFixtures = func(ctx context.Context, req registry.VerifyFixturesRequest) (registry.VerifyFixturesResult, error) {
+			result, err := fixtures(ctx, req)
+			result.SideEffectProbes = nil
+			result.StartupConfigPath = ".fixture/personal"
+			return result, err
+		}
+		offline := Run(t.Context(), Request{Registration: reg})
+		if offline.Gates[1].Status != registry.GateUnverified || offline.Summary.OK {
+			t.Fatalf("offline should stop before executing: %+v", offline.Gates[1])
+		}
+		gate := Run(t.Context(), Request{Registration: reg, ControlledOffline: true}).Gates[1]
+		if leak {
+			if gate.Status != registry.GateFailed || !strings.Contains(evidenceDetail(gate, "probe_output_error"), "canary appeared") {
+				t.Fatalf("leaked config went undetected: %+v", gate)
+			}
+		} else if gate.Status != registry.GatePassed || !strings.Contains(strings.Join(gate.Limitations, " "), "executable") {
+			t.Fatalf("missing config-only scope: %+v", gate)
+		}
 	}
 }
 

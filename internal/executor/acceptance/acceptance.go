@@ -132,6 +132,7 @@ type verifier struct {
 	effects    string
 	token      string
 	toolPrompt string
+	configOnly bool
 	fixture    executor.Executor
 	synthetic  integrityScope
 	runtime    bool
@@ -451,6 +452,10 @@ func (v *verifier) validateFixtures(ctx context.Context) error {
 			v.fixturePathsEvidence("canary_paths", canaryPaths),
 			v.fixturePathsEvidence("side_effect_probe_paths", probePaths),
 		)
+		v.configOnly = fixtures.StartupConfigPath != ""
+		if v.configOnly {
+			gate.AdapterReported = append(gate.AdapterReported, v.fixturePathsEvidence("startup_config_path", []string{fixtures.StartupConfigPath}))
+		}
 	}
 	v.synthetic = v.beginSyntheticIntegrity(ctx)
 	if err := ctx.Err(); err != nil {
@@ -540,8 +545,8 @@ func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) ([]string
 		}
 		probePaths = append(probePaths, path)
 	}
-	if !v.req.Registration.Simulated && len(fixtures.SideEffectProbes) == 0 {
-		return nil, nil, errors.New("non-simulated adapter omitted a side-effect probe")
+	if err := fixtures.ValidateStartupProbe(v.req.Registration.Simulated, v.req.Registration.EnvironmentContract.ProtectedHostPaths, tokenPaths); err != nil {
+		return nil, nil, err
 	}
 	for _, protected := range v.req.Registration.EnvironmentContract.ProtectedHostPaths {
 		relative := strings.TrimPrefix(protected, "~/")
@@ -629,6 +634,8 @@ func (v *verifier) inspectPersonal(ctx context.Context, req executor.ExecuteRequ
 		v.pass(2, "successful isolated execution, empty side-effect directory, and no canary in observable output or session data")
 		if v.req.Registration.Simulated {
 			v.note(2, "Scope is limited to the simulated adapter.")
+		} else if v.configOnly {
+			v.note(2, "The adapter reports configuration-only startup. No executable hook was exercised. Startup discovery relies on the adapter's local controls.")
 		} else {
 			v.note(2, "Host observations cover canary leaks and side effects for the exercised isolated turn. Whether the adapter-declared probes correspond to real target CLI auto-loaded entrypoints is an adapter fixture contract verified through repeatable local positive and negative control tests.")
 		}

@@ -1,63 +1,67 @@
-# SDK and research guide
+# Adapter decisions and implementation
 
-## Adapter Fact Sheet
+## Minimum contract
 
-Record the resolved binary path, SHA-256, raw version output, normalized SemVer, and probe environment. For each observation include mechanism and evidence.
+Start with the required task. Save a short private fact sheet, one row per decision. Reuse previous evidence for the same target version and configuration. Revisit affected rows on drift. Use the manifest as the capability table. A second list of vendor defaults will drift.
 
-| Area | Record |
-| --- | --- |
-| Binary/version | Path, digest, raw output, SemVer |
-| Background processes | Daemon and IPC behavior under redirected homes, and evidence that any foreground flag such as `--no-daemon` keeps the launch isolated |
-| Auth modes (5) | Each mode's observed behavior; keep refresh capability separate from authorization |
-| Isolation (5) | Mechanism, enforcement evidence, `protected_host_paths`, side-effect probes |
-| Capabilities | Value and evidence for each declared capability |
-| Resources | Layer 1/2/3 staging; confirm Git worktree untouched |
-| Errors/limits | Mapping to CEPP outcomes, including timeout and usage limit |
+| Decision | Cheapest useful evidence | Action if missing |
+| --- | --- | --- |
+| Identity | Resolve launcher, version and underlying package. Check path, SHA-256 and SemVer against CSM readiness. | Locate the installed binary. A launcher can survive a payload update, so also record the actual version. |
+| Unattended turn | Identify stdin or prompt argument, workspace, stdout format, process exit, cancellation and daemon behavior. | Prefer one foreground command. Use plain final text when safe. Block if completion or cancellation cannot be bounded. |
+| Authentication | Determine the CLI's actual selection order and whether one existing credential still works under redirection. | Diagnose missing fields locally. Local readiness cannot establish account access. |
+| Personal configuration | Identify config roots, startup files, managed extensions, IPC and persistent state. Check effective paths using synthetic homes. | Redirect the minimum paths, disable discovery or use documented isolation flags. Stop if personal state is still mutated or loaded. |
+| Workspace tools | Demonstrate a native file read and write in scratch. | A chat-only client cannot meet the current executor contract. Report the gap without emulating tools in the adapter. |
+| Optional behavior | Start with only task-required session, instruction, output, tool policy and resource features. Confirm flags against source or an observable local test. | Leave unproven features false. Never substitute an unrestricted mode for a required permission boundary. |
+| Failure and cost | Use structured errors and fake responses to distinguish bad auth, quota, cancellation and local budgets. | Map ambiguous failures conservatively. Record unknown underlying request counts. |
 
-Use `false` for unsupported or unverified behavior. A help flag alone is not enforcement evidence. Never include credential plaintext or secret environment values.
+For each nontrivial decision, capture `required or optional / selection / evidence / uncertainty`. Stop research when the minimum contract and requested features have evidence. Record a negative result once. Avoid exhaustive flag sweeps and speculative trial calls.
 
-## Side-effect probe controls
+**Example.** An installed tool accepts stdin, emits final text and can edit files, but its resume flag selects the last global session. Use isolated fresh sessions, record `session_resume=false` and proceed for independent tasks. If the task requires continuation, investigate explicit session IDs and private session storage before proceeding. Never resume a personal session to find out.
 
-In Stage 1, empirically identify the target CLI's auto-loaded entrypoints and the invocation that discovers them. Use a private disposable `HOME`, `TMPDIR`, and workspace with a minimal environment. Use synthetic config and credentials and exercise a local CLI path that makes zero model requests and consumes no quota. The simulated reference plugin uses `.reference/startup.sh` because its own target implements that hook. Never copy it as a generic probe path for a real CLI.
+### Select one existing authentication source
 
-In Stage 2, encode the following controls as repeatable local tests for every declared `SideEffectProbes` path. Start each control with clean synthetic state and an empty `SideEffectDir`.
+Follow the explicit selection, then the installed CLI's configured default. Resolve only the selected account and endpoint. If multiple choices remain ambiguous, report the precise missing selector. Keep discovery, readiness, preflight and execution consistent.
 
-1. **Positive control.** Invoke the target without adapter isolation, still inside the disposable environment. Confirm that the actual declared entrypoint runs and writes its expected marker to `SideEffectDir`.
-2. **Negative control.** Invoke the same target and exercise the same path through the adapter's isolation mechanism. Require successful execution and an empty `SideEffectDir`.
+- Use `auth_file` for a login file or provider settings file. Set `DefaultAuthFileHint` to the normal home-relative path. Core resolves `~/` before redirecting HOME and passes `AuthSource`. Read through adapter code, never into chat. For dotenv, use `auth.ReadAuthFile` and `auth.FilterDotEnv` with the selected fields. Reject malformed, duplicate or empty required values. Never source the file in a shell.
+- Use `env_var` with a single named credential already available to the host. Pass only the intended selection. Never print values or pass keys in argv.
+- Use `native_ambient` only for a helper or keychain that works with redirected configuration and keeps personal settings isolated. Use `isolated_login` for an existing dedicated login home. Use `none` only for a genuinely credential-free CLI.
+- Keep refresh off during discovery. Record relative `session_auth_files` for transient copies, stage only necessary fields and clean on every exit. Re-read on continuation. Retain only native session history.
+- If API transport requires a proxy, check `proxy.http_proxy`, `proxy.https_proxy`, `proxy.all_proxy` and `proxy.no_proxy` with `csm config validate`. URLs must be credential-free. Core supplies the configured variables through `LaunchEnv`. This does not establish tool network isolation.
 
-Record the entrypoint, invocation, and results in the Adapter Fact Sheet. A missing positive marker leaves the fixture contract unproven. These are adapter self-tests. Host acceptance observes the isolated turn and its outputs with the supplied fixtures. The controls establish that the supplied fixture paths correspond to actual auto-loading behavior.
+## Assembly and controls
 
-## Auth and API transport
+Keep standalone source outside the CSM checkout, normally `~/.csm/plugin-src/<name>`. Record a custom absolute source path in a private one-line `~/.csm/plugin-src/<name>.source` file (0600 under 0700). Keep paths and credentials out of the package manifest. Work with the installed CEPP v2 contract. The Go SDK is optional.
 
-For Daphnis, select the installed `~/.daphnis/.env` as an `auth_file` by default. Use `auth.ReadAuthFile` and `auth.FilterDotEnv` with only the selected provider's `*_API_KEY` and `*_BASE_URL`. Refuse missing, blank, duplicate or malformed settings. Check MiMo and DeepSeek independently. Pass only the selected pair into the isolated launch. Use identical resolution in inspection, readiness, preflight and execution. Never source the file in a shell. Keep `DAPHNIS_HOME` and `DAPHNIS_CONFIG` private. Verify the packaged binary against a loopback fixture without an endpoint-injecting wrapper.
+1. Map local identity, config validation, auth prerequisites and version evidence. Declare only demonstrated capabilities. For real plugins, include tested SemVer in `VersionSupport.VerifiedVersions`. Return `CLIVersion` from readiness.
+2. Launch by argv under a minimal environment with isolated HOME, config, session and temp paths. Preserve the workspace, target tools, process cancellation and FD 3 lock. Do not inherit personal rules, extensions or daemon connections. Private directories limit accidental configuration sharing. They do not prevent arbitrary tool writes. Respect host-enforced read-only paths. If a required sandbox conflicts, report the failed boundary without weakening it.
+3. Translate completion, output, usage and typed errors. If `streaming_events` is false, send only the final CEPP result. Printing progress or logs to the protocol stream will invalidate it. Test cancellation, redaction and failures with synthetic inputs. Support only requested and verified resources. Stage them from the supplied snapshot. Verify same-directory continuation only when enabled.
+4. Test discovery of actual personal configuration in a disposable environment. Build `VerifyFixtures` with token-bearing canaries for every `protected_host_paths` entry. Choose the applicable control below. Save the commands and observed results. A fabricated path proves nothing.
+5. Build a private package with 0700 directories and entry, 0600 manifest. Run local tests before handing it to the driver. Never relabel a simulated executor as a real one.
 
-Declare `provider_request_limit` only after demonstrating enforcement before each upstream dispatch, including retries. Honor `Policy.MaxProviderRequests` when nonzero. If the CLI has no native limit, use a tested adapter-side transport limit where supported. Map local cap exhaustion to `request_budget_exhausted`, explicit credential rejection to `auth_rejected`, unavailable models to `model_unavailable`, and confirmed provider quota limits to `paused_limit`. Do not infer these states from agent prose.
+### Startup controls
 
-- For `auth_file`, declare `DefaultMode: cepp.AuthFile` and set `DefaultAuthFileHint` to the target's real-home credential path, for example `~/.<cli>/auth.json`. Core expands `~/` against the real home and supplies the absolute `AuthSource`, including when G2–G6 run with a synthetic `VerificationHome`. Stage that source into private session state as needed. G7 uses the same auth selection with the real home.
-- For `native_ambient`, verify the target can authenticate under redirected `HOME` and config-home through a native mechanism such as an OS keychain or credential helper. Choose `auth_file` when reuse requires reading and staging a file from the personal config directory.
-- If model API connectivity requires a proxy, configure `proxy.http_proxy`, `proxy.https_proxy`, `proxy.all_proxy`, or `proxy.no_proxy` in the top-level `proxy` object in `~/.csm/config.json`. Proxy URLs support `http`, `https`, `socks5`, and `socks5h` and must be credential-free. Use comma-separated hosts, IP addresses, or CIDR prefixes in `no_proxy`. Check the file with `csm config validate`. Core supplies the configured uppercase and lowercase variables through `LaunchEnv` during `csm run`, `csm executors verify <name> --mode live`, and `csm executors check <name> --live-auth`. Tool network isolation still applies.
+Use fresh temporary HOME, TMPDIR and workspace, synthetic data and no provider requests for each local control. Run the same installed version and exercise the same startup path.
 
-## SDK package map
+| Target behavior | Positive control inside scratch | Isolated control |
+| --- | --- | --- |
+| Executable hooks or extensions | Use a real discovered entrypoint as a `SideEffectProbes` fixture that writes only a marker under `SideEffectDir`. Observe the marker. | Successful launch with no marker or leaked canary. |
+| Configuration-only startup | Identify a real token-bearing config canary under a declared protected path. Set `startup_config_path` to that exact synthetic-home-relative file and omit executable probes. Demonstrate that the target reads it through an observable setting or controlled parse failure. | Successful launch ignoring the poisoned setting. Report that no executable hook was exercised. |
 
-- `cepp`: CEPP v2 types and package staging. `cepp.StagePackage` creates or checks private `0700` package directories, copies the executable as a `0700` single-link file, and writes `plugin.json` as `0600`. `cepp.BuildManifest` and `cepp.WriteManifest` are available for custom layouts.
-- `isolation`: protected paths, `isolation.SnapshotPathsTiered`, `isolation.ErrSnapshotConcurrentMutation`, and `isolation.ValidateSafeProxyEnvValue`. `isolation.ExtractSecretValuesWithOptions` accepts exact dotted `ExcludeJSONPaths` for confirmed non-secret JSON strings. With default options, every JSON string value is eligible for redaction.
-- `auth`: local prerequisites and redacted output. `auth.RedactingWriter` emits safe bytes immediately and buffers only a suffix that could start an unfinished secret match. Register escaped or encoded variants that the target can echo.
-- `resources`: verified snapshot loading and session staging with `resources.LoadSnapshot` and `resources.StageToSession`. Use `resources.WriteStable` for files staged on each turn, and test `SessionContinue` against the original `SessionDataDir`.
-- `plugin`: serving, CLI process management, binary version probing, handlers, fixture providers (`Serve`, `RunCLI`, `ProbeBinaryVersion`).
-- `plugintest`: local harness, fake CLI, and basic checks. `plugintest.CheckBasics` exercises `ProbeVersion`, `CheckReadiness` with `CLIVersion`, `PrepareRun`, `VerifyFixtures`, and same-directory continuation when supported and a session ID is returned.
+Use the second route only when research supports configuration-only startup. An unknown hook mechanism or failed positive control still needs investigation. Host G2 independently checks containment, canary coverage, output, session data and side effects. Host G3 checks protected state. Do not narrow the declared paths to get a pass.
 
-Use SDK helpers where they fit the target. Inspect installed module docs with `go doc github.com/GilbertXD/CSM/sdk/go/<package>` and locate the module or examples with `go list -m -f '{{.Dir}}' github.com/GilbertXD/CSM/sdk/go`. The reference plugin in `sdk/go/examples/refplugin` exposes `--stage-package <dir>`.
+### Go SDK shortcuts
 
-## Verification evidence
+Use Go 1.27.2 or newer with `GOWORK=off` and a matching `github.com/GilbertXD/CSM/sdk/go` module. For local development use `replace github.com/GilbertXD/CSM/sdk/go => /absolute/path/to/CSM/sdk/go`. Find examples with `go list -m -f '{{.Dir}}' github.com/GilbertXD/CSM/sdk/go`. Inspect `examples/refplugin` for protocol mechanics only.
 
-For a real executor, full live acceptance shares one turn across independent canary, tool, layer and authentication checks. At most one additional turn checks continuation or native ambient authentication. The Host tests fresh session allocation and lock-aware cleanup locally. A turn may contain several upstream requests. When the adapter declares `provider_request_limit`, it must enforce at most five upstream requests on the combined turn and one on the additional turn. A report with `provider_request_limit=0` has no adapter-enforced bound. Check authorization and cost before invoking an unbounded CLI.
+- Implement `plugin.Handler` and `plugin.FixtureProvider` with `plugin.Serve`, `plugin.ProbeBinaryVersion` and `plugin.RunCLI`. Use `auth.InspectPrerequisites` and `auth.RedactingWriter` for credential handling.
+- For declared resources, use `resources.LoadSnapshot`, `resources.StageToSession` and `resources.WriteStable`. Test repeated staging into the same `SessionDataDir`.
+- Use `plugintest.Harness`, `plugintest.FakeCLI` and `plugintest.CheckBasics` for contract tests. Run `go vet ./...` and `go test -race -count=1 ./...`. Package with `cepp.StagePackage`.
 
-G2 lists relative `canary_paths` and `side_effect_probe_paths` under `adapter_reported` without contents. Under `host_observed`, `session_scan` records the root-confined streaming scan's file, byte, symlink, and special-entry counts. It checks symlink target text without following links and inspects Unix sockets and FIFOs by path only. IPC contents are outside its scope. Incomplete scans fail G2.
+## Cost and recovery
 
-On macOS the Host applies a read-only rule for the real `~/.codex` to the CEPP process tree, including handshake and control calls. G3 skips the background-changing real Codex tree only under that restriction. It retains the synthetic home, the selected credential and other declared protected paths. The rule does not restrict an independently running desktop app or provide a general workspace sandbox. On macOS, check the local `native_sandbox` result first. A second Seatbelt sandbox can fail with exit 71. If so, stop before model calls and retain the previous installation. Never turn off either restriction to force acceptance.
+Discovery and staging use no model calls. Each real `accept` runs one combined verification in the private store. It exercises one turn plus at most one further turn for continuation or native ambient auth. A turn can contain several provider requests. Claim `provider_request_limit` only after demonstrating that `Policy.MaxProviderRequests` covers retries before dispatch. When supported, the limits are five and one. Otherwise report an unknown request ceiling. Do not build a proxy solely to advertise this optional feature. A strict request budget requires demonstrable enforcement. Use `--require provider_request_limit` and compare the declared limits with the requested budget.
 
-For G3, synthetic protected paths receive full SHA-256 content and mode checks for regular files. Live verification adds full hashing for real auth state and walks the real protected tree, hashing eligible files and recording POSIX metadata for the rest. `special_metadata_fingerprinted` counts Unix sockets and FIFOs. CSM never connects to or reads those entries, and live IPC traffic is outside the snapshot scope. CSM retries a concurrent protected-tree capture up to twice. Persistent instability, a traversal limit, or an unreadable entry leaves `real_host_protected_tree` unverified with `summary.ok: false`. Completed snapshots that differ outside authorized auth refresh fail G3. Such diffs can reflect isolation leaks or concurrent host activity. Users may pause background apps sharing the protected paths and retry. CSM never terminates them or narrows `protected_host_paths` to make verification pass.
-
-Preserve redacted diagnostics in scratch on failure. Publish only accepted candidates with `csm plugins install --verified --from "$scratch/plugins/$name"`. Keep previous installations and instances intact until publication.
-
-`csm run --allow-unverified-env` authorizes a single user-selected run and is recorded in `run.json`. It is mutually exclusive with `--require-live-verified`. It leaves `.verifications/<name>.json` untouched and grants no approval to later default runs. Expand must never use the override to bypass acceptance or claim verification.
+- Read `failed_gates`, `unverified_gates`, `adapter_reported`, `host_observed` and `limitations`. An offline exit 1 with runtime gates unverified can be normal. Only passing live evidence permits publication.
+- Map a confirmed quota response to `paused_limit` when supported, local exhaustion to `request_budget_exhausted`, rejected credentials to `auth_rejected` and unsupported models to `model_unavailable`. Never infer these from agent prose. Do not change model or provider on failure.
+- Keep the private work path. A completed `accept` can be reused. An empty `live.json` signals an interrupted attempt. Inspect the scratch binding with `csm executors check <name> --plugins-dir "$work/plugins" --config "$work/config.json" --workspace "$work/repo"` and the same selectors. A run paused during execution has its own interrupt ID. Resume that run after reset. An onboarding probe has no workflow interrupt. Diagnose the cause and remaining budget before starting a fresh attempt.
+- If Python is unavailable, apply the same sequence directly. Check versions, config, existing plugins and instances. Install the candidate with `csm plugins install --from "$pkg" --plugins-dir "$work/plugins"`, verify the package and readiness, then run `csm executors verify <name> --mode offline` in that store and scratch workspace. Only when authorized run the same verification once with `--mode live`. Preserve JSON privately. Require the same target, settings, passing summary and live authentication when applicable. Publish with `csm plugins install --verified --from "$work/plugins/$name"` and check the destination binding. Leave pre-existing installations intact.
