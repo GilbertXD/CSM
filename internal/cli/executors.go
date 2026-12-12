@@ -59,7 +59,9 @@ func (err executorVersionError) Error() string     { return err.message }
 func (err executorVersionError) ErrorCode() string { return err.code }
 
 func probeBuilderVersion(ctx context.Context, reg registry.Registration, config json.RawMessage) (registry.CLIVersionReport, error) {
-	report := reg.ProbeVersion(ctx, config)
+	return validateVersionReport(reg, reg.ProbeVersion(ctx, config))
+}
+func validateVersionReport(reg registry.Registration, report registry.CLIVersionReport) (registry.CLIVersionReport, error) {
 	if !report.ProbeOK || report.ProbeError != "" || report.Status == registry.CompatibilityProbeFailed {
 		reason := report.ProbeError
 		if reason == "" {
@@ -84,8 +86,14 @@ func probeBuilderVersion(ctx context.Context, reg registry.Registration, config 
 	}
 }
 
-func pinBuilderVersion(ctx context.Context, reg registry.Registration, config json.RawMessage, allowUnverified bool) (workflow.CLIVersionSnapshot, error) {
-	report, err := probeBuilderVersion(ctx, reg, config)
+func pinReadinessVersion(ctx context.Context, reg registry.Registration, config json.RawMessage, evidence *registry.CLIVersionReport, allowUnverified bool) (workflow.CLIVersionSnapshot, error) {
+	var report registry.CLIVersionReport
+	var err error
+	if evidence == nil || evidence.ProbeOK && !reg.Simulated && evidence.BinarySHA256 == "" {
+		report, err = probeBuilderVersion(ctx, reg, config)
+	} else {
+		report, err = validateVersionReport(reg, registry.EvaluateCompatibility(reg.VersionSupport, *evidence))
+	}
 	if err != nil {
 		return workflow.CLIVersionSnapshot{}, err
 	}
@@ -156,6 +164,8 @@ type executorInspection struct {
 	VerificationStatus       registry.VerificationStatus  `json:"verification_status"`
 	EffectiveConfig          any                          `json:"effective_config"`
 	SupportedConfigKeys      []string                     `json:"supported_config_keys"`
+	CommandFlags             map[string][]FlagSpec        `json:"command_flags"`
+	SupportedFlagsScope      string                       `json:"supported_flags_scope"`
 	SupportedFlags           []FlagSpec                   `json:"supported_flags"`
 	UnsupportedPolicies      []string                     `json:"unsupported_policies"`
 }
@@ -171,13 +181,14 @@ func inspectExecutor(reg registry.Registration, cfg runtimeConfig, local registr
 		DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort,
 		Executors: map[string]json.RawMessage{reg.Name: local.EffectiveConfig},
 	}
-	flags := slices.Concat(executorPolicyFlags(""), executorCheckFlags)
+	tree := commandTree()
+	commands := map[string][]FlagSpec{"executors check": describeFlags(tree.child("executors").child("check")), "instances check": describeFlags(tree.child("instances").child("check")), "run": describeFlags(tree.child("run"))}
 	return executorInspection{
 		Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary, Capabilities: reg.Capabilities,
 		SecurityBoundaryDefaults: reg.SecurityDefaults, Binary: local.Binary, AuthPrerequisites: local.AuthPrerequisites,
 		VersionSupport: reg.VersionSupport, AuthContract: reg.AuthContract, EnvironmentContract: reg.EnvironmentContract,
 		EffectiveConfig: effective, SupportedConfigKeys: keys, UnsupportedPolicies: reg.UnsupportedPolicies,
-		SupportedFlags: describeFlags(&CommandSpec{Name: reg.Name, Flags: flags}),
+		SupportedFlags: commands["executors check"], CommandFlags: commands, SupportedFlagsScope: "command syntax only",
 	}
 }
 
@@ -240,10 +251,11 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 	if action == "check" {
 		req := readinessRequest(flags)
 		live := flagValue[bool](flags, "live-auth")
+		req.Config, req.Auth, req.ConfigError = raw, auth, errors.Join(err, req.ConfigError)
+		app.resolved.check(ctx, reg, cfg, instance.Definition{}, flags, &req)
 		if live && err == nil {
 			req.Policy.Env = cfg.proxyEnv()
 		}
-		req.Config, req.Auth, req.ConfigError = raw, auth, errors.Join(err, req.ConfigError)
 		return app.checkExecutor(ctx, reg, req, "", live, stdout, stderr)
 	}
 	if err != nil {
@@ -393,6 +405,7 @@ func prepareExecutorRun(ctx context.Context, reg registry.Registration, config j
 }
 
 type verifiedReadiness struct {
+	*resolution
 	registry.ReadinessReport
 	Verification *acceptance.Report `json:"verification,omitempty"`
 }
@@ -410,20 +423,13 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 			Level: registry.AuthVerifyLocalOnly, AuthMode: report.AuthPrerequisites.ResolvedMode,
 		}
 	}
-	if req.ConfigError == nil {
-		report.VerificationStatus = app.probeEnvironmentStatus(ctx, reg, req.Config, req.Auth, instanceName, req.Workspace)
-	}
 	if !live || !report.OK {
-		return reportReadiness(stdout, stderr, report)
+		if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, resolution: app.resolved}) || !report.OK {
+			return 1
+		}
+		return 0
 	}
-	pinned, err := prepareExecutorRun(ctx, reg, req.Config, req.Auth, instanceName, req.Workspace)
-	if err != nil {
-		report.Validate("live_auth", err, "", "")
-		return reportReadiness(stdout, stderr, report)
-	}
-	if req.Policy.IdleTimeout == 0 {
-		req.Policy.IdleTimeout = pinned.DefaultIdleTimeout
-	}
+	pinned := registry.RunConfig{Config: req.Config, BuildOptions: registry.BuildOptions{InstanceName: instanceName, Auth: req.Auth}}
 	verification := acceptance.Run(ctx, acceptance.Request{
 		Registration: reg, Config: pinned.Config, Auth: pinned.Auth, Mode: registry.VerificationLive,
 		Workspace: req.Workspace, Timeout: req.Timeout, Policy: req.Policy, AuthOnly: true,
@@ -443,7 +449,7 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 	verification.Gates = []registry.GateResult{verification.Gates[0], verification.Gates[6]}
 	verification.Summary = registry.SummarizeVerification(verification.Mode, verification.Gates, verification.Auth.LiveAuthVerified)
 	verification.Summary.OK = report.OK
-	if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, Verification: &verification}) || !report.OK {
+	if !writeJSON(stdout, stderr, verifiedReadiness{resolution: app.resolved, ReadinessReport: report, Verification: &verification}) || !report.OK {
 		return 1
 	}
 	return 0

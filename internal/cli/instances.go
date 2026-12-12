@@ -158,15 +158,13 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 	if inspection.PolicyError != "" {
 		req.ConfigError = errors.New(inspection.PolicyError)
 	}
-	var proxy map[string]string
+	var cfg runtimeConfig
 	if req.ConfigError == nil {
-		cfg, _, err := app.loadRuntimeConfig(flags)
+		cfg, _, err = app.loadRuntimeConfig(flags)
 		req.ConfigError = err
 		if err == nil {
 			req.Config, req.ConfigError = cfg.executorConfig(reg, inspection.ExecutorConfig, flags)
-			if flagValue[bool](flags, "live-auth") {
-				proxy = cfg.proxyEnv()
-			}
+
 		}
 	}
 	if req.ConfigError != nil {
@@ -174,8 +172,7 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 		report.Validate("config", req.ConfigError, "", "Check the instance definition and executor policy.")
 		return reportReadiness(stdout, stderr, report)
 	}
-	req.Auth, req.Policy = inspection.Auth, inspection.Policy.ExecutionPolicy()
-	req.Policy.Env = proxy
+	req.Auth = inspection.Auth
 	req.Resources.MCPEnabled = inspection.Resources.MCPEnabled
 	if req.Resources.MCPEnabled {
 		req.Resources.MCPServerNames = inspection.MCP.ServerNames
@@ -185,6 +182,10 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 	}
 	if inspection.Resources.SkillsEnabled {
 		req.Resources.SkillsDir = "skills"
+	}
+	app.resolved.check(ctx, reg, cfg, inspection.Definition, flags, &req)
+	if flagValue[bool](flags, "live-auth") {
+		req.Policy.Env = cfg.proxyEnv()
 	}
 	return app.checkExecutor(ctx, reg, req, inspection.Name, flagValue[bool](flags, "live-auth"), stdout, stderr)
 }
@@ -262,43 +263,8 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	if err != nil {
 		return err
 	}
-	policy := def.Policy
-	if policy.Model == "" {
-		policy.Model = globals.DefaultModel
-	}
-	if policy.Effort == "" {
-		policy.Effort = globals.DefaultEffort
-	}
-	policy, err = applyExecutorPolicyFlags(flags, policy, "builder-")
-	if err != nil {
+	if err := app.resolved.merge(reg, globals, def.Policy, flags, "builder-"); err != nil {
 		return err
-	}
-	if policy.SandboxMode == "" {
-		policy.SandboxMode = reg.SecurityDefaults.SandboxMode
-	}
-	if policy.ApprovalMode == "" {
-		policy.ApprovalMode = reg.SecurityDefaults.ApprovalMode
-	}
-	policy.RequireNativeSandbox = policy.RequireNativeSandbox || reg.SecurityDefaults.NativeSandboxEnforced
-	policy.RequireNetworkIsolation = policy.RequireNetworkIsolation || reg.SecurityDefaults.NetworkIsolated
-	if policy.SessionAction == "" {
-		policy.SessionAction = executor.SessionActionNew
-	}
-	effective := policy.ExecutionPolicy()
-	if err := executor.ValidateSecurityDefaults(reg.SecurityDefaults, effective); err != nil {
-		return err
-	}
-	if def.Name != "" {
-		resources := executor.ManagedResources{MCPEnabled: def.Resources.MCPEnabled}
-		if def.Resources.PromptEnabled {
-			resources.InstructionsFile = "prompt.md"
-		}
-		if def.Resources.SkillsEnabled {
-			resources.SkillsDir = "skills"
-		}
-		if err := reg.ValidatePolicy(effective, resources); err != nil {
-			return err
-		}
 	}
 	auth := authFlagsSelection(flags, def.Auth)
 	if def.Name != "" {
@@ -312,25 +278,27 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		}
 		auth = resolved
 	}
-	pinned, err := prepareExecutorRun(ctx, reg, raw, auth, req.ExecutorSelection.BuilderInstance, req.Workspace)
-	if err != nil {
+	check := registry.CheckRequest{Config: raw, Auth: auth, Workspace: req.Workspace, Preflight: new(false)}
+	if err := app.resolved.prepare(ctx, reg, &check, def, flags, "builder-"); err != nil {
 		if executorErrorCode(err, "") == string(executor.FailureBinaryNotFound) {
 			return executorVersionError{"executor_version_probe_failed", err.Error()}
 		}
 		return err
 	}
-	if def.Name != "" && (pinned.Auth != def.Auth || pinned.InstanceName != def.Name) {
-		return errors.New("executor changed the selected instance authentication or identity")
+	check.Resources = managedResources(req.BuilderResources)
+	if err := reg.ValidatePolicy(check.Policy, check.Resources); err != nil {
+		return err
 	}
-	if policy.IdleTimeoutMs == 0 && !flagWasSet(flags, "builder-idle-timeout") {
-		policy.IdleTimeoutMs = millis(pinned.DefaultIdleTimeout)
-	}
-	version, err := pinBuilderVersion(ctx, reg, pinned.Config, flagValue[bool](flags, "allow-unverified-cli"))
+	report := reg.Check(ctx, check)
+	version, err := pinReadinessVersion(ctx, reg, check.Config, report.CLIVersion, flagValue[bool](flags, "allow-unverified-cli"))
 	if err != nil {
 		return err
 	}
-	req.ExecutorSelection.BuilderInstance = pinned.InstanceName
-	req.BuilderConfig, req.BuilderAuth, req.BuilderPolicy = pinned.Config, pinned.Auth, workflowPolicy(policy)
+	if err := checkFailure(report, version); err != nil {
+		return err
+	}
+	req.BuilderConfig, req.BuilderAuth, req.BuilderPolicy = check.Config, check.Auth, workflowPolicy(app.resolved.Policy)
+	req.ExecutorSelection.BuilderInstance = app.resolved.instanceName
 	req.BuilderCLIVersion = version
 	if reg.Plugin != nil {
 		req.BuilderPlugin = pluginSnapshot(reg.Name, *reg.Plugin)

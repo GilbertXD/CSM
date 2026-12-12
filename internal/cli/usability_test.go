@@ -63,11 +63,15 @@ func TestUsabilityInputs(t *testing.T) {
 	call(0, "executors", "check", "dummy")
 	call(0, "instances", "check", "fixture")
 	for _, c := range checks {
-		if c.Policy.Model != "" || c.Policy.Effort != "" {
-			t.Fatalf("baseline check changed: %+v", c.Policy)
+		if c.Policy.Model != "test-model" || c.Policy.Effort != "high" {
+			t.Fatalf("lost inherited settings: %+v", c.Policy)
 		}
 	}
-	call(1, "executors", "check", "dummy", "--effort=high")
+	call(0, "executors", "check", "dummy", "--effort=high")
+	call(0, "instances", "check", "fixture", "--model=", "--effort=")
+	if len(checks) != 4 || checks[3].Policy.Model != "" || checks[3].Policy.Effort != "" {
+		t.Fatal("check did not preserve explicit empty flags")
+	}
 	run := []string{"run", "--task", "fixture", "--workspace", work, "--builder-executor", "dummy"}
 	call(0, run...)
 	call(0, append(run, "--builder-model=", "--builder-effort=")...)

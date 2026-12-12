@@ -1952,6 +1952,14 @@ func TestCrossProcessP3(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				run := newProcessRun(t, binary)
 				workspace := t.TempDir()
+				if tc.errorCode == "policy_unsupported" {
+					result, code := executeWorkflow(t, binary, "run", "--task", "fixture", "--run-id", run.id, "--state-dir", run.stateDir, "--builder-executor=fake", "--workspace", workspace, "--planner-mode=external", tc.flags[0])
+					assertRejectedRun(t, result, code, tc.errorCode)
+					if _, err := os.Stat(filepath.Join(run.stateDir, run.id)); !os.IsNotExist(err) {
+						t.Fatal("unsupported policy reserved a run")
+					}
+					return
+				}
 				start := pauseForExecutor(t, run, workspace, append([]string{executorConfigArg(t, map[string]string{"scenario": tc.scenario})}, tc.flags...)...)
 				got, code := run.resume(t, start.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
 				if tc.status == workflow.StatusPausedLimit {
@@ -1986,9 +1994,7 @@ func TestCrossProcessP3(t *testing.T) {
 					status.State.BuildResult != nil {
 					t.Fatalf("status lost the executor error: %+v", status)
 				}
-				if tc.errorCode == "policy_unsupported" && (status.NextStepSeq != 1 || status.LastStepID != "") {
-					t.Fatalf("unsupported policy reserved an execution step: %+v", status)
-				}
+
 			})
 		}
 	})
@@ -3177,7 +3183,7 @@ func TestConfiguredProxyReachesExecutorLaunchPolicy(t *testing.T) {
 		{"run", append(slices.Clone(run), "--config", config), 0, true, true, true},
 		{"run without configured proxy", run, 0, true, false, true},
 		{"verify live", []string{"executors", "verify", reg.Name, "--mode", "live", "--config", config}, 0, true, true, false},
-		{"check live", []string{"executors", "check", reg.Name, "--live-auth", "--config", config}, 0, true, true, false},
+		{"check live", []string{"executors", "check", reg.Name, "--live-auth", "--config", config}, 0, true, true, true},
 		{"verify offline", []string{"executors", "verify", reg.Name, "--mode", "offline", "--config", config}, 1, false, false, false},
 		{"check locally", []string{"executors", "check", reg.Name, "--config", config}, 0, false, false, false},
 	} {

@@ -33,6 +33,7 @@ import (
 )
 
 type application struct {
+	resolved          *resolution
 	registry          *registry.Registry
 	plugins           *pluginhost.Store
 	pluginRecords     map[string]pluginhost.PluginRecord
@@ -50,7 +51,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	if reg == nil {
 		return commandError(stdout, stderr, "executor_registry", "executor registry is required")
 	}
-	app := application{registry: reg}
+	app := application{registry: reg, resolved: new(resolution)}
 	if code, handled := reg.RunWorker(args, os.Stdin, stdout, stderr); handled {
 		return code
 	}
@@ -144,10 +145,16 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	default:
 		return unknownCommand(stdout, stderr, args[:depth])
 	}
-	if !writeJSON(stdout, stderr, result) {
+	var output any = result
+	if command == "run" && app.resolved.Effective != nil {
+		output = struct {
+			workflow.RunResult
+			*resolution
+		}{result, app.resolved}
+	}
+	if !writeJSON(stdout, stderr, output) {
 		return 1
 	}
-
 	switch result.Status {
 	case workflow.StatusCompleted:
 		return 0

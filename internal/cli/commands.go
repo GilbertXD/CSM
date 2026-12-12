@@ -232,7 +232,7 @@ func commandTree() CommandSpec {
 					},
 					{
 						Name: "check", Summary: "Check local executor readiness or explicitly request live authentication verification.",
-						Usage: "csm executors check <name> [options]", Flags: executorCheckFlags,
+						Usage: "csm executors check <name> [options]", Flags: slices.Concat(executorCheckFlags, executorPolicyFlags("")),
 						ExitCodes: []ExitCodeSpec{{0, "All active readiness checks passed"}, {1, "A readiness check failed or arguments were invalid"}},
 						Examples:  []string{"csm executors check <name>", "csm executors check <name> --live-auth"},
 					},
@@ -281,7 +281,7 @@ func commandTree() CommandSpec {
 					{
 						Name: "check", Summary: "Check an instance's executor, resource policy, and readiness.",
 						Usage: "csm instances check <name> [options]", ExitCodes: basicExitCodes,
-						Flags:    slices.Concat([]FlagSpec{instancesDirFlag}, readinessFlags),
+						Flags:    slices.Concat([]FlagSpec{instancesDirFlag}, readinessFlags, executorPolicyFlags("")),
 						Examples: []string{"csm instances check dev --preflight=false"},
 					},
 					{
