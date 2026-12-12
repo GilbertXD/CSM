@@ -109,7 +109,16 @@ func (mechanism IsolationMechanism) Valid() bool {
 	return false
 }
 
+type SandboxOwner string
+
+const (
+	SandboxNative        SandboxOwner = "native"
+	SandboxHost          SandboxOwner = "host"
+	SandboxConfiguration SandboxOwner = "configuration"
+)
+
 type EnvironmentContract struct {
+	SandboxOwner          SandboxOwner       `json:"sandbox_owner,omitzero"`
 	StandardProfile       string             `json:"standard_profile"`
 	Mechanism             IsolationMechanism `json:"mechanism"`
 	PreservesNativeTools  bool               `json:"preserves_native_tools"`
@@ -341,6 +350,8 @@ type SessionRef struct {
 }
 
 type ExecuteRunParams struct {
+	// Set only by a host that launches this execution inside its own sandbox.
+	HostSandbox         bool              `json:"host_sandbox,omitzero"`
 	Config              json.RawMessage   `json:"config"`
 	InstanceName        string            `json:"instance_name,omitzero"`
 	Auth                AuthSelector      `json:"auth"`

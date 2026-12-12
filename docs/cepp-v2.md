@@ -24,6 +24,12 @@ CEPP uses JSON-RPC 2.0 over newline-delimited JSON on the adapter's stdin and st
 
 ## Environment and auth declarations
 
+### Sandbox ownership
+
+`environment_contract.sandbox_owner` accepts `native`, `host` or `configuration`. Older packages omit it and retain their behavior. Native enforcement in security defaults implies native ownership for those packages. Otherwise the legacy default is configuration isolation. Host delegation always requires an explicit manifest declaration and a matching handshake.
+
+Native owners must enforce a native sandbox and test compatibility under host restrictions. Configuration isolation alone offers no workspace confinement. Host owners specify `workspace-write` or `read-only` in security defaults and must reject an execution without the Host's `host_sandbox: true` request field. The Host supplies that field only for a delegated launch. The current host backend cannot advertise native or independent network isolation. Unsupported platforms and conflicting policies fail before execution. The owner is part of the manifest digest and therefore of the verification binding.
+
 `environment_contract.standard_profile` is `csm-isolated-v1`. The `mechanism` is one of `config_home_redirect`, `home_override`, `cli_flags`, `hybrid`, or `builtin_simulated`. Non-simulated adapters declare `preserves_native_tools: true` and enumerate the native personal config paths in `protected_host_paths`. Use clean `~/`-relative paths. Declare `auth_state_paths` within those paths for narrowly scoped, authorized refreshes. List environment names that control redirects in `config_redirect_env_vars`. Use `notes` to describe limitations.
 
 `auth_contract` declares the supported modes, optional default, and `supports_native_auth_refresh`. If `isolated_login` is supported, provide an `isolated_login_command` template containing `{{auth_home}}`. The Host displays the login guidance and validates the selected auth home. Users perform any required login themselves.

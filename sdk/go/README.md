@@ -88,11 +88,17 @@ G3 fully snapshots the declared synthetic protected paths with SHA-256 content h
 
 G3 reports `special_metadata_fingerprinted` for the real protected tree. The Host retries concurrent mutations during protected-tree capture up to twice. If the tree stays unstable, the check remains `unverified`. Changes between completed captures fail G3. A filesystem diff alone cannot determine whether the adapter or a concurrent host process caused them.
 
+### Selecting the sandbox owner
+
+Declare `EnvironmentContract.SandboxOwner` using `cepp.SandboxNative`, `cepp.SandboxHost` or `cepp.SandboxConfiguration`. Test native startup inside the host's protected environment in readiness. For host delegation, check `ExecuteRunParams.HostSandbox` before accepting any execution, including continuation. Use the target's documented delegation protocol on every turn. Report the fixed `workspace-write` or `read-only` boundary with native and network isolation flags false. Do not silently substitute a less restrictive mode.
+
+CSM currently provides host enforcement on macOS only. It denies default direct networking while allowing explicitly configured loopback proxy ports. Tools can reach those ports too. General networking requires explicit tool network access. Control requests are offline. Test with temporary state and local listeners.
+
 ### Credential and request lifetime
 
 Set `EnvironmentContract.SessionAuthFiles` to the exact session-relative paths of temporary credential copies. The Host clears these files at entry and exit, and can reclaim abandoned copies under a run lock. Omit persistent history, login sources and user-owned paths. Stage credentials again on continuation.
 
-On macOS the Host applies a read-only rule for the real `~/.codex` to the CEPP process tree, including handshake and control calls. G3 skips the background-changing real Codex tree only under that restriction. It retains the synthetic home, the selected credential and other declared protected paths. The rule does not restrict an independently running desktop app or provide a general workspace sandbox. On macOS, check the local `native_sandbox` result first. A second Seatbelt sandbox can fail with exit 71. If so, stop before model calls and retain the previous installation. Never turn off either restriction to force acceptance.
+On macOS the Host protects the real `~/.codex` against writes by CEPP plugins and descendants, including control calls. G3 skips whole-tree comparison for that protected directory while retaining synthetic state, selected credentials and other declared paths. A legacy native plugin can fail the local composition probe with exit 71. Keep the existing installation intact and verify a separate candidate with compatible ownership.
 
 For a real executor, full live acceptance shares one turn across independent canary, tool, layer and authentication checks. At most one additional turn checks continuation or native ambient authentication. The Host tests fresh session allocation and lock-aware cleanup locally. A turn may contain several upstream requests. When the adapter declares `provider_request_limit`, it must enforce at most five upstream requests on the combined turn and one on the additional turn. A report with `provider_request_limit=0` has no adapter-enforced bound. Check authorization and cost before invoking an unbounded CLI.
 

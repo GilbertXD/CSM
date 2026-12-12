@@ -83,7 +83,15 @@ func (e *pluginExecutor) reconcile(result executor.ExecuteResult, req executor.E
 	return result, nil
 }
 
-func isolationDisclosure() []string {
+func (e *pluginExecutor) isolationDisclosure(req executor.ExecuteRequest) []string {
+	if e.record.Manifest.EffectiveSandboxOwner() == cepp.SandboxHost {
+		network := "Direct network denied. Configured loopback proxy ports are shared with tools."
+		if req.Policy.NetworkAccess {
+			network = "Tool network access explicitly enabled."
+		}
+		return []string{"Host enforces filesystem write limits for the plugin and descendants. Session and step state are writable.", network}
+	}
+
 	return []string{
 		"The private session data directory may contain credentials and is excluded from artifact exports.",
 		"The adapter isolates configuration and runtime directories. OS filesystem restrictions depend on the native sandbox.",
@@ -122,7 +130,7 @@ func (e *pluginExecutor) reportedBoundary(req executor.ExecuteRequest, reported 
 		NativeSandboxEnforced: reported.NativeSandboxEnforced, NetworkIsolated: reported.NetworkIsolated,
 		SandboxMode: redactor.String(reported.SandboxMode), ApprovalMode: redactor.String(reported.ApprovalMode),
 		WorkspacePath: req.Workspace,
-		Notes:         append(isolationDisclosure(), "Security settings, target exit status, stream counts, session, and usage were reported by the external plugin."),
+		Notes:         append(e.isolationDisclosure(req), "Security settings, target exit status, stream counts, session, and usage were reported by the external plugin."),
 	}
 	for _, note := range reported.Notes {
 		boundary.Notes = append(boundary.Notes, redactor.String(note))

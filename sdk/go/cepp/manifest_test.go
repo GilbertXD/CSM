@@ -279,3 +279,42 @@ func TestValidateMetadataMembers(t *testing.T) {
 		t.Fatal("metadata missing a required capability was accepted")
 	}
 }
+
+func TestSandboxOwners(t *testing.T) {
+	legacy := manifestMetadata()
+	legacy.Capabilities.NativeSandbox = false
+	legacy.SecurityDefaults.NativeSandboxEnforced = false
+	if legacy.EffectiveSandboxOwner() != SandboxConfiguration {
+		t.Fatal("legacy plugin acquired extra isolation")
+	}
+	legacy.SecurityDefaults.NativeSandboxEnforced = true
+	if legacy.EffectiveSandboxOwner() != SandboxNative {
+		t.Fatal("legacy native sandbox lost")
+	}
+	for _, test := range []struct {
+		owner           SandboxOwner
+		native, network bool
+		mode            string
+		ok              bool
+	}{
+		{SandboxNative, true, false, "workspace-write", true},
+		{SandboxNative, false, false, "workspace-write", false},
+		{SandboxConfiguration, false, false, "", true},
+		{SandboxConfiguration, true, false, "", false},
+		{SandboxHost, false, false, "workspace-write", true},
+		{SandboxHost, false, false, "read-only", true},
+		{SandboxHost, true, false, "workspace-write", false},
+		{SandboxHost, false, true, "workspace-write", false},
+		{SandboxHost, false, false, "", false},
+		{"other", false, false, "", false},
+	} {
+		m := manifestMetadata()
+		m.EnvironmentContract.SandboxOwner = test.owner
+		m.SecurityDefaults = SecurityBoundary{SandboxMode: test.mode, NativeSandboxEnforced: test.native, NetworkIsolated: test.network}
+		m.Capabilities.NativeSandbox = test.native
+		m.Capabilities.NetworkIsolation = test.network
+		if err := m.Validate(); (err == nil) != test.ok {
+			t.Fatalf("%+v: %v", test, err)
+		}
+	}
+}

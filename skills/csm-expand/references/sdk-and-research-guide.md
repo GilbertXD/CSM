@@ -28,6 +28,22 @@ Follow the explicit selection, then the installed CLI's configured default. Reso
 - Keep refresh off during discovery. Record relative `session_auth_files` for transient copies, stage only necessary fields and clean on every exit. Re-read on continuation. Retain only native session history.
 - If API transport requires a proxy, check `proxy.http_proxy`, `proxy.https_proxy`, `proxy.all_proxy` and `proxy.no_proxy` with `csm config validate`. URLs must be credential-free. Core supplies the configured variables through `LaunchEnv`. This does not establish tool network isolation.
 
+## Sandbox ownership
+
+Select by evidence and task requirements, independently of CLI brand. All three routes keep redirected personal state, minimum credential selection and host read-only protections.
+
+| Owner | When to choose it | Proof required before acceptance |
+| --- | --- | --- |
+| `native` | CLI enforces the requested workspace policy and runs with the host guard enabled | Declare native capabilities and enforcement. Exercise its actual command backend in the guarded readiness path. Check for conflicting nested restrictions. |
+| `host` | CLI has a documented external sandbox mode, or a plain CLI can run within the host policy | Require `host_sandbox=true` in execution before delegating. Declare fixed `workspace-write` or `read-only`. Never request a second native sandbox. Verify a real child can do its job within the policy. |
+| `configuration` | Trusted CLI and task permit broad tool access | Disclose that a private HOME and worktree do not confine workspace writes. Leave native enforcement off. Never treat this as satisfying a required filesystem sandbox. |
+
+Use disposable directories and fake credentials. Test a permitted action and an attempted write outside the permitted roots, including a symlink and a child process. Check the result on disk. A workspace-write policy must permit ordinary workspace edits. A read-only policy must reject them. Check that the selected credential and personal settings remain unchanged. For configuration-only access record the actual permissions rather than promising a denial.
+
+The current host sandbox uses one macOS Seatbelt policy. Control calls get private scratch and no networking. Execution permits session and step writes plus the workspace when selected. Workspace metadata directories remain protected. Default networking allows only configured loopback proxy ports, shared by descendants. Model access may need such a proxy. A proxy exception does not prove tool network isolation. Use local listeners to test allowed and denied connections. If the task requires an independent tool network boundary or a native sandbox, reject this route. Do not enable general networking to fix a probe.
+
+Keep the owner and policy fixed across continuations. A different owner requires a new candidate and evidence. Never reuse a verified native declaration for a delegated run.
+
 ## Assembly and controls
 
 Keep standalone source outside the CSM checkout, normally `~/.csm/plugin-src/<name>`. Record a custom absolute source path in a private one-line `~/.csm/plugin-src/<name>.source` file (0600 under 0700). Keep paths and credentials out of the package manifest. Work with the installed CEPP v2 contract. The Go SDK is optional.

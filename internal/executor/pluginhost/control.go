@@ -95,12 +95,25 @@ func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv
 	defer stdoutWrite.Close()
 
 	path := record.EntryPath
-	cmd, err := pluginCommand(path, record.Manifest.EnvironmentContract.ProtectedHostPaths)
+	var scope *hostScope
+	var tmp string
+	if record.Manifest.EffectiveSandboxOwner() == cepp.SandboxHost {
+		tmp, err = os.MkdirTemp("", "csm-control-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		scope = &hostScope{writes: []string{tmp}}
+	}
+	cmd, err := guardedCommand(path, record.Manifest.EnvironmentContract.ProtectedHostPaths, scope)
 	if err != nil {
 		return err
 	}
 	cmd.Dir = filepath.Dir(path)
 	cmd.Env = minimalEnv(homeOverride)
+	if tmp != "" {
+		cmd.Env = append(cmd.Env, "TMPDIR="+tmp)
+	}
 	if authEnv != "" {
 		if value, ok := os.LookupEnv(authEnv); ok {
 			cmd.Env = append(cmd.Env, authEnv+"="+value)

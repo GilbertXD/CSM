@@ -540,6 +540,7 @@ func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
 		}
 	}
 	invoke("discover", "research")
+	invoke("stage", "isolation_mismatch", "--package", pkg, "--isolation", "host")
 	invoke("stage", "required_capability_missing", "--package", pkg, "--require", "native_sandbox")
 	invoke("stage", "offline_ready", "--package", pkg)
 	invoke("publish", "live_acceptance_required")
@@ -569,6 +570,8 @@ func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
 	}
 	invoke("publish", "published")
 	invoke("discover", "reuse")
+	invoke("discover", "isolation_mismatch", "--isolation", "native")
+	invoke("discover", "reuse", "--isolation", "configuration")
 	invoke("discover", "required_capability_missing", "--require", "provider_request_limit")
 	invoke("stage", "reuse", "--package", filepath.Join(work, "absent"))
 }

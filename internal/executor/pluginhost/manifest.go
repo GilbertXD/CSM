@@ -85,6 +85,9 @@ func (s *Store) validateManifest(m Manifest) error {
 	case m.SecurityDefaults.NetworkIsolated && !m.Capabilities.NetworkIsolation:
 		return errors.New("plugin security defaults require network_isolation capability")
 	}
+	if err := m.ValidateSandboxOwner(); err != nil {
+		return err
+	}
 	if _, err := registry.ParseSemVer(m.PluginVersion); err != nil {
 		return fmt.Errorf("invalid plugin_version: %w", err)
 	}

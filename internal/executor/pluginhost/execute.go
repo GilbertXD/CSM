@@ -160,7 +160,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	result.Observed.Artifacts.Dir = req.Dirs.StepArtifactDir
 	result.Observed.Artifacts.StderrLog = filepath.Join(dir, "plugin.stderr.log")
 	result.Observed.SecurityBoundary.WorkspacePath = req.Workspace
-	result.Observed.SecurityBoundary.Notes = isolationDisclosure()
+	result.Observed.SecurityBoundary.Notes = e.isolationDisclosure(req)
 
 	var stdin, stdout, stderr pipe
 	for _, p := range []*pipe{&stdin, &stdout, &stderr} {
@@ -171,9 +171,10 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		defer p.read.Close()
 		defer p.write.Close()
 	}
-	cmd, err := pluginCommand(e.record.EntryPath, e.record.Manifest.EnvironmentContract.ProtectedHostPaths)
+	scope := e.record.executionScope(req)
+	cmd, err := guardedCommand(e.record.EntryPath, e.record.Manifest.EnvironmentContract.ProtectedHostPaths, scope)
 	if err != nil {
-		return result, executionFailure(executor.FailureEnvError, "cannot enforce read-only personal configuration")
+		return result, executionFailure(executor.FailureEnvError, "cannot enforce host isolation: "+err.Error())
 	}
 	files := SessionAuthFiles(e.record.Manifest)
 	if len(files) > 0 {
@@ -194,6 +195,10 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 	cmd.Dir = filepath.Dir(e.record.EntryPath)
 	cmd.Env = append(minimalEnv(e.opts.VerificationHome), cepp.ExecLockEnv+"="+strconv.Itoa(cepp.ExecLockFD))
+	if scope != nil {
+		cmd.Env = append(cmd.Env, "TMPDIR="+dir)
+		result.Observed.SecurityBoundary.SandboxMode = e.record.Manifest.SecurityDefaults.SandboxMode
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write
 	cmd.ExtraFiles = []*os.File{lock}
 	executor.ConfigureProcessGroup(cmd)
@@ -530,7 +535,8 @@ func executeParams(e *pluginExecutor, req executor.ExecuteRequest, env map[strin
 		schema = nil
 	}
 	return cepp.ExecuteRunParams{
-		Config: e.config, InstanceName: e.opts.InstanceName, Auth: cepp.AuthSelector(e.opts.Auth),
+		HostSandbox: e.record.Manifest.EffectiveSandboxOwner() == cepp.SandboxHost,
+		Config:      e.config, InstanceName: e.opts.InstanceName, Auth: cepp.AuthSelector(e.opts.Auth),
 		StepID: req.StepID, Workspace: req.Workspace, Prompt: req.Prompt, Dirs: cepp.ExecutionDirs(req.Dirs),
 		Policy: wirePolicy(req.Policy), Session: session, Resources: cepp.ManagedResources(req.Resources), SystemInstruction: req.SystemInstruction,
 		OutputSchema: schema, RequireOutputSchema: req.RequireOutputSchema, LaunchEnv: env,

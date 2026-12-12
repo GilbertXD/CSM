@@ -514,7 +514,9 @@ func (e *pluginExecutor) check(ctx context.Context, req registry.CheckRequest) (
 	}
 	if report.OK {
 		if err := e.record.CheckSandboxComposition(); err != nil {
-			report.Validate("native_sandbox", err, "", "Keep the existing installation until both restrictions can coexist.")
+			report.Validate("native_sandbox", err, "", "Choose a compatible sandbox owner and verify a new candidate.")
+		} else if e.record.Manifest.EffectiveSandboxOwner() == cepp.SandboxHost {
+			report.Validate("host_sandbox", nil, "Host write restrictions apply to execution. Configured loopback proxy ports are shared with tools unless full tool networking is requested.", "")
 		}
 	}
 	return report

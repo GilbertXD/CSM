@@ -48,6 +48,8 @@ def main():
     parser.add_argument("--work", type=Path, required=True, help="private directory for this attempt")
     parser.add_argument("--package", type=Path, help="new package for stage only")
     parser.add_argument("--require", action="append", default=[], help="required manifest capability, repeatable")
+    parser.add_argument("--isolation", choices=("native", "host", "configuration"),
+                        help="pin the selected sandbox owner across staging and publication")
     selectors = ("executor-config", "auth-mode", "auth-source", "auth-env-var", "auth-home")
     for option in selectors:
         parser.add_argument("--" + option)
@@ -88,6 +90,18 @@ def main():
 
     def check_capabilities(manifest):
         info["capabilities"] = manifest["capabilities"]
+        owner = manifest["environment_contract"].get("sandbox_owner")
+        if not owner:
+            owner = "native" if manifest["security_defaults"]["native_sandbox_enforced"] else "configuration"
+        info["sandbox_owner"] = owner
+        if args.isolation and args.isolation != owner:
+            stop("isolation_mismatch", required=args.isolation, actual=owner)
+        if owner == "configuration":
+            info["isolation_limit"] = "No workspace write confinement guaranteed."
+        if owner == "host":
+            info["isolation_limit"] = "Tools share access to configured loopback proxy ports."
+            if sys.platform != "darwin":
+                stop("host_sandbox_unavailable")
         missing = [key for key in args.require if info["capabilities"].get(key) is not True]
         if missing:
             stop("required_capability_missing", missing=missing)
@@ -146,7 +160,7 @@ def main():
     # Bind the offline decision to this binary, destination and selection.
     # Keep secret values out of state. CSM checks the effective live binding.
     selection = [str(binary), info["sha256"], info["version"], package["manifest_sha256"],
-                 destination["plugins_dir"], opts, global_config, sorted(args.require), version.get("commit")]
+                 destination["plugins_dir"], opts, global_config, args.isolation, sorted(args.require), version.get("commit")]
     if args.executor_config and not args.executor_config.lstrip().startswith("{"):
         selection.append(hashlib.sha256(Path(args.executor_config.strip()).read_bytes()).hexdigest())
     key = hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()

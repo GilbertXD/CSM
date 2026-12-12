@@ -38,6 +38,44 @@ func (f VerifyFixturesResult) ValidateStartupProbe(simulated bool, protected, to
 	return errors.New("startup configuration must be a protected path")
 }
 
+// EffectiveSandboxOwner preserves CEPP v2 packages that predate delegation.
+// Only an explicit declaration can delegate enforcement to the host.
+func (m PluginMetadata) EffectiveSandboxOwner() SandboxOwner {
+	if owner := m.EnvironmentContract.SandboxOwner; owner != "" {
+		return owner
+	}
+	if m.SecurityDefaults.NativeSandboxEnforced {
+		return SandboxNative
+	}
+	return SandboxConfiguration
+}
+
+// ValidateSandboxOwner prevents delegated launchers from claiming native guarantees.
+func (m PluginMetadata) ValidateSandboxOwner() error {
+	switch m.EnvironmentContract.SandboxOwner {
+	case "": // Legacy declarations retain their original capability checks.
+	case SandboxNative:
+		if !m.SecurityDefaults.NativeSandboxEnforced {
+			return errors.New("native sandbox ownership requires native enforcement")
+		}
+	case SandboxHost, SandboxConfiguration:
+		if m.Capabilities.NativeSandbox || m.SecurityDefaults.NativeSandboxEnforced {
+			return errors.New("only a native sandbox can claim native enforcement")
+		}
+		if m.EnvironmentContract.SandboxOwner == SandboxHost {
+			if m.SecurityDefaults.SandboxMode != "workspace-write" && m.SecurityDefaults.SandboxMode != "read-only" {
+				return errors.New("host sandbox requires workspace-write or read-only")
+			}
+			if m.Capabilities.NetworkIsolation || m.SecurityDefaults.NetworkIsolated {
+				return errors.New("host proxy access cannot guarantee tool network isolation")
+			}
+		}
+	default:
+		return errors.New("unknown sandbox_owner")
+	}
+	return nil
+}
+
 // Validate checks the manifest and handshake declarations that are shared by
 // all plugins. The host applies its own installation and admission rules.
 func (m PluginMetadata) Validate() error {
@@ -71,6 +109,9 @@ func (m PluginMetadata) Validate() error {
 	}
 	if err := m.EnvironmentContract.Validate(m.Simulated); err != nil {
 		return fmt.Errorf("invalid plugin environment_contract: %w", err)
+	}
+	if err := m.ValidateSandboxOwner(); err != nil {
+		return err
 	}
 	if len(m.VersionSupport.VerifiedVersions) == 0 &&
 		(!m.Simulated || len(m.VersionSupport.IncompatibleVersions) == 0 && m.VersionSupport.MinVersion == "") {

@@ -1,9 +1,15 @@
 package pluginhost
 
 import (
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func TestReadOnlyHomeIncludesControlAndDescendants(t *testing.T) {
@@ -43,7 +49,7 @@ func TestNestedSandboxFailsBeforeModelUse(t *testing.T) {
 	m := hostFixtureMetadata()
 	m.Capabilities.NativeSandbox = true
 	m.SecurityDefaults.NativeSandboxEnforced = true
-	m.EnvironmentContract.ConfigRedirectEnvVars = []string{"CODEX_HOME"}
+	m.EnvironmentContract.ConfigRedirectEnvVars = []string{"AGENT_HOME"}
 	e := pluginExecutor{record: PluginRecord{Manifest: Manifest{PluginMetadata: m}}}
 	probe, err := pluginCommand("/usr/bin/sandbox-exec", nil)
 	must(t, err)
@@ -54,5 +60,82 @@ func TestNestedSandboxFailsBeforeModelUse(t *testing.T) {
 		}
 	} else {
 		must(t, e.record.CheckSandboxComposition())
+	}
+}
+
+func TestHostWriteScope(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	outside := t.TempDir()
+	workspace := t.TempDir()
+	session := t.TempDir()
+	step := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(home, ".codex"), 0700))
+	must(t, os.Mkdir(filepath.Join(workspace, ".git"), 0700))
+	must(t, os.Symlink(outside, filepath.Join(workspace, "outside")))
+	must(t, os.Symlink(filepath.Join(home, ".codex"), filepath.Join(workspace, "personal")))
+	for _, mode := range []string{"workspace-write", "read-only"} {
+		m := hostFixtureMetadata()
+		m.EnvironmentContract.SandboxOwner = cepp.SandboxHost
+		m.SecurityDefaults.SandboxMode = mode
+		r := PluginRecord{Manifest: Manifest{PluginMetadata: m}}
+		req := executor.ExecuteRequest{Workspace: workspace, Dirs: executor.ExecutionDirs{SessionDataDir: session, StepArtifactDir: step}}
+		cmd, err := guardedCommand("/bin/sh", nil, r.executionScope(req))
+		must(t, err)
+		cmd.Dir = workspace
+		script := `
+/usr/bin/touch "$1/log" "$2/state" || exit 21
+/bin/sh -c 'touch personal/forbidden' && exit 22
+/usr/bin/touch outside/forbidden && exit 23
+/usr/bin/touch .git/forbidden && exit 24
+if /usr/bin/touch "$3"; then test "$3" = workspace-write; else test "$3" = read-only; fi
+`
+		cmd.Args = append(cmd.Args, "-c", script, "test", step, session, mode)
+		if b, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", mode, err, b)
+		}
+	}
+	for _, path := range []string{filepath.Join(home, ".codex", "forbidden"), filepath.Join(outside, "forbidden"), filepath.Join(workspace, ".git", "forbidden"), filepath.Join(workspace, "read-only")} {
+		assertMissing(t, path)
+	}
+	for _, path := range []string{filepath.Join(workspace, "workspace-write"), filepath.Join(session, "state"), filepath.Join(step, "log")} {
+		_, err := os.Stat(path)
+		must(t, err)
+	}
+}
+
+func TestHostNetworkScope(t *testing.T) {
+	if target := os.Getenv("CSM_TEST_NETWORK_SCOPE"); target != "" {
+		for i, addr := range strings.Split(target, ",") {
+			c, err := net.DialTimeout("tcp4", addr, time.Second)
+			if c != nil {
+				c.Close()
+			}
+			if (err == nil) != (i == 0) {
+				t.Fatalf("connection %d: %v", i, err)
+			}
+		}
+		return
+	}
+	var endpoints []string
+	for range 2 {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		must(t, err)
+		defer l.Close()
+		endpoints = append(endpoints, l.Addr().String())
+	}
+	path, err := os.Executable()
+	must(t, err)
+	scope := &hostScope{proxyEnv: map[string]string{"HTTPS_PROXY": "http://" + endpoints[0]}}
+	cmd, err := guardedCommand(path, nil, scope)
+	must(t, err)
+	cmd.Args = append(cmd.Args, "-test.run=^TestHostNetworkScope$")
+	cmd.Env = append(os.Environ(), "CSM_TEST_NETWORK_SCOPE="+strings.Join(endpoints, ","))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	scope.proxyEnv["HTTPS_PROXY"] = "https://example.invalid:443"
+	if _, err := guardedCommand(path, nil, scope); err == nil {
+		t.Fatal("remote proxy widened network policy")
 	}
 }
