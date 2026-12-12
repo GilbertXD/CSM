@@ -124,6 +124,12 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		return 0
 	case "run":
 		result = app.runWorkflow(ctx, flags, remaining, stderr)
+		if flagValue[bool](flags, "dry-run") {
+			if !writeJSON(stdout, stderr, preview{app.resolved, "dry_run", result.OK, result.Error}) || !result.OK {
+				return 1
+			}
+			return 0
+		}
 	case "resume":
 		result = app.resumeWorkflow(ctx, flags, remaining, stderr)
 	case "executors list", "executors inspect", "executors check", "executors verify":
@@ -341,8 +347,16 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err := req.Validate(); err != nil {
 		return app.cliFailure(req, "invalid_request", err, stderr)
 	}
+	if req.RoleModes.Builder == workflow.RoleModeExecutor || req.RoleModes.Verifier == workflow.RoleModeCommand {
+		req.Workspace, err = filepath.Abs(req.Workspace)
+		if err != nil {
+			return app.cliFailure(req, "invalid_request", fmt.Errorf("resolve workspace: %w", err), stderr)
+		}
+	}
+	app.resolved.WorkspaceMode = req.WorkspaceMode
+	app.resolved.Deferred = []string{"execution_permissions", "final_workspace", "step_allocation", "builder_preflight"}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
-		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags); err != nil {
+		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags, selected, assembly); err != nil {
 			return app.cliFailure(req, executorErrorCode(err, "invalid_request"), err, stderr)
 		}
 	}
@@ -352,12 +366,6 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	if proxyEnv := runtimeCfg.proxyEnv(); ex != nil && len(proxyEnv) != 0 {
 		ex = proxyExecutor{Executor: ex, env: proxyEnv}
-	}
-	if ex != nil || req.RoleModes.Verifier == workflow.RoleModeCommand {
-		req.Workspace, err = filepath.Abs(req.Workspace)
-		if err != nil {
-			return app.cliFailure(req, "invalid_request", fmt.Errorf("resolve workspace: %w", err), stderr)
-		}
 	}
 	config, err := mockConfig(flagValue[string](flags, "mock-scenario"), flagValue[string](flags, "mock-config"))
 	if err != nil {
@@ -371,12 +379,6 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err != nil {
 		return app.cliFailure(req, "state_dir", err, stderr)
 	}
-	app.reapAbandonedAuth(ctx, store, stderr)
-	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
-	if err != nil {
-		return app.cliFailure(req, "engine_setup", err, stderr)
-	}
-
 	if req.TaskID == "" {
 		req.TaskID = newID()
 	}
@@ -385,6 +387,16 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	for {
 		if generateID {
 			req.RunID = newID()
+		}
+		retry, layoutErr := app.validateCandidate(ctx, store, req, repo, generateID)
+		if retry {
+			continue
+		}
+		if layoutErr != nil {
+			return app.cliFailure(req, executorErrorCode(layoutErr, storageErrorCode(layoutErr)), layoutErr, stderr)
+		}
+		if flagValue[bool](flags, "dry-run") {
+			return workflow.RunResult{OK: true}
 		}
 		lock, err = store.CreateRun(req.RunID)
 		if !generateID || !errors.Is(err, storage.ErrRunExists) {
@@ -395,6 +407,11 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		return app.cliFailure(req, storageErrorCode(err), err, stderr)
 	}
 	defer lock.Close()
+	app.reapAbandonedAuth(ctx, store, stderr)
+	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
+	if err != nil {
+		return app.cliFailure(req, "engine_setup", err, stderr)
+	}
 
 	if ex != nil {
 		if err := app.prepareRunAssembly(store, &req, selected, assembly); err != nil {
@@ -898,6 +915,9 @@ func (app application) prepareRunAssembly(store *storage.Store, req *workflow.Ru
 		return nil
 	}
 	snapshot, err := instance.AssembleRun(dir, baseline, input, reg, req.BuilderAuth)
+	if err == nil && snapshot.AssemblyDigest != req.BuilderResources.AssemblyDigest {
+		return errors.New("resource sources changed after validation")
+	}
 	if err == nil {
 		req.BuilderResources = workflow.ResourceSnapshot(snapshot)
 	}

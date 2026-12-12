@@ -142,6 +142,29 @@ func CreateWorktree(ctx context.Context, repoRoot, runDir, runID, baseCommit str
 	if err != nil {
 		return WorktreeSpec{}, fmt.Errorf("resolve run directory: %w", err)
 	}
+	spec, err := PlanWorktree(ctx, root, dir, runID, baseCommit)
+	if err != nil {
+		return WorktreeSpec{}, err
+	}
+	// Git checks that the branch is new with -b, including concurrent additions.
+	if _, err := git(ctx, root, "worktree", "add", "-b", spec.Branch, spec.WorktreePath, baseCommit); err != nil {
+		return WorktreeSpec{}, err
+	}
+	spec.WorktreeGitDir, err = worktreeGitDir(ctx, spec.WorktreePath)
+	if err != nil {
+		return WorktreeSpec{}, gitViolation("identify worktree .git: %v", err)
+	}
+	if err := VerifyExclusiveState(ctx, spec, baseCommit, true); err != nil {
+		return WorktreeSpec{}, err
+	}
+	return spec, nil
+}
+
+// PlanWorktree checks a prospective checkout without creating Git refs or directories.
+func PlanWorktree(ctx context.Context, root, dir, runID, baseCommit string) (WorktreeSpec, error) {
+	if !runIDPattern.MatchString(runID) {
+		return WorktreeSpec{}, errors.New("invalid run ID")
+	}
 	spec := WorktreeSpec{
 		RunID: runID, RunDir: dir, RepoRoot: root,
 		WorktreePath: filepath.Join(dir, "worktree"), Branch: "csm/" + runID,
@@ -159,16 +182,12 @@ func CreateWorktree(ctx context.Context, repoRoot, runDir, runID, baseCommit str
 	if len(bytes.TrimSpace(existingRefs)) != 0 {
 		return WorktreeSpec{}, fmt.Errorf("private checkpoint refs already exist for run %q", runID)
 	}
-	// Git checks that the branch is new with -b, including concurrent additions.
-	if _, err := git(ctx, root, "worktree", "add", "-b", spec.Branch, spec.WorktreePath, baseCommit); err != nil {
-		return WorktreeSpec{}, err
-	}
-	spec.WorktreeGitDir, err = worktreeGitDir(ctx, spec.WorktreePath)
+	refs, err := git(ctx, root, "for-each-ref", "--format=%(refname)", "refs/heads/"+spec.Branch)
 	if err != nil {
-		return WorktreeSpec{}, gitViolation("identify worktree .git: %v", err)
-	}
-	if err := VerifyExclusiveState(ctx, spec, baseCommit, true); err != nil {
 		return WorktreeSpec{}, err
+	}
+	if len(bytes.TrimSpace(refs)) != 0 {
+		return WorktreeSpec{}, fmt.Errorf("delivery branch already exists for run %q", runID)
 	}
 	return spec, nil
 }

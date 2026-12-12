@@ -126,6 +126,7 @@ func sessionActionFlag(prefix string) FlagSpec {
 func runFlags() []FlagSpec {
 	limits := workflow.DefaultRunLimits()
 	return slices.Concat([]FlagSpec{
+		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
 		flagSpec("task", "", true, "task requirement"),
 		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
 		flagSpec("run-id", "", false, "new run identifier (generated if omitted)"),

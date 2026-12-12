@@ -108,12 +108,6 @@ func AssembleRun(configDir string, instance *Instance, input RunAssemblyInput, r
 	if err != nil {
 		return ResourceSnapshot{}, err
 	}
-	if instance != nil && (instance.root == nil || instance.def.Executor != reg.Name) {
-		return ResourceSnapshot{}, errors.New("assembly requires an open instance of the selected executor")
-	}
-	if _, err := LoadSystemInstruction(input.Instructions, ""); err != nil {
-		return ResourceSnapshot{}, err
-	}
 	dest, err := openDirectory(nil, configDir, true)
 	if err != nil {
 		return ResourceSnapshot{}, err
@@ -128,6 +122,22 @@ func AssembleRun(configDir string, instance *Instance, input RunAssemblyInput, r
 	}
 	defer release()
 
+	return assemble(configDir, dest, stage, instance, input, reg, auth)
+}
+
+// PreviewRun walks the same sources and computes the same manifest as AssembleRun.
+// A nil stage suppresses directory creation, writes, and publication.
+func PreviewRun(instance *Instance, input RunAssemblyInput, reg registry.Registration, auth registry.AuthSelector) (ResourceSnapshot, error) {
+	return assemble("", nil, nil, instance, input, reg, auth)
+}
+
+func assemble(configDir string, dest, stage *os.Root, instance *Instance, input RunAssemblyInput, reg registry.Registration, auth registry.AuthSelector) (ResourceSnapshot, error) {
+	if instance != nil && (instance.root == nil || instance.def.Executor != reg.Name) {
+		return ResourceSnapshot{}, errors.New("assembly requires an open instance of the selected executor")
+	}
+	if _, err := LoadSystemInstruction(input.Instructions, ""); err != nil {
+		return ResourceSnapshot{}, err
+	}
 	manifest := assemblyManifest{SchemaVersion: 1, Files: make(map[string]assemblyFile)}
 	var prompts, promptLayers []string
 	var baseline mcpDeclaration
@@ -177,7 +187,7 @@ func AssembleRun(configDir string, instance *Instance, input RunAssemblyInput, r
 			return ResourceSnapshot{}, err
 		}
 		data := []byte(text)
-		if err := writePrivateFile(stage, instructionsFileName, data); err != nil {
+		if err := stageFile(stage, instructionsFileName, data); err != nil {
 			return ResourceSnapshot{}, err
 		}
 		snapshot.InstructionsFile, snapshot.InstructionsDigest = filepath.Join(configDir, instructionsFileName), digestBytes(data)
@@ -199,7 +209,7 @@ func AssembleRun(configDir string, instance *Instance, input RunAssemblyInput, r
 		snapshot.SkillsDir, snapshot.SkillDigests = filepath.Join(configDir, skillsDirectory), digests
 	}
 	if mcp.raw != nil {
-		if err := writePrivateFile(stage, mcpFileName, mcp.raw); err != nil {
+		if err := stageFile(stage, mcpFileName, mcp.raw); err != nil {
 			return ResourceSnapshot{}, err
 		}
 		snapshot.MCPFile, snapshot.MCPDigest = filepath.Join(configDir, mcpFileName), mcp.digest()
@@ -211,14 +221,24 @@ func AssembleRun(configDir string, instance *Instance, input RunAssemblyInput, r
 	if err != nil || len(data) > maxJSONSize {
 		return ResourceSnapshot{}, errors.New("assembly manifest exceeds the JSON limit or could not be encoded")
 	}
-	if err := writePrivateFile(stage, assemblyFileName, data); err != nil {
+	if err := stageFile(stage, assemblyFileName, data); err != nil {
 		return ResourceSnapshot{}, err
 	}
 	snapshot.AssemblyDigest = digestBytes(data)
+	if stage == nil {
+		return snapshot, nil
+	}
 	if err := publishAssembly(dest, stage, snapshotNames(snapshot)); err != nil {
 		return ResourceSnapshot{}, err
 	}
 	return snapshot, nil
+}
+
+func stageFile(stage *os.Root, name string, data []byte) error {
+	if stage == nil {
+		return nil
+	}
+	return writePrivateFile(stage, name, data)
 }
 
 func assembleRules(stage *os.Root, source string) (map[string]string, error) {
@@ -227,6 +247,9 @@ func assembleRules(stage *os.Root, source string) (map[string]string, error) {
 		return nil, err
 	}
 	defer src.Close()
+	if stage == nil {
+		return readRules(src, nil, false)
+	}
 	if err := stage.Mkdir(rulesDirectory, 0o700); err != nil {
 		return nil, err
 	}
@@ -240,14 +263,18 @@ func assembleRules(stage *os.Root, source string) (map[string]string, error) {
 }
 
 func assembleSkills(stage *os.Root, instance *Instance, runSource string, files map[string]assemblyFile) (map[string]string, error) {
-	if err := stage.Mkdir(skillsDirectory, 0o700); err != nil {
-		return nil, err
+	var dest *os.Root
+	var err error
+	if stage != nil {
+		if err := stage.Mkdir(skillsDirectory, 0o700); err != nil {
+			return nil, err
+		}
+		dest, err = openDirectory(stage, skillsDirectory, true)
+		if err != nil {
+			return nil, err
+		}
+		defer dest.Close()
 	}
-	dest, err := openDirectory(stage, skillsDirectory, true)
-	if err != nil {
-		return nil, err
-	}
-	defer dest.Close()
 	digests := make(map[string]string)
 	names := make(map[string]bool)
 	for _, layer := range []string{"instance", "run"} {
@@ -271,6 +298,9 @@ func assembleSkills(stage *os.Root, instance *Instance, runSource string, files 
 		}
 		recordDigests(files, skillsDirectory, layer, tree.digests)
 		maps.Copy(digests, tree.digests)
+	}
+	if dest == nil {
+		return digests, nil
 	}
 	return digests, syncSkillDirectories(dest)
 }

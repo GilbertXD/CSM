@@ -17,13 +17,18 @@ type policyField struct {
 	Source string `json:"source"`
 }
 type resolution struct {
-	instanceName string
-	Effective    map[string]policyField `json:"effective,omitempty"`
-	Policy       instance.Policy        `json:"policy"`
-	Unchecked    []string               `json:"unchecked"`
+	instanceName  string
+	Executor      string                 `json:"executor,omitempty"`
+	WorkspaceMode workflow.WorkspaceMode `json:"workspace_mode,omitempty"`
+	Deferred      []string               `json:"deferred_checks,omitempty"`
+	Blocker       *problem               `json:"blocker,omitempty"`
+	Effective     map[string]policyField `json:"effective,omitempty"`
+	Policy        instance.Policy        `json:"policy"`
+	Unchecked     []string               `json:"unchecked"`
 }
 
 func (r *resolution) merge(reg registry.Registration, cfg runtimeConfig, base instance.Policy, flags *flag.FlagSet, prefix string) error {
+	r.Executor = reg.Name
 	r.Effective = make(map[string]policyField)
 	p, err := applyExecutorPolicyFlags(flags, base, prefix)
 	if err != nil {

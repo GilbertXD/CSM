@@ -94,7 +94,54 @@ func TestUsabilityInputs(t *testing.T) {
 	}
 	t.Setenv("CSM_STATE_DIR", filepath.Join(work, "runs"))
 	call(1, append(run, "--run-id", "nested")...)
-	if _, err := os.Stat(filepath.Join(work, "runs", "nested")); err != nil || len(obs.executed) != 3 {
-		t.Fatalf("baseline overlap: %v", err)
+	if _, err := os.Stat(filepath.Join(work, "runs", "nested")); !os.IsNotExist(err) || len(obs.executed) != 3 {
+		t.Fatalf("late overlap: %v", err)
+	}
+}
+
+func TestPreviewAndLaunchBoundaries(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	useEmptyCLIConfig(t)
+	root := t.TempDir()
+	direct := filepath.Join(root, "project")
+	if err := os.Mkdir(direct, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(direct, alias); err != nil {
+		t.Fatal(err)
+	}
+	repo, _ := initWorktreeFixtureRepo(t)
+	refs := worktreeFixtureGit(t, repo, "show-ref")
+	for _, tc := range []struct {
+		mode, work, state, reason string
+		extra                     []string
+	}{
+		{"direct", direct, filepath.Join(direct, "runs"), "path_overlap", nil},
+		{"direct", direct, filepath.Join(alias, "runs"), "path_overlap", nil},
+		{"direct", direct, filepath.Join(root, "project2"), "", nil},
+		{"direct", direct, filepath.Join(root, "state"), "policy_unsupported", []string{"--builder-session-action=continue"}},
+		{"direct", direct, filepath.Join(root, "skills"), "policy_unsupported", []string{"--run-skills-dir", root}},
+		{"worktree", repo, filepath.Join(root, "git"), "", nil},
+	} {
+		args := append([]string{"run", "--task", "preview", "--run-id", "test", "--workspace", tc.work, "--workspace-mode", tc.mode, "--state-dir", tc.state, "--builder-executor=fake"}, tc.extra...)
+		for _, dry := range []bool{true, false} {
+			if !dry && tc.reason == "" {
+				continue
+			}
+			var out, diag bytes.Buffer
+			opts := args
+			if dry {
+				opts = append(args, "--dry-run")
+			}
+			code := Run(t.Context(), opts, &out, &diag)
+			if tc.reason == "" && (code != 0 || !bytes.Contains(out.Bytes(), []byte("dry_run"))) || tc.reason != "" && (code != 1 || !bytes.Contains(out.Bytes(), []byte(tc.reason))) {
+				t.Fatalf("%v: %d %s %s", opts, code, &out, &diag)
+			}
+			assertWorktreeFixtureAbsent(t, tc.state)
+		}
+	}
+	if worktreeFixtureGit(t, repo, "show-ref") != refs {
+		t.Fatal("preview changed Git refs")
 	}
 }

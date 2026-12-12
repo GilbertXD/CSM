@@ -589,17 +589,11 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 		}
 	}
 
-	artifactRoot := filepath.Join(dir, "artifacts")
-	configDir := executorConfigDir(dir, executorScope(run.ExecutorSelection))
+	allocation := StepPaths(dir, run.ExecutorSelection, run.NextStepSeq, envID)
+	artifactRoot := filepath.Dir(allocation.StepArtifactDir)
+	configDir, stepID := allocation.InstanceConfigDir, allocation.StepID
 	instanceDir := filepath.Dir(configDir)
-	sessionsRoot := filepath.Join(instanceDir, "sessions")
-	stepID := fmt.Sprintf("step-%03d-%s", run.NextStepSeq, executorName)
-	allocation := StepAllocation{
-		StepSeq: run.NextStepSeq, StepID: stepID, SessionEnvID: envID,
-		StepArtifactDir:   filepath.Join(artifactRoot, stepID),
-		InstanceConfigDir: configDir,
-		SessionDataDir:    filepath.Join(sessionsRoot, envID),
-	}
+	sessionsRoot := filepath.Dir(allocation.SessionDataDir)
 	if err := ensureExecutorConfigDir(configDir); err != nil {
 		return StepAllocation{}, err
 	}

@@ -254,7 +254,7 @@ func executorErrorCode(err error, fallback string) string {
 	return fallback
 }
 
-func (app application) configureBuilder(ctx context.Context, req *workflow.RunRequest, globals runtimeConfig, def instance.Definition, flags *flag.FlagSet) error {
+func (app application) configureBuilder(ctx context.Context, req *workflow.RunRequest, globals runtimeConfig, def instance.Definition, flags *flag.FlagSet, baseline *instance.Instance, input instance.RunAssemblyInput) error {
 	reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
 	if err != nil {
 		return err
@@ -285,6 +285,16 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		}
 		return err
 	}
+	if baseline != nil || input != (instance.RunAssemblyInput{}) {
+		snapshot, err := instance.PreviewRun(baseline, input, reg, check.Auth)
+		if err != nil {
+			return executorVersionError{executorErrorCode(err, "invalid_instance_snapshot"), err.Error()}
+		}
+		req.BuilderResources = workflow.ResourceSnapshot(snapshot)
+	}
+	if req.VerifierConfig.VerifyRepairSessionAction == workflow.SessionActionContinue && !reg.Capabilities.SessionResume {
+		return executorVersionError{"policy_unsupported", "Verification repair continuation requires session resume capability."}
+	}
 	check.Resources = managedResources(req.BuilderResources)
 	if err := reg.ValidatePolicy(check.Policy, check.Resources); err != nil {
 		return err
@@ -303,5 +313,5 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	if reg.Plugin != nil {
 		req.BuilderPlugin = pluginSnapshot(reg.Name, *reg.Plugin)
 	}
-	return app.verifyBuilderEnvironment(ctx, *req)
+	return nil
 }
