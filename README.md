@@ -45,6 +45,27 @@ csm executors inspect fake
 
 Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.4"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
+### Codex desktop and CLI
+
+Use the same `csm` binary on the host PATH. With a Codex CLI that supports local
+plugin marketplaces, run from the checkout with a new directory under an
+existing parent. The installer copies the three shared skills and their guides.
+Keep the directory available while the marketplace is registered.
+
+```sh
+./packaging/codex/install.sh "$HOME/csm-marketplace"
+codex plugin list --marketplace csm-local --json
+```
+
+Start a new desktop chat and ask CSM to list executors. The host handles any
+external planning or review. Use separate `CSM_CONFIG`, `CSM_PLUGINS_DIR`,
+`CSM_STATE_DIR` and `--instances-dir` paths for isolated tests. The Codex plugin
+distributes skills only. It does not provision executor instances or credentials.
+
+To uninstall or before staging an updated copy, run `codex plugin remove csm@csm-local`
+and `codex plugin marketplace remove csm-local`. These commands leave CSM run
+history and the original marketplace directory in place.
+
 ## Discover the CLI
 
 ```text
