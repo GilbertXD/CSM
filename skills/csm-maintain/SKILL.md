@@ -17,7 +17,7 @@ An accepted verification binding requires `status=valid && ok=true`. A matching 
 
 Locate source read-only in this order: user-specified path; `~/.csm/plugin-src/<name>`; path in `~/.csm/plugin-src/<name>.source`; current directory if it matches `<name>`; otherwise stop and ask. Verify `manifest.name` matches `csm plugins inspect <name>` before editing. Never change installed plugins during diagnosis.
 
-Return a structured diagnosis and repair proposal, then stop for explicit user authorization.
+For diagnosis alone, report the findings and stop. Proceed with repairs already authorized by the user.
 
 ## Stage 2 — Authorized repair and offline regression
 
@@ -29,14 +29,13 @@ When a repair or target CLI change can affect probe discovery or isolation, requ
 
 Bump `plugin_version`, compile the entry, and use `cepp.StagePackage` or equivalent to stage a fresh private package. Run `csm plugins install --from "$pkg" --plugins-dir "$scratch/plugins"`, then `csm plugins verify <name> --plugins-dir "$scratch/plugins"`. Use `--config "$scratch/config.json"` with `csm executors check <name> --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"` and `csm executors verify <name> --mode offline --plugins-dir "$scratch/plugins" --workspace "$scratch/repo"`. Require `failed_gates: []`. For a non-simulated adapter, the offline report can still exit 1 with `summary.ok: false` and unverified runtime gates.
 
-Before touching `~/.csm/plugins/<name>`, snapshot a restorable clean package (`plugin.json` and `bin/...`) into private scratch storage. Use the installer for replacements. One live verification can execute multiple real model turns across G2, G4, G5, G6, and G7. `--timeout` sets the overall deadline and `--step-timeout` sets the per-turn budget (`90s` live or `15s` offline by default). Minimize live verification runs according to formal status.
+Keep a restorable private backup of the installed package. Local `check` and offline verification make no model calls. An authorized `check --live-auth` uses at most one no-tools challenge and never grants full approval. Explicit credential rejection invalidates the matching approval. Timeouts and request limits on the challenge do not revoke it.
 
-- If formal `verification_status` is stale or otherwise unaccepted, or `cli_version.status != verified` on the upgraded CLI, with explicit authorization run `csm plugins install --from "$pkg" --upgrade`, `csm plugins verify <name>`, and one `csm executors verify <name> --mode live` in the formal store.
-- If an accepted formal `VerificationRecord` must remain untouched during candidate proof, first run one live verify in scratch. After confirmation, upgrade and run formal `--mode live` to bind the formal store record.
+For a real executor, full live acceptance shares one turn across independent canary, tool, layer and authentication checks. At most one additional turn checks continuation or native ambient authentication. The Host tests fresh session allocation and lock-aware cleanup locally. A turn may contain several upstream requests. When the adapter declares `provider_request_limit`, it must enforce at most five upstream requests on the combined turn and one on the additional turn. A report with `provider_request_limit=0` has no adapter-enforced bound. Check authorization and cost before invoking an unbounded CLI.
 
-Save the redacted verification JSON to private storage before rollback. For G3, inspect the full synthetic and real auth checks and the tiered protected-tree counts, including `special_metadata_fingerprinted` for Unix sockets and FIFOs. Persistent `isolation.ErrSnapshotConcurrentMutation` after bounded retries, an unreadable entry, or a limit leaves the real protected-tree check unverified and blocks acceptance. Changed snapshots fail G3. The filesystem evidence alone cannot attribute a change to the adapter or to a concurrent host process.
+Run the authorized `csm executors verify <name> --mode live --plugins-dir "$scratch/plugins" --config "$scratch/config.json" --workspace "$scratch/repo"` with the intended auth selector. Preserve the redacted JSON. Stop on failure and leave the existing plugin and instances intact. When all applicable gates pass, publish with `csm plugins install --verified --from "$scratch/plugins/$name" --upgrade`. A paused usage-limit run keeps its plugin pinned until resumed or aborted. Do not force replacement.
 
-Never remove an existing plugin after a failed upgrade. Restore using `csm plugins install --from "$backup_pkg" --upgrade`, run `csm plugins verify <name>`, then use `csm executors inspect <name>` and `csm executors check <name>` to assess restored `verification_status`. Failed verification replaces the saved record. Re-verify the restored plugin if formal runs need an accepted record.
+Verify the formal binding with a local check using the same configuration. Do not repeat paid verification for an unchanged binding. If restoration becomes necessary after publication, use the backup and the rollback procedure in the diagnosis playbook. Never remove an existing plugin during repair.
 
 ## Stage 4 — Re-check instances and report
 

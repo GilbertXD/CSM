@@ -70,7 +70,7 @@ var (
 	builderSessionActionFlag = sessionActionFlag("builder-")
 	instancesDirFlag         = flagSpec("instances-dir", "", false, "instance directory (defaults to ~/.csm/instances)")
 	preflightFlag            = flagSpec("preflight", false, false, "enable adapter-local fixture preflight when supported")
-	liveAuthFlag             = flagSpec("live-auth", false, false, "run isolated live authentication verification")
+	liveAuthFlag             = flagSpec("live-auth", false, false, "send at most one isolated authentication challenge without granting environment approval")
 	readinessFlags           = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag, liveAuthFlag}
 	executorCheckFlags       = slices.Concat(readinessFlags, authFlags())
 	executorVerifyFlags      = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
@@ -336,7 +336,7 @@ func commandTree() CommandSpec {
 					{
 						Name: "install", Summary: "Validate and atomically install or upgrade a plugin from a local directory.",
 						Usage: "csm plugins install --from <dir> [--upgrade] [options]", ExitCodes: basicExitCodes,
-						Flags: []FlagSpec{pluginsDirFlag, stateDirFlag, flagSpec("from", "", true, "plugin source directory"),
+						Flags: []FlagSpec{pluginsDirFlag, stateDirFlag, flagSpec("from", "", true, "plugin source directory"), flagSpec("verified", false, false, "publish the accepted plugin from a private scratch store with its live verification"),
 							flagSpec("upgrade", false, false, "allow replacing an installed plugin when no run holds an active lock for it")},
 						Examples: []string{"csm plugins install --from ./example"},
 					},
@@ -388,7 +388,7 @@ func commandTree() CommandSpec {
 					{
 						Name: "recover", Summary: "Diagnose an abandoned workflow using inherited Executor locks, restore an untouched pause, or abort. Detached descendants that close the inherited lock can go undetected.",
 						Usage: "csm runs recover --run-id <id> [--state-dir <directory>] [--to-pause | --abort] [--reason <text>]",
-						Flags: slices.Concat(statusFlags, []FlagSpec{
+						Flags: slices.Concat(statusFlags, []FlagSpec{pluginsDirFlag,
 							flagSpec("to-pause", false, false, "restore the committed pause after a crash before Builder or Verifier allocation"),
 							flagSpec("abort", false, false, "abort an abandoned run and preserve worktree evidence"),
 							flagSpec("reason", "", false, "explanation for a recovery action"),

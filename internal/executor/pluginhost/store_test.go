@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -511,6 +512,35 @@ func TestVerificationRecordLifecycleAndBinding(t *testing.T) {
 		t.Fatalf("live verification binding = %+v", result)
 	}
 
+	t.Run("independent bindings and offline attempts", func(t *testing.T) {
+		name := plugin.Manifest.Name
+		other := record
+		other.ConfigSHA256 = strings.Repeat("c", 64)
+		must(t, store.SaveVerification(ctx, name, other))
+		attempt := record
+		attempt.Mode = registry.VerificationOffline
+		attempt.Gates = slices.Clone(record.Gates)
+		attempt.Gates[6].Status = registry.GateUnverified
+		attempt.Summary = registry.SummarizeVerification(attempt.Mode, attempt.Gates, false)
+		must(t, store.SaveVerification(ctx, name, attempt))
+		for _, want := range []VerificationRecord{record, other} {
+			got, err := store.BoundVerification(ctx, name, want.VerificationBinding)
+			must(t, err)
+			if !got.ValidateBinding(want.VerificationBinding).LiveAuthVerified {
+				t.Fatal("lost approval after changing instances or offline attempt")
+			}
+		}
+		attempt.Gates[2].Status = registry.GateFailed
+		attempt.Summary = registry.SummarizeVerification(attempt.Mode, attempt.Gates, false)
+		must(t, store.SaveVerification(ctx, name, attempt))
+		must(t, store.SaveVerification(ctx, name, other))
+		got, err := store.BoundVerification(ctx, name, binding)
+		must(t, err)
+		if got.Summary.OK || len(got.Summary.FailedGates) != 1 {
+			t.Fatal("retained an unsafe approval")
+		}
+		must(t, store.SaveVerification(ctx, name, record))
+	})
 	storeRoot, lock, err := store.lockRoot(ctx, syscall.LOCK_EX)
 	must(t, err)
 	deadline, cancel := context.WithTimeout(ctx, 40*time.Millisecond)

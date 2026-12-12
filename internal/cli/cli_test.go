@@ -381,6 +381,14 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 		t.Fatalf("default readiness claimed verification: %+v", readiness)
 	}
 
+	var challenge verifiedReadiness
+	runProcessDiscovery(t, binary, 0, &challenge, append([]string{"executors", "check", name, "--live-auth"}, auth...)...)
+	if challenge.Verification == nil || !challenge.Verification.AuthOnly || !challenge.LiveAuthVerified || challenge.Verification.Turns != 1 || challenge.VerificationStatus.Status != "missing" {
+		t.Fatalf("expected one challenge without approval: %+v", challenge)
+	}
+	if _, err := os.Stat(filepath.Join(plugins, ".verifications", name+".json")); !os.IsNotExist(err) {
+		t.Fatal("auth-only probe wrote an approval")
+	}
 	runFlags := append([]string{"--builder-mode", "executor", "--builder-executor", name,
 		"--workspace", t.TempDir(), "--workspace-mode", "direct"}, auth...)
 	start := func(run processRun, args ...string) (workflow.RunResult, int) {
@@ -395,6 +403,18 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	override := append(slices.Clone(runFlags), "--planner-mode=external", "--allow-unverified-env")
 	pausedOverride, code := start(run, override...)
 	assertProcessPause(t, pausedOverride, code, workflow.InterruptPlanRequired, 1, 0)
+	t.Run("quota pause pins the plugin without a running process", func(t *testing.T) {
+		pending := newProcessRun(t, binary)
+		got, exit := start(pending, append(slices.Clone(runFlags), "--allow-unverified-env", `--executor-config={"scenario":"paused_limit"}`)...)
+		if exit != 10 || got.Status != workflow.StatusPausedLimit {
+			t.Fatalf("quota pause failed: %+v", got)
+		}
+		var rejected map[string]any
+		runProcessDiscovery(t, binary, 1, &rejected, "plugins", "remove", name, "--state-dir", pending.stateDir)
+		if !strings.Contains(fmt.Sprint(rejected), "plugin_in_use") {
+			t.Fatalf("unexpected removal diagnostic %v", rejected)
+		}
+	})
 	var meta storage.RunMetadata
 	if err := json.Unmarshal(readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json")), &meta); err != nil || !meta.BuilderEnvironment.AllowUnverified {
 		t.Fatalf("verification override was not pinned: %+v, %v", meta.BuilderEnvironment, err)
@@ -425,6 +445,22 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	recordDir := filepath.Join(plugins, ".verifications")
 	assertExecutorFileMode(t, recordDir, 0o700)
 	assertExecutorFileMode(t, filepath.Join(recordDir, name+".json"), 0o600)
+	if live.Turns > 2 || live.Turns == 0 {
+		t.Fatalf("unexpected verification cost %d", live.Turns)
+	}
+	target := filepath.Join(t.TempDir(), "published")
+	runProcessDiscovery(t, binary, 0, new(map[string]any), "plugins", "install", "--verified", "--from", filepath.Join(plugins, name), "--plugins-dir", target)
+	var promoted registry.ReadinessReport
+	runProcessDiscovery(t, binary, 0, &promoted, append([]string{"executors", "check", name, "--plugins-dir", target}, auth...)...)
+	if !promoted.VerificationStatus.LiveAuthVerified {
+		t.Fatalf("lost promoted evidence: %+v", promoted)
+	}
+	runProcessDiscovery(t, binary, 1, new(map[string]any), append([]string{"executors", "verify", name, "--mode", "offline"}, auth...)...)
+	runProcessDiscovery(t, binary, 1, new(map[string]any), "plugins", "install", "--verified", "--upgrade", "--from", filepath.Join(plugins, name), "--plugins-dir", target)
+	runProcessDiscovery(t, binary, 0, &promoted, append([]string{"executors", "check", name, "--plugins-dir", target}, auth...)...)
+	if !promoted.VerificationStatus.LiveAuthVerified {
+		t.Fatal("failed promotion damaged existing installation")
+	}
 	runProcessDiscovery(t, binary, 0, &readiness, append([]string{"executors", "check", name}, auth...)...)
 	if readiness.LiveAuthVerified || readiness.VerificationStatus.Status != "valid" || !readiness.VerificationStatus.LiveAuthVerified {
 		t.Fatalf("local readiness should only report live evidence in the saved binding: %+v", readiness)
@@ -3151,6 +3187,9 @@ func TestConfiguredProxyReachesExecutorLaunchPolicy(t *testing.T) {
 			if code := RunWithRegistry(t.Context(), executors, test.args, &stdout, &stderr); code != test.code {
 				t.Fatalf("exit=%d, want %d, stdout=%s stderr=%s", code, test.code, &stdout, &stderr)
 			}
+			if test.name == "check live" && len(launched) != 1 {
+				t.Fatalf("live check launched %d turns", len(launched))
+			}
 			if (len(launched) > 0) != test.turns {
 				t.Fatalf("launch count=%d, expected launches=%v", len(launched), test.turns)
 			}
@@ -3193,8 +3232,12 @@ func (ex proxyCLIExecutor) Execute(_ context.Context, req executor.ExecuteReques
 			return executor.ExecuteResult{}, err
 		}
 	}
+	reply := "localhost 127.0.0.1"
+	if marker, ok := strings.CutPrefix(req.Prompt, acceptance.AuthChallenge); ok {
+		reply = marker
+	}
 	return executor.ExecuteResult{OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone,
-		Output: &executor.AgentOutput{Text: "localhost 127.0.0.1"}, Observed: executor.ObservedExecution{
+		Output: &executor.AgentOutput{Text: reply}, Observed: executor.ObservedExecution{
 			StepID: req.StepID, SecurityBoundary: executor.SecurityBoundary{NetworkIsolated: true},
 		}}, nil
 }

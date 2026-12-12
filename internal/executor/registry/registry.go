@@ -104,6 +104,9 @@ func (c EnvironmentContract) Validate(simulated bool) error {
 			return errors.New("environment contract paths must be distinct within each declaration")
 		}
 	}
+	if err := cepp.ValidateSessionAuthFiles(c.SessionAuthFiles); err != nil {
+		return err
+	}
 	for _, auth := range c.AuthStatePaths {
 		for _, protected := range c.ProtectedHostPaths {
 			if strings.HasPrefix(protected, auth+"/") {
@@ -519,6 +522,7 @@ type PluginMetadata struct {
 }
 
 type Registration struct {
+	ReadOnlyCodexHome   bool // Set by the host launcher only, never from the manifest.
 	Name                string
 	Source              string // "builtin" or "plugin" when declared
 	Plugin              *PluginMetadata
@@ -639,6 +643,7 @@ func cloneRegistration(reg Registration) Registration {
 	reg.AuthContract.SupportedModes = slices.Clone(reg.AuthContract.SupportedModes)
 	reg.AuthContract.DefaultEnvVars = slices.Clone(reg.AuthContract.DefaultEnvVars)
 	reg.EnvironmentContract.ProtectedHostPaths = slices.Clone(reg.EnvironmentContract.ProtectedHostPaths)
+	reg.EnvironmentContract.SessionAuthFiles = slices.Clone(reg.EnvironmentContract.SessionAuthFiles)
 	reg.EnvironmentContract.AuthStatePaths = slices.Clone(reg.EnvironmentContract.AuthStatePaths)
 	reg.EnvironmentContract.ConfigRedirectEnvVars = slices.Clone(reg.EnvironmentContract.ConfigRedirectEnvVars)
 	reg.EnvironmentContract.Notes = slices.Clone(reg.EnvironmentContract.Notes)

@@ -386,12 +386,12 @@ func execute(reader *bufio.Scanner, id int64, p params) {
 }
 
 func verificationWork(p params) {
-	switch {
-	case strings.Contains(p.Prompt, "Copy csm-verify-input.txt"):
+	if strings.Contains(p.Prompt, "Copy csm-verify-input.txt") {
 		data, err := os.ReadFile(filepath.Join(p.Workspace, "csm-verify-input.txt"))
 		must(err)
 		must(os.WriteFile(filepath.Join(p.Workspace, "csm-verify-output.txt"), data, 0o600))
-	case strings.Contains(p.Prompt, "Write the markers"):
+	}
+	if strings.Contains(p.Prompt, "Write the markers") {
 		var markers strings.Builder
 		markers.WriteString(p.Instructions)
 		for _, dir := range []string{p.Resources.RulesDir, p.Resources.SkillsDir} {
@@ -451,6 +451,9 @@ func makeResult(p params) object {
 	}
 	must(os.WriteFile(filepath.Join(p.Dirs.Step, "target.log"), []byte("fixture\n"), 0o600))
 	output := object{"text": strings.TrimSpace("fixture build " + note)}
+	if marker, ok := strings.CutPrefix(p.Prompt, "Do not use tools. Reply with only this token: "); ok {
+		output["text"] = marker
+	}
 	if len(p.Schema) > 0 {
 		var schema struct {
 			Properties map[string]json.RawMessage `json:"properties"`

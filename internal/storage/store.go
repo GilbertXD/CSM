@@ -54,6 +54,11 @@ func (s *Store) HasActiveLockedRunForExecutor(name string) (string, bool, error)
 		if errors.Is(metadataErr, os.ErrNotExist) || metadataErr == nil && meta.ExecutorSelection.Builder != name {
 			continue
 		}
+		// A usage-limit checkpoint still pins the plugin. Replacing it
+		// while the account resets would strand the next resume.
+		if metadataErr == nil && meta.RunID == runID && meta.Status == workflow.StatusPausedLimit && !meta.BuilderPlugin.IsZero() {
+			return runID, true, nil
+		}
 		active, err := probeRunLock(dir, runID)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", false, err

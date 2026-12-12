@@ -1018,3 +1018,14 @@ func (f fixtureExecutor) Execute(_ context.Context, req executor.ExecuteRequest)
 	return executor.ExecuteResult{OK: true, Outcome: executor.OutcomeCompleted, Output: &executor.AgentOutput{Text: "controlled fixture completed"},
 		Observed: executor.ObservedExecution{ExitCode: 0, ReportedTargetExitCode: new(int64(0))}}, nil
 }
+
+func TestLayerPromptFollowsDeclaredCapabilities(t *testing.T) {
+	prompt := layerPrompt(executor.Capabilities{SystemInstruction: true}, 2)
+	if !strings.Contains(prompt, "system instructions") || !strings.Contains(prompt, "2 total") || strings.Contains(prompt, "MCP") || strings.Contains(prompt, "skill") || strings.Contains(prompt, "rule") {
+		t.Fatal(prompt)
+	}
+	prompt = layerPrompt(executor.Capabilities{ManagedSkills: true, ManagedMCP: true}, 4)
+	if strings.Contains(prompt, "system instructions") || !strings.Contains(prompt, "MCP") || !strings.Contains(prompt, "skills") {
+		t.Fatal(prompt)
+	}
+}

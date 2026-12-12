@@ -35,6 +35,7 @@ const (
 )
 
 type Capabilities struct {
+	ProviderRequestLimit    bool `json:"provider_request_limit,omitzero"`
 	NativeSandbox           bool `json:"native_sandbox"`
 	NetworkIsolation        bool `json:"network_isolation"`
 	OutputSchema            bool `json:"output_schema"`
@@ -113,6 +114,7 @@ type EnvironmentContract struct {
 	Mechanism             IsolationMechanism `json:"mechanism"`
 	PreservesNativeTools  bool               `json:"preserves_native_tools"`
 	ProtectedHostPaths    []string           `json:"protected_host_paths"`
+	SessionAuthFiles      []string           `json:"session_auth_files,omitzero"`
 	AuthStatePaths        []string           `json:"auth_state_paths,omitzero"`
 	ConfigRedirectEnvVars []string           `json:"config_redirect_env_vars,omitzero"`
 	Notes                 []string           `json:"notes,omitzero"`
@@ -209,6 +211,7 @@ type ProbeVersionResult struct {
 }
 
 type Policy struct {
+	MaxProviderRequests     int    `json:"max_provider_requests,omitzero"`
 	RequireNativeSandbox    bool   `json:"require_native_sandbox"`
 	RequireNetworkIsolation bool   `json:"require_network_isolation"`
 	NetworkAccess           bool   `json:"network_access"`

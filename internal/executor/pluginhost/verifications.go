@@ -159,13 +159,6 @@ func (s *Store) SaveVerification(ctx context.Context, name string, record Verifi
 	if err := record.validate(); err != nil {
 		return err
 	}
-	data, err := json.Marshal(record)
-	if err != nil {
-		return err
-	}
-	if len(data) > maxVerificationBytes {
-		return errors.New("verification record exceeds its size limit")
-	}
 	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
 	if err != nil {
 		return err
@@ -175,6 +168,19 @@ func (s *Store) SaveVerification(ctx context.Context, name string, record Verifi
 	recordOnDisk, err := s.inspect(ctx, root, name)
 	if err != nil {
 		return err
+	}
+	return publishVerification(ctx, root, name, recordOnDisk, record)
+}
+
+// publishVerification also accepts a checked candidate while the target
+// store is locked. The binding only becomes usable with matching binaries.
+func publishVerification(ctx context.Context, root *os.Root, name string, recordOnDisk PluginRecord, record VerificationRecord) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxVerificationBytes {
+		return errors.New("verification record exceeds its size limit")
 	}
 	manifest := recordOnDisk.Manifest
 	if record.Plugin != verificationPlugin(recordOnDisk.ManifestSHA256, manifest.EntrySHA256, manifest.PluginVersion, manifest.ProtocolVersion) {
@@ -193,21 +199,77 @@ func (s *Store) SaveVerification(ctx context.Context, name string, record Verifi
 		return err
 	}
 	defer dir.Close()
+	// Keep the latest attempt at the original path for diagnostics and
+	// migrate previous records lazily under the same exclusive lock.
+	if err := dir.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	index, err := openDir(dir, name, true)
+	if err != nil {
+		return err
+	}
+	defer index.Close()
+	previous, err := readVerification(dir, name+".json")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err == nil && (previous.VerificationBinding != record.VerificationBinding || record.offlineOnly()) {
+		if !previous.offlineOnly() || !hasDecisiveRecord(index, previous.VerificationBinding) {
+			old, err := json.Marshal(previous)
+			if err != nil {
+				return err
+			}
+			if err := writeVerification(index, previous.key(), old); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := writeVerification(dir, name+".json", data); err != nil {
+		return err
+	}
+	return syncDir(root, ".")
+}
+
+func (b VerificationBinding) key() string {
+	data, _ := json.Marshal(b) // only strings and a boolean
+	return fmt.Sprintf("%x.json", sha256.Sum256(data))
+}
+
+func (r VerificationRecord) offlineOnly() bool {
+	return r.Mode == registry.VerificationOffline && len(r.Summary.FailedGates) == 0
+}
+
+func hasDecisiveRecord(index *os.Root, binding VerificationBinding) bool {
+	r, err := readVerification(index, binding.key())
+	return err == nil && r.VerificationBinding == binding && !r.offlineOnly()
+}
+
+func writeVerification(dir *os.Root, path string, data []byte) error {
 	temp := ".verification-" + rand.Text()
 	defer dir.Remove(temp)
 	if err := writeFile(dir, temp, bytes.NewReader(data), 0o600); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := dir.Rename(temp, path); err != nil {
 		return err
 	}
-	if err := dir.Rename(temp, name+".json"); err != nil {
-		return err
-	}
-	return errors.Join(syncDir(dir, "."), syncDir(root, "."))
+	return syncDir(dir, ".")
 }
 
 func (s *Store) LoadVerification(ctx context.Context, name string) (VerificationRecord, error) {
+	return s.loadVerification(ctx, name, nil)
+}
+
+// BoundVerification returns the effective record, or the latest attempt
+// for a useful stale-binding diagnostic if there is no match.
+func (s *Store) BoundVerification(ctx context.Context, name string, binding VerificationBinding) (VerificationRecord, error) {
+	return s.loadVerification(ctx, name, &binding)
+}
+
+func (s *Store) loadVerification(ctx context.Context, name string, binding *VerificationBinding) (VerificationRecord, error) {
 	if err := s.checkName(name); err != nil {
 		return VerificationRecord{}, err
 	}
@@ -225,7 +287,36 @@ func (s *Store) LoadVerification(ctx context.Context, name string) (Verification
 		return VerificationRecord{}, err
 	}
 	defer dir.Close()
-	file, err := openRegular(dir, name+".json", privateFile)
+	latest, err := readVerification(dir, name+".json")
+	if err != nil || binding == nil || (latest.VerificationBinding == *binding && !latest.offlineOnly()) {
+		return latest, err
+	}
+	index, err := openDir(dir, name, true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return latest, nil
+	}
+	if err != nil {
+		return VerificationRecord{}, err
+	}
+	defer index.Close()
+	previous, err := readVerification(index, binding.key())
+	if errors.Is(err, fs.ErrNotExist) {
+		return latest, nil
+	}
+	if err != nil {
+		return VerificationRecord{}, err
+	}
+	if previous.VerificationBinding != *binding {
+		return VerificationRecord{}, errors.New("verification index mismatch")
+	}
+	if latest.VerificationBinding == *binding && previous.Mode != registry.VerificationLive && len(previous.Summary.FailedGates) == 0 {
+		return latest, nil
+	}
+	return previous, nil
+}
+
+func readVerification(dir *os.Root, path string) (VerificationRecord, error) {
+	file, err := openRegular(dir, path, privateFile)
 	if err != nil {
 		return VerificationRecord{}, err
 	}
@@ -254,6 +345,9 @@ func invalidateVerification(root *os.Root, name string) error {
 		return err
 	}
 	defer dir.Close()
+	if err := dir.RemoveAll(name); err != nil {
+		return err
+	}
 	if err := dir.Remove(name + ".json"); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -264,15 +358,8 @@ func invalidateVerification(root *os.Root, name string) error {
 }
 
 func (e *pluginExecutor) verificationStatus(ctx context.Context, config json.RawMessage, auth registry.AuthSelector, cli *registry.CLIVersionReport) registry.VerificationStatus {
-	record, err := e.store.LoadVerification(ctx, e.Name())
-	if errors.Is(err, fs.ErrNotExist) {
-		return registry.VerificationStatus{Status: "missing"}
-	}
-	if err != nil {
-		return registry.VerificationStatus{Status: "stale", Reason: "Stored verification evidence could not be read."}
-	}
 	if cli == nil || !cli.ProbeOK {
-		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Current target CLI identity could not be established."}
+		return registry.VerificationStatus{Status: "stale", Reason: "Current target CLI identity could not be established."}
 	}
 	plugin := e.record.Manifest
 	binding, err := NewVerificationBinding(registry.PluginMetadata{
@@ -280,7 +367,14 @@ func (e *pluginExecutor) verificationStatus(ctx context.Context, config json.Raw
 		ProtocolVersion: plugin.ProtocolVersion, PluginVersion: plugin.PluginVersion,
 	}, *cli, config, auth)
 	if err != nil {
-		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Current verification binding could not be established."}
+		return registry.VerificationStatus{Status: "stale", Reason: "Current verification binding could not be established."}
+	}
+	record, err := e.store.BoundVerification(ctx, e.Name(), binding)
+	if errors.Is(err, fs.ErrNotExist) {
+		return registry.VerificationStatus{Status: "missing"}
+	}
+	if err != nil {
+		return registry.VerificationStatus{Status: "stale", Reason: "Stored verification evidence could not be read."}
 	}
 	return record.ValidateBinding(binding)
 }

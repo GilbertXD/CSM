@@ -158,11 +158,15 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 	if inspection.PolicyError != "" {
 		req.ConfigError = errors.New(inspection.PolicyError)
 	}
+	var proxy map[string]string
 	if req.ConfigError == nil {
 		cfg, _, err := app.loadRuntimeConfig(flags)
 		req.ConfigError = err
 		if err == nil {
 			req.Config, req.ConfigError = cfg.executorConfig(reg, inspection.ExecutorConfig, flags)
+			if flagValue[bool](flags, "live-auth") {
+				proxy = cfg.proxyEnv()
+			}
 		}
 	}
 	if req.ConfigError != nil {
@@ -171,6 +175,7 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 		return reportReadiness(stdout, stderr, report)
 	}
 	req.Auth, req.Policy = inspection.Auth, inspection.Policy.ExecutionPolicy()
+	req.Policy.Env = proxy
 	req.Resources.MCPEnabled = inspection.Resources.MCPEnabled
 	if req.Resources.MCPEnabled {
 		req.Resources.MCPServerNames = inspection.MCP.ServerNames

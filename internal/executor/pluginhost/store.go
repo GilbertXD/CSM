@@ -188,17 +188,45 @@ func (s *Store) WithPinned(ctx context.Context, pinned PluginRecord, publish fun
 }
 
 func (s *Store) Install(ctx context.Context, from string) (PluginRecord, error) {
-	return s.install(ctx, from, false, nil)
+	return s.install(ctx, from, false, nil, nil)
 }
 
 func (s *Store) Upgrade(ctx context.Context, from string, active ActiveRunCheck) (PluginRecord, error) {
 	if active == nil {
 		return PluginRecord{}, errors.New("active run check is required for plugin upgrade")
 	}
-	return s.install(ctx, from, true, active)
+	return s.install(ctx, from, true, active, nil)
 }
 
-func (s *Store) install(ctx context.Context, from string, upgrade bool, active ActiveRunCheck) (record PluginRecord, err error) {
+// Promote publishes a live-verified candidate from a private scratch
+// store, without rerunning paid probes or removing a working installation.
+func (s *Store) Promote(ctx context.Context, from string, upgrade bool, active ActiveRunCheck) (PluginRecord, error) {
+	from, err := filepath.Abs(from)
+	if err != nil {
+		return PluginRecord{}, err
+	}
+	scratch, err := New(filepath.Dir(from))
+	if err != nil {
+		return PluginRecord{}, err
+	}
+	if scratch.Dir() == s.Dir() || (upgrade && active == nil) {
+		return PluginRecord{}, errors.New("promotion requires a separate scratch store and upgrade lock checks")
+	}
+	record, err := scratch.LoadVerification(ctx, filepath.Base(from))
+	if err != nil {
+		return PluginRecord{}, fmt.Errorf("read scratch verification: %w", err)
+	}
+	if record.Mode != registry.VerificationLive || !record.Summary.OK || (record.AuthMode != registry.AuthNone && !record.Summary.LiveAuthVerified) {
+		return PluginRecord{}, errors.New("candidate requires passing live verification for the selected authentication")
+	}
+	path, digest, err := targetIdentity(ctx, record.CLIVersion.BinaryPath)
+	if err != nil || path != record.CLIVersion.BinaryPath || digest != record.CLIVersion.BinarySHA256 {
+		return PluginRecord{}, errors.New("verified target CLI changed or is unavailable")
+	}
+	return s.install(ctx, from, upgrade, active, &record)
+}
+
+func (s *Store) install(ctx context.Context, from string, upgrade bool, active ActiveRunCheck, approval *VerificationRecord) (record PluginRecord, err error) {
 	if from == "" {
 		return PluginRecord{}, errors.New("plugin installation requires a source directory")
 	}
@@ -259,12 +287,22 @@ func (s *Store) install(ctx context.Context, from string, upgrade bool, active A
 		if err := checkActiveRun(name, active); err != nil {
 			return PluginRecord{}, err
 		}
-		if err := invalidateVerification(root, name); err != nil {
+	}
+	if approval != nil {
+		if record.Manifest.Simulated || name != filepath.Base(from) {
+			return PluginRecord{}, errors.New("expected a non-simulated scratch install under its registered name")
+		}
+		if err := publishVerification(ctx, root, name, record, *approval); err != nil {
 			return PluginRecord{}, err
 		}
 	}
 	if err := publish(root, stage, name, current); err != nil {
 		return PluginRecord{}, err
+	}
+	if upgrade && approval == nil {
+		if err := invalidateVerification(root, name); err != nil {
+			return PluginRecord{}, fmt.Errorf("plugin published but could not invalidate old evidence: %w", err)
+		}
 	}
 	record.EntryPath = filepath.Join(s.dir, name, filepath.FromSlash(record.Manifest.Entry))
 	return record, nil

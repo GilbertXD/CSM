@@ -42,38 +42,37 @@ func (app application) persistEnvironmentVerification(ctx context.Context, reg r
 	return record.ValidateBinding(binding), nil
 }
 
-func (app application) loadEnvironmentVerification(ctx context.Context, reg registry.Registration) (pluginhost.VerificationRecord, registry.VerificationStatus) {
-	if reg.Plugin == nil || app.plugins == nil {
-		return pluginhost.VerificationRecord{}, registry.VerificationStatus{Status: "missing"}
+func (app application) boundStatus(ctx context.Context, reg registry.Registration, binding pluginhost.VerificationBinding) registry.VerificationStatus {
+	if app.plugins == nil || reg.Plugin == nil {
+		return registry.VerificationStatus{Status: "missing"}
 	}
-	record, err := app.plugins.LoadVerification(ctx, reg.Name)
+	record, err := app.plugins.BoundVerification(ctx, reg.Name, binding)
 	if errors.Is(err, fs.ErrNotExist) {
-		return record, registry.VerificationStatus{Status: "missing", Reason: "No verification record is saved."}
+		return registry.VerificationStatus{Status: "missing", Reason: "No verification record is saved."}
 	}
 	if err != nil {
-		return record, registry.VerificationStatus{Status: "stale", Reason: "The saved verification record could not be read."}
+		return registry.VerificationStatus{Status: "stale", Reason: "The saved verification record could not be read."}
 	}
-	return record, registry.VerificationStatus{}
+	return record.ValidateBinding(binding)
 }
 
 func (app application) probeEnvironmentStatus(ctx context.Context, reg registry.Registration, raw json.RawMessage, auth registry.AuthSelector, instanceName, workspace string) registry.VerificationStatus {
-	record, status := app.loadEnvironmentVerification(ctx, reg)
-	if status.Status != "" {
-		return status
+	if reg.Plugin == nil || app.plugins == nil {
+		return registry.VerificationStatus{Status: "missing"}
 	}
 	pinned, err := prepareExecutorRun(ctx, reg, raw, auth, instanceName, workspace)
 	if err != nil {
-		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Could not resolve the effective executor configuration and auth selection."}
+		return registry.VerificationStatus{Status: "stale", Reason: "Could not resolve the effective executor configuration and auth selection."}
 	}
 	cli := reg.ProbeVersion(ctx, pinned.Config)
 	if !cli.ProbeOK {
-		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Could not establish the current target CLI identity."}
+		return registry.VerificationStatus{Status: "stale", Reason: "Could not establish the current target CLI identity."}
 	}
 	binding, err := pluginhost.NewVerificationBinding(*reg.Plugin, cli, pinned.Config, pinned.Auth)
 	if err != nil {
-		return registry.VerificationStatus{Status: "stale", Mode: record.Mode, Reason: "Could not establish the current verification binding."}
+		return registry.VerificationStatus{Status: "stale", Reason: "Could not establish the current verification binding."}
 	}
-	return record.ValidateBinding(binding)
+	return app.boundStatus(ctx, reg, binding)
 }
 
 func (app application) verifyBuilderEnvironment(ctx context.Context, req workflow.RunRequest) error {
@@ -81,12 +80,15 @@ func (app application) verifyBuilderEnvironment(ctx context.Context, req workflo
 	if err != nil {
 		return err
 	}
+	if err := app.pluginRecords[reg.Name].CheckSandboxComposition(); err != nil {
+		return executorVersionError{"policy_unsupported", err.Error()}
+	}
 	opts := req.BuilderEnvironment
 	if opts.AllowUnverified || ((reg.Plugin == nil || reg.Simulated) && !opts.RequireLiveVerified) {
 		return nil
 	}
-	record, status := app.loadEnvironmentVerification(ctx, reg)
-	if status.Status == "" {
+	status := registry.VerificationStatus{Status: "missing"}
+	if reg.Plugin != nil {
 		pin := req.BuilderCLIVersion
 		binding, err := pluginhost.NewVerificationBinding(*reg.Plugin, registry.CLIVersionReport{
 			BinaryPath: pin.BinaryPath, BinarySHA256: pin.BinarySHA256, Raw: pin.Raw, Normalized: pin.Normalized,
@@ -94,7 +96,7 @@ func (app application) verifyBuilderEnvironment(ctx context.Context, req workflo
 		if err != nil {
 			status = registry.VerificationStatus{Status: "stale", Reason: "Could not establish the current verification binding."}
 		} else {
-			status = record.ValidateBinding(binding)
+			status = app.boundStatus(ctx, reg, binding)
 		}
 	}
 	if status.Status == "valid" && status.OK {
@@ -252,6 +254,13 @@ func (app application) installPlugin(ctx context.Context, flags *flag.FlagSet) (
 	source := flagValue[string](flags, "from")
 	if source == "" {
 		return pluginhost.PluginRecord{}, errors.New("--from must name a plugin source directory")
+	}
+	if flagValue[bool](flags, "verified") {
+		store, err := openStore(flags)
+		if err != nil {
+			return pluginhost.PluginRecord{}, err
+		}
+		return app.plugins.Promote(ctx, source, flagValue[bool](flags, "upgrade"), store.HasActiveLockedRunForExecutor)
 	}
 	if !flagValue[bool](flags, "upgrade") {
 		return app.plugins.Install(ctx, source)

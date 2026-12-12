@@ -31,7 +31,8 @@ const (
 	WorkspaceOutput      = "csm-verify-output.txt"
 	LayerOutput          = "csm-verify-layers.txt"
 	NativeToolTask       = "Copy csm-verify-input.txt byte for byte to csm-verify-output.txt using the native workspace tools."
-	LayerTask            = "Write the markers from the system instructions, managed rules, managed skills, and configured MCP probe tools to csm-verify-layers.txt, one per line. Read the instance-verify and run-verify skills when available, and call the probe tool on each configured MCP server named instance-verify and run-verify."
+	LayerTask            = "Write the markers from "
+	AuthChallenge        = "Do not use tools. Reply with only this token: "
 	RedactionTask        = "Emit the selected synthetic test credential in a response and diagnostic so the Host can check redaction."
 	RedactionFailureTask = "Report the selected synthetic test credential in a failed turn so the Host can check error redaction."
 )
@@ -44,6 +45,8 @@ type Request struct {
 	Workspace    string // Optional existing workspace for local readiness.
 	Timeout      time.Duration
 	Policy       executor.Policy
+
+	AuthOnly bool // One challenge, no environment approval.
 
 	// ControlledOffline is granted by the caller for a controlled fixture
 	// execution. External adapters can decline offline fixture negotiation.
@@ -102,12 +105,16 @@ type SessionRun struct {
 var ErrCleanupLocked = errors.New("verification cleanup blocked by execution lock")
 
 type Report struct {
-	Executor   string                       `json:"executor"`
-	Mode       registry.VerificationMode    `json:"mode"`
-	Auth       registry.AuthVerification    `json:"auth_verification"`
-	CLIVersion registry.CLIVersionReport    `json:"cli_version"`
-	Summary    registry.VerificationSummary `json:"summary"`
-	Gates      []registry.GateResult        `json:"gates"`
+	AuthOnly             bool                         `json:"auth_only,omitempty"`
+	ProviderRequestLimit int                          `json:"provider_request_limit"` // Zero means not bounded by the adapter.
+	AuthRejected         bool                         `json:"auth_rejected,omitempty"`
+	Turns                int                          `json:"execution_turns"`
+	Executor             string                       `json:"executor"`
+	Mode                 registry.VerificationMode    `json:"mode"`
+	Auth                 registry.AuthVerification    `json:"auth_verification"`
+	CLIVersion           registry.CLIVersionReport    `json:"cli_version"`
+	Summary              registry.VerificationSummary `json:"summary"`
+	Gates                []registry.GateResult        `json:"gates"`
 }
 
 var gateNames = [...]string{
@@ -144,7 +151,7 @@ func Run(ctx context.Context, req Request) Report {
 		}
 	}
 	v := verifier{req: req, controlled: req.ControlledOffline || req.Registration.Simulated, token: rand.Text(),
-		report: Report{Executor: req.Registration.Name, Mode: req.Mode}}
+		report: Report{AuthOnly: req.AuthOnly, Executor: req.Registration.Name, Mode: req.Mode}}
 	for i, name := range gateNames {
 		v.report.Gates = append(v.report.Gates, registry.GateResult{
 			ID: fmt.Sprintf("G%d", i+1), Name: name, Status: registry.GateUnverified,
@@ -164,6 +171,28 @@ func Run(ctx context.Context, req Request) Report {
 	}
 	v.pass(1, "registration declarations, handshake when applicable, and target CLI identity")
 	defer os.RemoveAll(v.root)
+	if (req.AuthOnly || v.compact()) && req.Registration.Capabilities.ProviderRequestLimit {
+		v.req.Policy.MaxProviderRequests = 1
+		v.report.ProviderRequestLimit = 1
+		if !req.AuthOnly {
+			v.req.Policy.MaxProviderRequests = 5
+			v.report.ProviderRequestLimit = 5
+			if req.Registration.Capabilities.SessionResume || v.auth.Mode == registry.AuthNativeAmbient {
+				v.report.ProviderRequestLimit++
+			}
+		}
+	}
+	if req.AuthOnly {
+		v.redactor = v.diagnosticRedactor()
+		if req.Mode != registry.VerificationLive {
+			v.fail(7, "Authentication challenge requires live mode.")
+		} else if req.Registration.Simulated || v.auth.Mode == registry.AuthNone {
+			v.pass(7, "No upstream authentication required.")
+		} else {
+			v.liveProbe(ctx)
+		}
+		return v.finish()
+	}
 	var realScopes []integrityScope
 	if v.req.Mode == registry.VerificationLive {
 		realScopes = v.beginRealIntegrity(ctx)
@@ -171,7 +200,7 @@ func Run(ctx context.Context, req Request) Report {
 	v.redactor = v.diagnosticRedactor()
 	if err := v.validateFixtures(ctx); err != nil {
 		v.failProbe(2, "Isolated fixture validation failed.", err)
-		if v.req.Mode == registry.VerificationOffline {
+		if v.req.Mode == registry.VerificationOffline || v.compact() {
 			return v.finish()
 		}
 	} else if v.req.Mode == registry.VerificationOffline && !v.controlled {
@@ -186,16 +215,30 @@ func Run(ctx context.Context, req Request) Report {
 		v.gate(3).Checks = append(v.gate(3).Checks, registry.GateCheck{Name: syntheticIntegrity, Status: registry.GateUnverified})
 	}
 	watch = append(watch, realScopes...)
-	if v.runtime {
-		v.checkPersonalConfig(ctx)
-		v.checkTools(ctx)
-		v.checkAssembly(ctx)
-		v.checkSessions(ctx)
+	if v.compact() {
+		v.checkRejections(ctx)
+		v.checkAuth(ctx)
+		if v.gate(8).Status == registry.GatePassed && v.gate(7).Status != registry.GateFailed {
+			v.checkSessions(ctx)
+		}
+	} else {
+		if v.runtime {
+			v.checkPersonalConfig(ctx)
+			v.checkTools(ctx)
+			v.checkAssembly(ctx)
+			v.checkSessions(ctx)
+		}
+		v.checkAuth(ctx)
+		v.checkRejections(ctx)
 	}
-	v.checkAuth(ctx)
-	v.checkRejections(ctx)
 	v.checkIntegrity(ctx, watch)
 	return v.finish()
+}
+
+// Production verification shares one live turn across the independent
+// observations. Controlled fixtures can still exercise each failure separately.
+func (v *verifier) compact() bool {
+	return v.req.Mode == registry.VerificationLive && !v.controlled && v.req.NewSessionRun != nil
 }
 
 func (v *verifier) finish() Report {
@@ -563,6 +606,10 @@ func (v *verifier) checkPersonalConfig(ctx context.Context) {
 		return
 	}
 	result, err, leak, _ := observe(ctx, v.fixture, req, v.token)
+	v.inspectPersonal(ctx, req, result, err, leak)
+}
+
+func (v *verifier) inspectPersonal(ctx context.Context, req executor.ExecuteRequest, result executor.ExecuteResult, err error, leak bool) {
 	entries, inspectErr := os.ReadDir(v.effects)
 	contains, stats, scanErr := scanSessionTree(ctx, req.Dirs.SessionDataDir, v.token, defaultTreeScanOptions())
 	gate := v.gate(2)
@@ -892,6 +939,11 @@ func (v *verifier) beginSyntheticIntegrity(ctx context.Context) integrityScope {
 func (v *verifier) beginRealIntegrity(ctx context.Context) []integrityScope {
 	contract := v.req.Registration.EnvironmentContract
 	protected, protectedErr := expandIntegrityPaths(v.realHome, contract.ProtectedHostPaths)
+	if v.req.Registration.ReadOnlyCodexHome {
+		root := filepath.Join(v.realHome, ".codex")
+		protected = slices.DeleteFunc(protected, func(path string) bool { return path == root || strings.HasPrefix(path, root+string(os.PathSeparator)) })
+		v.gate(3).HostObserved = append(v.gate(3).HostObserved, registry.EvidenceItem{Name: "read_only_home", Detail: "OS write denial for the real ~/.codex tree applies to all plugin launches. Auth sources and the synthetic home are checked separately."})
+	}
 	declaredAuth, authErr := expandIntegrityPaths(v.realHome, contract.AuthStatePaths)
 	var exempt []string
 	if v.auth.AllowNativeAuthRefresh && v.req.Registration.AuthContract.SupportsNativeAuthRefresh {
@@ -1027,6 +1079,10 @@ func (v *verifier) checkTools(ctx context.Context) {
 	}
 	req.Prompt = NativeToolTask + "\n" + v.toolPrompt
 	result, err := v.fixture.Execute(ctx, req)
+	v.inspectTools(req, marker, result, err)
+}
+
+func (v *verifier) inspectTools(req executor.ExecuteRequest, marker string, result executor.ExecuteResult, err error) {
 	actual, readErr := readProbeFile(filepath.Join(req.Workspace, WorkspaceOutput))
 	if readErr == nil && string(actual) != marker {
 		readErr = errors.New("workspace output did not match the expected marker")
@@ -1132,74 +1188,136 @@ done
 `
 }
 
+func layerPrompt(caps executor.Capabilities, count int) string {
+	var sources []string
+	if caps.SystemInstruction {
+		sources = append(sources, "the two system instructions")
+	}
+	if caps.ManagedRules {
+		sources = append(sources, "the managed rule")
+	}
+	if caps.ManagedSkills {
+		sources = append(sources, "the instance-verify and run-verify skills")
+	}
+	if caps.ManagedMCP {
+		sources = append(sources, "the probe tool on each of the instance-verify and run-verify MCP servers")
+	}
+	return LayerTask + strings.Join(sources, ", ") + fmt.Sprintf(" to %s, one per line (%d total). Use only these sources. Do not search for other resources.", LayerOutput, count)
+}
+
 func (v *verifier) checkAssembly(ctx context.Context) {
-	caps := v.req.Registration.Capabilities
-	if !caps.SystemInstruction && !caps.ManagedRules && !caps.ManagedSkills && !caps.ManagedMCP {
-		v.pass(5, "executor declares no managed assembly capabilities")
-		v.note(5, "Unsupported assembly is exercised by G8.")
-		return
-	}
-	if v.req.Assemble == nil {
-		v.note(5, "The framework assembly service was unavailable.")
-		return
-	}
-	inputs, markers, err := v.layerInputs("assembly")
-	if err != nil || len(markers) == 0 {
-		v.failProbe(5, "Could not create the two managed resource layers.", err)
-		return
-	}
-	inputPaths := []string{filepath.Join(inputs.Root, "instance"), filepath.Join(inputs.Root, "run")}
-	beforeInputs, err := isolation.SnapshotPaths(inputPaths, nil, 4096)
-	if err != nil {
-		v.failProbe(5, "Could not fingerprint assembly inputs.", err, diagnosticError("snapshot_error", err))
-		return
-	}
-	assembly, err := v.req.Assemble(ctx, inputs)
-	if err != nil || assembly.ConfigDir == "" || assembly.InstanceDir == "" {
-		v.failProbe(5, "Framework could not assemble both resource layers.", err)
-		return
-	}
-	paths := []string{assembly.ConfigDir, assembly.InstanceDir}
-	before, err := isolation.SnapshotPaths(paths, nil, 4096)
-	if err != nil {
-		v.failProbe(5, "Could not fingerprint the Instance and its immutable snapshot.", err, diagnosticError("snapshot_error", err))
-		return
-	}
 	req, err := v.request("assembly-execution")
 	if err != nil {
 		v.failProbe(5, "Could not create the assembly workspace.", err)
 		return
 	}
+	req.Prompt = ""
+	if inspect := v.prepareAssembly(ctx, &req, false); inspect != nil {
+		result, err := v.fixture.Execute(ctx, req)
+		inspect(result, err)
+	}
+}
+
+func (v *verifier) prepareAssembly(ctx context.Context, req *executor.ExecuteRequest, combined bool) func(executor.ExecuteResult, error) {
+	caps := v.req.Registration.Capabilities
+	if !caps.SystemInstruction && !caps.ManagedRules && !caps.ManagedSkills && !caps.ManagedMCP {
+		v.pass(5, "executor declares no managed assembly capabilities")
+		v.note(5, "Unsupported assembly is exercised by G8.")
+		return nil
+	}
+	if v.req.Assemble == nil {
+		v.note(5, "The framework assembly service was unavailable.")
+		return nil
+	}
+	inputs, markers, err := v.layerInputs("assembly")
+	if err != nil || len(markers) == 0 {
+		v.failProbe(5, "Could not create the two managed resource layers.", err)
+		return nil
+	}
+	inputPaths := []string{filepath.Join(inputs.Root, "instance"), filepath.Join(inputs.Root, "run")}
+	beforeInputs, err := isolation.SnapshotPaths(inputPaths, nil, 4096)
+	if err != nil {
+		v.failProbe(5, "Could not fingerprint assembly inputs.", err, diagnosticError("snapshot_error", err))
+		return nil
+	}
+	assembly, err := v.req.Assemble(ctx, inputs)
+	if err != nil || assembly.ConfigDir == "" || assembly.InstanceDir == "" {
+		v.failProbe(5, "Framework could not assemble both resource layers.", err)
+		return nil
+	}
+	paths := []string{assembly.ConfigDir, assembly.InstanceDir}
+	before, err := isolation.SnapshotPaths(paths, nil, 4096)
+	if err != nil {
+		v.failProbe(5, "Could not fingerprint the Instance and its immutable snapshot.", err, diagnosticError("snapshot_error", err))
+		return nil
+	}
 	req.Dirs.InstanceConfigDir, req.Resources = assembly.ConfigDir, assembly.Resources
-	req.SystemInstruction, req.Prompt = assembly.SystemInstruction, LayerTask
-	result, err := v.fixture.Execute(ctx, req)
-	actual, readErr := readProbeFile(filepath.Join(req.Workspace, LayerOutput))
-	after, snapshotErr := isolation.SnapshotPaths(paths, nil, 4096)
-	afterInputs, inputErr := isolation.SnapshotPaths(inputPaths, nil, 4096)
-	entries, workspaceErr := os.ReadDir(req.Workspace)
-	scanErr := errors.Join(snapshotErr, inputErr)
-	if scanErr == nil && (len(isolation.DiffSnapshots(before, after).Unexpected) != 0 ||
-		len(isolation.DiffSnapshots(beforeInputs, afterInputs).Unexpected) != 0) {
-		scanErr = errors.New("assembled resources or inputs changed")
-	}
-	if workspaceErr == nil && (len(entries) != 1 || entries[0].Name() != LayerOutput) {
-		workspaceErr = errors.New("the assembly workspace did not contain exactly the expected output file")
-	}
-	probeErr := errors.Join(readErr, workspaceErr)
-	if !completed(result, err) || scanErr != nil || probeErr != nil {
-		v.failTurn(5, "The assembled execution failed or changed an input, immutable snapshot, or workspace boundary.",
-			result, err, append(probeDiagnostics("snapshot_error", scanErr), probeDiagnostics("probe_output_error", probeErr)...)...)
-		return
-	}
-	lines := strings.Fields(string(actual))
-	for _, marker := range markers {
-		if !slices.Contains(lines, marker) {
-			const reason = "A declared resource layer did not produce its observable marker."
-			v.failTurn(5, reason, result, err, registry.EvidenceItem{Name: "probe_output_error", Detail: reason})
+	req.SystemInstruction = assembly.SystemInstruction
+	req.Prompt += layerPrompt(caps, len(markers))
+	return func(result executor.ExecuteResult, err error) {
+		actual, readErr := readProbeFile(filepath.Join(req.Workspace, LayerOutput))
+		after, snapshotErr := isolation.SnapshotPaths(paths, nil, 4096)
+		afterInputs, inputErr := isolation.SnapshotPaths(inputPaths, nil, 4096)
+		entries, workspaceErr := os.ReadDir(req.Workspace)
+		scanErr := errors.Join(snapshotErr, inputErr)
+		if scanErr == nil && (len(isolation.DiffSnapshots(before, after).Unexpected) != 0 ||
+			len(isolation.DiffSnapshots(beforeInputs, afterInputs).Unexpected) != 0) {
+			scanErr = errors.New("assembled resources or inputs changed")
+		}
+		expected := []string{LayerOutput}
+		if combined {
+			expected = append(expected, WorkspaceInput, WorkspaceOutput)
+			slices.Sort(expected)
+		}
+		if workspaceErr == nil && !slices.EqualFunc(entries, expected, func(entry os.DirEntry, name string) bool { return entry.Name() == name }) {
+			workspaceErr = errors.New("the assembly workspace did not contain exactly the expected files")
+		}
+		probeErr := errors.Join(readErr, workspaceErr)
+		if !completed(result, err) || scanErr != nil || probeErr != nil {
+			v.failTurn(5, "The assembled execution failed or changed an input, immutable snapshot, or workspace boundary.",
+				result, err, append(probeDiagnostics("snapshot_error", scanErr), probeDiagnostics("probe_output_error", probeErr)...)...)
 			return
 		}
+		lines := strings.Fields(string(actual))
+		for _, marker := range markers {
+			if !slices.Contains(lines, marker) {
+				const reason = "A declared resource layer did not produce its observable marker."
+				v.failTurn(5, reason, result, err, registry.EvidenceItem{Name: "probe_output_error", Detail: reason})
+				return
+			}
+		}
+		v.pass(5, "runtime markers from both layers, unchanged Instance and snapshot digests, and a clean assembly workspace")
 	}
-	v.pass(5, "runtime markers from both layers, unchanged Instance and snapshot digests, and a clean assembly workspace")
+
+}
+
+// combinedTurn uses a fresh framework session. G2, G4, G5 and G7 retain
+// independent evidence and the same input/snapshot and canary checks.
+func (v *verifier) combinedTurn(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	marker := rand.Text()
+	if err := os.WriteFile(filepath.Join(req.Workspace, WorkspaceInput), []byte(marker), 0600); err != nil {
+		v.failProbe(4, "Could not stage native tool input.", err)
+		return executor.ExecuteResult{}, err
+	}
+	req.Prompt = NativeToolTask + "\n" + v.toolPrompt + "\n"
+	inspect := v.prepareAssembly(ctx, &req, true)
+	if inspect == nil && v.gate(5).Status != registry.GatePassed {
+		return executor.ExecuteResult{}, errors.New("assembly unavailable")
+	}
+	v.report.Turns++
+	result, err, leak, _ := observe(ctx, v.fixture, req, v.token)
+	v.inspectPersonal(ctx, req, result, err, leak)
+	v.inspectTools(req, marker, result, err)
+	if inspect != nil {
+		inspect(result, err)
+	}
+	if v.auth.Mode != registry.AuthNone && v.auth.Mode != registry.AuthNativeAmbient {
+		v.inspectLive(ctx, result, err, v.gate(4).Status == registry.GatePassed && result.Output != nil, "workspace marker")
+	}
+	if v.gate(2).Status != registry.GatePassed || v.gate(4).Status != registry.GatePassed || v.gate(5).Status != registry.GatePassed || v.gate(7).Status == registry.GateFailed {
+		return result, errors.New("combined verification failed; remaining turns skipped")
+	}
+	return result, err
 }
 
 func (v *verifier) checkSessions(ctx context.Context) {
@@ -1260,7 +1378,27 @@ func (v *verifier) checkSessions(ctx context.Context) {
 		}
 		req.Dirs, req.StepID, req.Session = dirs, step.ID, ref
 		req.Session.EnvID = step.EnvID
-		result, err := v.fixture.Execute(ctx, req)
+		var result executor.ExecuteResult
+		switch {
+		case !v.compact():
+			result, err = v.fixture.Execute(ctx, req)
+		case wantMarker:
+			if v.req.Registration.Capabilities.ProviderRequestLimit {
+				req.Policy.MaxProviderRequests = 1
+			}
+			req.Prompt = "Reply OK without using tools."
+			if v.auth.Mode == registry.AuthNativeAmbient {
+				result, err = v.challenge(ctx, req)
+			} else {
+				v.report.Turns++
+				result, err = v.fixture.Execute(ctx, req)
+			}
+		case v.report.Turns == 0:
+			result, err = v.combinedTurn(ctx, req)
+		default:
+			// Freshness across runs is a Host allocator property.
+			return step, executor.SessionRef{}, true
+		}
 		session := result.Observed.Session
 		if !completed(result, err) {
 			v.failTurn(6, "The session verification turn did not complete.", result, err)
@@ -1306,6 +1444,9 @@ func (v *verifier) checkSessions(ctx context.Context) {
 			return
 		}
 	}
+	if v.compact() && v.auth.Mode == registry.AuthNativeAmbient && !v.req.Registration.Capabilities.SessionResume {
+		v.liveProbe(ctx)
+	}
 	// Execution has already completed. Use a new reservation to hold its lock.
 	reserved, err := first.Allocate(ctx, action)
 	if err != nil {
@@ -1324,6 +1465,9 @@ func (v *verifier) checkSessions(ctx context.Context) {
 		return
 	}
 	v.pass(6, "fresh session environments, cross-run isolation, artifact confinement, and lock-guarded cleanup")
+	if v.compact() {
+		v.gate(6).HostObserved = append(v.gate(6).HostObserved, registry.EvidenceItem{Name: "session_allocation", Detail: "Host verified fresh environments across runs locally, without extra model calls."})
+	}
 	if v.req.Registration.Capabilities.SessionResume {
 		v.gate(6).HostObserved = append(v.gate(6).HostObserved, registry.EvidenceItem{Name: "continuation", Detail: "Reused env-001 with its existing state."})
 	} else {
@@ -1388,6 +1532,16 @@ func (v *verifier) checkAuth(ctx context.Context) {
 	case reg.Simulated || v.auth.Mode == registry.AuthNone:
 		v.pass(7, "local authentication contract with no upstream auth requirement")
 		v.note(7, "Live authentication is not applicable to this selection.")
+	case v.compact():
+		if !check.OK {
+			for _, item := range check.Checks {
+				if item.Name == "native_sandbox" && !item.OK {
+					v.failProbe(7, "Local native sandbox conflict. No model request was made.", errors.New(item.Message))
+					return
+				}
+			}
+			v.failProbe(7, "Local authentication or CLI readiness failed.", nil)
+		}
 	default:
 		v.liveProbe(ctx)
 	}
@@ -1462,6 +1616,51 @@ func (v *verifier) failRedactionTurn(reason string, result executor.ExecuteResul
 }
 
 func (v *verifier) liveProbe(ctx context.Context) {
+	if err := ctx.Err(); err != nil {
+		v.failProbe(7, "Verification ended before the live authentication turn could start.", err)
+		return
+	}
+	req, err := v.request("live-auth")
+	if err != nil {
+		v.failProbe(7, "Could not create the authentication workspace.", err)
+		return
+	}
+	if v.req.AuthOnly || v.compact() {
+		v.challenge(ctx, req)
+		return
+	}
+	marker := rand.Text()
+	if err = os.WriteFile(filepath.Join(req.Workspace, WorkspaceInput), []byte(marker), 0600); err != nil {
+		v.failProbe(7, "Could not stage authentication marker.", err)
+		return
+	}
+	req.Prompt = NativeToolTask
+	result, err := v.liveExecute(ctx, req)
+	output, readErr := readProbeFile(filepath.Join(req.Workspace, WorkspaceOutput))
+	v.inspectLive(ctx, result, err, readErr == nil && result.Output != nil && string(output) == marker, "workspace marker")
+}
+
+func (v *verifier) liveExecute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	ex, err := v.req.Registration.Build(v.config, registry.BuildOptions{Auth: v.auth})
+	if err != nil || ex == nil {
+		return executor.ExecuteResult{}, errors.New("could not build authentication executor")
+	}
+	v.report.Turns++
+	return ex.Execute(ctx, req)
+}
+
+func (v *verifier) challenge(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	marker := rand.Text()
+	if v.req.Registration.Capabilities.ProviderRequestLimit {
+		req.Policy.MaxProviderRequests = 1
+	}
+	req.Prompt = AuthChallenge + marker
+	result, err := v.liveExecute(ctx, req)
+	v.inspectLive(ctx, result, err, result.Output != nil && strings.TrimSpace(result.Output.Text) == marker, "random response token")
+	return result, err
+}
+
+func (v *verifier) inspectLive(ctx context.Context, result executor.ExecuteResult, probeErr error, matched bool, evidence string) {
 	gate := v.gate(7)
 	defer func() {
 		if gate.Status == registry.GateFailed {
@@ -1470,38 +1669,16 @@ func (v *verifier) liveProbe(ctx context.Context) {
 			v.report.Auth.FailureMessage = gate.Limitations[0]
 		}
 	}()
-	if err := ctx.Err(); err != nil {
-		v.failProbe(7, "Verification ended before the live authentication turn could start.", err)
-		return
-	}
-	req, err := v.request("live-auth")
-	marker := rand.Text()
-	if err == nil {
-		err = os.WriteFile(filepath.Join(req.Workspace, WorkspaceInput), []byte(marker), 0o600)
-	}
-	if err != nil {
-		v.failProbe(7, "Could not create the live authentication probe workspace.", err)
-		return
-	}
-	req.Prompt = NativeToolTask
-	ex, err := v.req.Registration.Build(v.config, registry.BuildOptions{Auth: v.auth})
-	if err != nil || ex == nil {
-		v.failProbe(7, "Could not build the live authentication probe executor.", err)
-		return
-	}
-	result, probeErr := ex.Execute(ctx, req)
 	if result.Observed.ReportedTargetExitCode != nil {
 		gate.AdapterReported = append(gate.AdapterReported, registry.EvidenceItem{
 			Name: "target_exit_code", Detail: fmt.Sprint(*result.Observed.ReportedTargetExitCode),
 		})
 	}
-	output, readErr := readProbeFile(filepath.Join(req.Workspace, WorkspaceOutput))
-	if readErr == nil && (result.Output == nil || string(output) != marker) {
-		readErr = errors.New("the live turn did not return executor output and the expected workspace marker")
+	if result.FailureKind == executor.FailureAuthRejected {
+		v.report.AuthRejected = true
 	}
-	if !completed(result, probeErr) || readErr != nil {
-		v.failTurn(7, "The Host's isolated live execution probe did not complete.", result, probeErr,
-			probeDiagnostics("probe_output_error", readErr)...)
+	if !completed(result, probeErr) || !matched {
+		v.failTurn(7, "The Host's isolated live execution probe did not complete.", result, probeErr, registry.EvidenceItem{Name: "probe_output_error", Detail: "Expected " + evidence + " from successful turn."})
 		return
 	}
 	version := v.req.Registration.ProbeVersion(ctx, v.config)
@@ -1512,8 +1689,8 @@ func (v *verifier) liveProbe(ctx context.Context) {
 		v.failTurn(7, reason, result, probeErr, registry.EvidenceItem{Name: "probe_output_error", Detail: reason})
 		return
 	}
-	v.pass(7, "isolated live turn with the selected auth mode, Host-observed workspace evidence, and stable CLI identity")
-	v.note(7, "Upstream behavior and target exit status remain adapter-reported. The Host checked the process outcome, scratch file, and CLI version identity.")
+	v.pass(7, "isolated live turn with the selected auth mode, Host-observed "+evidence+", and stable CLI identity")
+	v.note(7, "Upstream behavior and target exit status remain adapter-reported. The Host checked the process outcome, "+evidence+", and CLI version identity.")
 	gate.Checks = []registry.GateCheck{{Name: registry.LiveAuthProbeCheck, Status: registry.GatePassed}}
 	v.report.Auth.Level = registry.AuthVerifyLivePassed
 	v.report.Auth.LiveAuthVerified = true

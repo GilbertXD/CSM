@@ -40,7 +40,7 @@ func (reference) Metadata() cepp.PluginMetadata {
 			SystemInstruction: true, ManagedRules: true, ManagedSkills: true, ManagedMCP: true},
 		AuthContract: contract,
 		EnvironmentContract: cepp.EnvironmentContract{StandardProfile: cepp.StandardEnvironmentProfile,
-			Mechanism: cepp.IsolationHomeOverride, PreservesNativeTools: true, ProtectedHostPaths: []string{"~/.reference"}},
+			Mechanism: cepp.IsolationHomeOverride, PreservesNativeTools: true, ProtectedHostPaths: []string{"~/.reference"}, SessionAuthFiles: []string{"home/" + authStateFile}},
 		SecurityDefaults:    cepp.SecurityBoundary{},
 		VersionSupport:      cepp.VersionSupport{VerifiedVersions: []string{version}},
 		DefaultConfig:       json.RawMessage(`{}`),

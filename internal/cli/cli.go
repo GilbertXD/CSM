@@ -132,7 +132,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	case "runs list":
 		return listRuns(flags, remaining, stdout, stderr)
 	case "runs recover":
-		return recoverRun(ctx, flags, remaining, stdout, stderr)
+		return app.recoverRun(ctx, flags, remaining, stdout, stderr)
 	case "runs checkpoints", "runs diff", "runs cleanup":
 		return runWorktreeCommand(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "instances list", "instances create", "instances inspect", "instances check", "instances remove":
@@ -364,6 +364,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err != nil {
 		return app.cliFailure(req, "state_dir", err, stderr)
 	}
+	app.reapAbandonedAuth(ctx, store, stderr)
 	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
 	if err != nil {
 		return app.cliFailure(req, "engine_setup", err, stderr)
@@ -573,6 +574,19 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		if err := app.verifyBuilderEnvironment(ctx, req); err != nil {
 			return failure(executorErrorCode(err, "executor_unverified_environment"), err)
 		}
+		if meta.Status == workflow.StatusPausedLimit && !req.BuilderPlugin.IsZero() {
+			reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
+			if err != nil {
+				return failure("unknown_executor", err)
+			}
+			local := reg.Check(ctx, registry.CheckRequest{
+				Config: req.BuilderConfig, Auth: req.BuilderAuth, Workspace: req.Workspace,
+				Policy: executionPolicy(req.BuilderPolicy), Resources: managedResources(req.BuilderResources), Preflight: new(false),
+			})
+			if !local.OK || !local.AuthPrerequisites.LocalPrerequisitesMet {
+				return failure("executor_not_ready", errors.New("local CLI or authentication unavailable; usage-limit checkpoint preserved"))
+			}
+		}
 		ex, err = app.selectedBuilder(req)
 		if err != nil {
 			return failure("invalid_run_state", err)
@@ -600,6 +614,9 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
 	if err != nil {
 		return failure("engine_setup", err)
+	}
+	if err := app.clearRunAuth(store, meta); err != nil {
+		return failure("auth_cleanup", err)
 	}
 	if err := store.MarkRunning(req.RunID); err != nil {
 		return failure(executorErrorCode(err, "storage_error"), err)

@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io/fs"
 	"regexp"
 	"slices"
 	"strings"
@@ -114,6 +115,9 @@ func (c EnvironmentContract) Validate(simulated bool) error {
 			return errors.New("environment contract paths must be distinct within each declaration")
 		}
 	}
+	if err := ValidateSessionAuthFiles(c.SessionAuthFiles); err != nil {
+		return err
+	}
 	for _, auth := range c.AuthStatePaths {
 		for _, protected := range c.ProtectedHostPaths {
 			if strings.HasPrefix(protected, auth+"/") {
@@ -176,6 +180,16 @@ func RequireMembers(fields map[string]json.RawMessage, required []string) error 
 		kind := jsontext.Value(fields[key]).Kind()
 		if kind == 0 || kind == 'n' {
 			return fmt.Errorf("required plugin member %s is missing or null", key)
+		}
+	}
+	return nil
+}
+
+// ValidateSessionAuthFiles permits only individual session-relative files.
+func ValidateSessionAuthFiles(files []string) error {
+	for _, path := range files {
+		if !fs.ValidPath(path) || path == "." || strings.ContainsAny(path, "\\\x00\r\n") {
+			return errors.New("invalid session authentication file path")
 		}
 	}
 	return nil

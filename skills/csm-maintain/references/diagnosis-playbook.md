@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `verified` | `status=valid && ok=true` | Check plugin and instance readiness. Preserve the accepted record during scratch candidate proof. |
 | `verified` | `status=valid && ok=false` | The binding matches and acceptance failed or is incomplete. Inspect gate evidence before proposing an authorized retry. |
-| `verified` | stale | Offline diagnose and regression test; authorized formal upgrade then one live verify. |
+| `verified` | stale | Offline diagnose and regression test; one authorized scratch verification then verified promotion. |
 | not `verified` | any | Fail closed; identify CLI drift and inspect exact probe reason before proposing repair. |
 | any | missing/failed | Treat as unaccepted; offline checks first, then only authorized live acceptance. |
 
@@ -29,18 +29,20 @@ Inspect `failed_gates`, `unverified_gates`, `host_observed`, and `limitations`. 
 
 When CLI discovery or adapter isolation changes, rerun repeatable local controls for the declared probes in fresh disposable synthetic environments with no real config, auth, or model quota. The positive control invokes the CLI without adapter isolation within the disposable environment and requires the expected marker. The negative control exercises the equivalent isolated invocation and requires successful execution with an empty marker directory. Keep those adapter self-test results separate from the Host's G2 evidence. `adapter_reported` lists fixture paths, while `host_observed` documents the exercised isolated turn and root-confined session scan. The scan inspects Unix sockets and FIFOs by path only.
 
+On macOS the Host applies a read-only rule for the real `~/.codex` to the CEPP process tree, including handshake and control calls. G3 skips the background-changing real Codex tree only under that restriction. It retains the synthetic home, the selected credential and other declared protected paths. The rule does not restrict an independently running desktop app or provide a general workspace sandbox. On macOS, check the local `native_sandbox` result first. A second Seatbelt sandbox can fail with exit 71. If so, stop before model calls and retain the previous installation. Never turn off either restriction to force acceptance.
+
 G3 checks `synthetic_home_full` and adds `real_host_auth_state` and `real_host_protected_tree` in live mode. Synthetic protected paths and real auth state use full regular-file SHA-256 and mode checks. The real protected tree hashes files up to `256 KiB` within a `64 MiB` content budget and checks larger or over-budget files by mode, inode, size, `mtime_ns`, `ctime_ns`, and link count. Required auth content is hashed regardless of the budget. Symlinks record their link targets. `special_metadata_fingerprinted` counts Unix sockets and FIFOs fingerprinted by POSIX metadata. CSM leaves sockets unconnected and FIFOs unopened. Live IPC traffic is outside the snapshot scope.
 
 A protected-tree traversal limit or unreadable entry leaves the check unverified and blocks `summary.ok`. CSM retries `isolation.ErrSnapshotConcurrentMutation` during real protected-tree capture up to twice. Persistent instability also leaves the check unverified. A `snapshot_diff` between completed captures records unexpected changes and fails G3. A filesystem diff alone cannot determine whether they came from an isolation leak or a concurrent host background process. Users may pause processes sharing the protected paths before retrying. CSM leaves them running and preserves the protected scope. Review coverage counts and the observation window along with the other integrity checks.
 
-One authorized `csm executors verify <name> --mode live` run can execute multiple real model turns at G2, G4, G5, G6, and G7. Set `--timeout` for the entire verification or `--step-timeout` for each turn (`90s` live and `15s` offline by default). Check the adapter idle timeout separately when output stops.
+For a real executor, full live acceptance shares one turn across independent canary, tool, layer and authentication checks. At most one additional turn checks continuation or native ambient authentication. The Host tests fresh session allocation and lock-aware cleanup locally. A turn may contain several upstream requests. When the adapter declares `provider_request_limit`, it must enforce at most five upstream requests on the combined turn and one on the additional turn. A report with `provider_request_limit=0` has no adapter-enforced bound. Check authorization and cost before invoking an unbounded CLI.
 
 ## Rollback and rebinding checklist
 
 1. Stage candidates with `cepp.StagePackage` for a `0700` package directory, `bin` directory, and entry binary, and a `0600` manifest. Before formal upgrade, preserve the current clean package in private scratch storage.
 2. If acceptance fails after upgrade, first save the redacted JSON report in private storage. Restore through `csm plugins install --from "$backup_pkg" --upgrade`. Never remove the existing plugin as part of a failed upgrade.
 3. Run `csm plugins verify <name>`, then `csm executors inspect <name>` and `csm executors check <name>`.
-4. Failed verify intentionally replaces `.verifications/<name>.json`; never copy that directory by hand. Re-run formal live verification if formal runs need an accepted record.
+4. The latest attempt is separate from prior bound approvals. Inspect the restored binding and reverify only when necessary. Never copy verification files manually.
 
 ## Report formats
 

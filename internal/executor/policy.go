@@ -17,6 +17,7 @@ import (
 )
 
 type Policy struct {
+	MaxProviderRequests     int
 	RequireNativeSandbox    bool
 	RequireNetworkIsolation bool
 	NetworkAccess           bool
@@ -34,6 +35,8 @@ type Policy struct {
 
 func ValidatePolicy(caps Capabilities, policy Policy, resources ...ManagedResources) error {
 	switch {
+	case policy.MaxProviderRequests < 0 || (policy.MaxProviderRequests > 0 && !caps.ProviderRequestLimit):
+		return unsupportedPolicy("executor cannot enforce the provider request limit")
 	case policy.RequireNativeSandbox && !caps.NativeSandbox:
 		return unsupportedPolicy("executor does not support a native sandbox")
 	case policy.RequireNetworkIsolation && !caps.NetworkIsolation:

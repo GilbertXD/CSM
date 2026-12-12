@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"strings"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
-func recoverRun(ctx context.Context, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
+func (app application) recoverRun(ctx context.Context, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
 	if err := parseRunFlags(flags, args); err != nil {
 		return commandError(stdout, stderr, "invalid_arguments", err.Error())
 	}
@@ -49,6 +51,9 @@ func recoverRun(ctx context.Context, flags *flag.FlagSet, args []string, stdout,
 		} else {
 			err = store.RequireNoResidualProcesses(runID)
 		}
+	}
+	if err == nil && (toPause || abort) {
+		err = app.clearRunAuth(store, run)
 	}
 	if err == nil && toPause {
 		if reason == "" {
@@ -108,4 +113,51 @@ func captureCrashAttempt(ctx context.Context, store *storage.Store, run storage.
 		return nil, errors.New("crash evidence was not saved")
 	}
 	return saved, err
+}
+
+func (app application) clearRunAuth(store *storage.Store, run storage.RunMetadata) error {
+	record, ok := app.pluginRecords[run.ExecutorSelection.Builder]
+	if !ok || record.ManifestSHA256 != run.BuilderPlugin.ManifestSHA256 {
+		return nil
+	}
+	scope := run.ExecutorSelection.BuilderInstance
+	if scope == "" {
+		scope = run.ExecutorSelection.Builder
+	}
+	dir, err := store.RunDir(run.RunID)
+	if err != nil {
+		return err
+	}
+	return pluginhost.ClearAbandonedAuth(dir, scope, pluginhost.SessionAuthFiles(record.Manifest))
+}
+
+// Recovery diagnostics remain read-only. A new run can collect abandoned
+// copies only after obtaining both the run lock and proof of process exit.
+func (app application) reapAbandonedAuth(ctx context.Context, store *storage.Store, stderr io.Writer) {
+	if len(app.pluginRecords) == 0 {
+		return
+	}
+	runs, err := store.ListRuns(storage.ListRunsOptions{Status: workflow.StatusRunning})
+	if err != nil {
+		return
+	}
+	for _, item := range runs.Runs {
+		if ctx.Err() != nil {
+			return
+		}
+		if item.ActiveLock || !item.Compatible || len(pluginhost.SessionAuthFiles(app.pluginRecords[item.BuilderExecutor].Manifest)) == 0 {
+			continue
+		}
+		lock, err := store.LockRun(item.RunID)
+		if err != nil {
+			continue
+		}
+		run, assessment, err := store.AssessRecovery(ctx, item.RunID)
+		if err == nil && run.Status == workflow.StatusRunning && !assessment.ResidualProcessActive && store.RequireNoResidualProcesses(item.RunID) == nil {
+			if err := app.clearRunAuth(store, run); err != nil {
+				fmt.Fprintf(stderr, "[CSM] Could not clean staged authentication for run %s\n", item.RunID)
+			}
+		}
+		lock.Close()
+	}
 }

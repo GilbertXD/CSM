@@ -143,19 +143,29 @@ Use credential-free `http`, `https`, `socks5`, or `socks5h` URLs and comma-separ
 
 Start with `csm executors verify <name> --mode offline`. Offline checks catch fixture errors such as missing side-effect probes in G2 and conflicts between instance and run resources in G8. Inspect the report on exit 1. For non-simulated plugins, `failed_gates: []` can accompany runtime gates marked `unverified` and `summary.ok: false`.
 
-One authorized live verification can execute multiple real model turns across G2, G4, G5, G6, and G7. Use `--timeout` for the overall deadline and `--step-timeout` for each turn. The per-turn default is `90s` in live mode and `15s` offline. Idle timeout measures a separate period without progress.
+Local `check` and offline verification make no model calls. An authorized `check --live-auth` uses at most one no-tools challenge and never grants full approval. Explicit credential rejection invalidates the matching approval. Timeouts and request limits on the challenge do not revoke it.
+
+For a real executor, full live acceptance shares one turn across independent canary, tool, layer and authentication checks. At most one additional turn checks continuation or native ambient authentication. The Host tests fresh session allocation and lock-aware cleanup locally. A turn may contain several upstream requests. When the adapter declares `provider_request_limit`, it must enforce at most five upstream requests on the combined turn and one on the additional turn. A report with `provider_request_limit=0` has no adapter-enforced bound. Check authorization and cost before invoking an unbounded CLI. Use `--timeout` for the overall deadline and `--step-timeout` for each turn. The per-turn defaults are 90s live and 15s offline.
 
 ```sh
 csm executors verify "$name" --mode live --timeout 15m --step-timeout 90s
 ```
 
+On macOS the Host applies a read-only rule for the real `~/.codex` to the CEPP process tree, including handshake and control calls. G3 skips the background-changing real Codex tree only under that restriction. It retains the synthetic home, the selected credential and other declared protected paths. The rule does not restrict an independently running desktop app or provide a general workspace sandbox. On macOS, check the local `native_sandbox` result first. A second Seatbelt sandbox can fail with exit 71. If so, stop before model calls and retain the previous installation. Never turn off either restriction to force acceptance.
+
 G3 checks declared protected paths in the synthetic home with full SHA-256 content and mode snapshots for regular files. Live verification also fully hashes declared and selected real auth state. The real protected tree uses SHA-256 and metadata for files up to `256 KiB` within a `64 MiB` content budget, and metadata fingerprints for larger or over-budget files. Required auth state gets full hashing regardless of the budget. The report includes file counts for both tiers and the observable snapshot window. A traversal limit or unreadable entry leaves `real_host_protected_tree` unverified and blocks `summary.ok`. Unexpected mutations fail G3. Authorized native refresh can exempt changes only within declared auth state paths when the adapter also supports native refresh. Failure details such as `failure_kind`, `stderr_tail`, `snapshot_error`, and `probe_output_error` are available in the report after scratch cleanup.
 
 Adapter authors can use `cepp.StagePackage` for private package staging and `auth.RedactingWriter` to release safe bytes immediately during streaming. See the [Go SDK guide](sdk/go/README.md).
 
+### Publishing a candidate
+
+Install the package in a private scratch plugin store. Run offline checks and one authorized live verification there with the intended configuration and authentication selection. Publish using `csm plugins install --verified --from "$scratch/plugins/$name"`. Add `--upgrade` to replace an installed version. The installer rechecks the package, handshake and CLI digest, and transfers passing evidence under the destination lock. Create persistent instances only after successful publication. A paused quota checkpoint protects its pinned plugin against replacement and removal.
+
+The latest diagnostic report remains in `.verifications/<name>.json`. Earlier decisions are indexed by the plugin, CLI identity, effective configuration and authentication selector. Equivalent configurations share evidence. A clean offline inspection preserves live approval while a failed gate blocks that binding. Credential values are never part of the index. Use local readiness to detect missing credentials. A model override can still be unavailable to the account. A `model_unavailable` result requires reviewing the selected model, without automatic model switching or retry.
+
 ## Builder CLI compatibility
 
-`executors inspect` and `instances inspect` show the adapter's static `version_support`. The corresponding `check` commands run an isolated version probe on an available executable and attach a `cli_version` report with the resolved binary path, SHA-256, version, compatibility status, and diagnostic. CEPP readiness uses local probes. Explicit `--live-auth` runs acceptance checks. Run listing, `version`, and `help` skip executor probes. `status` and `runs inspect` use local Git for attached worktree integrity checks and skip executor probes.
+`executors inspect` and `instances inspect` show the adapter's static `version_support`. The corresponding `check` commands run an isolated version probe on an available executable and attach a `cli_version` report with the resolved binary path, SHA-256, version, compatibility status, and diagnostic. CEPP readiness uses local probes. Explicit `--live-auth` checks only authentication. Use `verify --mode live` for full acceptance. Run listing, `version`, and `help` skip executor probes. `status` and `runs inspect` use local Git for attached worktree integrity checks and skip executor probes.
 
 | Status | Meaning and behavior |
 | --- | --- |

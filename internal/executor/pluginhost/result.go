@@ -61,7 +61,23 @@ func (e *pluginExecutor) reconcile(result executor.ExecuteResult, req executor.E
 	}
 	result.Output = output
 	if !*reply.OK {
-		return result, decodeFailure(&reply.ErrorDetail, redactor)
+		failure := decodeFailure(&reply.ErrorDetail, redactor)
+		// Older CEPP adapters forward the provider's explicit rejection
+		// as a generic execution error. Never classify agent output.
+		if req.Policy.Model != "" && failure.Kind == executor.FailureExecutionError {
+			message := strings.ToLower(failure.Message)
+			if strings.Contains(message, "not supported when using codex with a chatgpt account") || strings.Contains(message, "model_not_found") {
+				failure.Kind = executor.FailureModelUnavailable
+			}
+		}
+		switch failure.Kind {
+		case executor.FailureModelUnavailable:
+			failure.Retryable = false
+			failure.Message = "The selected model is unavailable to this CLI or account. Check model access or omit the model override to use the CLI default. " + failure.Message
+		case executor.FailureAuthRejected, executor.FailureRequestBudget:
+			failure.Retryable = false
+		}
+		return result, failure
 	}
 	result.OK, result.Outcome, result.FailureKind = true, executor.OutcomeCompleted, executor.FailureNone
 	return result, nil

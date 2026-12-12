@@ -416,14 +416,33 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 	if !live || !report.OK {
 		return reportReadiness(stdout, stderr, report)
 	}
-	verification, binding, err := app.verifyExecutorEnvironment(ctx, reg, req, instanceName, registry.VerificationLive)
+	pinned, err := prepareExecutorRun(ctx, reg, req.Config, req.Auth, instanceName, req.Workspace)
 	if err != nil {
 		report.Validate("live_auth", err, "", "")
 		return reportReadiness(stdout, stderr, report)
 	}
+	if req.Policy.IdleTimeout == 0 {
+		req.Policy.IdleTimeout = pinned.DefaultIdleTimeout
+	}
+	verification := acceptance.Run(ctx, acceptance.Request{
+		Registration: reg, Config: pinned.Config, Auth: pinned.Auth, Mode: registry.VerificationLive,
+		Workspace: req.Workspace, Timeout: req.Timeout, Policy: req.Policy, AuthOnly: true,
+	})
+	if verification.AuthRejected {
+		status, err := app.persistEnvironmentVerification(ctx, reg, pinned, verification)
+		if err != nil {
+			report.Validate("live_auth", err, "", "")
+			return reportReadiness(stdout, stderr, report)
+		}
+		report.VerificationStatus = status
+	}
 	report.AuthVerification = verification.Auth
-	report.VerificationStatus = binding
-	report.OK = report.OK && verification.Summary.OK
+	report.OK = report.OK && verification.Gates[6].Status == registry.GatePassed
+	// Return evidence only for the two checks performed. The persisted
+	// approval remains a distinct, full eight-gate decision.
+	verification.Gates = []registry.GateResult{verification.Gates[0], verification.Gates[6]}
+	verification.Summary = registry.SummarizeVerification(verification.Mode, verification.Gates, verification.Auth.LiveAuthVerified)
+	verification.Summary.OK = report.OK
 	if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, Verification: &verification}) || !report.OK {
 		return 1
 	}
@@ -433,6 +452,11 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 func (app application) verifyExecutorEnvironment(ctx context.Context, reg registry.Registration, req registry.CheckRequest, instanceName string, mode registry.VerificationMode) (acceptance.Report, registry.VerificationStatus, error) {
 	ctx, cancel := executionContext(ctx, req.Timeout)
 	defer cancel()
+	if mode == registry.VerificationLive {
+		if err := app.pluginRecords[reg.Name].CheckSandboxComposition(); err != nil {
+			return acceptance.Report{}, registry.VerificationStatus{}, err
+		}
+	}
 	pinned, err := prepareExecutorRun(ctx, reg, req.Config, req.Auth, instanceName, req.Workspace)
 	if err != nil {
 		return acceptance.Report{}, registry.VerificationStatus{}, err

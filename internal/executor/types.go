@@ -19,6 +19,7 @@ type Executor interface {
 }
 
 type Capabilities struct {
+	ProviderRequestLimit    bool `json:"provider_request_limit,omitzero"`
 	NativeSandbox           bool `json:"native_sandbox"`
 	NetworkIsolation        bool `json:"network_isolation"`
 	OutputSchema            bool `json:"output_schema"`
@@ -140,6 +141,9 @@ const (
 type FailureKind string
 
 const (
+	FailureModelUnavailable  FailureKind = "model_unavailable"
+	FailureAuthRejected      FailureKind = "auth_rejected"
+	FailureRequestBudget     FailureKind = "request_budget_exhausted"
 	FailureNone              FailureKind = "none"
 	FailurePolicyUnsupported FailureKind = "policy_unsupported"
 	FailureBinaryNotFound    FailureKind = "binary_not_found"

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -32,7 +33,7 @@ func (s *Store) Registration(record PluginRecord) registry.Registration {
 	manifest := record.Manifest
 	adapter := &pluginExecutor{store: s, record: record}
 	return registry.Registration{
-		Name: manifest.Name, Source: "plugin", Simulated: manifest.Simulated, Summary: manifest.Summary,
+		ReadOnlyCodexHome: runtime.GOOS == "darwin", Name: manifest.Name, Source: "plugin", Simulated: manifest.Simulated, Summary: manifest.Summary,
 		Plugin: &registry.PluginMetadata{
 			PluginVersion: manifest.PluginVersion, ProtocolVersion: manifest.ProtocolVersion,
 			ManifestSHA256: record.ManifestSHA256, EntryPath: record.EntryPath, EntrySHA256: manifest.EntrySHA256,
@@ -113,7 +114,7 @@ func (e *pluginExecutor) resolveAuth(opts registry.BuildOptions, workspace strin
 }
 
 func (e *pluginExecutor) call(ctx context.Context, authEnv string, method cepp.Method, params, result any) error {
-	return callControl(ctx, e.record.EntryPath, e.opts.VerificationHome, authEnv, method, params, result, func(ctx context.Context, cmd *exec.Cmd) error {
+	return callControl(ctx, e.record, e.opts.VerificationHome, authEnv, method, params, result, func(ctx context.Context, cmd *exec.Cmd) error {
 		return e.store.start(ctx, e.record, func(string) error { return cmd.Start() })
 	})
 }
@@ -511,6 +512,11 @@ func (e *pluginExecutor) check(ctx context.Context, req registry.CheckRequest) (
 	} else if report.OK || len(report.Checks) == 0 {
 		report.AddCLIVersion(e.evaluateVersion(ctx, cepp.ProbeVersionResult{ProbeError: "Plugin readiness omitted target CLI version evidence."}))
 	}
+	if report.OK {
+		if err := e.record.CheckSandboxComposition(); err != nil {
+			report.Validate("native_sandbox", err, "", "Keep the existing installation until both restrictions can coexist.")
+		}
+	}
 	return report
 }
 
@@ -545,7 +551,7 @@ func millis(d time.Duration) int64 {
 }
 
 func wirePolicy(p executor.Policy) cepp.Policy {
-	return cepp.Policy{
+	return cepp.Policy{MaxProviderRequests: p.MaxProviderRequests,
 		RequireNativeSandbox: p.RequireNativeSandbox, RequireNetworkIsolation: p.RequireNetworkIsolation,
 		NetworkAccess: p.NetworkAccess, SandboxMode: p.SandboxMode, ApprovalMode: p.ApprovalMode,
 		Model: p.Model, Effort: p.Effort, TimeoutMs: millis(p.Timeout), IdleTimeoutMs: millis(p.IdleTimeout),
@@ -561,6 +567,9 @@ func (e *pluginExecutor) validatePolicy(p executor.Policy, resources ...executor
 }
 
 func (e *pluginExecutor) Preflight(ctx context.Context, req executor.PreflightRequest) error {
+	if err := e.record.CheckSandboxComposition(); err != nil {
+		return executionFailure(executor.FailurePolicyUnsupported, err.Error())
+	}
 	if err := e.validatePolicy(req.Policy); err != nil {
 		return err
 	}

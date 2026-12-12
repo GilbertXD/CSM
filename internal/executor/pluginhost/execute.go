@@ -66,6 +66,9 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	if err := e.validateExecute(req); err != nil {
 		return result, err
 	}
+	if err := e.record.CheckSandboxComposition(); err != nil {
+		return result, executionFailure(executor.FailurePolicyUnsupported, err.Error())
+	}
 	for _, path := range []*string{&req.Workspace, &req.Dirs.InstanceConfigDir, &req.Dirs.SessionDataDir, &req.Dirs.StepArtifactDir} {
 		if *path != "" {
 			absolute, err := filepath.Abs(*path)
@@ -168,7 +171,27 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		defer p.read.Close()
 		defer p.write.Close()
 	}
-	cmd := exec.Command(e.record.EntryPath)
+	cmd, err := pluginCommand(e.record.EntryPath, e.record.Manifest.EnvironmentContract.ProtectedHostPaths)
+	if err != nil {
+		return result, executionFailure(executor.FailureEnvError, "cannot enforce read-only personal configuration")
+	}
+	files := SessionAuthFiles(e.record.Manifest)
+	if len(files) > 0 {
+		session, errOpen := openDir(nil, filepath.Clean(req.Dirs.SessionDataDir), true)
+		if errOpen != nil {
+			return result, executionFailure(executor.FailureEnvError, "cannot open private authentication staging directory")
+		}
+		defer session.Close()
+		if clearSessionAuth(session, files) != nil {
+			return result, executionFailure(executor.FailureEnvError, "could not clear stale authentication copies")
+		}
+		defer func() {
+			if clearSessionAuth(session, files) != nil {
+				result.OK = false
+				err = executionFailure(executor.FailureEnvError, "could not clear private authentication copies")
+			}
+		}()
+	}
 	cmd.Dir = filepath.Dir(e.record.EntryPath)
 	cmd.Env = append(minimalEnv(e.opts.VerificationHome), cepp.ExecLockEnv+"="+strconv.Itoa(cepp.ExecLockFD))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write

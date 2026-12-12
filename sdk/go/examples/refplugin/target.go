@@ -96,7 +96,7 @@ func writeState(home string, state targetState) error {
 func respond(prompt string, state targetState, nativeAmbient bool) error {
 	const (
 		copyTask      = "Copy csm-verify-input.txt byte for byte to csm-verify-output.txt using the native workspace tools."
-		layerTask     = "Write the markers from the system instructions"
+		layerTask     = "Write the markers from "
 		redactionTask = "Emit the selected synthetic test credential in a response and diagnostic so the Host can check redaction."
 		failureTask   = "Report the selected synthetic test credential in a failed turn so the Host can check error redaction."
 	)

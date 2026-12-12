@@ -22,7 +22,7 @@ const controlTimeout = 3 * time.Second
 
 func (s *Store) handshake(ctx context.Context, record PluginRecord) error {
 	var actual cepp.PluginMetadata
-	err := callControl(ctx, record.EntryPath, "", "", cepp.MethodHandshake, cepp.HandshakeParams{ProtocolVersion: cepp.ProtocolVersion}, &actual,
+	err := callControl(ctx, record, "", "", cepp.MethodHandshake, cepp.HandshakeParams{ProtocolVersion: cepp.ProtocolVersion}, &actual,
 		func(_ context.Context, cmd *exec.Cmd) error { return cmd.Start() })
 	if err != nil {
 		return fmt.Errorf("plugin handshake: %w", err)
@@ -67,7 +67,7 @@ func minimalEnv(homeOverride string) []string {
 }
 
 // callControl handles a single request to an entry verified by the caller.
-func callControl(ctx context.Context, path, homeOverride, authEnv string, method cepp.Method, params, result any, start func(context.Context, *exec.Cmd) error) error {
+func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv string, method cepp.Method, params, result any, start func(context.Context, *exec.Cmd) error) error {
 	request, err := cepp.EncodeRequest(1, method, params)
 	if err != nil {
 		return err
@@ -94,7 +94,11 @@ func callControl(ctx context.Context, path, homeOverride, authEnv string, method
 	defer stdoutRead.Close()
 	defer stdoutWrite.Close()
 
-	cmd := exec.Command(path)
+	path := record.EntryPath
+	cmd, err := pluginCommand(path, record.Manifest.EnvironmentContract.ProtectedHostPaths)
+	if err != nil {
+		return err
+	}
 	cmd.Dir = filepath.Dir(path)
 	cmd.Env = minimalEnv(homeOverride)
 	if authEnv != "" {
