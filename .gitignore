@@ -9,3 +9,7 @@
 # Local configuration
 .env
 .env.local
+
+# Optional MCP Apps sidebar
+/monitor/node_modules
+/monitor/dist/

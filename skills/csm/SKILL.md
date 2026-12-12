@@ -116,3 +116,10 @@ Rollback cleans untracked files using the target commit's ignore rules. A hard r
 | 130 | Canceled |
 
 Read `token_usage.last_step` for the latest executor step and `token_usage.run_total` for totals across known steps. Report the `completeness` value and known and unknown step counts. Use `uncached_input_known` before reporting uncached input. Reasoning tokens are included in output tokens. Identify Fake Executor counts as simulated. Report CSM totals as `executor_only` and report external host Planner or Reviewer model usage separately when measured.
+
+## Optional read-only monitor
+
+When the user asks for the CSM side panel or a visual trace, call
+`open_csm_monitor` if available. Pass `run_id` only for a specific run. On a
+text-only host use the tool summary or `csm status`. Playback shows recorded
+events and does not start or resume a workflow.

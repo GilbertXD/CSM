@@ -2,13 +2,18 @@
 # Stage only the manifest and shared skill files. Keep the marketplace for reloads.
 set -eu
 umask 077
-if [ "$#" -ne 1 ]; then
-    echo "usage: $0 NEW_MARKETPLACE_DIRECTORY" >&2
+if [ "$#" -ne 1 ] && { [ "$#" -ne 2 ] || [ "$2" != "--monitor" ]; }; then
+    echo "usage: $0 NEW_MARKETPLACE_DIRECTORY [--monitor]" >&2
     exit 2
 fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 command -v csm >/dev/null
 command -v codex >/dev/null
+if [ "$#" -eq 2 ]; then
+    command -v node >/dev/null
+    monitor="$here/../../monitor"
+    (cd "$monitor" && node build.mjs)
+fi
 mkdir "$1"
 market=$(CDPATH='' cd "$1" && pwd)
 plugin="$market/plugins/csm"
@@ -23,6 +28,26 @@ for name in csm csm-expand csm-maintain; do
         cp "$here/../../skills/$name/references/"*.md "$plugin/skills/$name/references/"
     fi
 done
+if [ "$#" -eq 2 ]; then
+    mkdir -p "$plugin/monitor/dist"
+    cp "$monitor"/dist/server.mjs "$monitor"/dist/monitor.html "$plugin/monitor/dist/"
+    cp "$monitor/mcp_config.json" "$plugin/.mcp.json"
+    node - "$plugin/.codex-plugin/plugin.json" "$plugin" <<'JS'
+const fs = require("node:fs");
+const file = process.argv[2];
+const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+manifest.version = "0.2.0";
+manifest.mcpServers = "./.mcp.json";
+fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
+// Codex passes stdio arguments literally. Antigravity expands PLUGIN_ROOT.
+const root = process.argv[3];
+const config = JSON.parse(fs.readFileSync(root + "/.mcp.json", "utf8"));
+const server = config.mcpServers["csm-monitor"];
+server.command = process.execPath;
+server.args = [root + "/monitor/dist/server.mjs"];
+fs.writeFileSync(root + "/.mcp.json", JSON.stringify(config, null, 2));
+JS
+fi
 codex plugin marketplace add "$market"
 codex plugin add csm@csm-local
 codex plugin list --marketplace csm-local

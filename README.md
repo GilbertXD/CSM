@@ -333,3 +333,44 @@ go build ./cmd/csm
 ```
 
 The regular suite uses offline fixtures and a local Git CLI for worktree tests. The CLI tests inject a non-simulated executor to exercise real subprocess behavior with controlled fixtures. [Architecture](docs/architecture.md).
+
+## Optional CSM Monitor
+
+The read-only MCP App shows the 30 newest compatible runs, the five workflow
+roles, recorded loops, timing, executor tokens and delivery verification. Select
+a run, click a role or step, or replay the trace. It polls every five seconds
+while visible and stops polling during replay. A running workflow can have only
+a previous committed trace. The panel never infers uncommitted steps.
+
+Use Node 20+, npm and the installed CLI on PATH. Build from the repository root.
+
+```sh
+npm --prefix monitor ci
+npm --prefix monitor run build
+npm --prefix monitor test
+node monitor/dist/server.mjs --snapshot RUN_ID > monitor-snapshot.html
+```
+
+The optional snapshot exports only the selected run's status, trace metadata
+and the recent run picker. Treat run identifiers as private. Open it locally
+for offline replay. The MCP App uses the same CSM environment as its server.
+Set CSM_STATE_DIR for the host process when working with another state root.
+
+- **Codex**. Follow the uninstall steps above for an older csm-local package,
+  then run `./packaging/codex/install.sh "$HOME/csm-monitor-market" --monitor`
+  with a fresh directory. Keep the marketplace and Node installation available.
+  In a new chat request `open_csm_monitor`. Display depends on host support for
+  local MCP Apps. The tool also returns a text summary.
+- **Antigravity**. Add the following to the plugin directory created by the
+  Antigravity install steps, then reload the plugin. The host expands PLUGIN_ROOT
+  and can open CSM Monitor via its side panel menu.
+
+```sh
+mkdir -p "$csm_plugin_dir/monitor/dist"
+cp monitor/dist/server.mjs monitor/dist/monitor.html "$csm_plugin_dir/monitor/dist/"
+cp monitor/mcp_config.json "$csm_plugin_dir/mcp_config.json"
+```
+
+Uninstalling the optional Antigravity surface only requires removing these
+three copied files. Preserve any existing server entries when integrating with
+a custom mcp_config.json.

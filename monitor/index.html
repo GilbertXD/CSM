@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSM Monitor</title>
+<style>/*style*/</style>
+</head>
+<body>
+<header>
+  <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+    <rect width="24" height="24" rx="5" fill="currentColor"/>
+    <g stroke="var(--bg)" stroke-width="1.5" fill="none"><path d="M6 8h9a4 4 0 0 1 0 8H9"/><circle cx="7" cy="8" r="2" fill="var(--bg)"/><circle cx="8" cy="16" r="2" fill="var(--bg)"/></g>
+  </svg>
+  <strong>CSM</strong><span>Monitor</span>
+  <div class="spacer"></div>
+  <button id="theme" title="切换明暗主题" aria-label="切换明暗主题"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M10 3a7 7 0 0 0 0 14Z" fill="currentColor"/></svg></button>
+  <button id="refresh" title="刷新" aria-label="刷新"><svg viewBox="0 0 20 20"><path d="M16 8a6.4 6.4 0 1 0 0 5M16 3v5h-5"/></svg></button>
+</header>
+<main>
+  <div class="line eyebrow"><label for="runs">运行记录</label><span id="origin"></span></div>
+  <select id="runs" aria-label="选择运行记录" disabled></select>
+  <p id="message" role="status">连接 CSM…</p>
+  <div id="panel" hidden>
+    <div class="line summary"><strong id="status"></strong><span id="executor"></span></div>
+    <div class="metrics">
+      <div>执行节点<b id="total"></b></div>
+      <div>返工 / 重规划<b id="loops"></b></div>
+      <div>Tokens<b id="tokens"></b></div>
+    </div>
+    <div class="line section"><strong>工作流</strong><span id="counter"></span><div class="spacer"></div><button id="play">回放</button></div>
+    <div id="graph">
+      <svg id="edges" aria-hidden="true"></svg>
+      <div id="roles"></div>
+    </div>
+    <div class="line section"><strong>执行轨迹</strong><span id="mode"></span></div>
+    <div id="strip" aria-label="选择执行步骤"></div>
+    <div class="line event"><span id="event"></span><span id="duration"></span></div>
+    <footer><span id="proof"></span><span id="resumes"></span></footer>
+  </div>
+</main>
+<!--snapshot-->
+<script>/*app*/</script>
+</body>
+</html>

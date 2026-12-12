@@ -1,0 +1,62 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const exec = promisify(execFile);
+export const runId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const roles = ["planner", "builder", "verifier", "reviewer", "finalize"];
+const label = s => typeof s === "string" && /^[a-z0-9_-]{1,64}$/i.test(s) ? s : "";
+const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+
+async function cli(...args) {
+  const { stdout } = await exec("csm", args, {timeout: 6000, maxBuffer: 8 << 20});
+  return JSON.parse(stdout);
+}
+
+// Only export identifiers, state transitions and counters. Never forward raw CLI data.
+export function detail(doc) {
+  const steps = [];
+  for (const event of doc.trace?.events ?? []) {
+    const role = event.node;
+    if (!roles.includes(role)) continue;
+    if (event.type === "node_started") {
+      steps.push({role, version: count(event.plan_version), state: "running", ms: null});
+    } else if (steps.at(-1)?.role === role) {
+      const last = steps.at(-1);
+      if (event.type === "node_finished") {
+        last.state = "done";
+        last.ms = count(event.duration_ms);
+      } else if (event.type === "interrupted") last.state = "paused";
+      else if (event.type === "node_error") last.state = "error";
+    }
+  }
+  const last = steps.at(-1);
+  if (last?.state === "running" && doc.status !== "running") {
+    last.state = ["interrupted", "paused_limit"].includes(doc.status) ? "paused" : "error";
+  }
+  const usage = doc.token_usage?.run_total;
+  return {
+    id: doc.run_id, status: label(doc.status), steps: steps.slice(-128),
+    omitted: Math.max(0, steps.length - 128),
+    modes: roles.slice(0, 4).map(role => label(doc.role_modes?.[role])),
+    verified: doc.delivery?.code_verified === true,
+    simulated: doc.simulated === true || doc.state?.build_result?.simulated === true,
+    tokens: usage?.known_steps > 0 ? count(usage.total_tokens) : null,
+    partial: count(usage?.unknown_steps) > 0,
+    reworks: count(doc.state?.quotas?.rework_count),
+    replans: count(doc.state?.quotas?.replan_count),
+    resumes: count(doc.resume_count)
+  };
+}
+
+export async function snapshot(id, read = cli) {
+  if (id !== undefined && !runId.test(id)) throw Error("Invalid run ID");
+  const list = await read("runs", "list", "--limit", "30");
+  const runs = list.runs.filter(r => r.readable && r.compatible && runId.test(r.run_id))
+    .map(r => ({id: r.run_id, status: label(r.status), executor: label(r.builder_executor)}));
+  const selected = id ?? runs[0]?.id;
+  if (!selected) return {runs, current: null};
+  const doc = await read("status", "--run-id", selected);
+  if (doc.run_id !== selected) throw Error("Mismatched run ID");
+  if (!runs.some(r => r.id === selected)) runs.unshift({id: selected, status: label(doc.status)});
+  return {runs, current: detail(doc)};
+}
