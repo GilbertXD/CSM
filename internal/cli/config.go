@@ -279,6 +279,24 @@ func executorConfigInput(source string) (json.RawMessage, error) {
 	return data, nil
 }
 
+// Reserve policy overrides at user input boundaries. Adapter-generated defaults
+// and saved run snapshots retain their original representation.
+func validateExecutorOverrides(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := registry.DecodeConfig(raw, &fields); err != nil {
+		return err
+	}
+	for _, name := range []string{"model", "effort"} {
+		if fields[name] != nil {
+			return fmt.Errorf("%s is an execution policy. Use --builder-%s on run or --%s on check and instance creation", name, name, name)
+		}
+	}
+	return nil
+}
+
 func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfig json.RawMessage, flags *flag.FlagSet) (json.RawMessage, error) {
 	var explicit json.RawMessage
 	if flags != nil && flagWasSet(flags, "executor-config") {
@@ -290,6 +308,9 @@ func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfi
 	}
 	raw := reg.DefaultConfig()
 	for _, layer := range []json.RawMessage{cfg.Executors[reg.Name], instanceConfig, explicit} {
+		if err := validateExecutorOverrides(layer); err != nil {
+			return nil, err
+		}
 		var err error
 		raw, err = overlayConfig(raw, layer)
 		if err != nil {

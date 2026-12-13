@@ -121,3 +121,23 @@ func TestPolicySelection(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutorConfigCannotOverridePolicy(t *testing.T) {
+	reg := dummyRegistration(t)
+	// A permissive third-party validator must not create another policy channel.
+	reg.ValidateConfig = func(raw json.RawMessage) (json.RawMessage, error) { return raw, nil }
+	for _, name := range []string{"model", "effort"} {
+		raw := json.RawMessage(`{"` + name + `":"private-input"}`)
+		for _, global := range []bool{true, false} {
+			cfg := runtimeConfig{}
+			local := raw
+			if global {
+				cfg.Executors = map[string]json.RawMessage{reg.Name: raw}
+				local = nil
+			}
+			if _, err := cfg.executorConfig(reg, local, nil); err == nil || !bytes.Contains([]byte(err.Error()), []byte(name)) || bytes.Contains([]byte(err.Error()), []byte("private-input")) {
+				t.Errorf("%s global=%v: %v", name, global, err)
+			}
+		}
+	}
+}

@@ -128,7 +128,7 @@ csm
 
 ## Configure executor defaults
 
-CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. The top-level `default_model` and `default_effort` apply to new runs when the instance and workflow flags leave them unspecified. CSM rejects the old `builder_model` and `builder_effort` keys. A missing default file uses built-in defaults. Start with `csm config init`, which creates a private template and refuses to replace an existing file. Executor registry entries define their configuration sections and flags. CSM rejects settings for unregistered executors.
+CSM reads configuration from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. The top-level `default_model` and `default_effort` apply to new runs when the instance and workflow flags leave them unspecified. CSM rejects the old `builder_model` and `builder_effort` keys. A missing default file uses built-in defaults. Start with `csm config init`, which creates a private template and refuses to replace an existing file. Executor registry entries define their configuration sections and flags. CSM rejects settings for unregistered executors. Top-level `model` and `effort` in user-supplied executor JSON are reserved. Move those preferences to instance policy, global defaults or the corresponding run flags before launching new tasks. Saved execution snapshots remain unchanged.
 
 ```sh
 csm config init

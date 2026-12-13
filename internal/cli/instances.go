@@ -129,6 +129,9 @@ func (app application) createInstance(store *instance.Store, flags *flag.FlagSet
 	}
 	config, err := executorConfigInput(flagValue[string](flags, "executor-config"))
 	if err == nil {
+		err = validateExecutorOverrides(config)
+	}
+	if err == nil {
 		config, err = reg.ValidateConfig(config)
 	}
 	if err != nil {
