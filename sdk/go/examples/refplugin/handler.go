@@ -172,7 +172,29 @@ func blocked(message string) *cepp.ErrorDetail {
 	return &cepp.ErrorDetail{Outcome: cepp.OutcomeBlocked, FailureKind: cepp.FailureEnvError, Message: message}
 }
 
+func referencePolicy() cepp.DescribePolicyResult {
+	return cepp.DescribePolicyResult{
+		Model:         cepp.PolicyRule{Mode: "fixed", Values: []string{"reference"}},
+		Effort:        cepp.PolicyRule{Mode: "unsupported", Values: []string{}},
+		EffortByModel: map[string]cepp.PolicyRule{},
+		Source:        "adapter",
+	}
+}
+
+func (reference) DescribePolicy(_ context.Context, p cepp.DescribePolicyParams) (cepp.DescribePolicyResult, error) {
+	if _, err := decodeConfig(p.Config); err != nil {
+		return cepp.DescribePolicyResult{}, err
+	}
+	return referencePolicy(), nil
+}
+
 func policyFailure(policy cepp.Policy) *cepp.ErrorDetail {
+	d := referencePolicy()
+	if !d.Model.Accepts(policy.Model) || !d.EffortFor(policy.Model).Accepts(policy.Effort) {
+		return &cepp.ErrorDetail{Outcome: cepp.OutcomePolicyUnsupported, FailureKind: cepp.FailurePolicyUnsupported,
+			Message: "The reference target has one fixed model and no effort setting."}
+	}
+
 	if policy.RequireNativeSandbox || policy.RequireNetworkIsolation || policy.SandboxMode != "" || policy.ApprovalMode != "" {
 		return &cepp.ErrorDetail{Outcome: cepp.OutcomePolicyUnsupported, FailureKind: cepp.FailurePolicyUnsupported,
 			Message: "The reference target provides isolated configuration and no OS sandbox or approval controls."}

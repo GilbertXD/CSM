@@ -57,22 +57,8 @@ func (app application) boundStatus(ctx context.Context, reg registry.Registratio
 }
 
 func (app application) probeEnvironmentStatus(ctx context.Context, reg registry.Registration, raw json.RawMessage, auth registry.AuthSelector, instanceName, workspace string) registry.VerificationStatus {
-	if reg.Plugin == nil || app.plugins == nil {
-		return registry.VerificationStatus{Status: "missing"}
-	}
-	pinned, err := prepareExecutorRun(ctx, reg, raw, auth, instanceName, workspace)
-	if err != nil {
-		return registry.VerificationStatus{Status: "stale", Reason: "Could not resolve the effective executor configuration and auth selection."}
-	}
-	cli := reg.ProbeVersion(ctx, pinned.Config)
-	if !cli.ProbeOK {
-		return registry.VerificationStatus{Status: "stale", Reason: "Could not establish the current target CLI identity."}
-	}
-	binding, err := pluginhost.NewVerificationBinding(*reg.Plugin, cli, pinned.Config, pinned.Auth)
-	if err != nil {
-		return registry.VerificationStatus{Status: "stale", Reason: "Could not establish the current verification binding."}
-	}
-	return app.boundStatus(ctx, reg, binding)
+	status, _, _ := app.inspectBinding(ctx, reg, raw, auth, instanceName, workspace, false)
+	return status
 }
 
 func (app application) verifyBuilderEnvironment(ctx context.Context, req workflow.RunRequest) error {

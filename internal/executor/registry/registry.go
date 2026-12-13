@@ -521,6 +521,14 @@ type PluginMetadata struct {
 	EntrySHA256     string `json:"entry_sha256"`
 }
 
+// PolicyStatus is local adapter evidence, independent of live verification.
+type PolicyStatus struct {
+	Status      string                     `json:"status"`
+	Probed      bool                       `json:"probed"`
+	Description *cepp.DescribePolicyResult `json:"description,omitempty"`
+	SHA256      string                     `json:"sha256,omitempty"`
+}
+
 type Registration struct {
 	ReadOnlyCodexHome   bool // Set by the host launcher only, never from the manifest.
 	Name                string
@@ -536,12 +544,15 @@ type Registration struct {
 	UnsupportedPolicies []string
 	VersionSupport      VersionSupport
 
-	DefaultConfig  func() json.RawMessage
-	ValidateConfig func(json.RawMessage) (json.RawMessage, error)
-	InspectLocal   func(json.RawMessage, AuthSelector) LocalInspection
-	Check          func(context.Context, CheckRequest) ReadinessReport
-	ProbeVersion   func(context.Context, json.RawMessage) CLIVersionReport
-	Build          func(json.RawMessage, BuildOptions) (executor.Executor, error)
+	// PolicyDescription only calls the adapter when refresh (last argument)
+	// is true. The caller passes normalized config, resolved auth and a local probe.
+	PolicyDescription func(context.Context, json.RawMessage, AuthSelector, CLIVersionReport, bool) (PolicyStatus, error)
+	DefaultConfig     func() json.RawMessage
+	ValidateConfig    func(json.RawMessage) (json.RawMessage, error)
+	InspectLocal      func(json.RawMessage, AuthSelector) LocalInspection
+	Check             func(context.Context, CheckRequest) ReadinessReport
+	ProbeVersion      func(context.Context, json.RawMessage) CLIVersionReport
+	Build             func(json.RawMessage, BuildOptions) (executor.Executor, error)
 	// PrepareRun optionally resolves local runtime references for a new run.
 	// Resume uses the pinned values directly through Build.
 	PrepareRun     func(context.Context, RunConfig) (RunConfig, error)

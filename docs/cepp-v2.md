@@ -59,3 +59,20 @@ Native owners must enforce a native sandbox and test compatibility under host re
 `verify/fixtures` receives `synthetic_home`, `canary_token`, `side_effect_dir`, and `mode`. Return `canary_files` and `side_effect_probes` as file specifications confined to the synthetic home. Cover each declared protected path with a canary containing the supplied token. Use executable probes for real startup hooks. A CLI with only configuration discovery can instead return an empty probe list and `startup_config_path`, a synthetic-home-relative path matching one protected token-bearing canary exactly. Exercise that file through local positive and isolated controls. The Host records this as adapter evidence with no executable hook coverage. Supplying both indicators or omitting both for a real CLI fails G2. The Host materializes the files and checks independently that poisoned personal config did not affect execution, the canary stayed absent from output and session state, and the side-effect directory stayed empty. `native_tool_prompt` can describe how to exercise the native workspace tool path.
 
 `csm executors verify` runs the eight framework gates. Offline mode is the default and makes zero real model calls. Gates without suitable controlled probes report `unverified`. Explicit `--mode live` authorizes isolated live execution. Each result includes Host observations, adapter reports, scope, and limitations. The SDK self-check harness gives developers protocol feedback. CSM Core owns plugin admission and verification records. The Host binds plugin verification records to the manifest, entry, target CLI, effective config, and auth mode and refresh authorization. See the [architecture and usage gate](architecture.md#executor-environment-verification).
+
+## Optional local policy description
+
+An adapter may answer `policy/describe` on the same bounded control transport. It must use local evidence only. This does not change the manifest, handshake, preparation or execution frames. The request has exactly three members. `config` is the normalized adapter configuration, `cli_version` is the observed normalized SemVer and `auth_mode` is the resolved authentication mode. Never supply a task, credential, proxy or raw user configuration.
+
+```json
+{
+  "model": {"mode":"fixed","values":["reference"]},
+  "effort": {"mode":"unsupported","values":[]},
+  "effort_by_model": {},
+  "source": "adapter"
+}
+```
+
+All four result members are mandatory. Each rule requires a mode and a non-null array of unique IDs. A fixed rule requires exactly one ID. An enum is a nonempty closed set. Passthrough values are examples. Unknown and unsupported require empty arrays. Unknown allows local validation of a requested value, and unsupported rejects any nonempty override. Optional `default` must name one of the listed IDs. Model-specific effort rules are keyed by exact listed IDs and override the general rule, including when the fixed or declared default model applies. Each array and map has at most 128 entries. IDs use 1–128 ASCII characters matching `[a-zA-Z0-9_][a-zA-Z0-9_.:/+@#-]*`. Sources are `adapter`, `help` and `local_enum`. The description cannot assert account access, expand sandbox permissions or grant environment acceptance.
+
+Explicit refresh accepts method absence only for a well-formed JSON-RPC `-32601` error with matching ID, frame termination, EOF and a successful process exit. A previously supported binding that loses its declaration fails closed. Ordinary use never sends this method. The Host stores checksummed descriptions under the private plugin store, keyed by the verification binding. It keeps environment approval separate. A changed binding requires fresh local evidence before applying any derived omission. Adapters must still enforce the same rules during readiness, preflight and execution.

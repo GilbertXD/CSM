@@ -229,7 +229,7 @@ func commandTree() CommandSpec {
 					},
 					{
 						Name: "inspect", Summary: "Report an executor's capabilities, configuration, and local prerequisites.",
-						Usage: "csm executors inspect <name> [options]", Flags: slices.Concat([]FlagSpec{configFlag, executorConfigFlag, pluginsDirFlag}, authFlags()), ExitCodes: basicExitCodes,
+						Usage: "csm executors inspect <name> [options]", Flags: slices.Concat([]FlagSpec{configFlag, executorConfigFlag, pluginsDirFlag, flagSpec("refresh-policy", false, false, "refresh local model and effort declarations for this binding without a model call")}, authFlags()), ExitCodes: basicExitCodes,
 						Examples: []string{"csm executors inspect <name>"},
 					},
 					{

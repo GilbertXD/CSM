@@ -96,6 +96,21 @@ func TestSDKExternalConsumerLocalReplace(t *testing.T) {
 	if !installed.Valid || !verified.Valid || installed.ManifestSHA256 != verified.ManifestSHA256 {
 		t.Fatalf("external SDK manifest was not verified: %+v %+v", installed, verified)
 	}
+	t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"default_effort":"high"}`))
+	var inspected executorInspection
+	runProcessDiscovery(t, csm, 0, &inspected, "executors", "inspect", installed.Name, "--refresh-policy")
+	if inspected.PolicyStatus != "valid" || inspected.PolicyDescription == nil || len(inspected.PolicyDigest) != 64 {
+		t.Fatal("missing bound policy description")
+	}
+	var local verifiedReadiness
+	runProcessDiscovery(t, csm, 0, &local, "executors", "check", installed.Name)
+	if local.Effective["model"].Value != "reference" || local.Effective["effort"].Source != "omitted" || len(local.Warnings) != 1 {
+		t.Fatal("local policy differs from the fixed reference adapter")
+	}
+	runProcessDiscovery(t, csm, 1, &local, "executors", "check", installed.Name, "--effort=high")
+	if local.Blocker == nil || local.Blocker.Field != "effort" || local.Blocker.Source != "flag" {
+		t.Fatal("explicit conflict not identified")
+	}
 	var offline acceptance.Report
 	runProcessDiscovery(t, csm, 0, &offline, "executors", "verify", installed.Name, "--mode", "offline")
 	if !offline.Summary.OK || len(offline.Gates) != 8 || offline.Auth.LiveAuthVerified {
@@ -134,6 +149,12 @@ exec /bin/sleep 30
 		if err != nil {
 			t.Fatal(err)
 		}
+		var stale verifiedReadiness
+		runProcessDiscovery(t, csm, 1, &stale, "executors", "check", installed.Name, "--executor-config", string(raw))
+		if stale.PolicyStatus != "stale" || stale.Blocker == nil {
+			t.Fatal("target change did not invalidate policy")
+		}
+		runProcessDiscovery(t, csm, 0, &inspected, "executors", "inspect", installed.Name, "--refresh-policy", "--executor-config", string(raw))
 		active := startAtBuilder(t, csm, "run", "--run-id", run.id, "--task", "Cancel reference work",
 			"--builder-executor", installed.Name, "--workspace", workspace, "--workspace-mode=direct",
 			"--executor-config", string(raw))

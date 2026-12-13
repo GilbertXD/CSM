@@ -136,7 +136,8 @@ func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv
 		stdoutRead.Close()
 	})
 	replyErr := exchangeControl(stdinWrite, stdoutRead, request, method, result)
-	if replyErr != nil {
+	var rpc *controlRPCError
+	if replyErr != nil && !errors.As(replyErr, &rpc) {
 		killGroup(cmd.Process.Pid)
 	}
 	waitErr := cmd.Wait()
@@ -149,14 +150,17 @@ func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if replyErr != nil {
-		return replyErr
-	}
-	if waitErr != nil {
+	if waitErr != nil && (replyErr == nil || rpc != nil) {
 		return fmt.Errorf("plugin process exited unsuccessfully: %w", waitErr)
 	}
-	return nil
+	return replyErr
 }
+
+// Only a well-formed reply followed by EOF and a clean exit is an RPC error.
+// Never surface a peer's untrusted message as a Host diagnostic.
+type controlRPCError struct{ code cepp.RPCErrorCode }
+
+func (r *controlRPCError) Error() string { return fmt.Sprintf("plugin returned RPC error %d", r.code) }
 
 func killGroup(pgid int) {
 	for {
@@ -181,7 +185,10 @@ func exchangeControl(stdin *os.File, stdout io.Reader, request []byte, method ce
 		return errors.New("unexpected plugin control response")
 	}
 	if reply.Error != nil {
-		return fmt.Errorf("plugin returned RPC error %d", reply.Error.Code)
+		if _, err := reader.Read(method); err != io.EOF {
+			return errors.New("unexpected data after plugin control response")
+		}
+		return &controlRPCError{code: reply.Error.Code}
 	}
 	if err := cepp.DecodeObject(reply.Result, result); err != nil {
 		return err
@@ -206,6 +213,8 @@ func validateControlMembers(method cepp.Method, raw json.RawMessage) error {
 	}
 	var nonNull, nullable []string
 	switch method {
+	case cepp.MethodDescribePolicy:
+		nonNull = []string{"model", "effort", "effort_by_model", "source"}
 	case cepp.MethodValidateConfig:
 		nullable = []string{"config", "error"}
 	case cepp.MethodInspectLocal:

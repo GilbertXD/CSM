@@ -304,6 +304,9 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	if err != nil {
 		return err
 	}
+	if err := app.resolved.verifyIdentity(report.CLIVersion); err != nil {
+		return err
+	}
 	if err := checkFailure(report, version); err != nil {
 		return err
 	}

@@ -36,6 +36,10 @@ func TestReferencePlugin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			description, err := tc.h.DescribePolicy(t.Context(), cepp.DescribePolicyParams{Config: cfg, CLIVersion: version, AuthMode: cepp.AuthEnvVar})
+			if err != nil || !description.Model.Accepts("reference") || description.Model.Accepts("another") || description.Effort.Accepts("high") {
+				t.Fatalf("description=%+v err=%v", description, err)
+			}
 			ready := referenceRequest(t, cfg)
 			ready.Auth = cepp.AuthSelector{Mode: cepp.AuthEnvVar, EnvVar: "REFPLUGIN_TOKEN"}
 			ready.Prompt = "reference: echo auth"
@@ -156,4 +160,24 @@ func referenceRequest(t *testing.T, cfg json.RawMessage) cepp.ExecuteRunParams {
 		Auth: cepp.AuthSelector{Mode: cepp.AuthNone}, Workspace: referenceDir(t),
 		Dirs:   cepp.ExecutionDirs{InstanceConfigDir: referenceDir(t), SessionDataDir: referenceDir(t), StepArtifactDir: referenceDir(t)},
 		Policy: cepp.Policy{TimeoutMs: 5000}}
+}
+
+func TestReferencePolicyEnforcedAtAllBoundaries(t *testing.T) {
+	h := plugintest.NewInProcess(reference{})
+	p := referenceRequest(t, json.RawMessage("{}"))
+	for _, policy := range []cepp.Policy{{Model: "other"}, {Model: "reference", Effort: "high"}} {
+		p.Policy = policy
+		ready, err := h.CheckReadiness(t.Context(), cepp.CheckReadinessParams{Config: p.Config, Auth: p.Auth, Policy: policy})
+		if err != nil || ready.OK {
+			t.Fatalf("readiness = %+v, %v", ready, err)
+		}
+		checked, err := h.Preflight(t.Context(), cepp.PreflightParams{Config: p.Config, Auth: p.Auth, Policy: policy})
+		if err != nil || checked.Error == nil || checked.Error.FailureKind != cepp.FailurePolicyUnsupported {
+			t.Fatalf("preflight = %+v, %v", checked, err)
+		}
+		result, err := h.Execute(t.Context(), p, nil)
+		if err != nil || result.FailureKind != cepp.FailurePolicyUnsupported {
+			t.Fatalf("execute = %+v, %v", result, err)
+		}
+	}
 }

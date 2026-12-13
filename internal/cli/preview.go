@@ -21,6 +21,7 @@ type problem struct {
 }
 
 type preview struct {
+	Executor string `json:"executor,omitempty"`
 	*resolution
 	Mode  string              `json:"mode"`
 	OK    bool                `json:"ok"`

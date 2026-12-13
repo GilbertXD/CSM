@@ -102,6 +102,13 @@ func (h *Harness) InspectLocal(ctx context.Context, p cepp.InspectLocalParams) (
 func (h *Harness) ProbeVersion(ctx context.Context, p cepp.ConfigParams) (cepp.ProbeVersionResult, error) {
 	return call[cepp.ProbeVersionResult](ctx, h, cepp.MethodProbeVersion, p)
 }
+func (h *Harness) DescribePolicy(ctx context.Context, p cepp.DescribePolicyParams) (cepp.DescribePolicyResult, error) {
+	d, err := call[cepp.DescribePolicyResult](ctx, h, cepp.MethodDescribePolicy, p)
+	if err == nil {
+		err = d.Validate()
+	}
+	return d, err
+}
 func (h *Harness) CheckReadiness(ctx context.Context, p cepp.CheckReadinessParams) (cepp.CheckReadinessResult, error) {
 	return call[cepp.CheckReadinessResult](ctx, h, cepp.MethodCheckReadiness, p)
 }

@@ -125,7 +125,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	case "run":
 		result = app.runWorkflow(ctx, flags, remaining, stderr)
 		if flagValue[bool](flags, "dry-run") {
-			if !writeJSON(stdout, stderr, preview{app.resolved, "dry_run", result.OK, result.Error}) || !result.OK {
+			if !writeJSON(stdout, stderr, preview{app.resolved.executor, app.resolved, "dry_run", result.OK, result.Error}) || !result.OK {
 				return 1
 			}
 			return 0
@@ -155,8 +155,9 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	if command == "run" && app.resolved.Effective != nil {
 		output = struct {
 			workflow.RunResult
+			Executor string `json:"executor"`
 			*resolution
-		}{result, app.resolved}
+		}{result, app.resolved.executor, app.resolved}
 	}
 	if !writeJSON(stdout, stderr, output) {
 		return 1

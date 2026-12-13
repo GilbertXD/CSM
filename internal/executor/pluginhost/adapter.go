@@ -44,7 +44,8 @@ func (s *Store) Registration(record PluginRecord) registry.Registration {
 		VersionSupport: registry.VersionSupport(manifest.VersionSupport),
 		DefaultConfig:  func() json.RawMessage { return bytes.Clone(manifest.DefaultConfig) },
 		ValidateConfig: adapter.validateConfig, InspectLocal: adapter.inspectLocal, ProbeVersion: adapter.probeVersion,
-		Check: adapter.check, PrepareRun: adapter.prepareRun, Build: adapter.build,
+		PolicyDescription: adapter.policyDescription,
+		Check:             adapter.check, PrepareRun: adapter.prepareRun, Build: adapter.build,
 		VerifyFixtures: adapter.verifyFixtures, VerifyContract: adapter.verifyContract,
 	}
 }

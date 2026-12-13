@@ -3182,7 +3182,7 @@ func TestConfiguredProxyReachesExecutorLaunchPolicy(t *testing.T) {
 	}{
 		{"run", append(slices.Clone(run), "--config", config), 0, true, true, true},
 		{"run without configured proxy", run, 0, true, false, true},
-		{"verify live", []string{"executors", "verify", reg.Name, "--mode", "live", "--config", config}, 0, true, true, false},
+		{"verify live", []string{"executors", "verify", reg.Name, "--mode", "live", "--config", config}, 0, true, true, true},
 		{"check live", []string{"executors", "check", reg.Name, "--live-auth", "--config", config}, 0, true, true, true},
 		{"verify offline", []string{"executors", "verify", reg.Name, "--mode", "offline", "--config", config}, 1, false, false, false},
 		{"check locally", []string{"executors", "check", reg.Name, "--config", config}, 0, false, false, false},

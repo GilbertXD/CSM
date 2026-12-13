@@ -18,7 +18,11 @@ type policyField struct {
 }
 type resolution struct {
 	instanceName  string
-	Executor      string                 `json:"executor,omitempty"`
+	identity      *registry.CLIVersionReport
+	PolicyStatus  string              `json:"policy_status,omitempty"`
+	PolicyDigest  string              `json:"policy_digest,omitempty"`
+	Warnings      []preferenceWarning `json:"warnings,omitempty"`
+	executor      string
 	WorkspaceMode workflow.WorkspaceMode `json:"workspace_mode,omitempty"`
 	Deferred      []string               `json:"deferred_checks,omitempty"`
 	Blocker       *problem               `json:"blocker,omitempty"`
@@ -28,7 +32,7 @@ type resolution struct {
 }
 
 func (r *resolution) merge(reg registry.Registration, cfg runtimeConfig, base instance.Policy, flags *flag.FlagSet, prefix string) error {
-	r.Executor = reg.Name
+	r.executor = reg.Name
 	r.Effective = make(map[string]policyField)
 	p, err := applyExecutorPolicyFlags(flags, base, prefix)
 	if err != nil {
@@ -79,13 +83,15 @@ func (r *resolution) prepare(ctx context.Context, reg registry.Registration, req
 	if r.Policy.IdleTimeoutMs == 0 && !flagWasSet(flags, prefix+"idle-timeout") {
 		r.Policy.IdleTimeoutMs = millis(pinned.DefaultIdleTimeout)
 	}
+	if err := r.match(ctx, reg, pinned); err != nil {
+		return err
+	}
 	r.instanceName = pinned.InstanceName
 	req.Config, req.Auth, req.Policy = pinned.Config, pinned.Auth, r.Policy.ExecutionPolicy()
 	return nil
 }
 
 func (r *resolution) check(ctx context.Context, reg registry.Registration, cfg runtimeConfig, def instance.Definition, flags *flag.FlagSet, req *registry.CheckRequest) {
-
 	err := r.merge(reg, cfg, def.Policy, flags, "")
 	r.Unchecked = append(r.Unchecked, "task", "run_resources", "execution_directories")
 	if req.Workspace == "" {

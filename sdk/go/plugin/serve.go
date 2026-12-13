@@ -26,6 +26,12 @@ type Handler interface {
 	Execute(context.Context, cepp.ExecuteRunParams, *EventEmitter) (cepp.ExecuteRunResult, error)
 }
 
+// PolicyDescriber optionally reports local model and effort constraints.
+// Implementing this hook must not initiate an upstream request.
+type PolicyDescriber interface {
+	DescribePolicy(context.Context, cepp.DescribePolicyParams) (cepp.DescribePolicyResult, error)
+}
+
 // FixtureProvider optionally supplies developer fixtures for Host verification.
 type FixtureProvider interface {
 	VerifyFixtures(context.Context, cepp.VerifyFixturesParams) (cepp.VerifyFixturesResult, error)
@@ -96,6 +102,18 @@ func dispatch(ctx context.Context, msg cepp.Message, h Handler) (any, error) {
 		return invoke(ctx, msg, h.PrepareRun)
 	case cepp.MethodPreflight:
 		return invoke(ctx, msg, h.Preflight)
+	case cepp.MethodDescribePolicy:
+		if describer, ok := h.(PolicyDescriber); ok {
+			p, err := DecodeConfig[cepp.DescribePolicyParams](msg.Params)
+			if err != nil || p.Validate() != nil {
+				return nil, cepp.ErrInvalidBody
+			}
+			description, err := describer.DescribePolicy(ctx, p)
+			if err == nil && description.Validate() != nil {
+				return nil, errors.New("invalid policy description")
+			}
+			return description, err
+		}
 	case cepp.MethodVerifyFixtures:
 		if fixtures, ok := h.(FixtureProvider); ok {
 			return invoke(ctx, msg, fixtures.VerifyFixtures)

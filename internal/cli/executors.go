@@ -20,6 +20,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func (app application) selectedRegistration(name string) (registry.Registration, error) {
@@ -151,6 +152,11 @@ type executorListItem struct {
 }
 
 type executorInspection struct {
+	PolicyStatus      string                     `json:"policy_status"`
+	PolicyDigest      string                     `json:"policy_digest,omitempty"`
+	PolicyDescription *cepp.DescribePolicyResult `json:"policy_description,omitempty"`
+	PolicyProbed      bool                       `json:"policy_probed"`
+
 	Name                     string                       `json:"name"`
 	Simulated                bool                         `json:"simulated"`
 	Summary                  string                       `json:"summary"`
@@ -281,11 +287,19 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		if req.ConfigError != nil {
 			return commandError(stdout, stderr, "invalid_arguments", req.ConfigError.Error())
 		}
+		if err := app.resolved.merge(reg, cfg, instance.Policy{}, flags, ""); err != nil {
+			return commandError(stdout, stderr, executorErrorCode(err, "invalid_arguments"), err.Error())
+		}
 		report, _, err := app.verifyExecutorEnvironment(ctx, reg, req, "", mode)
 		if err != nil {
 			return commandError(stdout, stderr, executorErrorCode(err, "executor_verification"), err.Error())
 		}
-		if writeJSON(stdout, stderr, report) && report.Summary.OK {
+		evidence := struct {
+			acceptance.Report
+			*resolution
+			Overrides []string `json:"fixture_overrides"`
+		}{report, app.resolved, []string{"isolated_workspace", "tool_network_disabled", "turn_timeout", "provider_request_budget", "fixture_resources"}}
+		if writeJSON(stdout, stderr, evidence) && report.Summary.OK {
 			return 0
 		}
 		return 1
@@ -298,7 +312,13 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		return commandError(stdout, stderr, "invalid_auth", err.Error())
 	}
 	inspection := inspectExecutor(reg, cfg, reg.InspectLocal(raw, auth))
-	inspection.VerificationStatus = app.probeEnvironmentStatus(ctx, reg, raw, auth, "", "")
+	refresh := flagValue[bool](flags, "refresh-policy")
+	verification, policy, err := app.inspectBinding(ctx, reg, raw, auth, "", "", refresh)
+	if err != nil && refresh {
+		return commandError(stdout, stderr, "policy_unavailable", "Local policy refresh failed. Check the selected CLI, authentication prerequisites and adapter protocol.")
+	}
+	inspection.VerificationStatus = verification
+	inspection.PolicyStatus, inspection.PolicyDescription, inspection.PolicyDigest, inspection.PolicyProbed = policy.Status, policy.Description, policy.SHA256, policy.Probed
 	return reportJSON(stdout, stderr, inspection)
 }
 
@@ -406,7 +426,6 @@ func prepareExecutorRun(ctx context.Context, reg registry.Registration, config j
 
 type verifiedReadiness struct {
 	resolution
-	Executor string `json:"executor"`
 	registry.ReadinessReport
 	Verification *acceptance.Report `json:"verification,omitempty"`
 }
@@ -416,6 +435,14 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 		req.Preflight = new(false)
 	}
 	report := reg.Check(ctx, req)
+	if report.OK {
+		if err := app.resolved.verifyIdentity(report.CLIVersion); err != nil {
+			report.Validate("cli_version", err, "", "Check CLI identity and refresh policy.")
+		}
+		if req.ConfigError != nil {
+			report.Validate("config", req.ConfigError, "", "Check executor configuration and policy.")
+		}
+	}
 	// Reports from all registration sources observe the same trust boundary.
 	report.LiveAuthVerified = false
 	report.AuthPrerequisites.LiveAuthVerified = false
@@ -425,7 +452,7 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 		}
 	}
 	if !live || !report.OK {
-		if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, Executor: reg.Name, resolution: *app.resolved}) || !report.OK {
+		if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, resolution: *app.resolved}) || !report.OK {
 			return 1
 		}
 		return 0
@@ -450,7 +477,7 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 	verification.Gates = []registry.GateResult{verification.Gates[0], verification.Gates[6]}
 	verification.Summary = registry.SummarizeVerification(verification.Mode, verification.Gates, verification.Auth.LiveAuthVerified)
 	verification.Summary.OK = report.OK
-	if !writeJSON(stdout, stderr, verifiedReadiness{Executor: reg.Name, resolution: *app.resolved, ReadinessReport: report, Verification: &verification}) || !report.OK {
+	if !writeJSON(stdout, stderr, verifiedReadiness{resolution: *app.resolved, ReadinessReport: report, Verification: &verification}) || !report.OK {
 		return 1
 	}
 	return 0
@@ -468,7 +495,11 @@ func (app application) verifyExecutorEnvironment(ctx context.Context, reg regist
 	if err != nil {
 		return acceptance.Report{}, registry.VerificationStatus{}, err
 	}
-	policy := req.Policy
+	if err := app.resolved.match(ctx, reg, pinned); err != nil {
+		return acceptance.Report{}, registry.VerificationStatus{}, err
+	}
+	policy := app.resolved.Policy.ExecutionPolicy()
+	policy.Timeout, policy.Env = req.Policy.Timeout, req.Policy.Env
 	if policy.IdleTimeout == 0 {
 		policy.IdleTimeout = pinned.DefaultIdleTimeout
 	}

@@ -25,6 +25,7 @@ const (
 	MethodValidateConfig Method = "config/validate"
 	MethodInspectLocal   Method = "local/inspect"
 	MethodProbeVersion   Method = "version/probe"
+	MethodDescribePolicy Method = "policy/describe"
 	MethodCheckReadiness Method = "readiness/check"
 	MethodPrepareRun     Method = "run/prepare"
 	MethodVerifyFixtures Method = "verify/fixtures"
