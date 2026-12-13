@@ -3,7 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+
 	"errors"
 	"flag"
 	"io"
@@ -54,11 +54,6 @@ func (app application) boundStatus(ctx context.Context, reg registry.Registratio
 		return registry.VerificationStatus{Status: "stale", Reason: "The saved verification record could not be read."}
 	}
 	return record.ValidateBinding(binding)
-}
-
-func (app application) probeEnvironmentStatus(ctx context.Context, reg registry.Registration, raw json.RawMessage, auth registry.AuthSelector, instanceName, workspace string) registry.VerificationStatus {
-	status, _, _ := app.inspectBinding(ctx, reg, raw, auth, instanceName, workspace, false)
-	return status
 }
 
 func (app application) verifyBuilderEnvironment(ctx context.Context, req workflow.RunRequest) error {

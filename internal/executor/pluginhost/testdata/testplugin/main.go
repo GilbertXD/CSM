@@ -256,6 +256,14 @@ func execute(reader *bufio.Scanner, id int64, p params) {
 	}
 	defer lock.Close()
 
+	if p.Config.Scenario == "onboarding_counts" {
+		path := filepath.Join(filepath.Dir(os.Args[0]), ".turns")
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		must(err)
+		_, err = fmt.Fprintln(f, p.Session.Action)
+		must(err)
+		must(f.Close())
+	}
 	verificationWork(p)
 	reply := makeResult(p)
 	secret := p.LaunchEnv["EXECUTOR_CONTRACT_TEST_TOKEN"]

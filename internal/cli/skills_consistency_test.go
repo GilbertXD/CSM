@@ -521,7 +521,10 @@ func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CSM_PLUGINS_DIR", filepath.Join(t.TempDir(), "destination"))
-	useEmptyCLIConfig(t)
+	// Include settings for a candidate that has not yet been installed.
+	// Neither the scratch store nor its evidence should see unrelated settings.
+	config := writeResponseFile(t, `{"test-plugin":{"scenario":"onboarding_counts"},"fake":{"scenario":"transient_tls_then_pass"},"default_effort":"high"}`)
+	t.Setenv("CSM_CONFIG", config)
 	invoke := func(phase, want string, extra ...string) {
 		t.Helper()
 		args := []string{"../../skills/csm-expand/scripts/onboard.py", phase, "test-plugin", "/bin/sh", "--work", work}
@@ -543,6 +546,25 @@ func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
 	invoke("stage", "isolation_mismatch", "--package", pkg, "--isolation", "host")
 	invoke("stage", "required_capability_missing", "--package", pkg, "--require", "native_sandbox")
 	invoke("stage", "offline_ready", "--package", pkg)
+	for _, file := range []string{"config.json", "policy.json", "preview.json"} {
+		raw := string(readExecutorFile(t, filepath.Join(work, file)))
+		if strings.Contains(raw, "transient_tls_then_pass") || !json.Valid([]byte(raw)) {
+			t.Fatalf("invalid or unscoped scratch evidence in %s", file)
+		}
+	}
+	scoped := string(readExecutorFile(t, filepath.Join(work, "config.json")))
+	if !strings.Contains(scoped, "onboarding_counts") || !strings.Contains(scoped, "high") {
+		t.Fatal("target or global settings missing from scratch configuration")
+	}
+	policyPath := filepath.Join(work, "policy.json")
+	policy := readExecutorFile(t, policyPath)
+	if err := os.WriteFile(policyPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invoke("accept", "stage_required_or_selection_changed")
+	if err := os.WriteFile(policyPath, policy, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	invoke("publish", "live_acceptance_required")
 	invoke("accept", "stage_required_or_selection_changed", "--auth-mode", "native_ambient")
 	live := filepath.Join(work, "live.json")
@@ -559,6 +581,8 @@ func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	invoke("accept", "live_attempt_already_started")
+	turns := filepath.Join(work, "plugins", "test-plugin", "bin", ".turns")
+	assertNoFile(turns)
 	if err := os.Remove(live); err != nil {
 		t.Fatal(err)
 	}
@@ -569,9 +593,16 @@ func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
 		t.Fatal("repeated acceptance overwrote the original evidence")
 	}
 	invoke("publish", "published")
+	if raw := string(readExecutorFile(t, filepath.Join(work, "published-preview.json"))); !strings.Contains(raw, "dry_run") {
+		t.Fatal("missing destination preview")
+	}
 	invoke("discover", "reuse")
 	invoke("discover", "isolation_mismatch", "--isolation", "native")
 	invoke("discover", "reuse", "--isolation", "configuration")
 	invoke("discover", "required_capability_missing", "--require", "provider_request_limit")
 	invoke("stage", "reuse", "--package", filepath.Join(work, "absent"))
+	assertNoFile(filepath.Join(os.Getenv("CSM_PLUGINS_DIR"), "test-plugin", "bin", ".turns"))
+	if got := string(readExecutorFile(t, turns)); got != "new\ncontinue\n" {
+		t.Fatalf("expected only combined acceptance and continuation, got %q", got)
+	}
 }

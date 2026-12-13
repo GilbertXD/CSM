@@ -17,6 +17,7 @@ import (
 )
 
 type instanceInspection struct {
+	PolicyEvidence registry.PolicyStatus `json:"policy_evidence"`
 	instance.Inspection
 	VersionSupport     registry.VersionSupport     `json:"version_support"`
 	VerificationStatus registry.VerificationStatus `json:"verification_status"`
@@ -90,20 +91,29 @@ func (app application) runInstances(ctx context.Context, action string, flags *f
 			return commandError(stdout, stderr, "unknown_executor", "instance executor is not registered")
 		}
 		status := registry.VerificationStatus{Status: "missing"}
+		policy := registry.PolicyStatus{Status: "unknown"}
+		refresh := flagValue[bool](flags, "refresh-policy")
 		if reg.Plugin != nil {
 			cfg, _, configErr := app.loadRuntimeConfig(flags)
 			if configErr == nil {
 				var raw json.RawMessage
 				raw, configErr = cfg.executorConfig(reg, inspection.ExecutorConfig, nil)
 				if configErr == nil {
-					status = app.probeEnvironmentStatus(ctx, reg, raw, inspection.Auth, inspection.Name, "")
+					var probeErr error
+					status, policy, probeErr = app.inspectBinding(ctx, reg, raw, inspection.Auth, inspection.Name, "", refresh)
+					if refresh && probeErr != nil {
+						return commandError(stdout, stderr, "policy_unavailable", "Local instance policy refresh failed. Check the selected configuration and CLI.")
+					}
 				}
 			}
 			if configErr != nil {
+				if refresh {
+					return commandError(stdout, stderr, "invalid_config", "Cannot resolve the selected instance configuration.")
+				}
 				status = registry.VerificationStatus{Status: "stale", Reason: "Could not resolve effective Instance configuration."}
 			}
 		}
-		return reportJSON(stdout, stderr, instanceInspection{Inspection: inspection, VersionSupport: reg.VersionSupport, VerificationStatus: status})
+		return reportJSON(stdout, stderr, instanceInspection{PolicyEvidence: policy, Inspection: inspection, VersionSupport: reg.VersionSupport, VerificationStatus: status})
 	}
 }
 

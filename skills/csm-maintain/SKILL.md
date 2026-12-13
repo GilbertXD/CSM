@@ -19,6 +19,8 @@ Locate source read-only in this order: user-specified path; `~/.csm/plugin-src/<
 
 For diagnosis alone, report the findings and stop. Proceed with repairs already authorized by the user.
 
+For m01.5 and storage 13, compare `policy_status` with `verification_status`. Use the same config and auth selection. A stale or invalid description needs a local `csm executors inspect <name> --refresh-policy` after diagnosis. This writes only policy evidence. Then use `csm run --dry-run --task "Check default settings" --builder-executor <name> --workspace "$repo"`. A model or effort change alone needs no paid re-verification. Maintain schema 12 pauses with their exact adapter and CLI until finished. Inventory custom state roots before upgrading.
+
 ## Stage 2 — Authorized repair and offline regression
 
 After authorization, work on branch `maintain/<name>-v<version>` in the plugin source repository when Git-backed. If CLI security or isolation regressed, set the affected capability to `false` and fail closed. If a Core or CEPP v2 contract gap prevents repair, stop and report the exact gap. Add offline `FakeCLI` regression coverage. For delayed streaming output, check that the adapter uses the prefix-aware `auth.RedactingWriter`, which releases bytes that cannot be part of an unfinished match. Run `GOWORK=off go vet ./...` and `GOWORK=off go test -race -count=1 ./...`.

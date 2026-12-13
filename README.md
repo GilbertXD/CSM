@@ -4,6 +4,15 @@ CSM runs the Planner, Builder, Verifier, and Reviewer roles in a fixed Eino grap
 
 CSM M01.5 uses `StorageSchemaVersion = 13`, `GraphVersion = "csm-m01.4-v1"`, `SkillProtocolVersion = "m01.5"`, `instance.SchemaVersion = 3`, and plugin protocol `cepp/v2`. Schema 12 remains readable. Schemas 1–11 appear as incompatible in `csm runs list`.
 
+## Use an installed executor
+
+```sh
+csm executors list --brief
+csm run --dry-run --builder-executor "$name" --workspace "$PWD" --task "$task"
+```
+
+Remove `--dry-run` to execute after reviewing any warnings. Run includes the same checks, so preview is optional. Real Builders default to a managed worktree based on committed HEAD. Choose a command verifier for independent evidence. Use `--builder-model` or `--builder-effort` for exact requests, or save a preference in an instance. See the [usage skill](skills/csm/SKILL.md) for single-attempt budgets and delivery checks.
+
 ## Install or update
 
 Use Go 1.27.2 or later. For an offline build, populate the local Go module cache with the dependencies in `go.mod` before building.

@@ -224,7 +224,7 @@ func commandTree() CommandSpec {
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List registered executors and local binary availability.",
-						Usage: "csm executors list [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm executors list [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag, flagSpec("brief", false, false, "show static summaries, main limits and historical verification only")}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm executors list"},
 					},
 					{
@@ -277,7 +277,7 @@ func commandTree() CommandSpec {
 					},
 					{
 						Name: "inspect", Summary: "Read an instance's configuration, resources, and local prerequisites.",
-						Usage: "csm instances inspect <name> [options]", Flags: []FlagSpec{instancesDirFlag, configFlag, pluginsDirFlag}, ExitCodes: basicExitCodes,
+						Usage: "csm instances inspect <name> [options]", Flags: []FlagSpec{instancesDirFlag, configFlag, pluginsDirFlag, flagSpec("refresh-policy", false, false, "refresh policy evidence for this instance selection")}, ExitCodes: basicExitCodes,
 						Examples: []string{"csm instances inspect dev"},
 					},
 					{

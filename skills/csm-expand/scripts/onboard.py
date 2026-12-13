@@ -26,10 +26,9 @@ def csm(*args, report=None, offline=False):
     if report is not None:
         report.write_bytes(proc.stdout)
     if proc.returncode != 0 and not (offline and proc.returncode == 1):
-        failures = [c for c in data.get("checks", []) if not c["ok"] and not c["skipped"]]
-        auth = data.get("auth_prerequisites", {})
+        failures = [c["name"] for c in data.get("checks", []) if not c["ok"] and not c["skipped"]]
         stop(data.get("error", {}).get("code", "csm_failed"), command=args[:2],
-             checks=failures, auth_hint=auth.get("login_hint") or auth.get("env_var_name"),
+             checks=failures,
              failed=data.get("summary", {}).get("failed_gates", []))
     return data
 
@@ -38,6 +37,13 @@ def approved(check):
     status = check["verification_status"]
     return (status.get("status") == "valid" and status.get("mode") == "live"
             and status.get("ok") and (check["auth_mode"] == "none" or status.get("live_auth_verified")))
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        stop("duplicate_config_key")
+    return obj
 
 
 def main():
@@ -66,18 +72,21 @@ def main():
     repo.mkdir(exist_ok=True)
     if repo.is_symlink() or not repo.is_dir():
         stop("invalid_workspace")
-    opts = ["--workspace", str(repo)]
+    selection_flags = []
     for key in selectors:
         value = getattr(args, key.replace("-", "_"))
         if value is not None:
-            opts.append("--" + key + "=" + value)
+            selection_flags.append("--" + key + "=" + value)
+    opts = ["--workspace", str(repo), *selection_flags]
 
     version = csm("version")
     if (version["plugin_protocol_version"], version["skill_protocol_version"],
         version["storage_schema_version"], version["graph_version"]) != (
             "cepp/v2", "m01.5", 13, "csm-m01.4-v1"):
         stop("incompatible_csm")
-    config = csm("config", "validate")
+    # Global validation would execute unrelated plugins and reject settings
+    # for a new candidate. Validate the selected configuration in its store.
+    config_path = Path(os.getenv("CSM_CONFIG") or version["default_config_path"])
     target = shutil.which(args.cli)
     if not target:
         stop("cli_not_found")
@@ -86,7 +95,7 @@ def main():
     store = work / "plugins"
     if store.resolve() == Path(destination["plugins_dir"]).resolve() or store.is_symlink():
         stop("scratch_store_conflict")
-    info = dict(cli=str(binary), plugin=name, work=str(work))
+    info = dict(cli=str(binary), plugin=name, work=str(work), config_found=config_path.is_file())
 
     def check_capabilities(manifest):
         info["capabilities"] = manifest["capabilities"]
@@ -115,6 +124,28 @@ def main():
             stop("target_mismatch")
         info.update(version=cli["normalized"], sha256=cli["binary_sha256"])
         return ready
+
+    def describe(flags, refresh):
+        inspect = csm("executors", "inspect", name, *flags, *selection_flags,
+                      *(["--refresh-policy"] if refresh else []))
+        description, digest = inspect.get("policy_description"), inspect.get("policy_digest")
+        if (description is not None) != bool(digest):
+            stop("invalid_policy_evidence")
+        return dict(description=description, digest=digest)
+
+    def preview(flags, filename, pending=False):
+        result = csm("run", "--dry-run", "--builder-executor", name, "--task", "Check default policy",
+                     "--workspace-mode", "direct", "--state-dir", str(work / "runs"), *flags, *opts,
+                     report=work / filename, offline=pending)
+        if result.get("mode") != "dry_run":
+            stop("invalid_preview")
+        if result.get("ok"):
+            info["preview"] = "passed"
+            return
+        reason = result.get("error", {}).get("code")
+        if not pending or reason != "executor_unverified_environment":
+            stop(reason or "preview_failed")
+        info["preview"] = "live_verification_required"
 
     installed = {p["name"] for p in destination["plugins"]}
     if args.phase == "discover":
@@ -146,9 +177,14 @@ def main():
     # The scratch store does not know the other installed plugins. Their
     # top-level settings would make an otherwise valid CSM config fail.
     global_config = {}
-    if config["config_found"]:
-        current = json.loads(Path(config["config_path"]).read_bytes())
-        global_config = {k: current[k] for k in ("default_model", "default_effort", "proxy") if k in current}
+    if info["config_found"] or os.getenv("CSM_CONFIG"):
+        current = json.loads(config_path.read_bytes(), object_pairs_hook=unique_object)
+        if not isinstance(current, dict):
+            stop("invalid_config")
+        selected = ("default_model", "default_effort", "proxy", name)
+        if current.keys() - set(selected) - installed - set(version["executors"]):
+            stop("unknown_config_key")
+        global_config = {k: current[k] for k in selected if k in current}
     scratch_config = work / "config.json"
     if args.phase == "stage":
         with scratch_config.open("x") as file:
@@ -156,16 +192,29 @@ def main():
     elif json.loads(scratch_config.read_bytes()) != global_config:
         stop("stage_required_or_selection_changed")
     flags += ["--config", str(scratch_config)]
+    policy = describe(flags, refresh=args.phase in ("stage", "publish"))
     ready = readiness(flags)
+    policy.update(effective=ready["effective"], sandbox_owner=info["sandbox_owner"],
+                  auth_mode=ready["auth_mode"], warnings=ready.get("warnings", []),
+                  summary=package["manifest"]["summary"], capabilities=info["capabilities"])
+    policy_file = work / "policy.json"
+    if args.phase == "stage":
+        with policy_file.open("x") as file:
+            json.dump(policy, file, sort_keys=True)
+    elif json.loads(policy_file.read_bytes()) != policy:
+        stop("stage_required_or_selection_changed")
+    info["policy_digest"] = policy["digest"]
     # Bind the offline decision to this binary, destination and selection.
     # Keep secret values out of state. CSM checks the effective live binding.
     selection = [str(binary), info["sha256"], info["version"], package["manifest_sha256"],
-                 destination["plugins_dir"], opts, global_config, args.isolation, sorted(args.require), version.get("commit")]
+                 destination["plugins_dir"], opts, global_config, policy, args.isolation,
+                 sorted(args.require), version.get("commit")]
     if args.executor_config and not args.executor_config.lstrip().startswith("{"):
         selection.append(hashlib.sha256(Path(args.executor_config.strip()).read_bytes()).hexdigest())
     key = hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
     ticket = work / "offline.sha256"
     if args.phase == "stage":
+        preview(flags, "preview.json", pending=True)
         result = csm("executors", "verify", name, "--mode", "offline", *flags, *opts,
                      report=work / "offline.json", offline=True)
         summary = result["summary"]
@@ -193,8 +242,12 @@ def main():
     if args.phase == "accept":
         return dict(info, state="accepted")
     csm("plugins", "install", "--verified", "--from", str(store / name))
+    published = describe([], refresh=True)
+    if published["digest"] != policy["digest"] or published["description"] != policy["description"]:
+        stop("published_policy_needs_maintenance")
     if not approved(readiness([])):
         stop("published_binding_needs_maintenance")
+    preview([], "published-preview.json")
     return dict(info, state="published")
 
 

@@ -818,6 +818,14 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 	if len(executors.Executors) != 2 || executors.Executors[1].Source != "plugin" || !executors.Executors[1].EntryVerified || executors.Executors[1].Manifest == nil {
 		t.Fatalf("executor list omitted static plugin information: %+v", executors)
 	}
+	var brief struct {
+		Executors   []briefExecutor
+		Diagnostics []pluginhost.Diagnostic `json:"plugin_diagnostics"`
+	}
+	runProcessDiscovery(t, binary, 0, &brief, "executors", "list", "--brief")
+	if len(brief.Executors) != 2 || len(brief.Diagnostics) != 1 || brief.Diagnostics[0].Name != "broken" || brief.Executors[1].Name != installed.Name {
+		t.Fatal("brief discovery lost a valid entry or diagnostic")
+	}
 	var instancesList struct{ Instances []instance.ListItem }
 	runProcessDiscovery(t, binary, 0, &instancesList, "instances", "list", "--instances-dir", instances)
 	if len(instancesList.Instances) != 1 || !instancesList.Instances[0].Valid {

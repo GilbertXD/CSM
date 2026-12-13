@@ -206,6 +206,9 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 			return invalid()
 		}
+		if flagValue[bool](flags, "brief") {
+			return app.listBrief(ctx, stdout, stderr)
+		}
 		cfg, _, err := app.loadRuntimeConfig(flags)
 		if err != nil {
 			return commandError(stdout, stderr, "invalid_config", err.Error())

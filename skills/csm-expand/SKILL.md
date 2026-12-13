@@ -51,6 +51,10 @@ Review any supplied source, package and provenance before executing plugin code,
 python3 "$driver" stage "$name" "$cli" --work "$work" --package "$pkg"
 ```
 
+Write a short task-oriented manifest summary. Use the optional `policy/describe` method to declare fixed models, closed sets and exact model-specific effort constraints. List examples as passthrough only where the adapter forwards the value. Use the same rules during readiness, preflight and execution. Record the version, help or fixture behind each claim. A legacy method-not-found response leaves choices unknown.
+
+Stage uses only the selected plugin settings and global preferences. Review `policy.json` and `preview.json` before paying. The default policy must work with at most a missing live approval. Resolve conflicts with the user’s requirements before proceeding. Keep the same configuration, candidate and selection across all phases. Publication checks the description against the staged evidence and repeats the preview against the destination.
+
 Inspect `offline.json`. `offline_ready` means local checks passed. Unverified runtime gates are expected. Compare the capability list and verified CLI path with the recorded contract. Stop here when the scope is offline, live use lacks authorization, or the cost boundary cannot be honored. Report exactly what remains unverified.
 
 ## 4. Accept once, then publish

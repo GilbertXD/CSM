@@ -7,9 +7,25 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 Current plugin protocol: `cepp/v2`.
 
+## Choose and run
+
+Use `csm executors list --brief` to select a real executor by its task summary. Treat limits and last verification as historical evidence. If a task names the executor, use it directly. Work in a Git repository with a committed HEAD. A standard run creates a separate worktree. Deliver the branch, verified commit and diff. The source checkout stays unchanged.
+
+```sh
+csm run --builder-executor "$name" --workspace "$PWD" --task "$task" \
+  --verifier-mode command --verify-cmd "$check" \
+  --max-env-retries 0 --max-protocol-retries 0 --max-rework 0 --max-replans 0
+```
+
+Use a trusted check appropriate to the task. For a single paid attempt keep the four limits above, even on worktrees. One attempt may involve several provider requests. Never repeat an uncertain dispatch. Use `--planner-mode external` when you are the Planner, and follow the interrupt instructions below. Keep CLI-locked verification commands out of your plan unless adding distinct checks. For exit 10, read the interrupt before acting.
+
+Leave model and effort unspecified unless requested. Use `--builder-model` and `--builder-effort` for exact overrides. Read `effective` and `warnings` on the initial response, including a Planner pause. A fixed model can be supplied by the adapter. Unsupported global effort can be omitted with a warning. Never clear an explicit request to work around a rejection.
+
+For diagnosis, add `--dry-run` to the run or use `csm executors inspect <name>`. Read `blocker`, `deferred_checks`, and `unchecked`. Check an instance with `csm instances check <name>`. Both check commands accept unprefixed policy options. Refresh a stale binding locally with `csm executors inspect <name> --refresh-policy` or `csm instances inspect <name> --refresh-policy` for the matching selection. These commands require no model calls. A local refresh cannot authorize paid execution.
+
 ## Verify the installed CLI
 
-Run `csm version` first. This skill expects `skill_protocol_version: "m01.5"`, storage schema `13`, and graph `csm-m01.4-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+For installation checks, run `csm version`. This skill expects `skill_protocol_version: "m01.5"`, storage schema `13`, and graph `csm-m01.4-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
 - The simulated `fake` is the sole built-in executor. Use `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
@@ -98,7 +114,7 @@ Set `--max-env-retries` and `--max-protocol-retries` independently. Worktree mod
 
 The step directory contains a private `failed.patch` (up to 4 MiB) and `failed-attempt.json` with `patch_sha256` and status `complete`, `truncated`, `empty`, or `capture_failed`. A capture failure prevents automatic rollback. Patch bytes stay out of prompts and Eino checkpoints. Terminal failures preserve dirty worktrees. Git rollback excludes ignored files, external host files, MCP side effects, and `SessionDataDir` state.
 
-On a provider limit, retain the run ID, interrupt ID, state directory and any reported reset time. Do not retry in a loop, upgrade the pinned plugin, re-run live verification or assume a guessed reset time is confirmation. Resume the existing run once the limit clears. A failed local prerequisite check preserves the interrupt so it can be retried after credentials are available.
+On a provider limit, retain the run ID, interrupt ID, state directory and any reported reset time. Do not retry in a loop, upgrade the pinned plugin, re-run live verification or assume a guessed reset time is confirmation. With retry authorization and a trustworthy reset signal, reread status and resume once only if the same interrupt is pending. Otherwise keep it paused. A failed local prerequisite check preserves the interrupt so it can be retried after credentials are available.
 
 A `paused_limit` result has exit 10 and an interrupt ID. Worktree mode captures evidence and rolls back before pausing. Resume with `csm resume --run-id <id> --interrupt-id <id> --resume-build` after the limit clears, or use `--abort`. Usage-limit resume and post-crash Builder re-execution start a new session. Direct mode can pause without Git rollback. Normal verification repair keeps its explicit session policy.
 
