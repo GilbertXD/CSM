@@ -163,7 +163,7 @@ func ValidateCommandSpec(spec CommandSpec) error {
 	switch spec.Kind {
 	case KindTest, KindLint, KindBuild, KindCustom:
 	default:
-		return fmt.Errorf("verification command %s has an invalid kind", spec.ID)
+		return fmt.Errorf("verification command %s has an invalid kind. Choose test, lint, build or custom", spec.ID)
 	}
 	if spec.Source != "" && spec.Source != SourceCLI && spec.Source != SourcePlan {
 		return fmt.Errorf("verification command %s has an invalid source", spec.ID)

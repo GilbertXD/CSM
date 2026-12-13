@@ -17,6 +17,10 @@ csm run --builder-executor "$name" --workspace "$PWD" --task "$task" \
   --max-env-retries 0 --max-protocol-retries 0 --max-rework 0 --max-replans 0
 ```
 
+Pass one complete command string per `--verify-cmd`, e.g. `--verify-cmd "grep -Fxq 'Ready for review' CHANGELOG.md"`. Repeat the flag for independent checks. For arguments with shell metacharacters use **instead** `--verify-spec '{"id":"content","kind":"custom","argv":["grep","-Fq","A & B","CHANGELOG.md"]}'`. In worktree verification, **HEAD already contains the change**. Capture the original commit or bytes before launch if comparing against the base. Keep plans and temporary files outside the source checkout.
+
+Use `--dry-run` to validate complex arguments before launch. A local argument rejection with no run, steps or dispatch can be corrected. An external Planner pause precedes the first Builder attempt. When an executor is required, never substitute a host edit or commit. If blocked, preserve the evidence and report the blocker.
+
 Use a trusted check appropriate to the task. For a single paid attempt keep the four limits above, even on worktrees. One attempt may involve several provider requests. Never repeat an uncertain dispatch. Use `--planner-mode external` when you are the Planner, and follow the interrupt instructions below. Keep CLI-locked verification commands out of your plan unless adding distinct checks. For exit 10, read the interrupt before acting.
 
 Leave model and effort unspecified unless requested. Use `--builder-model` and `--builder-effort` for exact overrides. Read `effective` and `warnings` on the initial response, including a Planner pause. A fixed model can be supplied by the adapter. Unsupported global effort can be omitted with a warning. Never clear an explicit request to work around a rejection.
@@ -44,7 +48,7 @@ Non-simulated plugins must declare at least one `VerifiedVersions` SemVer for in
 
 Use `csm instances list` and `csm instances inspect <name>` to select an existing configuration. Use `csm instances check <name> --workspace <directory> --preflight=false` for offline readiness. For a new instance, use `csm instances create --name <name> --executor <type>` with the requested settings. Policy flags are `--model`, `--effort`, `--idle-timeout`, `--sandbox-mode`, `--approval-mode`, `--network-access`, `--session-action`, `--require-native-sandbox`, and `--require-network-isolation`. Instance definitions default to `~/.csm/instances/<name>/`. Use `--instances-dir` when a different root is requested. The current instance schema is `3`. Schema `1` and `2` definitions are listed as invalid and rejected on inspection and use.
 
-Use `csm config init` to create a global defaults file when needed. It refuses to overwrite an existing file. Use `default_model` and `default_effort` in `config.json`. The loader rejects `builder_model` and `builder_effort`. Apply Builder-specific overrides with `csm run --builder-model` and `--builder-effort`. Resume uses the pinned run settings and accepts `--builder-session-action` for the invocation.
+Use `csm config init` to create a global defaults file when needed. It refuses to overwrite an existing file. Use `default_model` and `default_effort` in `config.json`. The loader rejects `builder_model` and `builder_effort`. Keep `model` and `effort` out of executor configuration objects. Apply Builder-specific overrides with `csm run --builder-model` and `--builder-effort`. Resume uses the pinned run settings and accepts `--builder-session-action` for the invocation.
 
 When CLI-to-model API transport needs a proxy, use the top-level `proxy` object in `~/.csm/config.json`. Set the applicable `proxy.http_proxy`, `proxy.https_proxy`, `proxy.all_proxy`, and `proxy.no_proxy` values, then run `csm config validate`. Proxy URLs must be credential-free. Tool network restrictions still apply.
 
@@ -76,7 +80,7 @@ Executors and instances are role-independent. An adapter can request a response 
 
 ## Select verification commands
 
-Use `--verifier-mode command` when the workflow should verify code with trusted local commands. Supply repeatable `--verify-cmd 'go test ./...'` flags or `--verify-spec checks.json` with a JSON command object or array. Each command has `id`, `kind`, and `argv`, with optional `workdir`, `timeout_ms`, `allow_skip`, and `env`. Set `--verify-timeout` for the default per-command timeout. Commands execute directly through argv. Shell entrypoints, shell operators in command shorthand, unsafe Go flags, and credential environment variables are rejected.
+Use `--verifier-mode command` when the workflow should verify code with trusted local commands. Supply repeatable `--verify-cmd 'go test ./...'` flags or `--verify-spec checks.json` with a JSON command object or array. Each command has `id`, `kind` (test, lint, build or custom), and `argv` (a string array), with optional `workdir`, `timeout_ms`, `allow_skip`, and `env`. Set `--verify-timeout` for the default per-command timeout. Commands execute directly through argv. Shell entrypoints, shell operators in command shorthand, unsafe Go flags, and credential environment variables are rejected.
 
 An external Planner can add `verification_commands` to the plan. Use distinct IDs and keep the entire CLI-locked set on every replan. Never derive verification commands or evidence from Builder `commands_run`. Direct Go tests receive `-json` and `-count=1` after any leading workspace-contained `-C` or `--C`. The report includes the original and effective argv, test counts, and changed test files. A reported skip or zero overall Go tests triggers repair unless the command explicitly sets `allow_skip: true`. A package with no tests can coexist with packages that run tests. Anti-Skip observes reported behavior and cannot establish test coverage.
 
@@ -87,7 +91,7 @@ Command failure, command timeout, disallowed skip, and zero tests can trigger Ve
 ## Respond to a pause
 
 1. Read `interrupt` in the latest JSON result or `runs inspect` response. Use `interrupt.interrupt_id` from that pause and keep the run ID separate.
-2. For `plan_required`, read the `planner_input`, including any previous plan and feedback. Produce a plan JSON object with a non-blank `summary`, at least one non-blank entry in `steps`, and any `acceptance_criteria`. Submit it with `csm resume --run-id <id> --interrupt-id <id> --plan-file plan.json`.
+2. For `plan_required`, read the `planner_input`, including any previous plan and feedback. Produce a plan JSON object with a non-blank `summary`, at least one non-blank entry in `steps`, and any `acceptance_criteria`. Write the plan outside the checkout and submit it with `csm resume --run-id <id> --interrupt-id <id> --plan-file "$plan_path"`.
 3. For `review_required`, read the `reviewer_input` and independent workspace evidence. For a managed worktree, use the saved `code_checkpoint` and `csm runs diff --run-id <id>` to inspect changes. Submit `--review-file review.json` with `decision`, `summary`, and optional `feedback`. You can also pass `--decision`, `--summary`, and `--feedback` to `resume`. Use `approve` to finish, `revise` to rework the current plan, or `replan` to request a new plan.
 4. Follow each new pause with its own interrupt ID. For a rejected response, re-read the pause before retrying. Use a dedicated `resume --abort` invocation with the run and interrupt IDs when asked to abort.
 
