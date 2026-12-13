@@ -75,7 +75,7 @@ def main():
     version = csm("version")
     if (version["plugin_protocol_version"], version["skill_protocol_version"],
         version["storage_schema_version"], version["graph_version"]) != (
-            "cepp/v2", "m01.4", 12, "csm-m01.4-v1"):
+            "cepp/v2", "m01.5", 13, "csm-m01.4-v1"):
         stop("incompatible_csm")
     config = csm("config", "validate")
     target = shutil.which(args.cli)

@@ -88,7 +88,7 @@ func TestUsabilityInputs(t *testing.T) {
 		if i == 1 {
 			model, effort = "", ""
 		}
-		if v.Model != model || v.Effort != effort || obs.preflight[i].Model != model || (v.Env["HTTPS_PROXY"] != "") != (i != 2) {
+		if v.Model != model || v.Effort != effort || obs.preflight[i].Model != model || v.Env["HTTPS_PROXY"] != "http://127.0.0.1:7897" {
 			t.Fatalf("invocation %d: %+v", i, v)
 		}
 	}

@@ -210,8 +210,8 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 12 ||
-		version.GraphVersion != "csm-m01.4-v1" || version.SkillProtocolVersion != "m01.4" ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 13 ||
+		version.GraphVersion != "csm-m01.4-v1" || version.SkillProtocolVersion != "m01.5" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
 		version.DefaultInstancesDir != filepath.Join(home, ".csm", "instances") ||
@@ -1084,8 +1084,8 @@ func TestCleanCoreProductionBinary(t *testing.T) {
 		Executors            []string `json:"executors"`
 	}
 	runProcessDiscovery(t, binary, 0, &version, "version")
-	if version.StorageSchemaVersion != 12 || version.GraphVersion != "csm-m01.4-v1" ||
-		version.SkillProtocolVersion != "m01.4" || !slices.Equal(version.Executors, []string{"fake"}) {
+	if version.StorageSchemaVersion != 13 || version.GraphVersion != "csm-m01.4-v1" ||
+		version.SkillProtocolVersion != "m01.5" || !slices.Equal(version.Executors, []string{"fake"}) {
 		t.Fatalf("unexpected production version: %+v", version)
 	}
 	var listed struct {
@@ -1396,12 +1396,12 @@ func TestCrossProcessP2(t *testing.T) {
 			{"trace", "trace.jsonl", "", "tampered", "trace.jsonl SHA-256"},
 			{"storage schema", "run.json", currentSchema, nextSchema, "storage schema version"},
 			{"graph version", "run.json", `"graph_version": "csm-m01.4-v1"`, `"graph_version": "other-graph"`, "graph version"},
-			{"P2 storage schema", "run.json", currentSchema, `"storage_schema_version": 1`, "storage schema version 1 (expected 12)"},
-			{"P3 storage schema", "run.json", currentSchema, `"storage_schema_version": 2`, "storage schema version 2 (expected 12)"},
-			{"P4 storage schema", "run.json", currentSchema, `"storage_schema_version": 3`, "storage schema version 3 (expected 12)"},
-			{"P5 storage schema", "run.json", currentSchema, `"storage_schema_version": 4`, "storage schema version 4 (expected 12)"},
-			{"P6.5 storage schema", "run.json", currentSchema, `"storage_schema_version": 5`, "storage schema version 5 (expected 12)"},
-			{"M01.2 storage schema", "run.json", currentSchema, `"storage_schema_version": 10`, "storage schema version 10 (expected 12)"},
+			{"P2 storage schema", "run.json", currentSchema, `"storage_schema_version": 1`, "storage schema version 1 (expected 12 or 13)"},
+			{"P3 storage schema", "run.json", currentSchema, `"storage_schema_version": 2`, "storage schema version 2 (expected 12 or 13)"},
+			{"P4 storage schema", "run.json", currentSchema, `"storage_schema_version": 3`, "storage schema version 3 (expected 12 or 13)"},
+			{"P5 storage schema", "run.json", currentSchema, `"storage_schema_version": 4`, "storage schema version 4 (expected 12 or 13)"},
+			{"P6.5 storage schema", "run.json", currentSchema, `"storage_schema_version": 5`, "storage schema version 5 (expected 12 or 13)"},
+			{"M01.2 storage schema", "run.json", currentSchema, `"storage_schema_version": 10`, "storage schema version 10 (expected 12 or 13)"},
 			{"P3 graph version", "run.json", `"graph_version": "csm-m01.4-v1"`, `"graph_version": "csm-p3-v1"`, `graph version "csm-p3-v1" (expected "csm-m01.4-v1")`},
 			{"P2 graph version", "run.json", `"graph_version": "csm-m01.4-v1"`, `"graph_version": "csm-p2-v1"`, `graph version "csm-p2-v1" (expected "csm-m01.4-v1")`},
 		} {
@@ -1926,7 +1926,7 @@ func TestCrossProcessP3(t *testing.T) {
 		}
 		if bytes.Contains(metadataBytes, []byte(secret)) || bytes.Contains(metadataBytes, []byte("CSM_FAKE_TEST_TOKEN")) ||
 			metadata.NextStepSeq != 4 || metadata.LastStepID != "step-003-fake" || !bytes.Contains(metadata.BuilderConfig, []byte(`"credential_redaction"`)) ||
-			metadata.StorageSchemaVersion != 12 || metadata.GraphVersion != "csm-m01.4-v1" {
+			metadata.StorageSchemaVersion != 13 || metadata.GraphVersion != "csm-m01.4-v1" {
 			t.Fatal("run metadata leaked the runtime environment or lost P3 fields")
 		}
 	})
@@ -2313,7 +2313,7 @@ func TestCrossProcessP4(t *testing.T) {
 			}
 			var meta storage.RunMetadata
 			data = readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json"))
-			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 12 || meta.GraphVersion != "csm-m01.4-v1" ||
+			if err := json.Unmarshal(data, &meta); err != nil || meta.StorageSchemaVersion != 13 || meta.GraphVersion != "csm-m01.4-v1" ||
 				bytes.Contains(data, []byte("csm-p4-offline-api-key")) || bytes.Contains(data, []byte("csm-p4-desktop-auth-fixture")) {
 				t.Fatal("invalid persisted Stub metadata or leaked credentials")
 			}
@@ -3374,7 +3374,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	for _, id := range []string{"healthy-a", "healthy-b", "active", "crashed", "pending"} {
 		item := items[id]
-		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 12 || item.GraphVersion != "csm-m01.4-v1" {
+		if !item.Compatible || !item.Readable || item.Error != "" || item.StorageSchemaVersion != 13 || item.GraphVersion != "csm-m01.4-v1" {
 			t.Errorf("healthy item %s: %+v", id, item)
 		}
 	}
@@ -3440,7 +3440,7 @@ func assertLegacyRunRejected(t *testing.T, run processRun, interruptID string, s
 			runProcessDiscovery(t, run.binary, 1, &failure, args...)
 		}
 		if failure.Error == nil || failure.Error.Code != "invalid_run_state" ||
-			!strings.Contains(failure.Error.Message, fmt.Sprintf("storage schema version %d (expected 12)", schema)) {
+			!strings.Contains(failure.Error.Message, fmt.Sprintf("storage schema version %d (expected 12 or 13)", schema)) {
 			t.Fatalf("csm %v returned %+v", args, failure.Error)
 		}
 	}
@@ -5864,8 +5864,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 	t.Run("pre-allocation crash restores the original pause", func(t *testing.T) {
 		run := newProcessRun(t, binary)
 		repo, _ := initWorktreeFixtureRepo(t)
-		pause := run.pauseAtPlanner(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree",
-			"--builder-session-action=continue")
+		pause := run.pauseAtPlanner(t, "--builder-executor=fake", "--workspace", repo, "--workspace-mode=worktree")
 		before := run.files(t)
 		ready := filepath.Join(t.TempDir(), "marked-running")
 		helper, err := os.Executable()
@@ -5896,7 +5895,7 @@ func TestCrossProcessP7cCrashRecovery(t *testing.T) {
 			status.Trace.Events[len(status.Trace.Events)-1].Type != workflow.TraceCrashRecovered {
 			t.Fatalf("unexpected restored pause: %+v", status)
 		}
-		done, code := run.resume(t, pause.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+		done, code := run.resume(t, pause.Interrupt.InterruptID, "--plan-json", externalPlanJSON, "--builder-session-action=continue")
 		assertProcessTerminal(t, done, code, 0, workflow.StatusCompleted)
 		if done.State.BuilderSession == nil || done.State.BuilderSession.Action != workflow.SessionActionNew {
 			t.Fatalf("recovered Builder did not start a new session: %+v", done.State)

@@ -364,9 +364,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err != nil {
 		return app.cliFailure(req, "invalid_request", err, stderr)
 	}
-	if proxyEnv := runtimeCfg.proxyEnv(); ex != nil && len(proxyEnv) != 0 {
-		ex = proxyExecutor{Executor: ex, env: proxyEnv}
-	}
+	ex = withTransport(ex, runtimeCfg.Proxy)
 	config, err := mockConfig(flagValue[string](flags, "mock-scenario"), flagValue[string](flags, "mock-config"))
 	if err != nil {
 		return app.cliFailure(req, "invalid_mock_config", err, stderr)
@@ -450,6 +448,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		meta.BuilderCLIVersion = req.BuilderCLIVersion.Clone()
 		meta.BuilderPlugin = req.BuilderPlugin
 		meta.BuilderEnvironment = req.BuilderEnvironment
+		meta.BuilderTransport = runtimeCfg.Proxy
 		components.Builder = app.executorBuilder(req, ex, store, false)
 		if components.CodeManager == nil {
 			components.FailedBuildHandler = directFailedBuildHandler{store, req.RunID}
@@ -588,33 +587,44 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 	}
 	nonBuilder := payload.Abort || (meta.PendingInterrupt.Kind == workflow.InterruptReviewRequired &&
 		payload.ReviewOutput != nil && payload.ReviewOutput.Decision == workflow.ReviewDecisionApprove)
+	builderResume := req.RoleModes.Builder == workflow.RoleModeExecutor && !nonBuilder
+	confirmed, err := confirmTransport(flags, builderResume && meta.StorageSchemaVersion == storage.LegacyStorageSchemaVersion, app.realBuilder(req))
+	if err != nil {
+		return failure(executorErrorCode(err, "invalid_arguments"), err)
+	}
 	var ex executor.Executor
-	if req.RoleModes.Builder == workflow.RoleModeExecutor && (!nonBuilder || !req.BuilderPlugin.IsZero()) {
+	if builderResume {
+		if flagWasSet(flags, "builder-session-action") {
+			req.BuilderPolicy.SessionAction = sessionAction
+		}
 		if err := app.verifyBuilderVersion(ctx, req); err != nil {
 			return failure(executorErrorCode(err, "executor_version_probe_failed"), err)
 		}
-	}
-	if req.RoleModes.Builder == workflow.RoleModeExecutor && !nonBuilder {
 		if err := app.verifyBuilderEnvironment(ctx, req); err != nil {
 			return failure(executorErrorCode(err, "executor_unverified_environment"), err)
 		}
-		if meta.Status == workflow.StatusPausedLimit && !req.BuilderPlugin.IsZero() {
-			reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
-			if err != nil {
-				return failure("unknown_executor", err)
-			}
-			local := reg.Check(ctx, registry.CheckRequest{
-				Config: req.BuilderConfig, Auth: req.BuilderAuth, Workspace: req.Workspace,
-				Policy: executionPolicy(req.BuilderPolicy), Resources: managedResources(req.BuilderResources), Preflight: new(false),
-			})
-			if !local.OK || !local.AuthPrerequisites.LocalPrerequisitesMet {
-				return failure("executor_not_ready", errors.New("local CLI or authentication unavailable; usage-limit checkpoint preserved"))
-			}
+		reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
+		if err != nil {
+			return failure("unknown_executor", err)
+		}
+		dir, err := store.RunDir(req.RunID)
+		if err != nil {
+			return failure("invalid_run_state", err)
+		}
+		if err := store.ValidateResumeAllocation(meta); err != nil {
+			return failure("invalid_run_state", err)
+		}
+		if err := checkResumeBuilder(ctx, reg, req, meta, dir); err != nil {
+			return failure(executorErrorCode(err, "executor_not_ready"), err)
 		}
 		ex, err = app.selectedBuilder(req)
 		if err != nil {
 			return failure("invalid_run_state", err)
 		}
+		if confirmed != nil {
+			meta.StorageSchemaVersion, meta.BuilderTransport = storage.StorageSchemaVersion, confirmed
+		}
+		ex = withTransport(ex, meta.BuilderTransport)
 	}
 	components, cursors, err := mockagent.NewComponentsWithCursors(meta.MockConfig, meta.MockCursors)
 	if err != nil {
@@ -628,9 +638,6 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		components.Verifier = commandVerifier(req, store, codeManager)
 	}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
-		if flagWasSet(flags, "builder-session-action") {
-			req.BuilderPolicy.SessionAction = sessionAction
-		}
 		// Approve and abort use a non-executable adapter to preserve the
 		// executor's simulation metadata without constructing the executor.
 		components.Builder = app.executorBuilder(req, ex, store, flagWasSet(flags, "builder-session-action"))
@@ -642,7 +649,10 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 	if err := app.clearRunAuth(store, meta); err != nil {
 		return failure("auth_cleanup", err)
 	}
-	if err := store.MarkRunning(req.RunID); err != nil {
+	if err := ctx.Err(); err != nil {
+		return failure("invalid_resume", err)
+	}
+	if err := store.MarkRunningWithTransport(req.RunID, confirmed); err != nil {
 		return failure(executorErrorCode(err, "storage_error"), err)
 	}
 

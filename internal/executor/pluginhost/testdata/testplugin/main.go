@@ -91,9 +91,13 @@ type params struct {
 		MCPFile    string `json:"mcp_file"`
 		MCPEnabled bool   `json:"mcp_enabled"`
 	} `json:"resources"`
-	Workspace string            `json:"workspace"`
-	Prompt    string            `json:"prompt"`
-	Schema    json.RawMessage   `json:"output_schema"`
+	Workspace string          `json:"workspace"`
+	Prompt    string          `json:"prompt"`
+	Schema    json.RawMessage `json:"output_schema"`
+	Policy    struct {
+		Model  string `json:"model"`
+		Effort string `json:"effort"`
+	} `json:"policy"`
 	LaunchEnv map[string]string `json:"launch_env"`
 }
 
@@ -301,6 +305,17 @@ func execute(reader *bufio.Scanner, id int64, p params) {
 	case "event_flood":
 		for i := 0; i < 6000; i++ {
 			event("progress", true, "fixture progress")
+		}
+	case "transport_pause_twice":
+		if p.LaunchEnv["HTTPS_PROXY"] != "http://127.0.0.1:11223" || p.LaunchEnv["https_proxy"] != p.LaunchEnv["HTTPS_PROXY"] ||
+			p.LaunchEnv["no_proxy"] != "localhost" || p.LaunchEnv["ALL_PROXY"] != "" ||
+			p.Policy.Model != "baseline" || p.Policy.Effort != "high" || p.Session.Action != "new" {
+			writeFailure(id, reply, "failed", "env_error", "pinned launch conditions changed", false)
+			return
+		}
+		if env := filepath.Base(p.Dirs.Session); env == "env-001" || env == "env-002" {
+			writeFailure(id, reply, "paused_limit", "paused_limit", "fixture usage limit", false)
+			return
 		}
 	case "worktree_edit":
 		const file = "fixture-result.txt"

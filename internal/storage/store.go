@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	StorageSchemaVersion = 12
-	metadataFile         = "run.json"
-	traceFile            = "trace.jsonl"
-	checkpointFile       = "checkpoint.bin"
+	StorageSchemaVersion       = 13
+	LegacyStorageSchemaVersion = 12
+	metadataFile               = "run.json"
+	traceFile                  = "trace.jsonl"
+	checkpointFile             = "checkpoint.bin"
 )
 
 var ErrRunExists = errors.New("run already exists")
@@ -104,6 +105,7 @@ type RunMetadata struct {
 	BuilderEnvironment    workflow.EnvironmentVerification `json:"builder_environment,omitzero"`
 	BuilderAuth           workflow.AuthSelector            `json:"builder_auth,omitzero"`
 	BuilderResources      workflow.ResourceSnapshot        `json:"builder_resources,omitzero"`
+	BuilderTransport      *executor.ProxyConfig            `json:"builder_transport,omitempty"`
 	BuilderSnapshotSHA256 string                           `json:"builder_snapshot_sha256,omitempty"`
 	NextSessionEnvSeq     int                              `json:"next_session_env_seq,omitempty"`
 	NextStepSeq           int                              `json:"next_step_seq,omitempty"`
@@ -192,6 +194,12 @@ func (s *Store) LockRun(runID string) (*RunLock, error) {
 // Commit publishes a snapshot while the caller holds the run lock. The
 // checkpoint, when present, has already been written by BlobStore.Set.
 func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
+	if run.StorageSchemaVersion == 0 {
+		run.StorageSchemaVersion = StorageSchemaVersion
+		if run.RoleModes.Builder == workflow.RoleModeExecutor && run.BuilderTransport == nil {
+			run.BuilderTransport = &executor.ProxyConfig{}
+		}
+	}
 	fingerprint, err := builderSnapshotDigest(run)
 	if err != nil {
 		return err
@@ -287,7 +295,6 @@ func (s *Store) Commit(run RunMetadata, trace workflow.ExecutionTrace) error {
 	if err := writeAtomic(dir, traceFile, traceData.Bytes()); err != nil {
 		return fmt.Errorf("write trace.jsonl: %w", err)
 	}
-	run.StorageSchemaVersion = StorageSchemaVersion
 	run.GraphVersion = s.graphVersion
 	run.CompletedSteps = completedSteps
 	run.CheckpointSHA256 = ""
@@ -398,9 +405,31 @@ func (s *Store) ValidateForResume(runID, expectedGraphVersion string) (RunSnapsh
 	return snapshot, nil
 }
 
+// ValidateResumeAllocation rejects leftover allocations before the engine
+// consumes a Builder interrupt. Reuse the crash-recovery cursor checks.
+func (s *Store) ValidateResumeAllocation(run RunMetadata) error {
+	dir, err := s.existingRunPath(run.RunID)
+	if err != nil {
+		return err
+	}
+	if entry, err := postBoundarySessionEnv(dir, run, run.NextSessionEnvSeq); err != nil || entry != "" {
+		return errors.New("session directories do not match the saved allocation cursor")
+	}
+	if extra, _, err := s.HasPostBoundaryArtifacts(run.RunID, run.NextStepSeq, run.NextVerifySeq); err != nil || extra {
+		return errors.New("artifact directories do not match the saved allocation cursors")
+	}
+	return nil
+}
+
 // MarkRunning publishes the resume transition before graph execution. The
 // caller must first validate the snapshot and payload under the held run lock.
 func (s *Store) MarkRunning(runID string) error {
+	return s.MarkRunningWithTransport(runID, nil)
+}
+
+// MarkRunningWithTransport upgrades a schema 12 executor pause only when
+// explicitly confirmed. The upgrade and the crash boundary share one rename.
+func (s *Store) MarkRunningWithTransport(runID string, confirmed *executor.ProxyConfig) error {
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	dir, err := s.existingRunPath(runID)
@@ -419,6 +448,16 @@ func (s *Store) MarkRunning(runID string) error {
 	}
 	if _, err := loadRunCodeCheckpoints(dir, run); err != nil {
 		return err
+	}
+	if confirmed != nil {
+		if run.StorageSchemaVersion != LegacyStorageSchemaVersion || run.RoleModes.Builder != workflow.RoleModeExecutor {
+			return errors.New("transport confirmation requires a legacy executor pause")
+		}
+		run.StorageSchemaVersion, run.BuilderTransport = StorageSchemaVersion, confirmed
+		run.BuilderSnapshotSHA256, err = builderSnapshotDigest(run)
+		if err != nil {
+			return err
+		}
 	}
 	if err := flushRecoveryTrace(dir, &run); err != nil {
 		return err
@@ -793,15 +832,26 @@ func readMetadata(dir string) (RunMetadata, error) {
 		return RunMetadata{}, errors.New("run.json must contain a JSON object")
 	}
 	var run RunMetadata
-	if err := json.Unmarshal(data, &run); err != nil {
+	var raw struct {
+		*RunMetadata
+		Transport json.RawMessage `json:"builder_transport"`
+	}
+	raw.RunMetadata = &run
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return run, fmt.Errorf("parse run.json: %w", err)
+	}
+	if len(raw.Transport) != 0 {
+		run.BuilderTransport = &executor.ProxyConfig{}
+		if err := registry.DecodeConfig(raw.Transport, run.BuilderTransport); err != nil {
+			return run, errors.New("invalid builder transport in run.json")
+		}
 	}
 	return run, nil
 }
 
 func validateMetadataVersion(run RunMetadata, graphVersion string) error {
-	if run.StorageSchemaVersion != StorageSchemaVersion {
-		return fmt.Errorf("incompatible storage schema version %d (expected %d)", run.StorageSchemaVersion, StorageSchemaVersion)
+	if run.StorageSchemaVersion != StorageSchemaVersion && run.StorageSchemaVersion != LegacyStorageSchemaVersion {
+		return fmt.Errorf("incompatible storage schema version %d (expected 12 or %d)", run.StorageSchemaVersion, StorageSchemaVersion)
 	}
 	if graphVersion == "" || run.GraphVersion != graphVersion {
 		return fmt.Errorf("incompatible graph version %q (expected %q)", run.GraphVersion, graphVersion)
@@ -864,6 +914,9 @@ func validateSessionMetadata(run RunMetadata) error {
 }
 
 func builderSnapshotDigest(run RunMetadata) (string, error) {
+	if err := validateTransport(run); err != nil {
+		return "", err
+	}
 	if err := run.RoleModes.Validate(); err != nil {
 		return "", err
 	}
@@ -937,10 +990,11 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 		CLIVersion     workflow.CLIVersionSnapshot      `json:",omitzero"`
 		Plugin         workflow.PluginSnapshot          `json:",omitzero"`
 		Environment    workflow.EnvironmentVerification `json:",omitzero"`
+		Transport      *executor.ProxyConfig            `json:",omitempty"` // absent in schema 12
 	}{
 		Verifier: run.RoleModes.WithDefaults().Verifier, VerifierConfig: run.VerifierConfig,
 		Selection: run.ExecutorSelection, Workspace: run.Workspace, WorkspaceSpec: run.WorkspaceSpec, Policy: run.BuilderPolicy,
-		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion, Plugin: run.BuilderPlugin, Environment: run.BuilderEnvironment,
+		Config: run.BuilderConfig, Auth: run.BuilderAuth, Resources: run.BuilderResources, CLIVersion: run.BuilderCLIVersion, Plugin: run.BuilderPlugin, Environment: run.BuilderEnvironment, Transport: run.BuilderTransport,
 	})
 	if err != nil {
 		return "", err

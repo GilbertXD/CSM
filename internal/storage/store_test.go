@@ -272,20 +272,21 @@ func TestSnapshotRejectsCorruption(t *testing.T) {
 		{"missing trace", removeFile(traceFile), "read trace.jsonl"},
 		{"invalid metadata", replaceFile(metadataFile, []byte("{")), "parse run.json"},
 		{"schema version", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion++ }), "storage schema version"},
-		{"previous schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 11 }), "storage schema version 11 (expected 12)"},
+		{"previous schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 11 }), "storage schema version 11 (expected 12 or 13)"},
 		{"previous graph", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-m01.3-v1" }), "graph version"},
-		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 12)"},
+		{"P2 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 1 }), "storage schema version 1 (expected 12 or 13)"},
 		{"invalid auth selector", changeMetadata(func(run *RunMetadata) {
 			run.RoleModes.Builder = workflow.RoleModeExecutor
 			run.ExecutorSelection.Builder = "stub"
 			run.BuilderConfig = json.RawMessage(`{}`)
+			run.BuilderTransport = &executor.ProxyConfig{}
 			run.BuilderAuth.EnvVar = "AUTH=synthetic-credential"
 		}), "authentication environment variable"},
 		{"graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "other" }), "graph version"},
-		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 12)"},
-		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 12)"},
-		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 12)"},
-		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 12)"},
+		{"P3 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 2 }), "storage schema version 2 (expected 12 or 13)"},
+		{"P4 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 3 }), "storage schema version 3 (expected 12 or 13)"},
+		{"P5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 4 }), "storage schema version 4 (expected 12 or 13)"},
+		{"P6.5 storage schema", changeMetadata(func(run *RunMetadata) { run.StorageSchemaVersion = 5 }), "storage schema version 5 (expected 12 or 13)"},
 		{"P5 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p5-v1" }), `graph version "csm-p5-v1" (expected "csm-m01.4-v1")`},
 		{"P4 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p4-v1" }), `graph version "csm-p4-v1" (expected "csm-m01.4-v1")`},
 		{"P3 graph version", changeMetadata(func(run *RunMetadata) { run.GraphVersion = "csm-p3-v1" }), `graph version "csm-p3-v1" (expected "csm-m01.4-v1")`},
@@ -380,7 +381,7 @@ func TestLegacyStorageSchemasRemainVisible(t *testing.T) {
 				t.Fatalf("legacy run listing = %+v, %v", list, err)
 			}
 			item := list.Runs[0]
-			want := fmt.Sprintf("incompatible storage schema version %d (expected 12)", version)
+			want := fmt.Sprintf("incompatible storage schema version %d (expected 12 or 13)", version)
 			if item.RunID != testRunID || item.Compatible || !item.Readable || item.StorageSchemaVersion != version ||
 				item.GraphVersion != graph || !strings.Contains(item.Error, want) {
 				t.Fatalf("legacy list entry = %+v", item)
@@ -414,7 +415,7 @@ func TestCodeCheckpointPublicationPreservesWorkflowState(t *testing.T) {
 		t.Fatal(err)
 	}
 	paused, err := store.ValidateForResume(testRunID, testGraphVersion)
-	if err != nil || paused.Metadata.StorageSchemaVersion != 12 || paused.CodeCheckpoints == nil ||
+	if err != nil || paused.Metadata.StorageSchemaVersion != 13 || paused.CodeCheckpoints == nil ||
 		paused.CodeCheckpoints.LastActiveCheckpoint() != nil {
 		t.Fatalf("base code checkpoint snapshot = %+v, %v", paused, err)
 	}
@@ -1277,7 +1278,7 @@ func TestVerificationReportAndConfigIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, err := store.LoadStatus(testRunID)
-	if err != nil || snapshot.Metadata.StorageSchemaVersion != 12 || snapshot.Metadata.NextVerifySeq != 2 ||
+	if err != nil || snapshot.Metadata.StorageSchemaVersion != 13 || snapshot.Metadata.NextVerifySeq != 2 ||
 		snapshot.Metadata.LastVerification == nil || *snapshot.Metadata.LastVerification != ref {
 		t.Fatalf("verification state %+v: %v", snapshot.Metadata, err)
 	}

@@ -62,6 +62,7 @@ type statusResult struct {
 	CodeCheckpoint    *workflow.CodeCheckpoint        `json:"code_checkpoint,omitempty"`
 	Delivery          *workflow.DeliverySummary       `json:"delivery,omitempty"`
 	WorktreeCleanedAt time.Time                       `json:"worktree_cleaned_at,omitzero"`
+	BuilderTransport  *transportStatus                `json:"builder_transport,omitempty"`
 	BuilderPolicy     *workflow.BuilderPolicy         `json:"builder_policy,omitempty"`
 	BuilderConfig     json.RawMessage                 `json:"builder_config,omitempty"`
 	BuilderCLIVersion workflow.CLIVersionSnapshot     `json:"builder_cli_version,omitzero"`
@@ -124,6 +125,7 @@ func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) sta
 		result.BuilderConfig, result.BuilderAuth, result.BuilderResources = meta.BuilderConfig, meta.BuilderAuth, meta.BuilderResources
 		result.BuilderCLIVersion = meta.BuilderCLIVersion.Clone()
 		result.BuilderPlugin = meta.BuilderPlugin
+		result.BuilderTransport = new(describeTransport(meta.BuilderTransport))
 		result.NextStepSeq, result.LastStepID, result.BuilderSession = meta.NextStepSeq, meta.LastStepID, meta.BuilderSession
 	}
 	return result

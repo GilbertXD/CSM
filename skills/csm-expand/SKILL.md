@@ -19,7 +19,7 @@ work=$(mktemp -d)
 python3 "$driver" discover "$name" "$cli" --work "$work"
 ```
 
-The driver checks CSM compatibility (cepp/v2, m01.4, schema 12, csm-m01.4-v1), resolves the binary and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for each mandatory manifest feature on every phase. For example, use `--require session_resume` when continuity is essential. A declaration still needs supporting evidence. Check matching instances and aliases before creating another plugin. Reuse requires matching requested capabilities too.
+The driver checks CSM compatibility (cepp/v2, m01.5, schema 13, csm-m01.4-v1), resolves the binary and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for each mandatory manifest feature on every phase. For example, use `--require session_resume` when continuity is essential. A declaration still needs supporting evidence. Check matching instances and aliases before creating another plugin. Reuse requires matching requested capabilities too.
 
 | Result | Next action |
 | --- | --- |

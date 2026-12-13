@@ -2,7 +2,7 @@
 
 CSM runs the Planner, Builder, Verifier, and Reviewer roles in a fixed Eino graph. All roles default to mock mode. Antigravity Desktop (`agy`) is the external Planner and can also act as the external Reviewer. The Fake Executor (`fake`) is the sole built-in executor and runs a simulated agent in a subprocess. The Verifier can run trusted local commands in command mode.
 
-CSM M01.4 uses `StorageSchemaVersion = 12`, `GraphVersion = "csm-m01.4-v1"`, `SkillProtocolVersion = "m01.4"`, `instance.SchemaVersion = 3`, and plugin protocol `cepp/v2`. Older run schemas remain on disk and appear in `csm runs list` with `compatible: false`; start a new run after upgrading from an incompatible schema.
+CSM M01.5 uses `StorageSchemaVersion = 13`, `GraphVersion = "csm-m01.4-v1"`, `SkillProtocolVersion = "m01.5"`, `instance.SchemaVersion = 3`, and plugin protocol `cepp/v2`. Schema 12 remains readable. Schemas 1–11 appear as incompatible in `csm runs list`.
 
 ## Install or update
 
@@ -45,7 +45,7 @@ csm help --json
 csm executors inspect fake
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.4"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.5"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ### Codex desktop and CLI
 
@@ -394,3 +394,9 @@ cp monitor/mcp_config.json "$csm_plugin_dir/mcp_config.json"
 Uninstalling the optional Antigravity surface only requires removing these
 three copied files. Preserve any existing server entries when integrating with
 a custom mcp_config.json.
+
+## Transport across processes
+
+Schema 13 binds a validated, credential-free proxy selection to the private Builder snapshot. An empty object records direct transport. A resumed Builder uses that snapshot even after global defaults change. Status discloses enabled state and consistency only.
+
+Schema 12 has no transport snapshot. For a real Builder, `transport_unknown` leaves the interrupt pending. Add `--confirm-transport-from <original-config.json>` to the same resume command only when the original proxy selection is known. Use a file containing `{}` to explicitly confirm no proxy. Only proxy fields are imported. Migration and the transition to running share one locked metadata publication. Approval and abort require no confirmation or target probe. Keep matching plugins and CLI binaries available for unfinished runs.

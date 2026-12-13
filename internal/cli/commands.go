@@ -205,6 +205,7 @@ func commandTree() CommandSpec {
 					flagSpec("summary", "", false, "review summary (with --decision)"),
 					flagSpec("feedback", "", false, "review feedback (with --decision)"),
 					flagSpec("rollback-to", "", false, "reset the managed worktree to base or a code checkpoint ID when replanning"),
+					flagSpec("confirm-transport-from", "", false, "confirm proxy settings from a prior config file for a schema 12 Builder resume"),
 					flagSpec("resume-build", false, false, "retry the Builder after a usage-limit pause"),
 					flagSpec("abort", false, false, "abort the run"),
 					flagSpec("reason", "", false, "abort reason (with --abort)"),

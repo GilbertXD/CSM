@@ -405,7 +405,8 @@ func prepareExecutorRun(ctx context.Context, reg registry.Registration, config j
 }
 
 type verifiedReadiness struct {
-	*resolution
+	resolution
+	Executor string `json:"executor"`
 	registry.ReadinessReport
 	Verification *acceptance.Report `json:"verification,omitempty"`
 }
@@ -424,7 +425,7 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 		}
 	}
 	if !live || !report.OK {
-		if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, resolution: app.resolved}) || !report.OK {
+		if !writeJSON(stdout, stderr, verifiedReadiness{ReadinessReport: report, Executor: reg.Name, resolution: *app.resolved}) || !report.OK {
 			return 1
 		}
 		return 0
@@ -449,7 +450,7 @@ func (app application) checkExecutor(ctx context.Context, reg registry.Registrat
 	verification.Gates = []registry.GateResult{verification.Gates[0], verification.Gates[6]}
 	verification.Summary = registry.SummarizeVerification(verification.Mode, verification.Gates, verification.Auth.LiveAuthVerified)
 	verification.Summary.OK = report.OK
-	if !writeJSON(stdout, stderr, verifiedReadiness{resolution: app.resolved, ReadinessReport: report, Verification: &verification}) || !report.OK {
+	if !writeJSON(stdout, stderr, verifiedReadiness{Executor: reg.Name, resolution: *app.resolved, ReadinessReport: report, Verification: &verification}) || !report.OK {
 		return 1
 	}
 	return 0
