@@ -12,13 +12,15 @@ import (
 )
 
 // A task plan is never a compatible checkpoint for the fixed graph.
-// Schema 14 stores Plan v1 task graphs; schema 15 adds Plan v2 resource_refs.
+// Schema 14 stores Plan v1 task graphs; schema 15 adds Plan v2 resource_refs;
+// schema 16 adds candidate retention and revalidation state.
 const PlanSchema = 14
 const PlanSchemaV2 = 15
+const PlanSchemaRevalidate = 16
 const PlanGraph = "csm-task-plan-v1"
 
 func isSupportedPlanSchema(schema int) bool {
-	return schema == PlanSchema || schema == PlanSchemaV2
+	return schema == PlanSchema || schema == PlanSchemaV2 || schema == PlanSchemaRevalidate
 }
 
 type PlanHeader struct {
@@ -47,7 +49,7 @@ func (s *Store) SavePlan(h PlanHeader, state any) error {
 	if err != nil {
 		return err
 	}
-	if h.Schema != PlanSchemaV2 {
+	if !isSupportedPlanSchema(h.Schema) {
 		h.Schema = PlanSchema
 	}
 	h.Graph, h.UpdatedAt = PlanGraph, time.Now().UTC()

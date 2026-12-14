@@ -6,6 +6,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/verifier"
 )
 
@@ -284,15 +285,16 @@ type ExecutorSelection struct {
 
 // BuilderPolicy contains only policy settings suitable for persisted metadata.
 type BuilderPolicy struct {
-	Model                   string        `json:"model,omitempty"`
-	Effort                  string        `json:"effort,omitempty"`
-	SandboxMode             string        `json:"sandbox_mode,omitempty"`
-	RequireNativeSandbox    bool          `json:"require_native_sandbox"`
-	RequireNetworkIsolation bool          `json:"require_network_isolation"`
-	NetworkAccess           bool          `json:"network_access"`
-	ApprovalMode            string        `json:"approval_mode,omitempty"`
-	IdleTimeoutMs           int64         `json:"idle_timeout_ms,omitempty"`
-	SessionAction           SessionAction `json:"session_action,omitempty"`
+	Permissions             *permission.Snapshot `json:"effective_permissions,omitempty"`
+	Model                   string               `json:"model,omitempty"`
+	Effort                  string               `json:"effort,omitempty"`
+	SandboxMode             string               `json:"sandbox_mode,omitempty"`
+	RequireNativeSandbox    bool                 `json:"require_native_sandbox"`
+	RequireNetworkIsolation bool                 `json:"require_network_isolation"`
+	NetworkAccess           bool                 `json:"network_access"`
+	ApprovalMode            string               `json:"approval_mode,omitempty"`
+	IdleTimeoutMs           int64                `json:"idle_timeout_ms,omitempty"`
+	SessionAction           SessionAction        `json:"session_action,omitempty"`
 }
 
 // AuthSelector identifies credential sources without carrying credential data.

@@ -17,6 +17,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
@@ -48,6 +49,9 @@ type builderReport struct {
 type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction, targetEnvID string) (workflow.StepAllocation, error)
 
 type BuilderExecutorAdapter struct {
+	Permissions               *permission.Snapshot
+	VerifierMode              workflow.RoleMode
+	ReviewerMode              workflow.RoleMode
 	AllowPlanChallenge        bool
 	Executor                  executor.Executor
 	Workspace                 string
@@ -176,7 +180,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	}
 
 	result, err := a.Executor.Execute(ctx, executor.ExecuteRequest{
-		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in),
+		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in) + a.executionContext(),
 		Dirs: dirs, Policy: a.Policy, Session: session, Resources: managed, SystemInstruction: instruction,
 		OutputSchema: json.RawMessage(builderOutputSchema), RequireOutputSchema: caps.OutputSchema,
 	})
@@ -509,4 +513,55 @@ func errorCode(err error, fallback string) string {
 	default:
 		return fallback
 	}
+}
+
+// Rebuilt from the pinned policy and this attempt's actual checkout, including
+// continued sessions. Never include auth selectors, proxy URLs or MCP argv.
+func (a *BuilderExecutorAdapter) executionContext() string {
+	if a.Permissions == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\nCSM execution environment\nWorkspace %q. Sandbox %q, approval %q. Follow task ownership and effective permissions. Leave temporary files and build caches out of the deliverables.\n", a.Workspace, a.Policy.SandboxMode, a.Policy.ApprovalMode)
+	if a.Permissions.Denied("local_listen") {
+		b.WriteString("Do not start a preview server or bind a port. Leave HTTP and browser validation to the host.\n")
+	}
+	if (*a.Permissions)["internet"].Basis == "direct_denied_proxy_shared" {
+		b.WriteString("Direct network blocked. Shared model proxy ports are not permission to use a proxy for tools.\n")
+	}
+	b.WriteString("Permission / guarantee (default means no explicit grant; Unsupported means no trusted control, not tool availability):\n")
+	for _, k := range slices.Sorted(maps.Keys(*a.Permissions)) {
+		d := (*a.Permissions)[k]
+		allowed := "default"
+		if d.Allow != nil {
+			if *d.Allow {
+				allowed = "allow"
+			} else {
+				allowed = "deny"
+			}
+		}
+		fmt.Fprintf(&b, "%s=%s", k, allowed)
+		if len(d.Scope) > 0 {
+			fmt.Fprintf(&b, " %q", d.Scope)
+		}
+		fmt.Fprintf(&b, " [%s", d.Enforcement)
+		if d.Basis != "no_trusted_control" {
+			fmt.Fprintf(&b, " %s", d.Basis)
+		}
+		b.WriteString("]\n")
+	}
+	var skills []string
+	for path := range a.Resources.SkillDigests {
+		if name, ok := strings.CutSuffix(path, "/SKILL.md"); ok && !strings.Contains(name, "/") {
+			skills = append(skills, name)
+		}
+	}
+	slices.Sort(skills)
+	var servers []string
+	if a.Resources.MCPEnabled {
+		servers = a.Resources.MCPServerNames
+	}
+	fmt.Fprintf(&b, "Managed skills %q, MCP grants %q, rules %q, system instructions supplied=%t. Native tools depend on the adapter. Model transport and required authentication do not authorize tool networking or credential access.\n", skills, servers, slices.Sorted(maps.Keys(a.Resources.RuleDigests)), a.Resources.InstructionsDigest != "")
+	fmt.Fprintf(&b, "Builder: implement and report permitted checks. Verifier (%s) and Reviewer (%s): only command checks and external review count as independent evidence. Host handles remaining acceptance including restricted browser or service checks. Do not retry or bypass denied operations. Report blocked operation, required scope and remaining validation to the host.", a.VerifierMode, a.ReviewerMode)
+	return b.String()
 }

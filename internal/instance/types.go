@@ -13,6 +13,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/permission"
 )
 
 const SchemaVersion = 3
@@ -50,6 +51,7 @@ type Definition struct {
 }
 
 type Policy struct {
+	Permissions             *permission.Profile    `json:"permissions,omitempty"`
 	Model                   string                 `json:"model,omitempty"`
 	Effort                  string                 `json:"effort,omitempty"`
 	SandboxMode             string                 `json:"sandbox_mode,omitempty"`
@@ -131,6 +133,11 @@ type ResourceSnapshot struct {
 
 func (def Definition) validatePolicy(reg registry.Registration) error {
 	policy := def.Policy
+	if policy.Permissions != nil {
+		if err := policy.Permissions.Validate(); err != nil {
+			return err
+		}
+	}
 	if policy.IdleTimeoutMs < 0 || policy.IdleTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
 		return errors.New("instance idle timeout is out of range")
 	}

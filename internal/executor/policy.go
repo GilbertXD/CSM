@@ -17,6 +17,7 @@ import (
 )
 
 type Policy struct {
+	HostReadOnly            bool // Core-only narrowing of a host-owned workspace sandbox.
 	MaxProviderRequests     int
 	RequireNativeSandbox    bool
 	RequireNetworkIsolation bool

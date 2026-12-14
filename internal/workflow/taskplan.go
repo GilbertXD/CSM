@@ -3,6 +3,7 @@ package workflow
 import (
 	"errors"
 	"fmt"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"io/fs"
 	"slices"
 	"strings"
@@ -48,28 +49,30 @@ type ResourceRef struct {
 }
 
 type PlanTask struct {
-	ID                      string        `json:"id"`
-	Role                    string        `json:"role,omitempty"`
-	Kind                    string        `json:"kind,omitempty"`
-	Depends                 []string      `json:"depends_on,omitempty"`
-	Task                    string        `json:"task,omitempty"`
-	Executor                string        `json:"executor,omitempty"`
-	Instance                string        `json:"instance,omitempty"`
-	Checks                  []string      `json:"checks,omitempty"`
-	Inputs                  []string      `json:"inputs,omitempty"`
-	Outputs                 []string      `json:"outputs,omitempty"`
-	Workspace               string        `json:"workspace,omitempty"`
-	Model                   string        `json:"model,omitempty"`
-	Effort                  string        `json:"effort,omitempty"`
-	Instructions            string        `json:"instructions,omitempty"`
-	Skills                  []string      `json:"skills,omitempty"`
-	SkillsDir               string        `json:"skills_dir,omitempty"`
-	RulesDir                string        `json:"rules_dir,omitempty"`
-	MCPFile                 string        `json:"mcp_file,omitempty"`
-	ResourceRefs            []ResourceRef `json:"resource_refs,omitempty"`
-	RequireResume           bool          `json:"require_resume,omitempty"`
-	RequireNativeSandbox    bool          `json:"require_native_sandbox,omitempty"`
-	RequireNetworkIsolation bool          `json:"require_network_isolation,omitempty"`
+	Permissions             permission.Profile `json:"permissions,omitempty"`
+	ID                      string             `json:"id"`
+	Role                    string             `json:"role,omitempty"`
+	Kind                    string             `json:"kind,omitempty"`
+	Depends                 []string           `json:"depends_on,omitempty"`
+	Task                    string             `json:"task,omitempty"`
+	Executor                string             `json:"executor,omitempty"`
+	Instance                string             `json:"instance,omitempty"`
+	Checks                  []string           `json:"checks,omitempty"`
+	Inputs                  []string           `json:"inputs,omitempty"`
+	Outputs                 []string           `json:"outputs,omitempty"`
+	RevalidateWith          []string           `json:"revalidate_with,omitzero"`
+	Workspace               string             `json:"workspace,omitempty"`
+	Model                   string             `json:"model,omitempty"`
+	Effort                  string             `json:"effort,omitempty"`
+	Instructions            string             `json:"instructions,omitempty"`
+	Skills                  []string           `json:"skills,omitempty"`
+	SkillsDir               string             `json:"skills_dir,omitempty"`
+	RulesDir                string             `json:"rules_dir,omitempty"`
+	MCPFile                 string             `json:"mcp_file,omitempty"`
+	ResourceRefs            []ResourceRef      `json:"resource_refs,omitempty"`
+	RequireResume           bool               `json:"require_resume,omitempty"`
+	RequireNativeSandbox    bool               `json:"require_native_sandbox,omitempty"`
+	RequireNetworkIsolation bool               `json:"require_network_isolation,omitempty"`
 }
 
 type PlanCheck struct {
@@ -171,9 +174,11 @@ type TaskGraph struct {
 	Checks     map[string]PlanCheck
 	CheckOrder []string
 	// Source identifies the checkout verified or reviewed by a read-only node.
-	Source    map[string]string
-	Ancestors map[string]map[string]bool
-	Final     string
+	Source              map[string]string
+	Ancestors           map[string]map[string]bool
+	RevalidateSource    map[string]string
+	RevalidateVerifiers map[string][]string
+	Final               string
 }
 
 func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
@@ -197,7 +202,11 @@ func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
 	if err = checkPaths(p.Verification.GlobalPaths); err != nil {
 		return nil, err
 	}
-	g := &TaskGraph{Groups: groups, Tasks: map[string]PlanTask{}, Checks: map[string]PlanCheck{}, CheckOrder: slices.Concat(checks...), Source: map[string]string{}, Ancestors: map[string]map[string]bool{}}
+	g := &TaskGraph{
+		Groups: groups, Tasks: map[string]PlanTask{}, Checks: map[string]PlanCheck{},
+		CheckOrder: slices.Concat(checks...), Source: map[string]string{}, Ancestors: map[string]map[string]bool{},
+		RevalidateSource: map[string]string{}, RevalidateVerifiers: map[string][]string{},
+	}
 	for _, t := range p.Tasks {
 		if t.Kind == "" && t.Role != "builder" && t.Role != "verifier" && t.Role != "reviewer" {
 			return nil, fmt.Errorf("task %s: unknown role %q", t.ID, t.Role)
@@ -224,6 +233,9 @@ func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
 		if p.Version == 1 && len(t.ResourceRefs) > 0 {
 			return nil, fmt.Errorf("task %s: resource_refs requires plan version 2", id)
 		}
+		if p.Version == 1 && t.RevalidateWith != nil {
+			return nil, fmt.Errorf("task %s: revalidate_with requires plan version 2", id)
+		}
 		if err := g.validateTask(t, used); err != nil {
 			return nil, fmt.Errorf("task %s: %w", id, err)
 		}
@@ -249,6 +261,9 @@ func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
 			return nil, fmt.Errorf("missing trusted --verify-spec command %q", id)
 		}
 	}
+	if err := g.validateRevalidation(slices.Concat(groups...)); err != nil {
+		return nil, err
+	}
 	return g, nil
 }
 
@@ -271,7 +286,10 @@ func (g *TaskGraph) validateTask(t PlanTask, used map[string]bool) error {
 		}
 	}
 	g.Source[t.ID] = t.ID
-	if t.Role != "builder" && (t.Instance != "" || t.Model != "" || t.Effort != "" || t.Workspace != "" || len(t.Inputs)+len(t.Outputs)+len(t.Skills)+len(t.ResourceRefs) > 0 || t.SkillsDir != "" || t.RulesDir != "" || t.MCPFile != "" || t.Instructions != "" || t.RequireResume || t.RequireNativeSandbox || t.RequireNetworkIsolation) {
+	if err := t.Permissions.Validate(); err != nil {
+		return err
+	}
+	if t.Role != "builder" && (t.Permissions != nil || t.Instance != "" || t.Model != "" || t.Effort != "" || t.Workspace != "" || len(t.Inputs)+len(t.Outputs)+len(t.Skills)+len(t.ResourceRefs) > 0 || t.RevalidateWith != nil || t.SkillsDir != "" || t.RulesDir != "" || t.MCPFile != "" || t.Instructions != "" || t.RequireResume || t.RequireNativeSandbox || t.RequireNetworkIsolation) {
 		return errors.New("only builders accept execution settings")
 	}
 	if t.Role != "reviewer" && t.Role != "builder" && t.Executor != "" || t.Role != "verifier" && len(t.Checks) != 0 {
@@ -293,6 +311,25 @@ func (g *TaskGraph) validateTask(t PlanTask, used map[string]bool) error {
 		}
 		if err := checkPaths(t.Outputs); err != nil {
 			return err
+		}
+		if t.RevalidateWith != nil {
+			if len(t.RevalidateWith) == 0 {
+				return errors.New("revalidate_with must not be empty")
+			}
+			if err := unique(t.RevalidateWith); err != nil {
+				return fmt.Errorf("revalidate_with: %w", err)
+			}
+			if len(t.Inputs) == 0 || len(t.Outputs) == 0 {
+				return errors.New("revalidate_with requires explicit inputs and outputs")
+			}
+			if len(sources) == 0 {
+				return errors.New("revalidate_with requires an upstream dependency")
+			}
+			for _, cid := range t.RevalidateWith {
+				if _, ok := g.Checks[cid]; !ok {
+					return fmt.Errorf("revalidate_with: unknown check %q", cid)
+				}
+			}
 		}
 		if err := unique(t.Skills); err != nil {
 			return err
@@ -340,6 +377,98 @@ func (g *TaskGraph) validateTask(t PlanTask, used map[string]bool) error {
 			return errors.New("external review requires verification of the same source")
 		}
 		g.Source[t.ID] = sources[0]
+	}
+	return nil
+}
+
+func (g *TaskGraph) validateRevalidation(ordered []string) error {
+	for _, id := range ordered {
+		t := g.Tasks[id]
+		if t.Role != "builder" || len(t.RevalidateWith) == 0 {
+			continue
+		}
+		pureJoinReach := map[string]bool{t.ID: true}
+		for _, nid := range ordered {
+			n := g.Tasks[nid]
+			if n.Kind != "join" || !g.Ancestors[nid][t.ID] {
+				continue
+			}
+			hasInterveningBuilder := false
+			for anc := range g.Ancestors[nid] {
+				if anc != t.ID && g.Tasks[anc].Role == "builder" && g.Ancestors[anc][t.ID] {
+					hasInterveningBuilder = true
+					break
+				}
+			}
+			if !hasInterveningBuilder {
+				pureJoinReach[nid] = true
+			}
+		}
+		coveredBySource := map[string]map[string]bool{}
+		coveredAnywhere := map[string]bool{}
+		for _, vid := range ordered {
+			v := g.Tasks[vid]
+			if v.Role != "verifier" {
+				continue
+			}
+			src := g.Source[vid]
+			if !pureJoinReach[src] {
+				continue
+			}
+			for _, cid := range t.RevalidateWith {
+				if slices.Contains(v.Checks, cid) {
+					if coveredBySource[src] == nil {
+						coveredBySource[src] = map[string]bool{}
+					}
+					coveredBySource[src][cid] = true
+					coveredAnywhere[cid] = true
+				}
+			}
+		}
+		for _, cid := range t.RevalidateWith {
+			if !coveredAnywhere[cid] {
+				return fmt.Errorf("task %s: revalidate_with check %q cannot verify candidate via zero or more joins", t.ID, cid)
+			}
+		}
+		var targetSource string
+		for _, nid := range ordered {
+			if pureJoinReach[nid] && len(coveredBySource[nid]) == len(t.RevalidateWith) {
+				targetSource = nid
+				break
+			}
+		}
+		if targetSource == "" {
+			return fmt.Errorf("task %s: revalidate_with checks must verify the same candidate source", t.ID)
+		}
+		var targetVerifiers []string
+		for _, vid := range ordered {
+			v := g.Tasks[vid]
+			if v.Role != "verifier" || g.Source[vid] != targetSource {
+				continue
+			}
+			if slices.ContainsFunc(t.RevalidateWith, func(cid string) bool { return slices.Contains(v.Checks, cid) }) {
+				targetVerifiers = append(targetVerifiers, vid)
+			}
+		}
+		for _, did := range ordered {
+			if !g.Ancestors[did][t.ID] {
+				continue
+			}
+			d := g.Tasks[did]
+			if d.Role != "builder" && d.Role != "reviewer" {
+				continue
+			}
+			for _, vid := range targetVerifiers {
+				if !g.Ancestors[did][vid] {
+					if d.Role == "builder" {
+						return fmt.Errorf("task %s: unverified candidate can be consumed by builder %s before revalidation by %s", t.ID, d.ID, vid)
+					}
+					return fmt.Errorf("task %s: candidate can reach reviewer %s without required revalidation by %s", t.ID, d.ID, vid)
+				}
+			}
+		}
+		g.RevalidateSource[t.ID] = targetSource
+		g.RevalidateVerifiers[t.ID] = targetVerifiers
 	}
 	return nil
 }

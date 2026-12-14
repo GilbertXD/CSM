@@ -38,7 +38,7 @@ func (m PluginRecord) executionScope(req executor.ExecuteRequest) *hostScope {
 		return nil
 	}
 	scope := &hostScope{writes: []string{req.Dirs.SessionDataDir, req.Dirs.StepArtifactDir}, network: req.Policy.NetworkAccess, proxyEnv: req.Policy.Env}
-	if m.Manifest.SecurityDefaults.SandboxMode == "workspace-write" {
+	if !req.Policy.HostReadOnly && m.Manifest.SecurityDefaults.SandboxMode == "workspace-write" {
 		scope.writes = append(scope.writes, req.Workspace)
 		scope.workspace = req.Workspace
 	}

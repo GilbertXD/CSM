@@ -70,3 +70,26 @@ printf changed > profile/config.toml && exit 25
 	}
 	assertMissing(t, filepath.Join(root, "config.toml"))
 }
+
+func TestHostReadOnlyNarrowing(t *testing.T) {
+	req := fixtureRequest(t)
+	record := PluginRecord{}
+	record.Manifest.EnvironmentContract.SandboxOwner = cepp.SandboxHost
+	record.Manifest.SecurityDefaults.SandboxMode = "workspace-write"
+	for _, readOnly := range []bool{false, true} {
+		req.Policy.HostReadOnly = readOnly
+		cmd, err := guardedCommand("/bin/sh", nil, record.executionScope(req))
+		must(t, err)
+		file := filepath.Join(req.Workspace, "output")
+		cmd.Args = append(cmd.Args, "-c", `printf ok > "$1" || exit 2; printf ok > "$2"`, "test", filepath.Join(req.Dirs.StepArtifactDir, "receipt"), file)
+		err = cmd.Run()
+		if (err != nil) != readOnly {
+			t.Fatalf("read-only %v: %v", readOnly, err)
+		}
+		if readOnly {
+			assertMissing(t, file)
+		} else {
+			must(t, os.Remove(file))
+		}
+	}
+}
