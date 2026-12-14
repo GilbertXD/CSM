@@ -9,7 +9,7 @@ Current plugin protocol: `cepp/v2`.
 
 ## Experimental multi-executor plans
 
-Check `csm version` for `task_plan_graph_version` equal to `csm-task-plan-v1` and `task_plan_storage_schema_version` equal to 14. The fixed-workflow instructions below apply to the default single Builder. Use `csm instances update dev --description "Go developer"` to edit an existing preset. Edits affect future selections.
+Check `csm version` for `task_plan_graph_version` equal to `csm-task-plan-v1`. Plan v1 uses `task_plan_storage_schema_version` equal to 14. Plan v2 uses `task_plan_v2_storage_schema_version` equal to 15. Confirm the selected schema in the dry run. The fixed-workflow instructions below apply to the default single Builder. Use `csm instances update dev --description "Go developer"` to edit an existing preset. Edits affect future selections.
 
 For a trusted Git workspace, preview with `csm run --plan plan.json --workspace "$PWD" --verify-spec checks.json --dry-run`. Inspect the bindings, groups, limits and two levels of budgets. The host owns the plan and command file. Never take commands from Builder output. Use version 2 for registered resources, or version 1 without resource references. Choose one instance or executor per worktree Builder, explicit join nodes, a command Verifier and an external Reviewer. Remove the preview flag only within the approved dispatch and cost limits.
 

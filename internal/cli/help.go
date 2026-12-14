@@ -208,6 +208,7 @@ func (app application) versionInfo() any {
 		GoVersion              string   `json:"go_version"`
 		StorageSchemaVersion   int      `json:"storage_schema_version"`
 		TaskPlanSchema         int      `json:"task_plan_storage_schema_version"`
+		TaskPlanSchemaV2       int      `json:"task_plan_v2_storage_schema_version"`
 		TaskPlanGraph          string   `json:"task_plan_graph_version"`
 		GraphVersion           string   `json:"graph_version"`
 		SkillProtocolVersion   string   `json:"skill_protocol_version"`
@@ -222,7 +223,7 @@ func (app application) versionInfo() any {
 	}{
 		Name: "CSM", Version: version, Commit: commit, GoVersion: goVersion,
 		StorageSchemaVersion: storage.StorageSchemaVersion, GraphVersion: orchestration.GraphVersion,
-		TaskPlanSchema: storage.PlanSchema, TaskPlanGraph: storage.PlanGraph,
+		TaskPlanSchema: storage.PlanSchema, TaskPlanSchemaV2: storage.PlanSchemaV2, TaskPlanGraph: storage.PlanGraph,
 		SkillProtocolVersion: skillProtocolVersion, ResourcesSchemaVersion: resources.SchemaVersion,
 		DefaultStateDir: stateDir, DefaultConfigPath: configPath,
 		DefaultInstancesDir: instancesDir, DefaultPluginsDir: pluginsDir, DefaultResourcesDir: resourcesDir,

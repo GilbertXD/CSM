@@ -4099,14 +4099,21 @@ func TestSkillMatchesCLIProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	var info struct {
-		Protocol string `json:"skill_protocol_version"`
-		Schema   int    `json:"storage_schema_version"`
-		Graph    string `json:"graph_version"`
+		Protocol     string `json:"skill_protocol_version"`
+		Schema       int    `json:"storage_schema_version"`
+		PlanSchema   int    `json:"task_plan_storage_schema_version"`
+		PlanSchemaV2 int    `json:"task_plan_v2_storage_schema_version"`
+		Graph        string `json:"graph_version"`
 	}
 	if err := json.Unmarshal(wire, &info); err != nil {
 		t.Fatal(err)
 	}
+	if info.PlanSchema != storage.PlanSchema || info.PlanSchemaV2 != storage.PlanSchemaV2 {
+		t.Fatalf("version reports incorrect plan storage schemas: %+v", info)
+	}
 	for _, fragment := range []string{
+		fmt.Sprintf("`task_plan_storage_schema_version` equal to %d", info.PlanSchema),
+		fmt.Sprintf("`task_plan_v2_storage_schema_version` equal to %d", info.PlanSchemaV2),
 		`skill_protocol_version: ` + strconv.Quote(info.Protocol), fmt.Sprintf("storage schema `%d`", info.Schema),
 		"graph `" + info.Graph + "`", "csm instances list", "csm config init", "--builder-instance",
 	} {

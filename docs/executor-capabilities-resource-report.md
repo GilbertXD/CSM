@@ -202,3 +202,9 @@ The private adapter source archive is a separate local Git repository. Commit `b
 | hermes 0.3.2 | `24f24a3949d42860f40dc9625901017a19db3c0f14f1d3154ac4493813928b36` |
 | pi 0.3.2 | `5e849651a2a71966b13b30becac764506a90cf9bb726f2e37b742fbf064304eb` |
 | pi 0.3.3 | `0d03d8e9e89ce4867f118d86c1c4f741639fc18d3fa156c3aab44183a9001ad2` |
+
+### 7.5 Published state after ten dispatches
+
+The installed Codex and Hermes 0.3.2 packages passed the completeness audit within the limitations above. Pi 0.3.2 remains usable. Its corrected audit records `usage_accounting` as incomplete because it omits native reasoning tokens. Pi 0.3.3 passed offline tests and the recorded counter replay. Its binary requires a fresh two-turn live acceptance before promotion. The independent host results in §7.3 apply to 0.3.2.
+
+The CLI now exposes both Plan schemas in `csm version`. Existing clients retain `task_plan_storage_schema_version` (14). Hosts selecting Plan v2 can check `task_plan_v2_storage_schema_version` (15) against dry-run output.
