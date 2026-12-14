@@ -367,3 +367,14 @@ func TestBillingModeAndUnknownUsageHandling(t *testing.T) {
 		t.Fatalf("unexpected USD summary: %+v", usd)
 	}
 }
+
+func TestSeparateRequestScopes(t *testing.T) {
+	s := usage.Normalize([]usage.RawRecord{
+		{DispatchID: "a", Executor: "pi", Scope: "per_call", ProviderRequestScope: "model_turns", ProviderRequests: new(int64(53))},
+		{DispatchID: "b", Executor: "hermes", Scope: "per_call", ProviderRequestScope: "provider_requests", ProviderRequests: new(int64(9))},
+		{DispatchID: "c", Executor: "codex", Scope: "per_call"},
+	})
+	if s.RunTotal.ModelTurns.KnownSubtotal != 53 || s.RunTotal.ProviderRequests.KnownSubtotal != 9 || s.RunTotal.ModelTurns.UnknownCount != 2 || s.RunTotal.ProviderRequests.TotalKnown != nil {
+		t.Fatalf("%+v", s.RunTotal)
+	}
+}

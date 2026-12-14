@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	ScopeExecutorOnly     = "executor_only"
-	WorkflowCoverageNote  = "Covers CSM-invoked executors only; excludes external Planner/Reviewer host model usage unless separately metered."
+	ScopeExecutorOnly    = "executor_only"
+	WorkflowCoverageNote = "Covers CSM-invoked executors only; excludes external Planner/Reviewer host model usage unless separately metered."
 )
 
 // RawRecord is one execution attempt's raw observed usage input before
@@ -132,6 +132,8 @@ type Aggregate struct {
 	Output               FieldCoverage `json:"output_tokens"`
 	Reasoning            FieldCoverage `json:"reasoning_tokens"`
 	Total                FieldCoverage `json:"total_tokens"`
+	ModelTurns           FieldCoverage `json:"model_turns"`
+	RequestsWithRetries  FieldCoverage `json:"requests_with_retries"`
 	ProviderRequests     FieldCoverage `json:"provider_requests"`
 }
 
@@ -144,6 +146,7 @@ type Summary struct {
 }
 
 type cumulativeBaseline struct {
+	requestScope            string
 	sessionID               string
 	source                  string
 	inputIncludesCached     *bool
@@ -264,6 +267,11 @@ func normalizeOne(raw RawRecord, dispatchID string, baselines map[string]cumulat
 	if len(raw.RawUsage) > 0 {
 		att.RawUsageDigest = fmt.Sprintf("%x", sha256.Sum256(raw.RawUsage))
 	}
+	// Request counters are independent of token coverage. Without a
+	// cumulative baseline only per-call counts are safe to retain here.
+	if scope == "per_call" && raw.ProviderRequests != nil && *raw.ProviderRequests >= 0 {
+		att.ProviderRequests = cloneIntPtr(raw.ProviderRequests)
+	}
 	if !raw.Known {
 		if att.UnknownReason == "" {
 			att.UnknownReason = "usage_unknown"
@@ -313,7 +321,7 @@ func normalizeOne(raw RawRecord, dispatchID string, baselines map[string]cumulat
 		}
 		sessKey := raw.Executor + "::" + raw.SessionID
 		if prev, hasPrev := baselines[sessKey]; hasPrev {
-			if prev.source != source ||
+			if prev.source != source || prev.requestScope != raw.ProviderRequestScope ||
 				!boolPtrEqual(prev.inputIncludesCached, raw.InputIncludesCached) ||
 				!boolPtrEqual(prev.inputIncludesCacheWrite, raw.InputIncludesCacheWrite) ||
 				!boolPtrEqual(prev.outputIncludesReasoning, raw.OutputIncludesReasoning) {
@@ -348,6 +356,7 @@ func normalizeOne(raw RawRecord, dispatchID string, baselines map[string]cumulat
 		}
 		// Advance trusted cumulative baseline with the raw cumulative readings.
 		baselines[sessKey] = cumulativeBaseline{
+			requestScope:            raw.ProviderRequestScope,
 			sessionID:               raw.SessionID,
 			source:                  source,
 			inputIncludesCached:     raw.InputIncludesCached,
@@ -472,6 +481,20 @@ func aggregateAttempts(list []NormalizedAttempt) Aggregate {
 		Note:             WorkflowCoverageNote,
 	}
 	for _, a := range list {
+		var turns, requests, retries *int64
+		if !a.Inconsistent {
+			switch a.ProviderRequestScope {
+			case "model_turns":
+				turns = a.ProviderRequests
+			case "provider_requests":
+				requests = a.ProviderRequests
+			case "retries_included":
+				retries = a.ProviderRequests
+			}
+		}
+		agg.ModelTurns.add(turns, "model_turns_not_observable")
+		agg.ProviderRequests.add(requests, "provider_requests_not_observable")
+		agg.RequestsWithRetries.add(retries, "retries_included_not_observable")
 		if a.Inconsistent {
 			agg.InconsistentAttempts++
 		}
@@ -488,7 +511,6 @@ func aggregateAttempts(list []NormalizedAttempt) Aggregate {
 			agg.Output.add(nil, reason)
 			agg.Reasoning.add(nil, reason)
 			agg.Total.add(nil, reason)
-			agg.ProviderRequests.add(nil, reason)
 			continue
 		}
 		agg.KnownAttempts++
@@ -499,7 +521,6 @@ func aggregateAttempts(list []NormalizedAttempt) Aggregate {
 		agg.Output.add(a.OutputTokens, "missing_output_tokens")
 		agg.Reasoning.add(a.ReasoningTokens, "reasoning_tokens_not_reported")
 		agg.Total.add(a.TotalTokens, "missing_total_tokens")
-		agg.ProviderRequests.add(a.ProviderRequests, "provider_requests_not_observable")
 	}
 	agg.Input.finalize()
 	agg.UncachedInput.finalize()
@@ -509,6 +530,8 @@ func aggregateAttempts(list []NormalizedAttempt) Aggregate {
 	agg.Reasoning.finalize()
 	agg.Total.finalize()
 	agg.ProviderRequests.finalize()
+	agg.ModelTurns.finalize()
+	agg.RequestsWithRetries.finalize()
 
 	switch {
 	case agg.TotalAttempts == 0:

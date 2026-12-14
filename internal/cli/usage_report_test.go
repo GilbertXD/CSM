@@ -78,8 +78,8 @@ func TestExtendedUsageDetailPersistenceAndCostClosure(t *testing.T) {
 	if fixedSummary.RunTotal.CacheWrite.TotalKnown == nil || *fixedSummary.RunTotal.CacheWrite.TotalKnown != 200 {
 		t.Fatalf("fixed summary lost cache_write_tokens: %+v", fixedSummary.RunTotal.CacheWrite)
 	}
-	if fixedSummary.RunTotal.ProviderRequests.TotalKnown == nil || *fixedSummary.RunTotal.ProviderRequests.TotalKnown != 3 {
-		t.Fatalf("fixed summary lost provider_requests: %+v", fixedSummary.RunTotal.ProviderRequests)
+	if fixedSummary.RunTotal.ModelTurns.TotalKnown == nil || *fixedSummary.RunTotal.ModelTurns.TotalKnown != 3 {
+		t.Fatalf("fixed summary lost model_turns: %+v", fixedSummary.RunTotal.ModelTurns)
 	}
 	if fixedSummary.Attempts[0].Provider != "deepseek" || fixedSummary.Attempts[0].Model != "deepseek-flash" {
 		t.Fatalf("fixed summary lost provider/model: %+v", fixedSummary.Attempts[0])

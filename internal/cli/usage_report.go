@@ -96,10 +96,10 @@ func buildFixedRunUsageSummary(runID string, legacy workflow.RunTokenUsageSummar
 			rec.TotalTokens = i64Ptr(step.Usage.TotalTokens)
 			rec.InputIncludesCached = boolPtr(true)
 			rec.OutputIncludesReasoning = boolPtr(true)
-			applyUsageDetail(&rec, step.Detail)
 		} else {
 			rec.UnknownReason = "usage_unknown"
 		}
+		applyUsageDetail(&rec, step.Detail)
 		records = append(records, rec)
 	}
 	return usage.Normalize(records)
@@ -108,8 +108,8 @@ func buildFixedRunUsageSummary(runID string, legacy workflow.RunTokenUsageSummar
 func buildTaskPlanUsageSummary(runID string, attempts []taskAttempt, bindings map[string]taskBinding) usage.Summary {
 	records := make([]usage.RawRecord, 0, len(attempts))
 	for _, att := range attempts {
-		var model string
-		if b, ok := bindings[att.Task]; ok && b.Resolution != nil {
+		model := att.Model
+		if b, ok := bindings[att.Task]; att.Revision <= 1 && model == "" && ok && b.Resolution != nil {
 			if eff, ok := b.Resolution.Effective["model"]; ok {
 				model = eff.Value
 			}
@@ -141,10 +141,12 @@ func buildTaskPlanUsageSummary(runID string, attempts []taskAttempt, bindings ma
 			rec.TotalTokens = i64Ptr(att.Usage.TotalTokens)
 			rec.InputIncludesCached = boolPtr(true)
 			rec.OutputIncludesReasoning = boolPtr(true)
-			applyUsageDetail(&rec, att.Usage.Detail)
 		} else {
 			rec.Known = false
 			rec.UnknownReason = "usage_unknown"
+		}
+		if att.Usage != nil {
+			applyUsageDetail(&rec, att.Usage.Detail)
 		}
 		records = append(records, rec)
 	}
