@@ -42,18 +42,42 @@ func (g *checkGuard) AfterVerify(ctx context.Context) error {
 	return workspace.VerifyCheckpointRefs(ctx, g.tree.Spec, g.tree.Refs)
 }
 
-func (r *planRun) priority(t workflow.PlanTask, previous map[string]checkRecord, changed []string, full string) map[string]string {
+func (r *planRun) priority(t workflow.PlanTask, previous map[string]checkRecord, changed []string, full string, revalidate ...map[string]string) map[string]string {
 	reasons := map[string]string{}
+	var reval map[string]string
+	if len(revalidate) > 0 {
+		reval = revalidate[0]
+	}
 	for _, id := range t.Checks {
 		c := r.graph.Checks[id]
 		switch {
 		case previous[id].Passed == nil || !*previous[id].Passed:
 			reasons[id] = "failed_or_unverified"
+		case reval[id] != "":
+			reasons[id] = reval[id]
 		case c.AlwaysRun:
 			reasons[id] = "always_run"
 		}
 		if len(c.Paths) == 0 && len(c.Depends) == 0 && full == "" {
 			full = "incomplete_scope"
+		}
+	}
+	if len(reval) > 0 {
+		var queue []string
+		for _, id := range r.graph.CheckOrder {
+			if reval[id] != "" {
+				queue = append(queue, id)
+			}
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for _, dep := range r.graph.Checks[cur].Depends {
+				if reasons[dep] == "" {
+					reasons[dep] = "revalidate_dep:" + cur
+					queue = append(queue, dep)
+				}
+			}
 		}
 	}
 	for _, path := range changed {
@@ -115,14 +139,35 @@ func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskRes
 			changed = paths
 		}
 	}
-	for _, c := range previous {
+	priorReports := map[string]workflow.VerificationReport{}
+	for id, c := range previous {
 		if c.Report != nil {
-			if _, err := r.store.LoadVerificationReport(s.ID, *c.Report); err != nil {
+			report, err := r.store.LoadVerificationReport(s.ID, *c.Report)
+			if err != nil {
 				return false, err
+			}
+			priorReports[id] = report
+		}
+	}
+	var pendingCandidates []string
+	revalidateChecks := map[string]string{}
+	for _, task := range s.Plan.Tasks {
+		if task.Role != "builder" || len(task.RevalidateWith) == 0 {
+			continue
+		}
+		if r.graph.RevalidateSource[task.ID] != r.graph.Source[t.ID] {
+			continue
+		}
+		if bRes, ok := s.Results[task.ID]; ok && bRes.PendingRevalidation {
+			pendingCandidates = append(pendingCandidates, task.ID)
+			for _, cid := range task.RevalidateWith {
+				if slices.Contains(t.Checks, cid) {
+					revalidateChecks[cid] = "revalidate:" + task.ID
+				}
 			}
 		}
 	}
-	reasons := r.priority(t, previous, changed, full)
+	reasons := r.priority(t, previous, changed, full, revalidateChecks)
 	commands := map[string]workflow.VerifyCommandSpec{}
 	for _, cmd := range s.Config.Commands {
 		commands[cmd.ID] = cmd
@@ -152,8 +197,9 @@ func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskRes
 				return false, err
 			}
 			prior := previous[id]
+			priorReport, hasPriorReport := priorReports[id]
 			depsChanged := slices.ContainsFunc(r.graph.Checks[id].Depends, func(dep string) bool { return changedChecks[dep] })
-			if prior.Commit == tree.Head && prior.Report != nil && prior.Report.CommandSetSHA256 == digest && prior.Passed != nil && *prior.Passed && !depsChanged && prior.Scope == fingerprint(r.graph.Checks[id]) {
+			if prior.Commit == tree.Head && prior.Report != nil && hasPriorReport && priorReport.Passed && priorReport.GitCommitBound && priorReport.VerifiedCommit == tree.Head && priorReport.Integrity.AfterChecked && prior.Report.CommandSetSHA256 == digest && prior.Passed != nil && *prior.Passed && !depsChanged && prior.Scope == fingerprint(r.graph.Checks[id]) {
 
 				res.Reports = append(res.Reports, *prior.Report)
 				s.Events = append(s.Events, "reuse check "+id+" "+tree.Head)
@@ -195,7 +241,7 @@ func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskRes
 					continue
 				}
 				target := targets[0]
-				failed[target] = append(failed[target], fmt.Sprintf("Check %s failed on %s (%s). %s", id, tree.Head, record.Report.VerifyID, out.Feedback))
+				failed[target] = append(failed[target], fmt.Sprintf("Check %s failed on %s (%s, report SHA-256 %s). %s", id, tree.Head, record.Report.VerifyID, record.Report.ReportSHA256, out.Feedback))
 			}
 		}
 	}
@@ -204,10 +250,20 @@ func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskRes
 	}
 	s.CheckCoverage[t.ID] = coverage{Commit: tree.Head, Complete: len(res.Reports) == len(t.Checks), Passed: !ambiguous && len(failed) == 0 && len(res.Reports) == len(t.Checks)}
 	if ambiguous {
+		for _, cand := range pendingCandidates {
+			r.markFailedCandidate(cand, "verify_failed_ambiguous", tree.Head, res.Reports, "failed_revalidation")
+		}
 		r.pause("plan_required", t.ID, "check failure with no unique owner; inspect verification reports", tree.Head)
-		return false, nil
+		return false, r.save()
 	}
 	if len(failed) > 0 {
+		for _, cand := range pendingCandidates {
+			if _, owned := failed[cand]; owned {
+				r.markFailedCandidate(cand, "verify_failed_unique_owner", tree.Head, res.Reports, "failed_revalidation")
+			} else {
+				r.markFailedCandidate(cand, "upstream_verify_failed", tree.Head, res.Reports, "revoked")
+			}
+		}
 		for target, feedback := range failed {
 			s.Consecutive[target]++
 			s.Pending[target] = taskRequest{Mode: workflow.ExecutionModeVerifyRework, Feedback: strings.Join(feedback, "\n")}
@@ -224,6 +280,9 @@ func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskRes
 		}
 	}
 	s.Results[t.ID] = res
+	if err := r.recordVerifiedOrigins(ctx, t, tree.Head, res.Reports); err != nil {
+		return false, err
+	}
 	return false, r.save()
 }
 
@@ -237,6 +296,29 @@ func (r *planRun) deliver(ctx context.Context) error {
 		res := s.Results[task.ID]
 		if err := r.confirm(ctx, res); err != nil {
 			return err
+		}
+		if res.PendingRevalidation {
+			return fmt.Errorf("cannot deliver unvalidated candidate %s", task.ID)
+		}
+		if res.RetentionID > 0 {
+			rec := r.findRetention(res.RetentionID)
+			if rec == nil || rec.Disposition != "confirmed" || rec.VerifiedCommit == "" {
+				return fmt.Errorf("candidate retention %d for %s is not confirmed", res.RetentionID, task.ID)
+			}
+			covered, err := r.reportsCoverChecks(ctx, rec.Reports, task.RevalidateWith, rec.VerifiedCommit)
+			if err != nil {
+				return err
+			}
+			if !covered {
+				return fmt.Errorf("missing verified revalidation reports for candidate %s", task.ID)
+			}
+			isAnc, err := workspace.IsAncestor(ctx, s.Trees[final.Source].Spec, res.Commit, final.Commit)
+			if err != nil {
+				return err
+			}
+			if !isAnc {
+				return fmt.Errorf("confirmed candidate %s is not an ancestor of final commit", task.ID)
+			}
 		}
 		if task.Role == "reviewer" && res.Approval == "" {
 			return errors.New("missing task review")

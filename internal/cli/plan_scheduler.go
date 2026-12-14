@@ -1,0 +1,216 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"sync"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/orchestration"
+	"github.com/GilbertXD/CSM/internal/workflow"
+)
+
+// The run lock protects slot reservations, receipt publication and Git ref
+// writes. Builders release it during execution. Verification holds it because
+// its integrity snapshot covers all refs of the shared repository.
+type planScheduler struct {
+	*planRun
+	ctx        context.Context
+	changed    *sync.Cond
+	graphs     sync.WaitGroup
+	generation int
+	active     map[string]bool
+	counts     map[string]int
+	failure    error
+}
+
+func (r *planRun) advance(ctx context.Context) error {
+	q := &planScheduler{planRun: r, ctx: ctx, changed: sync.NewCond(&r.mu), active: map[string]bool{}, counts: map[string]int{}}
+	s := &r.state
+	if len(s.Nodes) > 0 {
+		s.Schedule = append(s.Schedule, s.Nodes)
+	}
+	s.Nodes = map[string]*taskStatus{}
+	for _, t := range s.Plan.Tasks {
+		s.Nodes[t.ID] = &taskStatus{State: "waiting"}
+	}
+	q.refresh()
+	// Wake waiters even when the graph is canceled between callbacks.
+	stop := context.AfterFunc(ctx, func() { r.mu.Lock(); q.changed.Broadcast(); r.mu.Unlock() })
+	defer stop()
+	if err := r.save(); err != nil {
+		return err
+	}
+	q.startGraph()
+	q.graphs.Wait()
+	if q.failure != nil || ctx.Err() != nil {
+		return errors.Join(q.failure, ctx.Err())
+	}
+	if s.Status == workflow.StatusRunning {
+		return r.deliver(ctx)
+	}
+	return nil
+}
+
+// A failed verifier starts a new eager pass immediately. Old callbacks that
+// have not started retire. Running work keeps its slot until its receipt is
+// saved. Unaffected nodes share their status across passes and run only once.
+func (q *planScheduler) startGraph() {
+	q.generation++
+	generation := q.generation
+	q.graphs.Go(func() {
+		err := orchestration.RunTaskGraph(q.ctx, q.state.Plan, q.graph, func(ctx context.Context, id string) {
+			q.run(ctx, id, generation)
+		})
+		if err != nil {
+			q.mu.Lock()
+			q.failure = errors.Join(q.failure, err)
+			q.changed.Broadcast()
+			q.mu.Unlock()
+		}
+	})
+}
+
+func (q *planScheduler) invalidate(verifier string) {
+	s := &q.state
+	prior := map[string]*taskStatus{}
+	for target, request := range s.Pending {
+		if request.Mode != workflow.ExecutionModeVerifyRework || !q.graph.Ancestors[verifier][target] {
+			continue
+		}
+		for id, n := range s.Nodes {
+			if prior[id] != nil || (id != target && !q.graph.Ancestors[id][target]) {
+				continue
+			}
+			if id != target && s.Results[id].PendingRevalidation {
+				q.revokePendingRetention(id, "upstream_verify_failed")
+				delete(s.Results, id)
+			}
+			prior[id] = n
+			s.Nodes[id] = &taskStatus{State: "waiting"}
+		}
+	}
+	s.Schedule = append(s.Schedule, prior)
+}
+
+func (q *planScheduler) stopped() bool {
+	return q.failure != nil || q.ctx.Err() != nil || q.state.Status != workflow.StatusRunning
+}
+
+// Reserve available slots in declaration order. A saturated executor never
+// consumes a global slot. Publish wait reasons even before Eino delivers the
+// last completion signal.
+func (q *planScheduler) refresh() {
+	s := &q.state
+	free, reserved := s.Plan.MaxParallel-len(q.active), maps.Clone(q.counts)
+	for _, t := range s.Plan.Tasks {
+		n := s.Nodes[t.ID]
+		if !n.Started.IsZero() {
+			continue
+		}
+		n.BlockedBy = nil
+		for _, dep := range t.Depends {
+			depState := s.Nodes[dep].State
+			allowCandidate := depState == "pending_revalidation" && (t.Kind == "join" || t.Role == "verifier")
+			if depState != "completed" && !allowCandidate {
+				n.BlockedBy = append(n.BlockedBy, dep)
+			}
+		}
+		if len(n.BlockedBy) > 0 {
+			n.Wait = "dependencies"
+			continue
+		}
+		if n.Ready.IsZero() {
+			n.Ready = time.Now().UTC()
+		}
+		n.State, n.Wait = "ready", ""
+		name := s.Bindings[t.ID].Executor
+		switch {
+		case q.stopped():
+			n.Wait = "run_stopped"
+		case q.active[t.ID]:
+			n.Wait = "previous_attempt"
+		case free == 0:
+			n.Wait = "max_parallel"
+		case s.Plan.ExecutorLimits[name] > 0 && reserved[name] >= s.Plan.ExecutorLimits[name]:
+			n.Wait = "executor_limit"
+		default:
+			free--
+			reserved[name]++
+		}
+	}
+}
+
+func (q *planScheduler) run(ctx context.Context, id string, generation int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	s := &q.state
+	n := s.Nodes[id]
+	for {
+		if generation != q.generation || q.stopped() || n.State == "completed" || n.State == "pending_revalidation" {
+			return
+		}
+		if n.State == "ready" && n.Wait == "" {
+			break
+		}
+		q.changed.Wait()
+	}
+	task := q.graph.Tasks[id]
+	name := s.Bindings[id].Executor
+	q.active[id] = true
+	q.counts[name]++
+	n.State, n.Started = "running", time.Now().UTC()
+	if task.Role == "verifier" {
+		n.State = "verifying"
+	}
+	q.refresh()
+	if task.Role == "verifier" {
+		for _, other := range s.Nodes {
+			if other.State == "ready" && other.Wait == "" {
+				other.Wait = "git_refs"
+			}
+		}
+	}
+	err := q.save()
+	var retry bool
+	for err == nil {
+		retry, err = q.visit(ctx, task, n, generation)
+		if !retry || task.Role != "builder" || q.stopped() || s.Nodes[id] != n {
+			break
+		}
+	}
+	delete(q.active, id)
+	q.counts[name]--
+	n.Finished = time.Now().UTC()
+	switch {
+	case err != nil:
+		n.State = "failed"
+		q.failure = errors.Join(q.failure, fmt.Errorf("%s: %w", id, err))
+	case retry:
+		n.State = "failed"
+		if task.Role == "verifier" && !q.stopped() {
+			q.invalidate(id)
+			q.startGraph()
+		}
+	case s.Interrupt != nil && s.Interrupt.Task == id:
+		n.State, n.Wait = "waiting", s.Interrupt.Kind
+	case s.Nodes[id] != n:
+		n.State, n.Wait = "waiting", "superseded"
+	case s.Results[id].PendingRevalidation:
+		n.State = "pending_revalidation"
+		if s.Status != workflow.StatusRunning {
+			n.Wait = "run_stopped"
+		}
+	case s.Status != workflow.StatusRunning && (s.Results[id].Key == "" || s.Pending[id].Mode != ""):
+		n.State, n.Wait = "waiting", "run_stopped"
+	default:
+		n.State = "completed"
+	}
+	q.refresh()
+	if err := q.save(); err != nil {
+		q.failure = errors.Join(q.failure, err)
+	}
+	q.changed.Broadcast()
+}

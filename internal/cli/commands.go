@@ -78,14 +78,16 @@ var (
 	dispatchBudgetFlags      = []FlagSpec{maxLiveTurnsFlag, executorMaxTurnsFlag, budgetLedgerFlag}
 	readinessFlags           = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag, liveAuthFlag}
 	executorCheckFlags       = slices.Concat(readinessFlags, authFlags(), dispatchBudgetFlags)
-	executorVerifyFlags = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
+	executorVerifyFlags      = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
 		flagSpec("mode", "offline", false, "verification mode (offline or live)"),
 		flagSpec("step-timeout", time.Duration(0), false, "per-turn timeout (zero uses 90s live or 15s offline)"),
 		flagSpec("audit-evidence", "", false, "JSON file of capability audit evidence to bind and persist alongside verification"),
 		flagSpec("bind-existing-verification", false, false, "bind --audit-evidence to an existing valid live verification without re-running turns")}, authFlags(), dispatchBudgetFlags)
 	executorAuditFlags = slices.Concat([]FlagSpec{configFlag, executorConfigFlag, pluginsDirFlag,
 		flagSpec("evidence", "", false, "optional read-only candidate capability evidence JSON to evaluate without writing")}, authFlags())
-	builderFlags = slices.Concat([]FlagSpec{
+	permissionsFlag = flagSpec("permissions", "", false, "permission profile JSON object or file")
+	builderFlags    = slices.Concat([]FlagSpec{
+		flagSpec("builder-permissions", "", false, "Builder task permissions JSON object or file"),
 		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
 		flagSpec("builder-executor", "", false, "registered Builder executor type"),
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
@@ -300,13 +302,14 @@ func commandTree() CommandSpec {
 							flagSpec("skills-dir", "", false, "directory of skills to copy into the instance"),
 							flagSpec("mcp-enabled", false, false, "request managed MCP execution if supported"),
 							flagSpec("mcp-file", "", false, "MCP declaration file to copy into the instance"),
+							permissionsFlag,
 						}, executorPolicyFlags(""), authFlags()),
 						Examples: []string{"csm instances create --name dev --executor <type>"},
 					},
 					{
 						Name: "update", Summary: "Atomically update instance preferences and description.",
 						Usage: "csm instances update <name> [options]", ExitCodes: basicExitCodes,
-						Flags:    slices.Concat([]FlagSpec{instancesDirFlag, pluginsDirFlag, flagSpec("description", "", false, "new description")}, executorPolicyFlags("")),
+						Flags:    slices.Concat([]FlagSpec{instancesDirFlag, pluginsDirFlag, permissionsFlag, flagSpec("description", "", false, "new description")}, executorPolicyFlags("")),
 						Examples: []string{"csm instances update dev --description 'Go development'"},
 					},
 					{

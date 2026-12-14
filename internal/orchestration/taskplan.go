@@ -2,15 +2,13 @@ package orchestration
 
 import (
 	"context"
-	"fmt"
-	"slices"
 
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/cloudwego/eino/compose"
 )
 
-// PlanWaves splits each ready set before starting work. A system operation
-// runs alone so command verification never observes concurrent Git changes.
+// PlanWaves preserves the static preview and older storage bindings only.
+// Execution uses the dependency edges, never the preview groups.
 func PlanWaves(p workflow.TaskPlan, g *workflow.TaskGraph, executors map[string]string) [][]string {
 	var waves [][]string
 	for _, group := range g.Groups {
@@ -44,45 +42,33 @@ func PlanWaves(p workflow.TaskPlan, g *workflow.TaskGraph, executors map[string]
 	return waves
 }
 
-// RunTaskGraph compiles the dependency layers of one immutable revision.
-// Only completion signals pass through Eino. No prompt, session or secret
-// enters the graph. Repair and human interrupts live outside the DAG.
-func RunTaskGraph(ctx context.Context, waves [][]string, run func(context.Context, string) error) error {
+// RunTaskGraph passes only completion signals through Eino. AllPredecessor
+// runs eagerly, including for a join with edges from different depths.
+func RunTaskGraph(ctx context.Context, p workflow.TaskPlan, g *workflow.TaskGraph, run func(context.Context, string)) error {
 	type signal = map[string]bool
 	graph := compose.NewGraph[signal, signal]()
-	prev := compose.START
-	for i, wave := range waves {
-		barrier := fmt.Sprintf("barrier-%d", i)
-		if err := graph.AddLambdaNode(barrier, compose.InvokableLambda(func(_ context.Context, done signal) (signal, error) {
-			if len(done) != len(wave) {
-				return nil, fmt.Errorf("incomplete task group %v", wave)
-			}
-			for id := range done {
-				if !slices.Contains(wave, id) {
-					return nil, fmt.Errorf("unexpected task %q", id)
-				}
-			}
-			return signal{}, nil
+	for _, task := range p.Tasks {
+		id := task.ID
+		if err := graph.AddLambdaNode("task-"+id, compose.InvokableLambda(func(ctx context.Context, _ signal) (signal, error) {
+			run(ctx, id)
+			return signal{id: true}, nil
 		})); err != nil {
 			return err
 		}
-		for _, id := range wave {
-			key := "task-" + id
-			if err := graph.AddLambdaNode(key, compose.InvokableLambda(func(ctx context.Context, _ signal) (signal, error) {
-				return signal{id: true}, run(ctx, id)
-			})); err != nil {
-				return err
-			}
-			if err := graph.AddEdge(prev, key); err != nil {
-				return err
-			}
-			if err := graph.AddEdge(key, barrier); err != nil {
+	}
+	for _, task := range p.Tasks {
+		if len(task.Depends) == 0 {
+			if err := graph.AddEdge(compose.START, "task-"+task.ID); err != nil {
 				return err
 			}
 		}
-		prev = barrier
+		for _, dep := range task.Depends {
+			if err := graph.AddEdge("task-"+dep, "task-"+task.ID); err != nil {
+				return err
+			}
+		}
 	}
-	if err := graph.AddEdge(prev, compose.END); err != nil {
+	if err := graph.AddEdge("task-"+g.Final, compose.END); err != nil {
 		return err
 	}
 	runner, err := graph.Compile(ctx, compose.WithNodeTriggerMode(compose.AllPredecessor))

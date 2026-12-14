@@ -13,10 +13,12 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/executor/audit"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
@@ -178,7 +180,19 @@ func (app application) runExecutorAudit(ctx context.Context, reg registry.Regist
 		candidateCatalog = parsed.CatalogVersion
 	}
 	report := app.evaluateStaticAudit(ctx, reg, raw, authSel, candidateEvidence, candidateCatalog)
-	return reportJSON(stdout, stderr, report)
+	cfg, _, err := app.loadRuntimeConfig(flags)
+	if err != nil {
+		return commandError(stdout, stderr, "invalid_config", err.Error())
+	}
+	policy := executor.Policy{SandboxMode: reg.SecurityDefaults.SandboxMode, RequireNetworkIsolation: reg.SecurityDefaults.NetworkIsolated}
+	matrix, err := permission.Resolve(reg, policy, cfg.Proxy, executor.ManagedResources{}, nil, nil, nil)
+	if err != nil {
+		return commandError(stdout, stderr, "permission_audit", err.Error())
+	}
+	return reportJSON(stdout, stderr, struct {
+		audit.Report
+		Matrix permission.Snapshot `json:"permission_support"`
+	}{report, matrix})
 }
 
 func readAuditEvidenceFile(path string) (auditEvidenceFile, error) {

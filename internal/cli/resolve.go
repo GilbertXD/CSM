@@ -8,6 +8,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -17,6 +18,7 @@ type policyField struct {
 	Source string `json:"source"`
 }
 type resolution struct {
+	Permissions   *permission.Snapshot `json:"effective_permissions,omitempty"`
 	instanceName  string
 	identity      *registry.CLIVersionReport
 	PolicyStatus  string              `json:"policy_status,omitempty"`
@@ -104,6 +106,10 @@ func (r *resolution) check(ctx context.Context, reg registry.Registration, cfg r
 		return
 	}
 	req.Policy = r.Policy.ExecutionPolicy()
+	if err := r.resolvePermissions(reg, cfg, def.Policy, nil, req.Resources); err != nil {
+		req.ConfigError = err
+		return
+	}
 	if err := r.prepare(ctx, reg, req, def, flags, ""); err != nil {
 		// A missing executable is diagnosed alongside the independent auth checks.
 		if executorErrorCode(err, "") != string(executor.FailureBinaryNotFound) {

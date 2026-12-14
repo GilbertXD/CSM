@@ -404,6 +404,49 @@ func TestTaskPlanSerialHandoff(t *testing.T) {
 	f.resume(0, next, "approve")
 }
 
+// A plan may specify ownership only in the task text. An upstream revision
+// then invalidates the consumer because it depends on the entire commit.
+func TestTaskPlanImplicitScopeAfterRepair(t *testing.T) {
+	f := newPlanFixture(t)
+	f.p.Tasks[1].Depends = []string{"api"}
+	f.p.Tasks[1].Inputs, f.p.Tasks[1].Outputs = nil, nil
+	f.p.Tasks = slices.Delete(f.p.Tasks, 2, 3)
+	f.p.Tasks[2].Depends = []string{"client"}
+	f.p.Tasks[3].Depends = []string{"client", "verify"}
+	f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
+		if name == "server" && n == 3 {
+			cache := filepath.Join(req.Workspace, "__pycache__")
+			if err := os.Mkdir(cache, 0700); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(cache, "db.cpython-314.pyc"), []byte("bytecode"), 0600); err != nil {
+				return err
+			}
+		}
+		return writeModule(name, n, req)
+	}
+	v := f.start(10, "implicit-scope")
+	next := f.resume(10, v, "revise", "--target", "api", "--feedback", "include revision")
+	if len(f.probe.calls) != 4 || next.Interrupt.Kind != "review_required" || next.Interrupt.Commit == v.Interrupt.Commit {
+		t.Fatal("expected a new verified downstream commit")
+	}
+	for _, i := range []int{1, 3} {
+		prompt := f.probe.calls[i].Prompt
+		if strings.Contains(prompt, "Output scope []") || strings.Contains(prompt, "only in the declared output scope") ||
+			!strings.Contains(prompt, "task description") || !strings.Contains(prompt, "client/value.txt") ||
+			!strings.Contains(prompt, next.Attempts[i-1].Commit) {
+			t.Fatalf("misleading handoff on dispatch %d: %.950s", i+1, prompt)
+		}
+	}
+	if !strings.Contains(f.probe.calls[2].Prompt, "server/") {
+		t.Fatal("lost explicit output restriction")
+	}
+	if files := worktreeFixtureGit(t, f.repo, "ls-tree", "-r", "--name-only", next.Interrupt.Commit); strings.Contains(files, ".pyc") {
+		t.Fatal(files)
+	}
+	f.resume(0, next, "approve")
+}
+
 func TestTaskPlanVerifiedHandoff(t *testing.T) {
 	f := newPlanFixture(t)
 	f.p.Tasks[1].Depends = []string{"gate"}
@@ -646,5 +689,115 @@ func TestTaskPlanUsageGroups(t *testing.T) {
 	byExecutor := groupUsage(attempts, func(a taskAttempt) string { return a.Executor })
 	if got := byExecutor["two"]; got.Completeness != "complete" || got.TotalTokens != 6 {
 		t.Fatal(got)
+	}
+}
+
+// The UI branch cannot finish until the DB's sole consumer starts. A layer
+// barrier deadlocks this graph even though the second slot is available.
+func TestPlanReadyHandoff(t *testing.T) {
+	f := newPlanFixture(t)
+	db := workflow.PlanTask{ID: "db", Role: "builder", Executor: "fake", Workspace: "worktree", Task: "prepare schema", Outputs: []string{"schema"}}
+	f.p.Tasks = append(f.p.Tasks, db)
+	f.p.Tasks[0].Depends = []string{"db"}
+	f.p.Tasks[0].Inputs = []string{"schema"}
+	api := make(chan struct{})
+	f.probe.write = func(module string, n int, req executor.ExecuteRequest) error {
+		switch {
+		case strings.Contains(req.Prompt, "Task ID: db\n"):
+			return os.WriteFile(filepath.Join(req.Workspace, "schema"), []byte("ready"), 0600)
+		case module == "server":
+			if _, err := os.Stat(filepath.Join(req.Workspace, "schema")); err != nil {
+				return err
+			}
+			close(api)
+		default:
+			select {
+			case <-api:
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("UI timed out waiting for API dispatch")
+			}
+		}
+		return writeModule(module, n, req)
+	}
+	v := f.start(10, "ready")
+	if len(v.Attempts) != 3 || f.probe.peak != 2 || v.Interrupt.Kind != "review_required" {
+		t.Fatalf("bad handoff: %+v", v.Attempts)
+	}
+}
+
+func TestTaskPermissionsAndContext(t *testing.T) {
+	f := newPlanFixture(t)
+	cfg := writeResponseFile(t, `{"permissions":{"managed_mcp":{"allow":false}}}`)
+	f.call(0, "instances", "create", "--instances-dir", f.instances, "--name", "dev", "--executor", "fake", "--permissions", `{"shell":{"allow":true}}`)
+	task := &f.p.Tasks[0]
+	task.Instance, task.Executor = "dev", ""
+	if err := json.Unmarshal([]byte(`{"permissions":{"managed_mcp":{"allow":true}}}`), task); err != nil {
+		t.Fatal(err)
+	}
+	f.start(1, "escalate", "--config", cfg)
+	task.Permissions = nil
+	if err := json.Unmarshal([]byte(`{"permissions":{"desktop":{"allow":false}}}`), task); err != nil {
+		t.Fatal(err)
+	}
+	f.start(1, "unsupported", "--config", cfg)
+	if len(f.probe.calls) != 0 {
+		t.Fatal("preflight dispatched")
+	}
+	task.Permissions = nil
+	f.p.ExecutorLimits = map[string]int{"fake": 1}
+	v := f.start(10, "ctx", "--config", cfg)
+	snapshot := *v.Bindings["api"].Resolution.Permissions
+	if snapshot["shell"].Source != "instance" || !snapshot.Denied("managed_mcp") || f.probe.peak != 1 {
+		t.Fatal(snapshot)
+	}
+	for _, call := range f.probe.calls {
+		for _, want := range []string{call.Workspace, "managed_mcp=deny", "local_listen=", "browser=", "Verifier (command)", "Reviewer (external)", "Report blocked operation"} {
+			if !strings.Contains(call.Prompt, want) {
+				t.Fatalf("missing %q in %s", want, call.Prompt)
+			}
+		}
+	}
+	if v.Nodes["review"].Wait != "review_required" || v.Nodes["api"].Finished.After(v.Nodes["client"].Started) {
+		t.Fatal("unexpected scheduling state")
+	}
+	f.call(0, "instances", "update", "dev", "--instances-dir", f.instances, "--permissions", `{"shell":{"allow":false}}`)
+	v = f.resume(10, v, "revise", "--target", "api", "--feedback", "include revision")
+	if !strings.Contains(f.probe.calls[2].Prompt, "shell=allow") || !v.Nodes["client"].Reused {
+		t.Fatal("lost pinned policy or reuse")
+	}
+}
+
+func TestPlanRepairDoesNotDrainIndependentBranch(t *testing.T) {
+	f := newPlanFixture(t)
+	f.p.Tasks[2].Depends = []string{"gate", "client"}
+	f.p.Tasks = append(f.p.Tasks, workflow.PlanTask{ID: "gate", Role: "verifier", Depends: []string{"api"}, Checks: []string{"draft"}})
+	f.p.Verification.Checks = append(f.p.Verification.Checks, workflow.PlanCheck{ID: "draft", Targets: []string{"api"}})
+	spec, err := os.ReadFile("testdata/orchestration/checks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := strings.Replace(string(spec), "[", `[{"id":"draft","kind":"custom","argv":["cmp","expected.txt","server/value.txt"]},`, 1)
+	repaired := make(chan struct{})
+	f.probe.write = func(module string, n int, req executor.ExecuteRequest) error {
+		if module == "client" {
+			select {
+			case <-repaired:
+			case <-time.After(8 * time.Second):
+				return fmt.Errorf("unrelated branch stalled repair")
+			}
+		} else if strings.Contains(req.Prompt, "verify_rework") {
+			close(repaired)
+		} else {
+			if err := writeModule(module, n, req); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(req.Workspace, module, "value.txt"), []byte("broken"), 0600)
+		}
+		return writeModule(module, n, req)
+	}
+	plan, _ := json.Marshal(f.p)
+	v := f.call(10, "run", "--plan", writeResponseFile(t, string(plan)), "--verify-spec", writeResponseFile(t, commands), "--workspace", f.repo)
+	if v.ReworkCount != 1 || len(v.Attempts) != 3 || v.Interrupt.Kind != "review_required" || len(v.Checks) != 5 {
+		t.Fatal("incorrect scoped revalidation")
 	}
 }

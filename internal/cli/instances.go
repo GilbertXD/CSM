@@ -13,6 +13,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -63,7 +64,7 @@ func (app application) runInstances(ctx context.Context, action string, flags *f
 	case "create":
 		return app.createInstance(store, flags, stdout, stderr)
 	case "update":
-		change := flagWasSet(flags, "description")
+		change := flagWasSet(flags, "description") || flagWasSet(flags, "permissions")
 		for _, option := range executorPolicyFlags("") {
 			change = change || flagWasSet(flags, option.Name)
 		}
@@ -223,7 +224,43 @@ func (app application) checkInstance(ctx context.Context, inspection instance.In
 	return app.checkExecutor(ctx, reg, req, inspection.Name, flagValue[bool](flags, "live-auth"), stdout, stderr)
 }
 
+func readPermissions(flags *flag.FlagSet, name string) (permission.Profile, error) {
+	if !flagWasSet(flags, name) {
+		return nil, nil
+	}
+	src := flagValue[string](flags, name)
+	if src == "" {
+		return nil, fmt.Errorf("--%s needs a JSON object or file", name)
+	}
+	raw, err := executorConfigInput(src)
+	var p permission.Profile
+	if err != nil || registry.DecodeConfig(raw, &p) != nil {
+		return nil, fmt.Errorf("invalid --%s profile", name)
+	}
+	return p, p.Validate()
+}
+
+func (r *resolution) resolvePermissions(reg registry.Registration, cfg runtimeConfig, base instance.Policy, task permission.Profile, res executor.ManagedResources) error {
+	var preset permission.Profile
+	if base.Permissions != nil {
+		preset = *base.Permissions
+	}
+	snapshot, err := permission.Resolve(reg, r.Policy.ExecutionPolicy(), cfg.Proxy, res, cfg.Permissions, preset, task)
+	if err != nil {
+		return executorVersionError{"policy_unsupported", err.Error()}
+	}
+	r.Permissions = &snapshot
+	return nil
+}
+
 func applyExecutorPolicyFlags(flags *flag.FlagSet, policy instance.Policy, prefix string) (instance.Policy, error) {
+	if prefix == "" && flagWasSet(flags, "permissions") {
+		p, err := readPermissions(flags, "permissions")
+		if err != nil {
+			return policy, err
+		}
+		policy.Permissions = &p
+	}
 	for _, field := range []struct {
 		name   string
 		target *string
@@ -287,7 +324,7 @@ func executorErrorCode(err error, fallback string) string {
 	return fallback
 }
 
-func (app application) configureBuilder(ctx context.Context, req *workflow.RunRequest, globals runtimeConfig, def instance.Definition, flags *flag.FlagSet, baseline *instance.Instance, input instance.RunAssemblyInput) error {
+func (app application) configureBuilder(ctx context.Context, req *workflow.RunRequest, globals runtimeConfig, def instance.Definition, flags *flag.FlagSet, baseline *instance.Instance, input instance.RunAssemblyInput, task permission.Profile) error {
 	reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
 	if err != nil {
 		return err
@@ -329,6 +366,9 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		return executorVersionError{"policy_unsupported", "Verification repair continuation requires session resume capability."}
 	}
 	check.Resources = managedResources(req.BuilderResources)
+	if err := app.resolved.resolvePermissions(reg, globals, def.Policy, task, check.Resources); err != nil {
+		return err
+	}
 	if err := reg.ValidatePolicy(check.Policy, check.Resources); err != nil {
 		return err
 	}
@@ -344,6 +384,7 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		return err
 	}
 	req.BuilderConfig, req.BuilderAuth, req.BuilderPolicy = check.Config, check.Auth, workflowPolicy(app.resolved.Policy)
+	req.BuilderPolicy.Permissions = app.resolved.Permissions
 	req.ExecutorSelection.BuilderInstance = app.resolved.instanceName
 	req.BuilderCLIVersion = version
 	if reg.Plugin != nil {

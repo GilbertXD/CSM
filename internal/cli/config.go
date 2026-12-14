@@ -15,12 +15,14 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 const proxyConfigKey = "proxy"
 
 type runtimeConfig struct {
+	Permissions   permission.Profile
 	DefaultModel  string
 	DefaultEffort string
 	Proxy         *executor.ProxyConfig
@@ -30,11 +32,14 @@ type runtimeConfig struct {
 func (cfg runtimeConfig) MarshalJSON() ([]byte, error) {
 	fields := make(map[string]any, len(cfg.Executors)+3)
 	for name, raw := range cfg.Executors {
-		if name != proxyConfigKey {
+		if name != proxyConfigKey && name != "permissions" {
 			fields[name] = raw
 		}
 	}
 	fields["default_model"], fields["default_effort"] = cfg.DefaultModel, cfg.DefaultEffort
+	if cfg.Permissions != nil {
+		fields["permissions"] = cfg.Permissions
+	}
 	if cfg.Proxy != nil {
 		fields[proxyConfigKey] = cfg.Proxy
 	}
@@ -127,7 +132,7 @@ func (app application) decodeRuntimeConfig(path string, data []byte, cfg *runtim
 		return fmt.Errorf("CSM configuration %q must contain a valid JSON object with unique keys", path)
 	}
 	registrations := app.registry.List()
-	known := map[string]bool{"default_model": true, "default_effort": true, proxyConfigKey: true}
+	known := map[string]bool{"permissions": true, "default_model": true, "default_effort": true, proxyConfigKey: true}
 	for _, reg := range registrations {
 		known[reg.Name] = true
 	}
@@ -156,6 +161,14 @@ func (app application) decodeRuntimeConfig(path string, data []byte, cfg *runtim
 			}
 		}
 	}
+	if raw, ok := fields["permissions"]; ok {
+		if err := registry.DecodeConfig(raw, &cfg.Permissions); err != nil {
+			return errors.New("invalid permissions object")
+		}
+		if err := cfg.Permissions.Validate(); err != nil {
+			return err
+		}
+	}
 	if raw, ok := fields[proxyConfigKey]; ok {
 		proxy, err := decodeProxyConfig(raw)
 		if err != nil {
@@ -164,8 +177,8 @@ func (app application) decodeRuntimeConfig(path string, data []byte, cfg *runtim
 		cfg.Proxy = proxy
 	}
 	for _, reg := range registrations {
-		if reg.Name == proxyConfigKey {
-			continue // The top-level proxy object is reserved for transport settings.
+		if reg.Name == "permissions" || reg.Name == proxyConfigKey {
+			continue // Reserved global settings.
 		}
 		if raw, ok := fields[reg.Name]; ok {
 			if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
@@ -321,7 +334,7 @@ func (cfg runtimeConfig) executorConfig(reg registry.Registration, instanceConfi
 }
 
 func (app application) effectiveConfig(cfg runtimeConfig) (runtimeConfig, error) {
-	effective := runtimeConfig{DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort, Proxy: cfg.Proxy, Executors: make(map[string]json.RawMessage)}
+	effective := runtimeConfig{Permissions: cfg.Permissions, DefaultModel: cfg.DefaultModel, DefaultEffort: cfg.DefaultEffort, Proxy: cfg.Proxy, Executors: make(map[string]json.RawMessage)}
 	for _, reg := range app.registry.List() {
 		raw, err := cfg.executorConfig(reg, nil, nil)
 		if err != nil {

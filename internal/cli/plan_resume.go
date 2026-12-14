@@ -69,12 +69,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		if !flagValue[bool](f, "to-pause") {
 			return false, nil
 		}
-		if s.InFlight != "" || slices.ContainsFunc(s.Attempts, func(a taskAttempt) bool { return a.Finished.IsZero() }) {
-			r.pause("uncertain_effects", "", "unconfirmed operation; inspect receipts and worktrees before aborting", "")
-		} else {
-			r.pause("recovered", "", "confirmed tasks will be reused", "")
-		}
-		return false, r.save()
+		return false, r.recoverToPause(ctx)
 	}
 	pause := s.Interrupt
 	if pause == nil || pause.ID != flagValue[string](f, "interrupt-id") || s.Status != workflow.StatusInterrupted && s.Status != workflow.StatusPausedLimit {
@@ -171,6 +166,20 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 			if err := r.confirm(ctx, res); err != nil {
 				return false, err
 			}
+			for anc := range r.graph.Ancestors[pause.Task] {
+				if s.Results[anc].PendingRevalidation {
+					return false, fmt.Errorf("cannot approve while candidate %s is pending revalidation", anc)
+				}
+				if vt := r.graph.Tasks[anc]; vt.Role == "verifier" && r.graph.Source[anc] == r.graph.Source[pause.Task] {
+					covered, err := r.reportsCoverChecks(ctx, s.Results[anc].Reports, vt.Checks, res.Commit)
+					if err != nil {
+						return false, err
+					}
+					if !covered {
+						return false, fmt.Errorf("incomplete or unbound verification reports for %s", anc)
+					}
+				}
+			}
 			res.Approval = summary
 			s.Results[pause.Task] = res
 		case "revise":
@@ -187,6 +196,14 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 			if rollback != "" {
 				if err := r.rollback(ctx, target, rollback); err != nil {
 					return false, err
+				}
+			}
+			r.revokePendingRetention(target, "explicit_revise")
+			delete(s.Origins, target)
+			for _, task := range s.Plan.Tasks {
+				if r.graph.Ancestors[task.ID][target] && s.Results[task.ID].PendingRevalidation {
+					r.revokePendingRetention(task.ID, "upstream_revise")
+					delete(s.Results, task.ID)
 				}
 			}
 			s.Pending[target] = taskRequest{Mode: workflow.ExecutionModeReviewRework, Feedback: fmt.Sprintf("Issue %s at %s. %s\nRequired: %s", pause.ID, pause.Commit, summary, feedback)}
@@ -226,6 +243,14 @@ func (r *planRun) rollback(ctx context.Context, id, to string) error {
 	tree.Head = sha
 	tree.Active = tree.Active[:n+1]
 	delete(s.Sessions, id)
+	delete(s.Origins, id)
+	r.revokePendingRetention(id, "rollback")
+	for _, task := range s.Plan.Tasks {
+		if r.graph.Ancestors[task.ID][id] && s.Results[task.ID].PendingRevalidation {
+			r.revokePendingRetention(task.ID, "rollback")
+			delete(s.Results, task.ID)
+		}
+	}
 	s.Events = append(s.Events, "rollback "+id+" "+to+" "+sha)
 	return nil
 }
@@ -273,7 +298,7 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 			continue
 		}
 		s.Pending[t.ID] = taskRequest{Mode: workflow.ExecutionModeReplan, Feedback: reason}
-		old.Task, old.Depends, old.Inputs, old.Outputs = t.Task, t.Depends, t.Inputs, t.Outputs
+		old.Task, old.Depends, old.Inputs, old.Outputs, old.RevalidateWith = t.Task, t.Depends, t.Inputs, t.Outputs, t.RevalidateWith
 		if fingerprint(old) != fingerprint(t) {
 			changed = append(changed, t)
 		}
@@ -286,6 +311,14 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 			delete(s.Bindings, id)
 		}
 	}
+	for id, res := range s.Results {
+		if res.PendingRevalidation {
+			r.revokePendingRetention(id, "replan")
+			delete(s.Results, id)
+		}
+	}
+	s.Origins = map[string]builderOrigin{}
+	s.FailedRetentions = map[string]bool{}
 	s.History = append(s.History, s.Plan)
 	s.Revision++
 	s.Plan, s.Config, r.graph = p, cfg, graph
@@ -294,6 +327,9 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 		if err != nil {
 			return err
 		}
+		// A replacement plan may not relax the original user ceiling or
+		// switch the proxy used by the pinned execution environment.
+		globals.Permissions, globals.Proxy = s.GlobalPermissions, s.Proxy
 		for _, t := range changed {
 			if old, ok := s.Requests[t.ID]; ok {
 				s.Retired = append(s.Retired, old)

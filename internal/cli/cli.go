@@ -303,7 +303,7 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err != nil {
 		return app.cliFailure(req, "invalid_arguments", err, stderr)
 	}
-	if (!assembly.IsZero() || len(resRefs) > 0) && req.RoleModes.Builder != workflow.RoleModeExecutor {
+	if (flagWasSet(flags, "builder-permissions") || !assembly.IsZero() || len(resRefs) > 0) && req.RoleModes.Builder != workflow.RoleModeExecutor {
 		return app.cliFailure(req, "invalid_arguments", errors.New("Run assembly requires an executor Builder"), stderr)
 	}
 	if flagValue[time.Duration](flags, "builder-idle-timeout") < 0 {
@@ -391,7 +391,11 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 			}
 			defer cleanupStage()
 		}
-		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags, selected, assembly); err != nil {
+		profile, err := readPermissions(flags, "builder-permissions")
+		if err != nil {
+			return app.cliFailure(req, "invalid_arguments", err, stderr)
+		}
+		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags, selected, assembly, profile); err != nil {
 			return app.cliFailure(req, executorErrorCode(err, "invalid_request"), err, stderr)
 		}
 		if reg, ok := app.registry.Lookup(req.ExecutorSelection.Builder); ok {
@@ -906,6 +910,7 @@ func commitResult(ctx context.Context, store *storage.Store, meta storage.RunMet
 
 func (app application) executorBuilder(req workflow.RunRequest, ex executor.Executor, store *storage.Store, resumeOverride bool) workflow.Builder {
 	return &roleadapter.BuilderExecutorAdapter{
+		Permissions: req.BuilderPolicy.Permissions, VerifierMode: req.RoleModes.Verifier, ReviewerMode: req.RoleModes.Reviewer,
 		Executor: ex, Workspace: req.Workspace, SessionAction: req.BuilderPolicy.SessionAction, Resources: req.BuilderResources,
 		Policy: executionPolicy(req.BuilderPolicy), Simulated: !app.realBuilder(req),
 		VerifyRepairSessionAction: req.VerifierConfig.VerifyRepairSessionAction,

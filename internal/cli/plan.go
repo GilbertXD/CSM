@@ -19,6 +19,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/usage"
@@ -35,6 +36,9 @@ type planPause struct {
 	Commit string `json:"commit,omitempty"`
 }
 type taskAttempt struct {
+	Model           string                           `json:"model,omitempty"`
+	Effort          string                           `json:"effort,omitempty"`
+	Instance        string                           `json:"instance,omitempty"`
 	Boundary        workflow.SecurityBoundary        `json:"boundary,omitzero"`
 	ID              int                              `json:"attempt_id"`
 	Task            string                           `json:"task_id"`
@@ -64,12 +68,15 @@ type taskTree struct {
 	Cleaned bool                      `json:"cleaned,omitempty"`
 }
 type taskResult struct {
-	Source    int                              `json:"source"`
-	Commit    string                           `json:"commit"`
-	Key       string                           `json:"input_sha256"`
-	Artifacts map[string]string                `json:"artifacts,omitempty"`
-	Reports   []workflow.VerificationReportRef `json:"reports,omitempty"`
-	Approval  string                           `json:"approval,omitempty"`
+	Source              int                              `json:"source"`
+	Commit              string                           `json:"commit"`
+	Key                 string                           `json:"input_sha256"`
+	Artifacts           map[string]string                `json:"artifacts,omitempty"`
+	Reports             []workflow.VerificationReportRef `json:"reports,omitempty"`
+	Approval            string                           `json:"approval,omitempty"`
+	PendingRevalidation bool                             `json:"pending_revalidation,omitempty"`
+	RetentionID         int                              `json:"retention_id,omitempty"`
+	Candidates          []string                         `json:"candidates,omitempty"`
 }
 type taskRequest struct {
 	Mode     workflow.ExecutionMode `json:"mode"`
@@ -85,7 +92,23 @@ type checkRecord struct {
 	Passed *bool                           `json:"passed"`
 	Report *workflow.VerificationReportRef `json:"report,omitempty"`
 }
+type taskStatus struct {
+	State       string    `json:"state"`
+	Wait        string    `json:"wait_reason,omitempty"`
+	BlockedBy   []string  `json:"blocked_by,omitempty"`
+	Ready       time.Time `json:"ready_at,omitzero"`
+	Started     time.Time `json:"started_at,omitzero"`
+	Finished    time.Time `json:"finished_at,omitzero"`
+	Reused      bool      `json:"reused,omitempty"`
+	Disposition string    `json:"disposition,omitempty"`
+	RetentionID int       `json:"retention_id,omitempty"`
+}
 type planView struct {
+	NodeCount     int                         `json:"node_count"`
+	ReworkCount   int                         `json:"rework_count"`
+	Schedule      []map[string]*taskStatus    `json:"schedule_history,omitempty"`
+	Nodes         map[string]*taskStatus      `json:"nodes,omitempty"`
+	ResumeCount   int                         `json:"resume_count,omitempty"`
 	Challenges    []roleadapter.PlanChallenge `json:"challenges,omitempty"`
 	RequireLive   bool                        `json:"require_live_verified"`
 	Invalidated   []string                    `json:"invalidated,omitempty"`
@@ -107,9 +130,10 @@ type planView struct {
 	Attempts  []taskAttempt                  `json:"attempts"`
 	Used      map[string]workflow.TaskBudget `json:"used"`
 	Results   map[string]taskResult          `json:"results"`
-	Trees     []taskTree                     `json:"worktrees"`
-	Checks    []checkRecord                  `json:"checks"`
-	Events    []string                       `json:"events"`
+	Trees      []taskTree                `json:"worktrees"`
+	Checks     []checkRecord             `json:"checks"`
+	Retentions []retentionRecord         `json:"retentions,omitempty"`
+	Events     []string                  `json:"events"`
 	Interrupt *planPause                     `json:"interrupt"`
 	Delivery  *workflow.DeliverySummary      `json:"delivery,omitempty"`
 	Limits    []string                       `json:"limitations"`
@@ -129,6 +153,7 @@ type taskBinding struct {
 	CLI             string                 `json:"cli_version"`
 }
 type planState struct {
+	GlobalPermissions permission.Profile `json:"global_permissions,omitempty"`
 	planView
 	Repo        string
 	Plan        workflow.TaskPlan
@@ -137,10 +162,12 @@ type planState struct {
 	Proxy       *executor.ProxyConfig
 	Requests    map[string]workflow.RunRequest
 	Retired     []workflow.RunRequest
-	Sessions    map[string]workflow.SessionRef
-	Pending     map[string]taskRequest
-	Consecutive map[string]int
-	Started     time.Time
+	Sessions         map[string]workflow.SessionRef
+	Pending          map[string]taskRequest
+	Consecutive      map[string]int
+	Origins          map[string]builderOrigin `json:"origins,omitempty"`
+	FailedRetentions map[string]bool          `json:"failed_retentions,omitempty"`
+	Started          time.Time
 	Deadline    time.Time
 	InFlight    string
 }
@@ -161,7 +188,18 @@ func fingerprint(value any) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
+func (s *planState) updateCounters() {
+	s.NodeCount = len(s.Plan.Tasks)
+	s.ReworkCount = 0
+	for _, a := range s.Attempts {
+		if a.Mode == "verify_repair" || a.Mode == "review_repair" {
+			s.ReworkCount++
+		}
+	}
+}
+
 func (r *planRun) save() error {
+	r.state.updateCounters()
 	s := &r.state
 	s.Invalidated = nil
 	for _, task := range s.Plan.Tasks {
@@ -175,6 +213,9 @@ func (r *planRun) save() error {
 	schema := storage.PlanSchema
 	if s.Plan.Version == 2 {
 		schema = storage.PlanSchemaV2
+	}
+	if s.usesRevalidationSchema() {
+		schema = storage.PlanSchemaRevalidate
 	}
 	s.Schema = schema
 	h := storage.PlanHeader{RunID: s.ID, Schema: schema, StartedAt: s.Started, Status: s.Status}
@@ -290,6 +331,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 			if proceed {
 				cmd = "execute"
+				s.ResumeCount++
 			}
 		}
 	}
@@ -332,6 +374,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	if cmd == "runs verification" || cmd == "runs diff" {
 		return r.evidence(ctx, cmd, f, out, stderr)
 	}
+	s.updateCounters()
 	s.Usage = storage.PlanUsage(s.usageRecords())
 	unifiedUsage := buildTaskPlanUsageSummary(s.ID, s.Attempts, s.Bindings)
 	costReport, costErr := loadAndEstimateCost(flagValue[string](f, "rates"), unifiedUsage)
@@ -443,6 +486,8 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	s.Sessions = map[string]workflow.SessionRef{}
 	s.Pending = map[string]taskRequest{}
 	s.Consecutive = map[string]int{}
+	s.Origins = map[string]builderOrigin{}
+	s.FailedRetentions = map[string]bool{}
 	if timeout > 0 {
 		s.Deadline = s.Started.Add(timeout)
 	}
@@ -471,11 +516,15 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 	if p.Version == 2 {
 		s.Schema = storage.PlanSchemaV2
 	}
+	if s.usesRevalidationSchema() {
+		s.Schema = storage.PlanSchemaRevalidate
+	}
 	globals, _, err := r.loadRuntimeConfig(f)
 	if err != nil {
 		return err
 	}
 	s.Proxy = globals.Proxy
+	s.GlobalPermissions = globals.Permissions
 
 	for _, t := range p.Tasks {
 		if t.Role != "builder" {
@@ -576,6 +625,8 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	}
 	req := workflow.RunRequest{RunID: t.ID, TaskID: t.ID, Requirement: t.Task, Workspace: s.Repo, WorkspaceMode: workflow.WorkspaceModeWorktree, RoleModes: workflow.DefaultRoleModes(), ExecutorSelection: workflow.ExecutorSelection{Builder: name, BuilderInstance: t.Instance}}
 	req.RoleModes.Builder = workflow.RoleModeExecutor
+	req.RoleModes.Verifier = workflow.RoleModeCommand
+	req.RoleModes.Reviewer = workflow.RoleModeExternal
 	req.BuilderEnvironment.RequireLiveVerified = s.RequireLive
 	tree := commandTree()
 	opts := tree.child("run").newFlagSet()
@@ -592,7 +643,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if t.RequireNetworkIsolation {
 		opts.Set("require-network-isolation", "true")
 	}
-	if err = app.configureBuilder(ctx, &req, globals, def, opts, base, input); err != nil {
+	if err = app.configureBuilder(ctx, &req, globals, def, opts, base, input, t.Permissions); err != nil {
 		return err
 	}
 	if err = app.checkTaskAuditAdmission(ctx, t.ID, reg, req.BuilderConfig, req.BuilderAuth, t.RequireResume, input, base, mcpTransports); err != nil {
@@ -652,6 +703,8 @@ func (s *planState) usageRecords() []*workflow.TokenUsage {
 }
 
 type taskResources struct {
+	Rules           []string               `json:"rules,omitempty"`
+	Instructions    bool                   `json:"instructions,omitempty"`
 	Skills          []string               `json:"skills,omitempty"`
 	MCPServers      []string               `json:"mcp_servers,omitempty"`
 	PinnedResources []workflow.ResourceRef `json:"pinned_resources,omitempty"`
@@ -663,6 +716,11 @@ func (s *planState) resourceSummary() map[string]taskResources {
 	for id, binding := range s.Bindings {
 		res := s.Requests[id].BuilderResources
 		var item taskResources
+		item.Instructions = res.InstructionsDigest != ""
+		for path := range res.RuleDigests {
+			item.Rules = append(item.Rules, path)
+		}
+		slices.Sort(item.Rules)
 		for path := range res.SkillDigests {
 			if name, ok := strings.CutSuffix(path, "/SKILL.md"); ok && !strings.Contains(name, "/") {
 				item.Skills = append(item.Skills, name)
@@ -673,7 +731,7 @@ func (s *planState) resourceSummary() map[string]taskResources {
 			item.MCPServers = res.MCPServerNames
 		}
 		item.PinnedResources = binding.PinnedResources
-		if len(item.Skills)+len(item.MCPServers)+len(item.PinnedResources) > 0 {
+		if item.Instructions || len(item.Rules)+len(item.Skills)+len(item.MCPServers)+len(item.PinnedResources) > 0 {
 			summary[id] = item
 		}
 	}
