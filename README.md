@@ -14,6 +14,8 @@ For a complete two-Builder Plan v2 example, see the [CSM skill](skills/csm/SKILL
 
 See the [offline walkthrough](docs/orchestration.md), [development plan](docs/orchestration-plan.md) and [acceptance record](docs/orchestration-report.md).
 
+Task plans dispatch on dependency readiness. Inspect `nodes`, `schedule_history` and `bindings.<id>.resolution.effective_permissions` in Core status. See the [runtime guide and forum regression](docs/runtime.md) for permission profiles, enforcement limits and timing comparisons.
+
 ## Use an installed executor
 
 ```sh
@@ -376,9 +378,7 @@ The regular suite uses offline fixtures and a local Git CLI for worktree tests. 
 
 ## Optional CSM Monitor
 
-The read-only MCP App shows the 30 newest compatible runs, the five workflow
-roles, recorded loops, timing, executor tokens and delivery verification. Select
-a run, click a role or step, or replay the trace. It polls every five seconds
+The read-only MCP App lists the 30 newest compatible runs. For task plans, select a DAG node or timeline bar to inspect waits, attempts, resource bindings, permissions, usage and delivery evidence. Set `CSM_MONITOR_RATES` on the server to a trusted rate card path to include Core cost estimates. Fixed workflows retain role and trace replay. It polls every five seconds
 while visible and stops polling during replay. A running workflow can have only
 a previous committed trace. The panel never infers uncommitted steps.
 
@@ -391,8 +391,7 @@ npm --prefix monitor test
 node monitor/dist/server.mjs --snapshot RUN_ID > monitor-snapshot.html
 ```
 
-The optional snapshot exports only the selected run's status, trace metadata
-and the recent run picker. Treat run identifiers as private. Open it locally
+The optional snapshot contains the selected run's display data only. Treat identifiers, permission scopes, resource names and delivery metadata as private. Open it locally
 for offline replay. The MCP App uses the same CSM environment as its server.
 Set CSM_STATE_DIR for the host process when working with another state root.
 
