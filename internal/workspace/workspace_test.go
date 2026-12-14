@@ -217,6 +217,37 @@ func TestCommitCheckpointAndDiff(t *testing.T) {
 	}
 }
 
+func TestIsolatePythonCachePreservesOutputsAndTrackedChanges(t *testing.T) {
+	spec, head := fixtureWorktree(t)
+	dir := filepath.Join(spec.WorktreePath, "pkg", "__pycache__")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "tracked.pyc", "old")
+	head = checkpoint(t, spec, head).CommitSHA
+	for _, name := range []string{"tracked.pyc", "output.pyc", "data.txt", "db.cpython-314.pyc"} {
+		writeFile(t, dir, name, "new")
+	}
+	writeFile(t, spec.WorktreePath, "fixture.pyc", "fixture")
+	count, err := IsolatePythonCache(t.Context(), spec, []string{"pkg/__pycache__/output.pyc"})
+	if err != nil || count != 1 {
+		t.Fatalf("isolated %d files: %v", count, err)
+	}
+	archive, err := filepath.Glob(filepath.Join(spec.RunDir, "python-cache-*"))
+	if err != nil || len(archive) != 1 {
+		t.Fatalf("missing archive: %v %v", archive, err)
+	}
+	assertFile(t, archive[0], "pkg/__pycache__/db.cpython-314.pyc", "new")
+	assertAbsent(t, dir, "db.cpython-314.pyc")
+	cp := checkpoint(t, spec, head)
+	for _, name := range []string{"tracked.pyc", "output.pyc", "data.txt"} {
+		if got := fixtureGit(t, spec.WorktreePath, "show", cp.CommitSHA+":pkg/__pycache__/"+name); got != "new" {
+			t.Fatal(name, got)
+		}
+	}
+	assertFile(t, spec.WorktreePath, "fixture.pyc", "fixture")
+}
+
 func TestRollbackPreservesIgnoredFilesAndResetsCode(t *testing.T) {
 	spec, base := fixtureWorktree(t)
 	writeFile(t, spec.WorktreePath, "tracked.txt", "cp-001\n")
@@ -563,5 +594,105 @@ func TestCleanupWorktreeWithOptionsChecksHeadAndRefs(t *testing.T) {
 		if actual := fixtureGit(t, spec.RepoRoot, "rev-parse", name); actual != cp.CommitSHA {
 			t.Fatalf("cleanup moved %s to %s", name, actual)
 		}
+	}
+}
+
+func TestReplayDeltaWithMessageArtifactEntriesAndAncestry(t *testing.T) {
+	ctx := t.Context()
+	repo, base := fixtureRepo(t)
+	upstream, err := CreateWorktree(ctx, repo, fixtureDir(t), "u1", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, upstream.WorktreePath, "db.py", "v1\n")
+	u1, err := CommitCheckpoint(ctx, upstream, base, "db v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := CreateWorktree(ctx, repo, fixtureDir(t), "b1", u1.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, backend.WorktreePath, "server.py", "server\n")
+	b1, err := CommitCheckpoint(ctx, backend, u1.CommitSHA, "backend v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, upstream.WorktreePath, "db.py", "v2\n")
+	u2, err := CommitCheckpoint(ctx, upstream, u1.CommitSHA, "db v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Candidate replay uses custom commit message (not "accepted") and preserves mode+content.
+	candTree, err := CreateWorktree(ctx, repo, fixtureDir(t), "c1", u2.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candHead, err := ReplayDeltaWithMessage(ctx, candTree, u2.CommitSHA, u1.CommitSHA, b1.CommitSHA, "CSM retain candidate delta pending revalidation: backend")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := fixtureGit(t, candTree.WorktreePath, "log", "-1", "--pretty=%s", candHead)
+	if strings.Contains(strings.ToLower(msg), "accepted") || !strings.Contains(msg, "pending revalidation") {
+		t.Fatalf("unexpected candidate commit message: %q", msg)
+	}
+	e1, err := ArtifactEntries(ctx, backend, b1.CommitSHA, []string{"server.py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := ArtifactEntries(ctx, candTree, candHead, []string{"server.py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e1["server.py"] != e2["server.py"] {
+		t.Fatalf("artifact entries differ: %q vs %q", e1["server.py"], e2["server.py"])
+	}
+
+	// File mode drift is detected by ArtifactEntries even when blob content is identical.
+	if err := os.Chmod(filepath.Join(candTree.WorktreePath, "server.py"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	modeChanged, err := CommitCheckpoint(ctx, candTree, candHead, "chmod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, _ := ArtifactVersions(ctx, backend, b1.CommitSHA, []string{"server.py"})
+	vMode, _ := ArtifactVersions(ctx, candTree, modeChanged.CommitSHA, []string{"server.py"})
+	eMode, err := ArtifactEntries(ctx, candTree, modeChanged.CommitSHA, []string{"server.py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v1["server.py"] != vMode["server.py"] || e1["server.py"] == eMode["server.py"] {
+		t.Fatalf("expected ArtifactEntries to detect mode drift while blob matches: e1=%q eMode=%q", e1["server.py"], eMode["server.py"])
+	}
+
+	// Ancestry check distinguishes real ancestor vs unrelated commit.
+	if ok, err := IsAncestor(ctx, candTree, u2.CommitSHA, candHead); err != nil || !ok {
+		t.Fatalf("expected u2 ancestor of candHead: ok=%v err=%v", ok, err)
+	}
+	if ok, err := IsAncestor(ctx, candTree, b1.CommitSHA, candHead); err != nil || ok {
+		t.Fatalf("expected b1 NOT ancestor of candHead: ok=%v err=%v", ok, err)
+	}
+
+	// Replay conflict returns ErrMergeConflict and keeps target worktree clean at base.
+	conflictBase, err := CreateWorktree(ctx, repo, fixtureDir(t), "u3", u2.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, conflictBase.WorktreePath, "server.py", "conflicting\n")
+	u3, err := CommitCheckpoint(ctx, conflictBase, u2.CommitSHA, "conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictCand, err := CreateWorktree(ctx, repo, fixtureDir(t), "c2", u3.CommitSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReplayDeltaWithMessage(ctx, conflictCand, u3.CommitSHA, u1.CommitSHA, b1.CommitSHA, "candidate"); !errors.Is(err, ErrMergeConflict) {
+		t.Fatalf("expected ErrMergeConflict, got %v", err)
+	}
+	if err := VerifyExclusiveState(ctx, conflictCand, u3.CommitSHA, true); err != nil {
+		t.Fatalf("conflict left dirty worktree: %v", err)
 	}
 }

@@ -5,10 +5,59 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 )
 
 var ErrMergeConflict = errors.New("integration conflict")
+
+// IsolatePythonCache keeps incidental bytecode out of a plan checkpoint even
+// when the branch that owns .gitignore has not been joined yet. Preserve the
+// bytes outside the checkout. Tracked files and named outputs stay visible.
+func IsolatePythonCache(ctx context.Context, spec WorktreeSpec, outputs []string) (int, error) {
+	raw, err := git(ctx, spec.WorktreePath, "ls-files", "--others", "--exclude-standard", "-z", "--", ":(glob)**/__pycache__/*.pyc")
+	if err != nil || len(raw) == 0 {
+		return 0, err
+	}
+	root, err := os.OpenRoot(spec.RunDir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	var archive string
+	count := 0
+	for _, path := range strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00") {
+		if slices.Contains(outputs, path) {
+			continue
+		}
+		src := filepath.Join("worktree", path)
+		info, err := root.Lstat(src)
+		if err != nil {
+			return count, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if archive == "" {
+			dir, err := os.MkdirTemp(spec.RunDir, "python-cache-")
+			if err != nil {
+				return count, err
+			}
+			archive = filepath.Base(dir)
+		}
+		dst := filepath.Join(archive, path)
+		if err := root.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+			return count, err
+		}
+		if err := root.Rename(src, dst); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
 
 // MergeCommits operates only in a fresh managed checkout. In a conflict the
 // original branches survive and no conflicted index is used for verification.
@@ -65,6 +114,13 @@ func ArtifactVersions(ctx context.Context, spec WorktreeSpec, head string, paths
 // ReplayDelta carries only the previously accepted task delta to a new
 // upstream commit. The old checkout, history and session are never reused.
 func ReplayDelta(ctx context.Context, spec WorktreeSpec, base, oldBase, oldHead string) (string, error) {
+	return ReplayDeltaWithMessage(ctx, spec, base, oldBase, oldHead, "CSM reuse accepted task delta")
+}
+
+// ReplayDeltaWithMessage replays the task delta from oldBase..oldHead onto base
+// with an explicit commit message so retained candidates are never mislabeled
+// as already-accepted outputs.
+func ReplayDeltaWithMessage(ctx context.Context, spec WorktreeSpec, base, oldBase, oldHead, message string) (string, error) {
 	if err := VerifyExclusiveState(ctx, spec, base, true); err != nil {
 		return base, err
 	}
@@ -75,10 +131,51 @@ func ReplayDelta(ctx context.Context, spec WorktreeSpec, base, oldBase, oldHead 
 	cmd := gitCommand(ctx, spec.WorktreePath, "apply", "--index", "--whitespace=nowarn", "-")
 	cmd.Stdin = bytes.NewReader(patch)
 	if _, err = runGit(cmd, "apply"); err != nil {
+		if checkErr := VerifyExclusiveState(ctx, spec, base, true); checkErr != nil {
+			return base, checkErr
+		}
 		return base, fmt.Errorf("%w applying retained task delta: %v", ErrMergeConflict, err)
 	}
-	result, err := CommitCheckpoint(ctx, spec, base, "CSM reuse accepted task delta")
+	result, err := CommitCheckpoint(ctx, spec, base, message)
 	return result.CommitSHA, err
+}
+
+// ArtifactEntries returns the exact Git tree entry ("<mode> <type> <object>")
+// for each declared path at head, binding file mode as well as content.
+func ArtifactEntries(ctx context.Context, spec WorktreeSpec, head string, paths []string) (map[string]string, error) {
+	entries := map[string]string{}
+	for _, path := range paths {
+		clean := strings.TrimSuffix(path, "/")
+		raw, err := git(ctx, spec.WorktreePath, "ls-tree", "-z", head, "--", clean)
+		if err != nil || len(raw) == 0 {
+			return nil, fmt.Errorf("missing artifact entry %q at %s", path, head)
+		}
+		record := strings.TrimSuffix(string(raw), "\x00")
+		meta, name, ok := strings.Cut(record, "\t")
+		if !ok || name != clean {
+			return nil, fmt.Errorf("unexpected artifact entry for %q at %s", path, head)
+		}
+		entries[path] = meta
+	}
+	return entries, nil
+}
+
+// IsAncestor reports whether ancestor is an ancestor of (or equal to) descendant.
+func IsAncestor(ctx context.Context, spec WorktreeSpec, ancestor, descendant string) (bool, error) {
+	if err := requireCommit(ctx, spec.WorktreePath, ancestor); err != nil {
+		return false, err
+	}
+	if err := requireCommit(ctx, spec.WorktreePath, descendant); err != nil {
+		return false, err
+	}
+	_, err := git(ctx, spec.WorktreePath, "merge-base", "--is-ancestor", ancestor, descendant)
+	if err == nil {
+		return true, nil
+	}
+	if gitExit(err, 1) {
+		return false, nil
+	}
+	return false, err
 }
 
 // ChangedPaths treats renames as a deletion and an addition. Both endpoints
