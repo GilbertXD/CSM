@@ -1,3 +1,4 @@
+import { planDetail } from "./plan.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -8,13 +9,14 @@ const label = s => typeof s === "string" && /^[a-z0-9_-]{1,64}$/i.test(s) ? s : 
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
 
 async function cli(...args) {
-  const { stdout } = await exec("csm", args, {timeout: 6000, maxBuffer: 8 << 20});
+  const { stdout } = await exec(process.env.CSM_MONITOR_CLI || "csm", args, {timeout: 6000, maxBuffer: 8 << 20});
   return JSON.parse(stdout);
 }
 
 // Only export identifiers, state transitions and counters. Never forward raw CLI data.
 export function detail(doc) {
   const steps = [];
+  const plan = planDetail(doc);
   for (const event of doc.trace?.events ?? []) {
     const role = event.node;
     if (!roles.includes(role)) continue;
@@ -61,19 +63,19 @@ export function detail(doc) {
       )
     : null;
   return {
-    id: doc.run_id, status: label(doc.status), steps: steps.slice(-128),
+    plan, id: doc.run_id, status: label(doc.status), steps: steps.slice(-128),
     omitted: Math.max(0, steps.length - 128),
     modes: roles.slice(0, 4).map(role => label(doc.role_modes?.[role])),
     verified: doc.delivery?.code_verified === true,
-    simulated: doc.simulated === true || doc.state?.build_result?.simulated === true,
+    simulated: !!plan?.tasks.some(t=>t.simulated) || doc.simulated === true || doc.state?.build_result?.simulated === true,
     tokens,
     partial,
     unknown_attempts: unknownAttempts,
     workflow_coverage: workflowCoverage,
     cost,
-    reworks: count(doc.state?.quotas?.rework_count),
-    replans: count(doc.state?.quotas?.replan_count),
-    resumes: count(doc.resume_count)
+    reworks: plan?.reworks ?? count(doc.state?.quotas?.rework_count),
+    replans: plan ? Math.max(0,plan.revision-1) : count(doc.state?.quotas?.replan_count),
+    resumes: plan && doc.resume_count==null ? null : count(doc.resume_count)
   };
 }
 
@@ -84,7 +86,8 @@ export async function snapshot(id, read = cli) {
     .map(r => ({id: r.run_id, status: label(r.status), executor: label(r.builder_executor)}));
   const selected = id ?? runs[0]?.id;
   if (!selected) return {runs, current: null};
-  const doc = await read("status", "--run-id", selected);
+  const rates = process.env.CSM_MONITOR_RATES;
+  const doc = await read("status", "--run-id", selected, ...(rates ? ["--rates", rates] : []));
   if (doc.run_id !== selected) throw Error("Mismatched run ID");
   if (!runs.some(r => r.id === selected)) runs.unshift({id: selected, status: label(doc.status)});
   return {runs, current: detail(doc)};

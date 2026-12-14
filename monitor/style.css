@@ -68,3 +68,33 @@ footer { border-top:1px solid var(--line); padding-top:12px; font-size:11px; fle
 @keyframes pulse { 50% { opacity:.22 } }
 @media(max-width:315px) { body { padding:0 11px 12px } .metrics div+div { padding-left:7px } .metrics b { font-size:14px } }
 @media(prefers-reduced-motion:reduce) { * , *::before { animation:none!important; transition:none!important } }
+#dynamic { --accent:light-dark(#006a61,#67dcbd); --tint:light-dark(#ebf7f3,#112e29); --warn:light-dark(#a65017,#f7b377) }
+#usage,#delivery { margin:12px 0; font-size:12px; color:var(--muted); line-height:1.8; overflow-wrap:anywhere }
+#dag { overflow:auto; max-height:460px; scrollbar-width:thin }
+.canvas { position:relative; margin:auto; isolation:isolate }
+.canvas svg { position:absolute; z-index:-1 }
+.link { stroke:var(--muted); fill:none; stroke-width:1.2 }
+.link.selected { stroke:var(--accent); stroke-width:1.9 }
+.node { display:grid; position:absolute; width:132px; height:54px; padding:7px 9px; justify-content:stretch; text-align:left; border:1px solid var(--line); background:var(--bg); border-radius:8px }
+.node b,.barRow b,.node span { font:12px var(--mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.node b { font-weight:600 }
+.node span,.barRow span { font-size:11px }
+.node[data-state="completed"] span { color:var(--accent) }
+.node[data-state="pending_revalidation"] { border-style:dashed; border-color:var(--warn) }
+.node[data-state="pending_revalidation"] span,.node[data-state="failed"] span,.node[data-state="waiting"] span { color:var(--warn) }
+.node[aria-pressed=true] { border-color:var(--accent); background:var(--tint) }
+.barRow { display:grid; width:100%; grid-template-columns:minmax(60px,25%) 1fr 67px; gap:8px; text-align:left; padding:0 3px }
+.barRow span { text-align:right; font:11px var(--mono) }
+.track { position:relative; background:var(--soft); height:9px; border-radius:2px; overflow:hidden }
+.bar { position:absolute; background:var(--accent); height:100%; min-width:3px; border-radius:2px; opacity:.65 }
+.bar.repair { background:var(--warn) }
+.barRow[aria-pressed=true] .bar { opacity:1 }
+#inspect { margin-top:15px; padding:13px; border:1px solid var(--line); border-radius:8px; overflow-wrap:anywhere }
+.detail,.permission { display:grid; grid-template-columns:84px 1fr; gap:4px; margin-top:8px; font-size:12px }
+.detail div,#delivery,.permission { font:11px/1.6 var(--mono) }
+.permission { grid-template-columns:1fr auto; border-top:1px solid var(--line); padding-top:7px }
+.permission small { grid-column:1/-1; color:var(--muted); font-size:11px }
+summary { cursor:pointer; margin-top:10px; color:var(--accent); font-size:12px }
+
+#usage small { display:block; font-size:11px }
+#dag .canvas svg { overflow:visible; max-height:100% }

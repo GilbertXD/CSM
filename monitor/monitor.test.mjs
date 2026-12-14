@@ -1,4 +1,5 @@
 import test from "node:test";
+import metadata from "./package.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -43,10 +44,12 @@ test("bundled MCP tool, aux_pane entrypoint and resource work over stdio", async
   const {tools} = await client.listTools();
   const open = tools.find(t => t.name === "open_csm_monitor");
   assert.ok(open.annotations.readOnlyHint);
+  assert.equal(open._meta.ui.resourceUri, `ui://csm/${metadata.version}/monitor.html`);
   assert.equal(open._meta["com.google.antigravity/ui"].entrypoints[0].type,"aux_pane");
   const {contents} = await client.readResource({uri:open._meta.ui.resourceUri});
   assert.match(contents[0].mimeType,/mcp-app/);
   assert.match(contents[0].text,/id="graph"/);
+  assert.match(contents[0].text,/id="dag"/);
   for (const tool of tools) {
     const result = await client.callTool({name:tool.name, arguments:{}});
     assert.deepEqual(result.structuredContent,{runs:[],current:null});
@@ -83,4 +86,109 @@ test("unified usage_summary and multi-currency cost_report preserve coverage and
   assert.equal(data.unknown_attempts, 1);
   assert.equal(data.workflow_coverage, "partial_external_host_excluded");
   assert.deepEqual(data.cost, { TEST: { known_subtotal: "2.5", estimated_total: null, priced_attempts: 1 } });
+});
+
+test("dynamic DAG retains actual edges, repeated dispatches and sanitized evidence", () => {
+  const commit="1".repeat(40);
+  const doc={run_id:"forum",status:"completed",revision:2,plan:{max_parallel:2,tasks:[
+    {id:"db",role:"builder",instructions:"private"},{id:"ui",role:"builder"},
+    {id:"api",role:"builder",depends_on:["db"]},{id:"merge",kind:"join",depends_on:["api","ui"]},
+    {id:"test",role:"verifier",depends_on:["merge"]},{id:"review",role:"reviewer",depends_on:["test"]}
+  ]},bindings:{ui:{instance:"pi-default",executor:"pi",resolution:{effective_permissions:{
+    local_service:{allow:true,scope:["7890"],enforcement:"Enforced",source:"runtime",basis:"host_proxy_ports_only",secret:"private"}
+  }}}},attempts:["db","ui","api","ui"].map((task_id,i)=>({
+    attempt_id:i+1,task_id,mode:i===3?"review_repair":"build",feedback:"private",commit,
+    started_at:"2026-12-14T05:51:01Z",finished_at:"2026-12-14T05:52:01Z"
+  })),events:["reuse db "+commit,"private"],task_resources:{ui:{skills:["design"],mcp_servers:["docs"],argv:["private"]}},
+    worktrees:[{spec:{Branch:"csm/tree",RepoRoot:"private"},active_chain:["cp-001"]}],
+    checks:[{id:"http",task_id:"test",passed:true,report:{verify_id:"verify-001",output:"private"}}],
+    results:{db:{commit,source:0}},delivery:{final_commit:commit,verified_commit:commit,code_verified:true}};
+  const d=detail(doc);
+  assert.equal(d.plan.tasks.length,6);
+  assert.deepEqual(d.plan.tasks[3].deps,["api","ui"]);
+  assert.equal(d.plan.tasks[0].reused,true);
+  assert.equal(d.plan.tasks[0].branch,"csm/tree");
+  assert.equal(d.plan.tasks[1].permissions[0].level,"Enforced");
+  assert.deepEqual(d.plan.tasks[1].skills,["design"]);
+  assert.equal(d.plan.tasks[4].checks[0].report,"verify-001");
+  assert.equal(d.plan.attempts.length,4);
+  assert.equal(d.reworks,1);
+  assert.equal(d.replans,1);
+  assert.ok(!JSON.stringify(d).includes("private"));
+});
+
+test("a challenged dispatch has no implied zero outputs or final delivery", () => {
+  const doc={run_id:"forum",status:"interrupted",interrupt:{task_id:"api",kind:"plan_challenge",reason:"private"},
+    plan:{tasks:[{id:"db",role:"builder",outputs:["private"]},{id:"api",role:"builder",depends_on:["db"]}]},
+    attempts:[{task_id:"api",attempt_id:5,mode:"replan"}]};
+  const p=detail(doc).plan;
+  assert.equal(p.tasks[0].declaredOutputs,1);
+  assert.equal(p.tasks[1].declaredOutputs,0);
+  assert.equal(p.tasks[1].paused,true);
+  assert.equal(p.tasks[1].wait,"plan_challenge");
+  assert.equal(p.attempts[0].outputs,null);
+  assert.ok(!p.final);
+  assert.ok(!JSON.stringify(p).includes("private"));
+});
+
+test("Core wait reasons and partial request units survive without guessing", () => {
+  const doc={run_id:"work",status:"running",plan:{tasks:[{id:"a",role:"builder"}]},
+    nodes:{a:{state:"ready",wait_reason:"executor_limit"}},invalidated:["a"],
+    usage_summary:{run_total:{provider_requests:{known_count:3,known_subtotal:71}}}};
+  assert.equal(detail(doc).plan.requests,null);
+  doc.usage_summary.run_total={model_turns:{known_count:2,known_subtotal:62,unknown_count:2},
+    provider_requests:{known_count:1,known_subtotal:9,unknown_count:3}};
+  const p=detail(doc).plan;
+  assert.equal(p.tasks[0].state,"ready");
+  assert.equal(p.tasks[0].wait,"executor_limit");
+  assert.deepEqual(p.turns,{value:62,partial:true});
+  assert.deepEqual(p.requests,{value:9,partial:true});
+});
+
+test("candidate retention projects pending vs confirmed states, distinguishes commits, and strips raw paths", () => {
+  const origin="a".repeat(40), cand="b".repeat(40), joined="c".repeat(40);
+  const baseDoc = {
+    run_id:"forum-exp", status:"running", revision:1,
+    plan:{max_parallel:2,tasks:[
+      {id:"database",role:"builder",outputs:["private/db.py"]},
+      {id:"backend",role:"builder",depends_on:["database"],inputs:["private/db.py"],outputs:["private/server.py"],revalidate_with:["forum-flow"]},
+      {id:"join",kind:"join",depends_on:["backend"]},
+      {id:"verify",role:"verifier",depends_on:["join"],checks:["forum-flow"]},
+      {id:"review",role:"reviewer",depends_on:["verify"]}
+    ]},
+    nodes:{backend:{state:"completed",disposition:"pending_revalidation",retention_id:1}},
+    results:{backend:{commit:cand,source:1,pending_revalidation:true,retention_id:1},join:{commit:joined,source:2}},
+    retentions:[{
+      retention_id:1,task_id:"backend",generation:1,plan_revision:1,
+      strategy:"candidate_retained",reason:"declared_inputs_changed",disposition:"pending_revalidation",
+      origin_commit:origin,origin_checkpoint:"cp-001",candidate_commit:cand,candidate_checkpoint:"cp-001",
+      changed_inputs:["private/db.py"],required_checks:["forum-flow"],
+      created_at:"2026-12-14T06:00:00Z",updated_at:"2026-12-14T06:00:02Z"
+    }]
+  };
+  // Even if node.state were erroneously "completed", pending_revalidation must NEVER display as completed.
+  const pending = detail(baseDoc).plan;
+  const bePending = pending.tasks.find(t=>t.key==="backend");
+  assert.equal(bePending.state,"pending_revalidation");
+  assert.equal(bePending.pendingRevalidation,true);
+  assert.equal(bePending.disposition,"pending_revalidation");
+  assert.equal(bePending.commit,cand);
+  assert.equal(bePending.verifiedCommit,"");
+  assert.deepEqual(bePending.revalidateWith,["forum-flow"]);
+  assert.equal(bePending.retentions[0].changedInputsCount,1);
+  assert.ok(!JSON.stringify(pending).includes("private"));
+
+  // Once confirmed on the integration commit, artifact commit and verified integration commit are distinct.
+  baseDoc.results.backend.pending_revalidation = false;
+  baseDoc.nodes.backend = {state:"completed",disposition:"confirmed",retention_id:1};
+  baseDoc.retentions[0].disposition = "confirmed";
+  baseDoc.retentions[0].verified_commit = joined;
+  baseDoc.retentions[0].reports = [{verify_id:"verify-003"}];
+  const confirmed = detail(baseDoc).plan;
+  const beConfirmed = confirmed.tasks.find(t=>t.key==="backend");
+  assert.equal(beConfirmed.state,"completed");
+  assert.equal(beConfirmed.disposition,"confirmed");
+  assert.equal(beConfirmed.commit,cand);
+  assert.equal(beConfirmed.verifiedCommit,joined);
+  assert.deepEqual(beConfirmed.retentions[0].reports,["verify-003"]);
 });

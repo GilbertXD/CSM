@@ -36,11 +36,10 @@ if [ "$#" -eq 2 ]; then
     mkdir -p "$plugin/monitor/dist"
     cp "$monitor"/dist/server.mjs "$monitor"/dist/monitor.html "$plugin/monitor/dist/"
     cp "$monitor/mcp_config.json" "$plugin/.mcp.json"
-    node - "$plugin/.codex-plugin/plugin.json" "$plugin" <<'JS'
+    node - "$plugin/.codex-plugin/plugin.json" "$plugin" "$(command -v csm)" <<'JS'
 const fs = require("node:fs");
 const file = process.argv[2];
 const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
-manifest.version = "0.2.0";
 manifest.mcpServers = "./.mcp.json";
 fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
 // Codex passes stdio arguments literally. Antigravity expands PLUGIN_ROOT.
@@ -49,6 +48,8 @@ const config = JSON.parse(fs.readFileSync(root + "/.mcp.json", "utf8"));
 const server = config.mcpServers["csm-monitor"];
 server.command = process.execPath;
 server.args = [root + "/monitor/dist/server.mjs"];
+// Desktop PATH may differ from the shell. Follow upgrades at this CLI path.
+server.env = {CSM_MONITOR_CLI: require("node:path").resolve(process.argv[4])};
 fs.writeFileSync(root + "/.mcp.json", JSON.stringify(config, null, 2));
 JS
 fi

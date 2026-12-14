@@ -28,6 +28,16 @@
       <div>返工 / 重规划<b id="loops"></b></div>
       <div>Tokens<b id="tokens"></b></div>
     </div>
+    <div id="dynamic" hidden>
+      <div id="usage"></div>
+      <div class="line section"><strong>任务依赖</strong><span id="revision"></span></div>
+      <div id="dag" tabindex="0" aria-label="任务依赖图"></div>
+      <div class="line section"><strong>执行时间轴</strong><span id="span"></span></div>
+      <div id="timeline"></div>
+      <section id="inspect"></section>
+      <div id="delivery"></div>
+    </div>
+    <div id="fixed">
     <div class="line section"><strong>工作流</strong><span id="counter"></span><div class="spacer"></div><button id="play">回放</button></div>
     <div id="graph">
       <svg id="edges" aria-hidden="true"></svg>
@@ -36,6 +46,7 @@
     <div class="line section"><strong>执行轨迹</strong><span id="mode"></span></div>
     <div id="strip" aria-label="选择执行步骤"></div>
     <div class="line event"><span id="event"></span><span id="duration"></span></div>
+    </div>
     <footer><span id="proof"></span><span id="resumes"></span></footer>
   </div>
 </main>

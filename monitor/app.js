@@ -1,6 +1,8 @@
+import metadata from "./package.json" with { type: "json" };
+import { renderPlan } from "./plan-ui.js";
 import { App } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({name: "CSM Monitor", version: "0.2.0"});
+const app = new App({name: "CSM Monitor", version: metadata.version});
 const $ = id => document.getElementById(id);
 const put = (id, value) => { $(id).textContent = value; };
 const snapshot = $("snapshot");
@@ -117,12 +119,15 @@ function render({runs, current: data}) {
   const status = statuses[data.status] || (data.status.endsWith("exhausted") ? "预算耗尽" : data.status);
   put("status",status);
   $("status").classList.toggle("running",data.status === "running");
-  put("executor",[r?.executor || data.modes[1],data.simulated?"含模拟角色":""].filter(Boolean).join(" · "));
-  put("total",data.steps.length+data.omitted);
+  put("executor",[data.plan ? [...new Set(data.plan.tasks.map(t=>t.executor).filter(e=>e&&e!=="external"))].join(" · ") : r?.executor || data.modes[1],data.simulated?"含模拟角色":""].filter(Boolean).join(" · "));
+  put("total",data.plan?.tasks.length ?? data.steps.length+data.omitted);
   put("loops",data.reworks+" / "+data.replans);
   put("tokens",data.tokens == null ? "—" : data.tokens.toLocaleString("en-US")+(data.partial?"+":""));
   put("proof",data.verified ? "✓ 交付提交已验证" : "无已验证交付提交");
-  put("resumes","恢复 "+data.resumes+" 次");
+  put("resumes",data.resumes==null ? "" : "恢复 "+data.resumes+" 次");
+  $("fixed").hidden=!!data.plan;
+  $("dynamic").hidden=!data.plan;
+  if (data.plan) { renderPlan(data); return; }
   $("strip").replaceChildren(...data.steps.map((s,i) => {
     const btn = document.createElement("button");
     btn.title = `${i+1+data.omitted} · ${titles[at(s)]}`;
@@ -163,10 +168,10 @@ $("theme").onclick = () => {
 };
 if (snapshot) {
   $("refresh").remove();
-  put("origin","SNAPSHOT");
+  put("origin",`CSM ${metadata.version} · 快照`);
   render(JSON.parse(snapshot.textContent));
 } else {
-  put("origin","CSM · 只读");
+  put("origin",`CSM ${metadata.version} · 只读`);
   $("refresh").onclick = () => refresh(current?.id);
   $("runs").onchange = () => refresh($("runs").value);
   app.ontoolresult = r => {
