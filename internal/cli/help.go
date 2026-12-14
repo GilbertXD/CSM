@@ -13,6 +13,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/orchestration"
+	"github.com/GilbertXD/CSM/internal/resources"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
@@ -196,26 +197,37 @@ func (app application) versionInfo() any {
 	if err != nil {
 		pluginsDir = filepath.Join("~", ".csm", "plugins")
 	}
+	resourcesDir, err := resources.DefaultDir()
+	if err != nil {
+		resourcesDir = filepath.Join("~", ".csm", "resources")
+	}
 	return struct {
-		Name                  string   `json:"name"`
-		Version               string   `json:"version"`
-		Commit                string   `json:"commit"`
-		GoVersion             string   `json:"go_version"`
-		StorageSchemaVersion  int      `json:"storage_schema_version"`
-		GraphVersion          string   `json:"graph_version"`
-		SkillProtocolVersion  string   `json:"skill_protocol_version"`
-		DefaultStateDir       string   `json:"default_state_dir"`
-		DefaultConfigPath     string   `json:"default_config_path"`
-		DefaultInstancesDir   string   `json:"default_instances_dir"`
-		DefaultPluginsDir     string   `json:"default_plugins_dir"`
-		PluginProtocolVersion string   `json:"plugin_protocol_version"`
-		Executors             []string `json:"executors"`
+		Name                   string   `json:"name"`
+		Version                string   `json:"version"`
+		Commit                 string   `json:"commit"`
+		GoVersion              string   `json:"go_version"`
+		StorageSchemaVersion   int      `json:"storage_schema_version"`
+		TaskPlanSchema         int      `json:"task_plan_storage_schema_version"`
+		TaskPlanGraph          string   `json:"task_plan_graph_version"`
+		GraphVersion           string   `json:"graph_version"`
+		SkillProtocolVersion   string   `json:"skill_protocol_version"`
+		ResourcesSchemaVersion int      `json:"resources_schema_version"`
+		DefaultStateDir        string   `json:"default_state_dir"`
+		DefaultConfigPath      string   `json:"default_config_path"`
+		DefaultInstancesDir    string   `json:"default_instances_dir"`
+		DefaultPluginsDir      string   `json:"default_plugins_dir"`
+		DefaultResourcesDir    string   `json:"default_resources_dir"`
+		PluginProtocolVersion  string   `json:"plugin_protocol_version"`
+		Executors              []string `json:"executors"`
 	}{
 		Name: "CSM", Version: version, Commit: commit, GoVersion: goVersion,
 		StorageSchemaVersion: storage.StorageSchemaVersion, GraphVersion: orchestration.GraphVersion,
-		SkillProtocolVersion: skillProtocolVersion, DefaultStateDir: stateDir, DefaultConfigPath: configPath,
-		DefaultInstancesDir: instancesDir, DefaultPluginsDir: pluginsDir, PluginProtocolVersion: cepp.ProtocolVersion,
-		Executors: app.registry.Names(),
+		TaskPlanSchema: storage.PlanSchema, TaskPlanGraph: storage.PlanGraph,
+		SkillProtocolVersion: skillProtocolVersion, ResourcesSchemaVersion: resources.SchemaVersion,
+		DefaultStateDir: stateDir, DefaultConfigPath: configPath,
+		DefaultInstancesDir: instancesDir, DefaultPluginsDir: pluginsDir, DefaultResourcesDir: resourcesDir,
+		PluginProtocolVersion: cepp.ProtocolVersion,
+		Executors:             app.registry.Names(),
 	}
 }
 

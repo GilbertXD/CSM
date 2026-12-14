@@ -5,6 +5,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor/audit"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
@@ -15,17 +16,29 @@ type lastVerification struct {
 	At   time.Time                 `json:"at"`
 }
 
+type briefAudit struct {
+	AuditStatus        string                   `json:"audit_status"`
+	BasicUsable        bool                     `json:"basic_usable"`
+	CompletenessOK     bool                     `json:"completeness_ok"`
+	CompletenessStatus audit.CompletenessStatus `json:"completeness_status"`
+	Verified           int                      `json:"verified"`
+	Unimplemented      int                      `json:"unimplemented"`
+	Unknown            int                      `json:"unknown"`
+	Failed             int                      `json:"failed"`
+}
+
 type briefExecutor struct {
 	Name      string            `json:"name"`
 	Simulated bool              `json:"simulated"`
 	Summary   string            `json:"summary"`
 	Limits    []string          `json:"limits,omitempty"`
 	Last      *lastVerification `json:"last_verification,omitempty"`
+	Audit     *briefAudit       `json:"audit,omitempty"`
 }
 
 // Never invoke an adapter here. Both records are historical, and a different
 // selection may have different constraints even on the same installation.
-func (app application) listBrief(ctx context.Context, stdout, stderr io.Writer) int {
+func (app application) listBrief(ctx context.Context, cfg runtimeConfig, stdout, stderr io.Writer) int {
 	items := []briefExecutor{}
 	for _, reg := range app.registry.List() {
 		item := briefExecutor{Name: reg.Name, Simulated: reg.Simulated, Summary: reg.Summary}
@@ -48,6 +61,22 @@ func (app application) listBrief(ctx context.Context, stdout, stderr io.Writer) 
 					item.Limits = append(item.Limits, "no effort override")
 				}
 			}
+		}
+		rawCfg := reg.DefaultConfig()
+		if configured, ok := cfg.Executors[reg.Name]; ok && len(configured) > 0 {
+			rawCfg = configured
+		}
+		auditReport := app.evaluateStaticAudit(ctx, reg, rawCfg, registry.AuthSelector{}, nil, "")
+		c := auditReport.Completeness
+		item.Audit = &briefAudit{
+			AuditStatus:        c.AuditStatus,
+			BasicUsable:        c.BasicUsable,
+			CompletenessOK:     c.OK,
+			CompletenessStatus: c.Status,
+			Verified:           len(c.Verified),
+			Unimplemented:      len(c.Unimplemented),
+			Unknown:            len(c.Unknown),
+			Failed:             len(c.Failed),
 		}
 		items = append(items, item)
 	}

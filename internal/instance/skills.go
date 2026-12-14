@@ -30,7 +30,7 @@ type skillTree struct {
 	documentNames map[string]bool
 }
 
-func readSkills(source, dest *os.Root, private bool) (skillTree, error) {
+func readSkills(source, dest *os.Root, private bool, selected ...string) (skillTree, error) {
 	tree := skillTree{skills: []Skill{}, digests: make(map[string]string), documentNames: make(map[string]bool)}
 	if source == nil {
 		return tree, nil
@@ -42,6 +42,12 @@ func readSkills(source, dest *os.Root, private bool) (skillTree, error) {
 			return err
 		}
 		skillName, relative, nested := strings.Cut(name, "/")
+		if len(selected) > 0 && !slices.Contains(selected, skillName) {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if !safeSkillPath(name) {
 			return fmt.Errorf("invalid skill path %q", name)
 		}
@@ -193,21 +199,29 @@ func syncSkillDirectories(root *os.Root) error {
 	})
 }
 
-func copySkillLayer(source, dest *os.Root, private bool, names map[string]bool) (skillTree, error) {
+func copySkillLayer(source, dest *os.Root, private bool, names map[string]bool, selected []string) (skillTree, error) {
 	entries, err := fs.ReadDir(source.FS(), ".")
 	if err != nil {
 		return skillTree{}, err
 	}
 	for _, entry := range entries {
+		if len(selected) > 0 && !slices.Contains(selected, entry.Name()) {
+			continue
+		}
 		key := "dir:" + strings.ToLower(entry.Name())
 		if entry.IsDir() && names[key] {
 			return skillTree{}, resourceConflict{resource: "skill " + entry.Name()}
 		}
 		names[key] = true
 	}
-	tree, err := readSkills(source, dest, private)
+	tree, err := readSkills(source, dest, private, selected...)
 	if err != nil {
 		return skillTree{}, err
+	}
+	for _, s := range selected {
+		if tree.digests[s+"/"+skillDocument] == "" {
+			return skillTree{}, fmt.Errorf("missing selected skill %q", s)
+		}
 	}
 	for name := range tree.documentNames {
 		key := "name:" + name

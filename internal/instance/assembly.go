@@ -34,7 +34,12 @@ func (e resourceConflict) Error() string {
 func (e resourceConflict) Unwrap() error     { return ErrResourceConflict }
 func (e resourceConflict) ErrorCode() string { return "resource_conflict" }
 
+func (in RunAssemblyInput) IsZero() bool {
+	return in.Instructions == "" && in.RulesDir == "" && in.SkillsDir == "" && in.MCPFile == "" && len(in.Skills) == 0
+}
+
 type RunAssemblyInput struct {
+	Skills       []string
 	Instructions string
 	RulesDir     string
 	SkillsDir    string
@@ -202,7 +207,7 @@ func assemble(configDir string, dest, stage *os.Root, instance *Instance, input 
 		recordDigests(manifest.Files, rulesDirectory, "run", digests)
 	}
 	if policyResources.SkillsDir != "" {
-		digests, err := assembleSkills(stage, instance, input.SkillsDir, manifest.Files)
+		digests, err := assembleSkills(stage, instance, input.SkillsDir, input.Skills, manifest.Files)
 		if err != nil {
 			return ResourceSnapshot{}, err
 		}
@@ -262,7 +267,7 @@ func assembleRules(stage *os.Root, source string) (map[string]string, error) {
 	return digests, errors.Join(err, syncSkillDirectories(dest))
 }
 
-func assembleSkills(stage *os.Root, instance *Instance, runSource string, files map[string]assemblyFile) (map[string]string, error) {
+func assembleSkills(stage *os.Root, instance *Instance, runSource string, selected []string, files map[string]assemblyFile) (map[string]string, error) {
 	var dest *os.Root
 	var err error
 	if stage != nil {
@@ -291,7 +296,11 @@ func assembleSkills(stage *os.Root, instance *Instance, runSource string, files 
 		if source == nil {
 			continue
 		}
-		tree, err := copySkillLayer(source, dest, layer == "instance", names)
+		var filter []string
+		if layer == "run" {
+			filter = selected
+		}
+		tree, err := copySkillLayer(source, dest, layer == "instance", names, filter)
 		source.Close()
 		if err != nil {
 			return nil, err

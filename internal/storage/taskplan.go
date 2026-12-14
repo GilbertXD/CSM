@@ -1,0 +1,170 @@
+package storage
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/workflow"
+)
+
+// A task plan is never a compatible checkpoint for the fixed graph.
+// Schema 14 stores Plan v1 task graphs; schema 15 adds Plan v2 resource_refs.
+const PlanSchema = 14
+const PlanSchemaV2 = 15
+const PlanGraph = "csm-task-plan-v1"
+
+func isSupportedPlanSchema(schema int) bool {
+	return schema == PlanSchema || schema == PlanSchemaV2
+}
+
+type PlanHeader struct {
+	RunID      string                       `json:"run_id"`
+	Schema     int                          `json:"storage_schema_version"`
+	Graph      string                       `json:"graph_version"`
+	Status     workflow.Status              `json:"status"`
+	StartedAt  time.Time                    `json:"started_at"`
+	UpdatedAt  time.Time                    `json:"updated_at"`
+	Selections []workflow.ExecutorSelection `json:"task_selections"`
+	State      json.RawMessage              `json:"plan_state"`
+	SHA        string                       `json:"state_sha256"`
+}
+
+func (s *Store) IsPlan(id string) bool {
+	dir, err := s.existingRunPath(id)
+	if err != nil {
+		return false
+	}
+	m, err := readMetadata(dir)
+	return err == nil && isSupportedPlanSchema(m.StorageSchemaVersion) && m.GraphVersion == PlanGraph
+}
+
+func (s *Store) SavePlan(h PlanHeader, state any) error {
+	dir, err := s.existingRunPath(h.RunID)
+	if err != nil {
+		return err
+	}
+	if h.Schema != PlanSchemaV2 {
+		h.Schema = PlanSchema
+	}
+	h.Graph, h.UpdatedAt = PlanGraph, time.Now().UTC()
+	h.State, err = json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	h.SHA = digest(h.State)
+	data, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(dir, metadataFile, data)
+}
+
+func (s *Store) ReadPlan(id string) (PlanHeader, error) {
+	var h PlanHeader
+	dir, err := s.existingRunPath(id)
+	if err != nil {
+		return h, err
+	}
+	data, err := readRegularFile(filepath.Join(dir, metadataFile))
+	if err != nil {
+		return h, err
+	}
+	if err = json.Unmarshal(data, &h); err != nil {
+		return h, err
+	}
+	if !isSupportedPlanSchema(h.Schema) || h.Graph != PlanGraph || h.RunID != id || h.SHA != digest(h.State) {
+		return h, errors.New("invalid task graph version, identity or state SHA-256")
+	}
+	return h, nil
+}
+
+// Task reservations use the same private directory layout and intent as
+// single-Builder runs. The parent plan owns the allocation cursor and lock.
+func (s *Store) ReserveTaskStep(req workflow.RunRequest, seq int, mode workflow.ExecutionMode, action workflow.SessionAction, env string) (workflow.StepAllocation, error) {
+	dir, err := s.existingRunPath(req.RunID)
+	if err != nil {
+		return StepAllocation{}, err
+	}
+	if action == workflow.SessionActionNew {
+		env = fmt.Sprintf("env-%03d", seq)
+	}
+	if n, ok := workflow.ParseSessionEnvID(env); !ok || n > seq || seq < 1 {
+		return StepAllocation{}, errors.New("invalid task session environment")
+	}
+	run := RunMetadata{RoleModes: req.RoleModes, RunID: req.RunID, Workspace: req.Workspace, ExecutorSelection: req.ExecutorSelection, BuilderResources: req.BuilderResources, NextStepSeq: seq}
+	if err = verifyRunResources(dir, run); err != nil {
+		return StepAllocation{}, err
+	}
+	return reserveStep(dir, run, mode, action, env, false)
+}
+
+func (s *Store) ReservePlanReport(id string, seq int) (string, string, error) {
+	dir, err := s.existingRunPath(id)
+	if err != nil {
+		return "", "", err
+	}
+	artifacts := filepath.Join(dir, "artifacts")
+	if err = ensurePrivateDir(artifacts); err != nil {
+		return "", "", err
+	}
+	name := fmt.Sprintf("verify-%03d", seq)
+	path := filepath.Join(artifacts, name)
+	if err = os.Mkdir(path, 0700); err != nil {
+		return "", "", err
+	}
+	return name, path, syncDirectory(artifacts)
+}
+
+func (s *Store) SavePlanReport(id string, report workflow.VerificationReport) (workflow.VerificationReportRef, error) {
+	dir, err := s.existingRunPath(id)
+	if err == nil {
+		err = report.Validate()
+	}
+	if err != nil {
+		return workflow.VerificationReportRef{}, err
+	}
+	return writeReport(dir, report)
+}
+
+func (m RunMetadata) usesTaskSelection(executor, instance string) bool {
+	for _, s := range m.TaskSelections {
+		if executor != "" && s.Builder == executor || instance != "" && s.BuilderInstance == instance {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) PlanActive(id string) (bool, error) {
+	dir, err := s.existingRunPath(id)
+	if err != nil {
+		return false, err
+	}
+	return probeRunLock(dir, id)
+}
+
+func PlanUsage(records []*workflow.TokenUsage) workflow.ExecutorTokenTotal {
+	total := workflow.ExecutorTokenTotal{Scope: stepUsageScope, Note: stepUsageNote, ExcludesExternalRoles: true, TotalSteps: len(records)}
+	for _, record := range records {
+		if record == nil || !record.Known {
+			total.UnknownSteps++
+			continue
+		}
+		addStepUsage(&total, record.Breakdown())
+	}
+	switch {
+	case total.TotalSteps == 0:
+		total.Completeness = "none"
+	case total.KnownSteps == 0:
+		total.Completeness = "unknown"
+	case total.UnknownSteps > 0:
+		total.Completeness = "partial"
+	default:
+		total.Completeness = "complete"
+	}
+	return total
+}

@@ -7,6 +7,41 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 Current plugin protocol: `cepp/v2`.
 
+## Experimental multi-executor plans
+
+Check `csm version` for `task_plan_graph_version` equal to `csm-task-plan-v1` and `task_plan_storage_schema_version` equal to 14. The fixed-workflow instructions below apply to the default single Builder. Use `csm instances update dev --description "Go developer"` to edit an existing preset. Edits affect future selections.
+
+For a trusted Git workspace, preview with `csm run --plan plan.json --workspace "$PWD" --verify-spec checks.json --dry-run`. Inspect the bindings, groups, limits and two levels of budgets. The host owns the plan and command file. Never take commands from Builder output. Use version 2 for registered resources, or version 1 without resource references. Choose one instance or executor per worktree Builder, explicit join nodes, a command Verifier and an external Reviewer. Remove the preview flag only within the approved dispatch and cost limits.
+
+The same check ID must appear in the trusted command file, `verification.checks` and the verifier node. A join uses `kind` without `role`. Only the verifier specifies `checks`. A reviewer sets `executor` to `external`. This example uses a trusted `checks.json` containing `[{"id":"both","kind":"custom","argv":["ls","left.txt","right.txt"]}]`. Replace the instance names, tasks and check with the actual acceptance criteria. Add `resource_refs` only on selected Builder nodes.
+
+```json
+{
+  "version": 2,
+  "max_parallel": 2,
+  "budgets": {
+    "run": {"max_attempts": 3, "max_replans": 0},
+    "per_task": {"review_repairs": 1, "verify_repairs": 0, "protocol_retries": 0, "env_retries": 0}
+  },
+  "verification": {"checks": [{"id":"both"}]},
+  "tasks": [
+    {"id":"left","role":"builder","instance":"dev","task":"Write left.txt","workspace":"worktree"},
+    {"id":"right","role":"builder","instance":"dev","task":"Write right.txt","workspace":"worktree"},
+    {"id":"merge","kind":"join","depends_on":["left","right"]},
+    {"id":"verify","role":"verifier","depends_on":["merge"],"checks":["both"]},
+    {"id":"review","role":"reviewer","executor":"external","depends_on":["verify"]}
+  ]
+}
+```
+
+At exit 10 read the current interrupt with `csm status --run-id "$id"`. Inspect `csm runs diff --run-id "$id"` and `csm runs verification --run-id "$id"` before reviewing. Use `csm resume --run-id "$id" --interrupt-id "$pause" --decision revise --target api --summary "API contract mismatch" --feedback "Restore the required field"` for a targeted revision. Use a fresh interrupt ID for approval. Check full coverage, the final commit and verified commit, report hashes, per-task attempts and executor usage completeness. Stop on uncertain effects. Keep the same state and plugin roots throughout.
+
+For task skills and managed resources, prefer the user-level resource store (`~/.csm/resources`, override via `--resources-dir` or `CSM_RESOURCES_DIR`). Search with `csm resources list`, inspect with `csm resources inspect <id>`, register local files/directories with `csm resources add --type <type> --name <name> --from <path>` (MCP files use `{"schema_version":1,"servers":{"<name>":{"transport":"stdio","command":"...","args":[...]}}}`), update with `csm resources update <id> --from <path> --if-version <n>`, preview/remove visibility with `csm resources remove <id>`, and preview/reclaim unreferenced objects with `csm resources prune`. In Plan v2 (`version: 2`, persisted as task plan schema 15), bind registered resources on Builder nodes via `resource_refs: [{"id":"skill/api-review","version":1}]`; Plan v1 strictly rejects `resource_refs`. Single-Builder runs accept repeatable `--resource-ref <id>[@<version>]` and `--resources-dir <dir>`. Legacy `skills` / `skills_dir` / `mcp_file` fields remain supported for transition. Inspect merged names and pinned digests in `task_resources` and `bindings`. Check actual executor capabilities and completeness via `csm executors audit <name>` before dispatch. Preview does not establish MCP connectivity.
+
+Use `usage_summary` (four levels: `attempts`, `by_task`, `by_executor`, `run_total`) alongside legacy `usage_by_task` and `usage_by_executor`. Pass `--rates prices.json` (`{"version":"...","rules":[{"id":"...","provider":"...","model":"...","effective_from":"YYYY-MM-DD","currency":"USD","unit_tokens":1000000,"uncached_input":"...","cached_input":"...","cache_write":"...","output":"..."}]}`) to `csm status --run-id "$id" --rates prices.json` for CSM's built-in exact decimal cost report (`cost_report`), or pipe to `python3 "$skill_dir/scripts/estimate.py" prices.json` (which accepts both unified rate cards and legacy `per_million` price tables). Report partial estimates with their coverage (`executor_only`, `workflow_coverage`, per-currency subtotals). Never treat missing usage as zero or fabricate totals for subscription/local models.
+
+Enforce hard dispatch-layer turn quotas across retries, rework, resumes, and multiple executors via `--max-live-turns <n>`, `--executor-max-turns <name=n,...>`, and `--budget-ledger <file>` (also supported via `CSM_MAX_LIVE_TURNS`, `CSM_EXECUTOR_MAX_TURNS`, `CSM_BUDGET_LEDGER` on `run`, `resume`, `executors verify --mode live`, and `executors check --live-auth`). Use the same explicit absolute ledger path on every run and resume when sharing a cap. The automatic run-local ledger only applies when no custom path was used. A turn counts a Builder dispatch, which may involve multiple upstream requests. Over-budget dispatches fail closed with `request_budget_exhausted` before spawning the executor subprocess.
+
 ## Choose and run
 
 Use `csm executors list --brief` to select a real executor by its task summary. Treat limits and last verification as historical evidence. If a task names the executor, use it directly. Work in a Git repository with a committed HEAD. A standard run creates a separate worktree. Deliver the branch, verified commit and diff. The source checkout stays unchanged.

@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
@@ -202,6 +203,31 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write
 	cmd.ExtraFiles = []*os.File{lock}
 	executor.ConfigureProcessGroup(cmd)
+	guard, budgetErr := e.resolveDispatchBudget(ctx)
+	if budgetErr != nil {
+		return result, &executor.ExecutionError{
+			Outcome:   executor.OutcomeBlocked,
+			Kind:      executor.FailureRequestBudget,
+			Retryable: false,
+			Message:   budgetErr.Error(),
+		}
+	}
+	var lease *dispatchbudget.Lease
+	if guard != nil && (!e.record.Manifest.Simulated || guard.IncludeSimulated()) {
+		lease, budgetErr = guard.Reserve(dispatchbudget.DispatchRequest{
+			Executor: e.Name(),
+			Instance: e.opts.InstanceName,
+			StepID:   req.StepID,
+		})
+		if budgetErr != nil {
+			return result, &executor.ExecutionError{
+				Outcome:   executor.OutcomeBlocked,
+				Kind:      executor.FailureRequestBudget,
+				Retryable: false,
+				Message:   budgetErr.Error(),
+			}
+		}
+	}
 	var started time.Time
 	err = e.store.start(ctx, e.record, func(string) error {
 		started = time.Now()
@@ -209,10 +235,35 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	})
 	lock.Close()
 	if err != nil {
+		if lease != nil {
+			_ = lease.ReleaseStartFailed("start_failed")
+		}
 		if ctx.Err() != nil {
 			return result, contextFailure(ctx.Err())
 		}
 		return result, executionFailure(executor.FailureEnvError, "could not start pinned plugin: "+err.Error())
+	}
+	if lease != nil {
+		defer func() {
+			status := string(result.Outcome)
+			failureKind := string(result.FailureKind)
+			if failure, ok := err.(*executor.ExecutionError); ok {
+				if status == "" {
+					status = string(failure.Outcome)
+				}
+				if failureKind == "" {
+					failureKind = string(failure.Kind)
+				}
+			}
+			if status == "" {
+				if err == nil {
+					status = string(executor.OutcomeCompleted)
+				} else {
+					status = string(executor.OutcomeFailed)
+				}
+			}
+			_ = lease.Finalize(status, result.Observed.ExitCode, failureKind)
+		}()
 	}
 	stdin.read.Close()
 	stdout.write.Close()
@@ -255,7 +306,40 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		return result, protocolError(out.err.Error())
 	}
 	hostObserved = false
-	return e.reconcile(result, req, out.reply, redactor)
+	reconciled, reconcileErr := e.reconcile(result, req, out.reply, redactor)
+	if reconcileErr == nil && e.store != nil && out.reply.Reported != nil && req.Dirs.StepArtifactDir != "" {
+		extCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cliVer := e.record.Manifest.VersionSupport.MinVersion
+		if cliVer == "" && len(e.record.Manifest.VersionSupport.VerifiedVersions) > 0 {
+			cliVer = e.record.Manifest.VersionSupport.VerifiedVersions[0]
+		}
+		if cliVer == "" {
+			cliVer = "0.0.0"
+		}
+		authMode := cepp.AuthMode(e.opts.Auth.Mode)
+		if !authMode.Valid() {
+			authMode = e.record.Manifest.AuthContract.DefaultMode
+		}
+		if !authMode.Valid() {
+			authMode = cepp.AuthNone
+		}
+		if caps, ok, capErr := e.store.DescribeCapabilities(extCtx, e.record.Manifest.Name, cepp.DescribeCapabilitiesParams{
+			Config:     e.config,
+			CLIVersion: cliVer,
+			AuthMode:   authMode,
+		}); capErr == nil && ok && caps != nil && caps.Usage != nil && caps.Usage.ExtendedUsageMethod {
+			usageRedactor := usageDetailRedactor(e.opts.Auth, launchEnv, sessionPaths)
+			if detail, detOK, detErr := e.store.FetchUsageDetail(extCtx, e.record, cepp.UsageDetailParams{
+				StepID:          req.StepID,
+				StepArtifactDir: req.Dirs.StepArtifactDir,
+				BaseUsage:       out.reply.Reported.Usage,
+			}, usageRedactor, true); detErr == nil && detOK {
+				reconciled.Observed.UsageDetail = detail
+			}
+		}
+	}
+	return reconciled, reconcileErr
 }
 
 func (e *pluginExecutor) validateExecute(req executor.ExecuteRequest) error {
@@ -828,4 +912,14 @@ func cancelReason(failure *executor.ExecutionError) cepp.CancelReason {
 		}
 	}
 	return ""
+}
+
+func (e *pluginExecutor) resolveDispatchBudget(ctx context.Context) (*dispatchbudget.Guard, error) {
+	if e.opts.DispatchBudget != nil {
+		return e.opts.DispatchBudget, nil
+	}
+	if g := dispatchbudget.FromContext(ctx); g != nil {
+		return g, nil
+	}
+	return dispatchbudget.FromEnv()
 }

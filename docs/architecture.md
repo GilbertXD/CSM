@@ -1,5 +1,13 @@
 # CSM orchestration architecture
 
+## Versioned task graphs
+
+`run --plan` selects storage schema 14 and graph `csm-task-plan-v1`. The host submits version 1 JSON. The task and check DAGs are validated separately. Eino compiles dependency layers into bounded waves with all-predecessor barriers. The coordinator serializes state publication and budget reservations under a run lock. Executor calls release the coordinator mutex and run in separate managed worktrees. Each join gets a fresh checkout. Commands are selected by trusted ID, with full coverage required before review.
+
+A single atomic run record holds the plan revision, configuration snapshots, task and attempt state, ref history, command report references and human decisions. Recovery reconstructs the DAG from this record. Native sessions remain task-local. An unfinished dispatch or command intent blocks automatic replay. Validated task deltas can be applied to a changed base when the declared inputs are identical. Git conflicts preserve the contributing worktrees. The final gate reloads report digests, checks command and commit bindings, and checks worktree identity and private refs.
+
+The fixed workflow retains its existing storage 12/13 reader and Eino checkpoints. Keep the matching host, plugin binaries, credentials and state root for pending runs. Older hosts reject schema 14. Roll back by using the previous host for fixed workflows and retaining a task-plan-capable binary for any active task plans. Do not rewrite version fields. See the [operator guide](orchestration.md).
+
 ## Boundaries
 
 | Package | Responsibility |

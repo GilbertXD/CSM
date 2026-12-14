@@ -192,6 +192,28 @@ type Usage struct {
 	Known                 bool
 }
 
+// UsageDetail carries optional step-bound extended usage facts reported via
+// the negotiated usage/detail method without altering legacy cepp/v2 frames.
+type UsageDetail struct {
+	InputIncludesCached      *bool           `json:"input_includes_cached,omitempty"`
+	InputIncludesCacheWrite  *bool           `json:"input_includes_cache_write,omitempty"`
+	OutputIncludesReasoning  *bool           `json:"output_includes_reasoning,omitempty"`
+	CachedInputTokens        *int64          `json:"cached_input_tokens,omitempty"`
+	CacheWriteTokens         *int64          `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens          *int64          `json:"reasoning_tokens,omitempty"`
+	ProviderRequests         *int64          `json:"provider_requests,omitempty"`
+	ProviderRequestScope     string          `json:"provider_request_scope,omitempty"`
+	Source                   string          `json:"source,omitempty"`
+	Scope                    string          `json:"scope,omitempty"`
+	SessionID                string          `json:"session_id,omitempty"`
+	Provider                 string          `json:"provider,omitempty"`
+	Model                    string          `json:"model,omitempty"`
+	BillingMode              string          `json:"billing_mode,omitempty"`
+	ProviderReportedCost     string          `json:"provider_reported_cost,omitempty"`
+	ProviderReportedCurrency string          `json:"provider_reported_currency,omitempty"`
+	RawUsage                 json.RawMessage `json:"raw_usage,omitempty"`
+}
+
 // UncachedInputTokens returns the observed input less cached input when both
 // counts are consistent.
 func (u Usage) UncachedInputTokens() (int64, bool) {
@@ -222,6 +244,7 @@ type ObservedExecution struct {
 	SecurityBoundary       SecurityBoundary
 	Session                SessionRef
 	Usage                  Usage
+	UsageDetail            *UsageDetail
 }
 
 type ExecutionError struct {

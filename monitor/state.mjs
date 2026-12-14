@@ -33,15 +33,44 @@ export function detail(doc) {
   if (last?.state === "running" && doc.status !== "running") {
     last.state = ["interrupted", "paused_limit"].includes(doc.status) ? "paused" : "error";
   }
-  const usage = doc.token_usage?.run_total;
+  const unified = doc.usage_summary?.run_total;
+  const usage = doc.executor_usage ?? doc.token_usage?.run_total;
+  let tokens = null;
+  let partial = false;
+  let unknownAttempts = 0;
+  let workflowCoverage = null;
+  if (unified) {
+    tokens = unified.known_attempts > 0 ? count(unified.total_tokens?.known_subtotal) : null;
+    unknownAttempts = count(unified.unknown_attempts);
+    partial = unknownAttempts > 0 || count(unified.total_tokens?.unknown_count) > 0;
+    workflowCoverage = label(unified.workflow_coverage);
+  } else if (usage) {
+    tokens = usage.known_steps > 0 ? count(usage.total_tokens) : null;
+    unknownAttempts = count(usage.unknown_steps);
+    partial = unknownAttempts > 0;
+  }
+  const cost = doc.cost_report?.by_currency
+    ? Object.fromEntries(
+        Object.entries(doc.cost_report.by_currency)
+          .filter(([k]) => /^[A-Z]{2,8}$/.test(k))
+          .map(([k, v]) => [k, {
+            known_subtotal: typeof v?.known_subtotal === "string" ? v.known_subtotal : null,
+            estimated_total: typeof v?.estimated_total === "string" ? v.estimated_total : null,
+            priced_attempts: count(v?.priced_attempts)
+          }])
+      )
+    : null;
   return {
     id: doc.run_id, status: label(doc.status), steps: steps.slice(-128),
     omitted: Math.max(0, steps.length - 128),
     modes: roles.slice(0, 4).map(role => label(doc.role_modes?.[role])),
     verified: doc.delivery?.code_verified === true,
     simulated: doc.simulated === true || doc.state?.build_result?.simulated === true,
-    tokens: usage?.known_steps > 0 ? count(usage.total_tokens) : null,
-    partial: count(usage?.unknown_steps) > 0,
+    tokens,
+    partial,
+    unknown_attempts: unknownAttempts,
+    workflow_coverage: workflowCoverage,
+    cost,
     reworks: count(doc.state?.quotas?.rework_count),
     replans: count(doc.state?.quotas?.replan_count),
     resumes: count(doc.resume_count)

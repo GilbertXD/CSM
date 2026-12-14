@@ -816,3 +816,56 @@ func TestInstancePromptAndAuthValidatedOnEveryEntryPoint(t *testing.T) {
 		t.Fatal("instruction file accepted a hard link")
 	}
 }
+
+func TestTaskSkillSelectionAndPresetUpdate(t *testing.T) {
+	store := newStore(t)
+	auth := registry.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "BUILDER_TOKEN"}
+	if err := store.Create(Definition{Name: "shared", Executor: teststub.Name, Auth: auth}, CreateOptions{SystemInstruction: "persistent"}); err != nil {
+		t.Fatal(err)
+	}
+	skills, _ := makeSkillSource(t)
+	privateDir(t, filepath.Join(skills, "unrelated"))
+	writeFile(t, filepath.Join(skills, "unrelated", skillDocument), strings.ReplaceAll(skillText, skillName, "unrelated"))
+	base, err := store.Open("shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := teststub.Registration()
+	selected := RunAssemblyInput{SkillsDir: skills, Skills: []string{skillName}}
+	dir := filepath.Join(t.TempDir(), "selected")
+	privateDir(t, dir)
+	snapshot, err := AssembleRun(dir, base, selected, reg, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.SkillDigests[skillName+"/SKILL.md"] == "" {
+		t.Fatal("selected skill missing")
+	}
+	checkAbsent(t, filepath.Join(snapshot.SkillsDir, "unrelated"))
+	other, err := PreviewRun(base, RunAssemblyInput{}, reg, auth)
+	if err != nil || other.SkillsDir != "" {
+		t.Fatalf("temporary skill leaked: %v", err)
+	}
+	selected.Skills = []string{"missing"}
+	if _, err = PreviewRun(base, selected, reg, auth); err == nil {
+		t.Fatal("missing skill accepted")
+	}
+	if err = base.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Update("shared", func(p *Policy, d *string) error { *d = "changed"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err = VerifySnapshot(dir, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	next, err := store.Open("shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	after, err := PreviewRun(next, RunAssemblyInput{}, reg, auth)
+	if err != nil || after.AssemblyDigest != other.AssemblyDigest || next.Definition().Description != "changed" {
+		t.Fatal("unexpected resource change")
+	}
+}

@@ -62,6 +62,26 @@ func (app application) runInstances(ctx context.Context, action string, flags *f
 		}{store.Dir(), items})
 	case "create":
 		return app.createInstance(store, flags, stdout, stderr)
+	case "update":
+		change := flagWasSet(flags, "description")
+		for _, option := range executorPolicyFlags("") {
+			change = change || flagWasSet(flags, option.Name)
+		}
+		if !change {
+			return commandError(stdout, stderr, "invalid_arguments", "provide a description or policy change")
+		}
+		err = store.Update(name, func(policy *instance.Policy, description *string) error {
+			if flagWasSet(flags, "description") {
+				*description = flagValue[string](flags, "description")
+			}
+			updated, err := applyExecutorPolicyFlags(flags, *policy, "")
+			*policy = updated
+			return err
+		})
+		if err != nil {
+			return commandError(stdout, stderr, "instance_update", err.Error())
+		}
+		return reportJSON(stdout, stderr, map[string]string{"updated": name})
 	case "remove":
 		runs, err := openStore(flags)
 		if err == nil {
@@ -298,7 +318,7 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		}
 		return err
 	}
-	if baseline != nil || input != (instance.RunAssemblyInput{}) {
+	if baseline != nil || !input.IsZero() {
 		snapshot, err := instance.PreviewRun(baseline, input, reg, check.Auth)
 		if err != nil {
 			return executorVersionError{executorErrorCode(err, "invalid_instance_snapshot"), err.Error()}

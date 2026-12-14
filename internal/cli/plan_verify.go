@@ -1,0 +1,282 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/GilbertXD/CSM/internal/roleadapter"
+	"github.com/GilbertXD/CSM/internal/verifier"
+	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/workspace"
+)
+
+type coverage struct {
+	Commit   string `json:"commit"`
+	Complete bool   `json:"complete"`
+	Passed   bool   `json:"passed"`
+}
+
+type checkGuard struct {
+	tree   taskTree
+	before workspace.VerificationSnapshot
+}
+
+func (g *checkGuard) BeforeVerify(ctx context.Context, cp *workflow.CodeCheckpoint) error {
+	if cp.CommitSHA != g.tree.Head {
+		return errors.New("verification checkpoint mismatch")
+	}
+	if err := workspace.VerifyCheckpointRefs(ctx, g.tree.Spec, g.tree.Refs); err != nil {
+		return err
+	}
+	snapshot, err := workspace.CaptureVerificationState(ctx, g.tree.Spec, g.tree.Head)
+	g.before = snapshot
+	return err
+}
+func (g *checkGuard) AfterVerify(ctx context.Context) error {
+	if err := g.before.VerifyUnchanged(ctx, g.tree.Spec, g.tree.Head); err != nil {
+		return &worktreeVerificationError{"verification_worktree_mutated", err}
+	}
+	return workspace.VerifyCheckpointRefs(ctx, g.tree.Spec, g.tree.Refs)
+}
+
+func (r *planRun) priority(t workflow.PlanTask, previous map[string]checkRecord, changed []string, full string) map[string]string {
+	reasons := map[string]string{}
+	for _, id := range t.Checks {
+		c := r.graph.Checks[id]
+		switch {
+		case previous[id].Passed == nil || !*previous[id].Passed:
+			reasons[id] = "failed_or_unverified"
+		case c.AlwaysRun:
+			reasons[id] = "always_run"
+		}
+		if len(c.Paths) == 0 && len(c.Depends) == 0 && full == "" {
+			full = "incomplete_scope"
+		}
+	}
+	for _, path := range changed {
+		if matchesPath(path, r.state.Plan.Verification.GlobalPaths) {
+			full = "global_path"
+			break
+		}
+		found := false
+		for _, id := range t.Checks {
+			if matchesPath(path, r.graph.Checks[id].Paths) {
+				reasons[id] = "changed_path"
+				found = true
+			}
+		}
+		if !found {
+			full = "unmapped_path"
+			break
+		}
+	}
+	for _, id := range r.graph.CheckOrder {
+		if !slices.Contains(t.Checks, id) {
+			continue
+		}
+		if full != "" {
+			reasons[id] = full
+			continue
+		}
+		for _, dep := range r.graph.Checks[id].Depends {
+			if reasons[dep] != "" && reasons[id] == "" {
+				reasons[id] = "depends_on:" + dep
+			}
+		}
+	}
+	return reasons
+}
+
+func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskResult, key string) (bool, error) {
+	s := &r.state
+	tree := s.Trees[input.Source]
+	if err := r.confirm(ctx, input); err != nil {
+		return false, err
+	}
+	previous := map[string]checkRecord{}
+	var last string
+	for _, c := range s.Checks {
+		if c.Task == t.ID && c.Reason != "omitted_by_scope" {
+			previous[c.ID] = c
+			last = c.Commit
+		}
+	}
+	full := "first_run"
+	var changed []string
+	if last != "" {
+		paths, err := workspace.ChangedPaths(ctx, tree.Spec, last, tree.Head)
+		if err != nil {
+			full = "diff_unavailable"
+		} else {
+			full = ""
+			changed = paths
+		}
+	}
+	for _, c := range previous {
+		if c.Report != nil {
+			if _, err := r.store.LoadVerificationReport(s.ID, *c.Report); err != nil {
+				return false, err
+			}
+		}
+	}
+	reasons := r.priority(t, previous, changed, full)
+	commands := map[string]workflow.VerifyCommandSpec{}
+	for _, cmd := range s.Config.Commands {
+		commands[cmd.ID] = cmd
+	}
+	res := taskResult{Source: input.Source, Commit: tree.Head, Key: key}
+	failed := map[string][]string{}
+	changedChecks := map[string]bool{}
+	var ambiguous bool
+	for _, phase := range []bool{true, false} {
+		omit := len(failed) > 0 || ambiguous
+		for _, id := range r.graph.CheckOrder {
+			if !slices.Contains(t.Checks, id) || (reasons[id] != "") != phase {
+				continue
+			}
+			record := checkRecord{Task: t.ID, ID: id, Commit: tree.Head, Reason: reasons[id]}
+			if omit {
+				record.Reason = "omitted_by_scope"
+				s.Checks = append(s.Checks, record)
+				continue
+			}
+			if !phase {
+				record.Reason = "complete_coverage"
+			}
+			cmd := commands[id]
+			_, digest, err := verifier.MergeCommands([]workflow.VerifyCommandSpec{cmd}, nil)
+			if err != nil {
+				return false, err
+			}
+			prior := previous[id]
+			depsChanged := slices.ContainsFunc(r.graph.Checks[id].Depends, func(dep string) bool { return changedChecks[dep] })
+			if prior.Commit == tree.Head && prior.Report != nil && prior.Report.CommandSetSHA256 == digest && prior.Passed != nil && *prior.Passed && !depsChanged && prior.Scope == fingerprint(r.graph.Checks[id]) {
+
+				res.Reports = append(res.Reports, *prior.Report)
+				s.Events = append(s.Events, "reuse check "+id+" "+tree.Head)
+				continue
+			}
+			changedChecks[id] = true
+			record.Scope = fingerprint(r.graph.Checks[id])
+			s.InFlight = "verify " + t.ID + " " + id
+			if err = r.save(); err != nil {
+				return false, err
+			}
+			cfg := s.Config
+			cfg.Commands = []workflow.VerifyCommandSpec{cmd}
+			adapter := roleadapter.VerifierCommandAdapter{Config: cfg, Workspace: tree.Spec.WorktreePath, Worktree: &checkGuard{tree: tree},
+				Allocate: func() (string, string, error) { return r.store.ReservePlanReport(s.ID, len(s.Checks)+1) },
+				Commit: func(report workflow.VerificationReport) (workflow.VerificationReportRef, error) {
+					ref, err := r.store.SavePlanReport(s.ID, report)
+					if err == nil {
+						record.Report = &ref
+						record.Passed = &report.Passed
+					}
+					return ref, err
+				}}
+			cp := workflow.CodeCheckpoint{CommitSHA: tree.Head, ID: tree.Active[len(tree.Active)-1], PlanVersion: s.Revision}
+			out, err := adapter.Verify(ctx, workflow.VerifierInput{TaskID: t.ID, Plan: workflow.Plan{Version: s.Revision}, CodeCheckpoint: &cp})
+			s.Checks = append(s.Checks, record)
+			s.InFlight = ""
+			if err != nil {
+				return false, err
+			}
+			if err = r.save(); err != nil {
+				return false, err
+			}
+			res.Reports = append(res.Reports, *record.Report)
+			if !out.Passed {
+				targets := r.graph.Checks[id].Targets
+				if len(targets) != 1 {
+					ambiguous = true
+					continue
+				}
+				target := targets[0]
+				failed[target] = append(failed[target], fmt.Sprintf("Check %s failed on %s (%s). %s", id, tree.Head, record.Report.VerifyID, out.Feedback))
+			}
+		}
+	}
+	if s.CheckCoverage == nil {
+		s.CheckCoverage = map[string]coverage{}
+	}
+	s.CheckCoverage[t.ID] = coverage{Commit: tree.Head, Complete: len(res.Reports) == len(t.Checks), Passed: !ambiguous && len(failed) == 0 && len(res.Reports) == len(t.Checks)}
+	if ambiguous {
+		r.pause("plan_required", t.ID, "check failure with no unique owner; inspect verification reports", tree.Head)
+		return false, nil
+	}
+	if len(failed) > 0 {
+		for target, feedback := range failed {
+			s.Consecutive[target]++
+			s.Pending[target] = taskRequest{Mode: workflow.ExecutionModeVerifyRework, Feedback: strings.Join(feedback, "\n")}
+		}
+		delete(s.Results, t.ID)
+		return true, r.save()
+	}
+	if len(res.Reports) != len(t.Checks) {
+		return false, errors.New("incomplete check coverage")
+	}
+	for id := range r.graph.Ancestors[t.ID] {
+		if r.graph.Tasks[id].Role == "builder" {
+			s.Consecutive[id] = 0
+		}
+	}
+	s.Results[t.ID] = res
+	return false, r.save()
+}
+
+func (r *planRun) deliver(ctx context.Context) error {
+	s := &r.state
+	final := s.Results[r.graph.Final]
+	if final.Approval == "" || len(final.Reports) == 0 {
+		return errors.New("final approval or verification missing")
+	}
+	for _, task := range s.Plan.Tasks {
+		res := s.Results[task.ID]
+		if err := r.confirm(ctx, res); err != nil {
+			return err
+		}
+		if task.Role == "reviewer" && res.Approval == "" {
+			return errors.New("missing task review")
+		}
+		if task.Role != "verifier" {
+			continue
+		}
+		if len(res.Reports) != len(task.Checks) {
+			return errors.New("incomplete task verification")
+		}
+		for _, id := range task.Checks {
+			found := false
+			for _, cmd := range s.Config.Commands {
+				if cmd.ID != id {
+					continue
+				}
+				_, digest, err := verifier.MergeCommands([]workflow.VerifyCommandSpec{cmd}, nil)
+				if err != nil {
+					return err
+				}
+				found = slices.ContainsFunc(res.Reports, func(ref workflow.VerificationReportRef) bool {
+					return ref.CommandSetSHA256 == digest && ref.VerifiedCommit == res.Commit
+				})
+			}
+			if !found {
+				return fmt.Errorf("missing bound report for %s", id)
+			}
+		}
+	}
+	tree := s.Trees[final.Source]
+	stat, err := workspace.DiffStatBetween(ctx, tree.Spec, s.Base, final.Commit)
+	if err != nil {
+		return err
+	}
+	s.Delivery = &workflow.DeliverySummary{
+		FinalCommit: final.Commit, VerifiedCommit: final.Commit, GitCommitBound: true,
+		Branch: tree.Spec.Branch, CodeVerified: true, WorktreeClean: true, DiffStat: workflow.DiffStat(stat),
+		VerificationMode: workflow.RoleModeCommand, VerificationNote: "Per-check evidence is in results.",
+		MainRepoDirtyAtStart: s.Dirty, MainRepoDirtyCount: s.DirtyCount, Limitations: s.Limits,
+	}
+	s.Status = workflow.StatusCompleted
+	return nil
+}

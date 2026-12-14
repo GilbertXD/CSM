@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/usage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
 )
@@ -55,6 +56,8 @@ type statusResult struct {
 	State             workflow.State                  `json:"state"`
 	Trace             *workflow.ExecutionTrace        `json:"trace"`
 	TokenUsage        *workflow.RunTokenUsageSummary  `json:"token_usage,omitempty"`
+	UsageSummary      *usage.Summary                  `json:"usage_summary,omitempty"`
+	CostReport        *usage.CostReport               `json:"cost_report,omitempty"`
 	Error             *workflow.ErrorInfo             `json:"error"`
 	ExecutorSelection workflow.ExecutorSelection      `json:"executor_selection,omitzero"`
 	Workspace         string                          `json:"workspace,omitempty"`
@@ -109,12 +112,17 @@ func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) sta
 		}
 		checkpoint = snapshot.CodeCheckpoints.LastActiveCheckpoint()
 	}
-	usage := store.SummarizeRunUsage(runID, meta)
+	legacyUsage := store.SummarizeRunUsage(runID, meta)
+	unifiedUsage := buildFixedRunUsageSummary(runID, legacyUsage, meta)
+	costReport, costErr := loadAndEstimateCost(flagValue[string](flags, "rates"), unifiedUsage)
+	if costErr != nil {
+		return failure("invalid_rates", costErr)
+	}
 	result := statusResult{
 		FailedAttempts: meta.FailedAttempts, CrashAborted: meta.CrashAborted,
 		RunID: meta.RunID, Status: meta.Status, ActiveLock: snapshot.ActiveLock, RoleModes: meta.RoleModes,
 		ResumeCount: meta.ResumeCount, Interrupt: meta.PendingInterrupt, State: meta.StateSnapshot,
-		Trace: &snapshot.Trace, TokenUsage: &usage, Error: meta.Error,
+		Trace: &snapshot.Trace, TokenUsage: &legacyUsage, UsageSummary: &unifiedUsage, CostReport: costReport, Error: meta.Error,
 		WorkspaceSpec: meta.WorkspaceSpec, CodeCheckpoint: checkpoint, Delivery: meta.Delivery,
 		WorktreeCleanedAt: meta.WorktreeCleanedAt, Workspace: meta.Workspace,
 		VerifierConfig: meta.VerifierConfig, LastVerification: meta.LastVerification,

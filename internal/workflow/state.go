@@ -149,7 +149,9 @@ type StepTokenUsage struct {
 	ExecutionMode ExecutionMode       `json:"execution_mode"`
 	OK            bool                `json:"ok"`
 	Known         bool                `json:"known"`
+	RecordedAt    time.Time           `json:"recorded_at,omitzero"`
 	Usage         TokenUsageBreakdown `json:"usage"`
+	Detail        *UsageDetail        `json:"detail,omitempty"`
 }
 
 // RunTokenUsageSummary is derived from per-step artifacts at inspection time.
@@ -269,6 +271,7 @@ func (o BuilderOutput) Clone() BuilderOutput {
 	if o.Observed != nil {
 		o.Observed.Session = clonePointer(o.Observed.Session)
 		o.Observed.SecurityBoundary.Notes = slices.Clone(o.Observed.SecurityBoundary.Notes)
+		o.Observed.Usage = o.Observed.Usage.Clone()
 	}
 	return o
 }

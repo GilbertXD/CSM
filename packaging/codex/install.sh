@@ -28,6 +28,8 @@ for name in csm csm-expand csm-maintain; do
         cp "$here/../../skills/$name/references/"*.md "$plugin/skills/$name/references/"
     fi
 done
+mkdir "$plugin/skills/csm/scripts"
+cp "$here/../../skills/csm/scripts/estimate.py" "$plugin/skills/csm/scripts/"
 mkdir "$plugin/skills/csm-expand/scripts"
 cp "$here/../../skills/csm-expand/scripts/onboard.py" "$plugin/skills/csm-expand/scripts/"
 if [ "$#" -eq 2 ]; then

@@ -1,8 +1,18 @@
 # CSM
 
-CSM runs the Planner, Builder, Verifier, and Reviewer roles in a fixed Eino graph. All roles default to mock mode. Antigravity Desktop (`agy`) is the external Planner and can also act as the external Reviewer. The Fake Executor (`fake`) is the sole built-in executor and runs a simulated agent in a subprocess. The Verifier can run trusted local commands in command mode.
+By default, CSM runs the Planner, Builder, Verifier, and Reviewer roles in a fixed Eino graph. All roles default to mock mode. Antigravity Desktop (`agy`) is the external Planner and can also act as the external Reviewer. The Fake Executor (`fake`) is the sole built-in executor and runs a simulated agent in a subprocess. The Verifier can run trusted local commands in command mode.
 
 CSM M01.5 uses `StorageSchemaVersion = 13`, `GraphVersion = "csm-m01.4-v1"`, `SkillProtocolVersion = "m01.5"`, `instance.SchemaVersion = 3`, and plugin protocol `cepp/v2`. Schema 12 remains readable. Schemas 1–11 appear as incompatible in `csm runs list`.
+
+## Experimental task plans
+
+Use `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run` to preview a Git-backed task graph. Remove `--dry-run` to dispatch. The host supplies trusted commands and the final review. Task plans use storage 14 (Plan v1) or storage 15 (Plan v2 with `resource_refs`) and graph `csm-task-plan-v1`. The single-Builder versions above stay unchanged.
+
+Manage reusable skills, MCP declarations, rules, and instructions under `~/.csm/resources` (`--resources-dir` / `CSM_RESOURCES_DIR`) with `csm resources list|inspect|add|update|remove|prune`. Audit executor completeness read-only with `csm executors audit <name>`, enforce hard dispatch-layer turn caps across retries, rework, and executors with `--max-live-turns` / `--executor-max-turns` / `--budget-ledger`, and compute exact decimal token costs with `csm status --run-id <id> --rates rates.json`.
+
+For a complete two-Builder Plan v2 example, see the [CSM skill](skills/csm/SKILL.md#experimental-multi-executor-plans). See the [executor release report](docs/executor-capabilities-resource-report.md) for version-specific limits and validation evidence.
+
+See the [offline walkthrough](docs/orchestration.md), [development plan](docs/orchestration-plan.md) and [acceptance record](docs/orchestration-report.md).
 
 ## Use an installed executor
 
@@ -29,11 +39,12 @@ Sync the Antigravity plugin manifest and all three skills from the same checkout
 
 ```sh
 csm_plugin_dir="$HOME/.gemini/config/plugins/csm"
-mkdir -p "$csm_plugin_dir/skills/csm" "$csm_plugin_dir/skills/csm-expand/references" \
+mkdir -p "$csm_plugin_dir/skills/csm/scripts" "$csm_plugin_dir/skills/csm-expand/references" \
   "$csm_plugin_dir/skills/csm-expand/scripts" \
   "$csm_plugin_dir/skills/csm-maintain/references"
 install -m 0644 plugin.json "$csm_plugin_dir/plugin.json"
 install -m 0644 skills/csm/SKILL.md "$csm_plugin_dir/skills/csm/SKILL.md"
+install -m 0644 skills/csm/scripts/estimate.py "$csm_plugin_dir/skills/csm/scripts/estimate.py"
 install -m 0644 skills/csm-expand/SKILL.md "$csm_plugin_dir/skills/csm-expand/SKILL.md"
 install -m 0644 skills/csm-expand/scripts/onboard.py "$csm_plugin_dir/skills/csm-expand/scripts/onboard.py"
 install -m 0644 skills/csm-expand/references/sdk-and-research-guide.md \

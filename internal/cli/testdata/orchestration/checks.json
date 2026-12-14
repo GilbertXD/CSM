@@ -1,0 +1,5 @@
+[
+  {"id":"api-tests","kind":"custom","argv":["cmp","expected.txt","server/value.txt"]},
+  {"id":"client-tests","kind":"custom","argv":["cmp","expected.txt","client/value.txt"]},
+  {"id":"integration-tests","kind":"custom","argv":["cmp","server/value.txt","client/value.txt"]}
+]

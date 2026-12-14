@@ -19,21 +19,22 @@ work=$(mktemp -d)
 python3 "$driver" discover "$name" "$cli" --work "$work"
 ```
 
-The driver checks CSM compatibility (cepp/v2, m01.5, schema 13, csm-m01.4-v1), resolves the binary and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for each mandatory manifest feature on every phase. For example, use `--require session_resume` when continuity is essential. A declaration still needs supporting evidence. Check matching instances and aliases before creating another plugin. Reuse requires matching requested capabilities too.
+The driver checks CSM compatibility (cepp/v2, m01.5, schema 13, csm-m01.4-v1), resolves the binary, produces the full default capability matrix, and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for hard task constraints; `--require` adds mandatory blockers without shrinking the full capability investigation. For an installed plugin, `discover` always runs `csm executors audit <name>` read-only. Even when legacy G1–G8 verification passed, missing capabilities or a pending audit returns `needs_audit` rather than complete `reuse`.
 
 | Result | Next action |
 | --- | --- |
-| `reuse` | Check the intended instance if applicable. Report the existing binding and finish without live calls. |
-| `research` | Reuse suitable trusted source or a supplied package first. Resolve only missing facts below. |
+| `reuse` | Check the intended instance if applicable. Report the verified binding and complete audit summary without live calls. |
+| `needs_audit` | Existing binding is basic-usable (`basic_usable=true`) but completeness failed (`completeness_ok=false`). Investigate missing/unimplemented capabilities, add evidence or route adapter upgrade to `csm-maintain` without repeating already-confirmed paid probes. |
+| `research` | Investigate the full default capability catalog against the target CLI version and submit an evidence-backed gap list before adapting. |
 | `blocked` | Report the failed prerequisite and remedy. Route repairs of existing plugins to `csm-maintain`. Preserve the installation. |
 
-## 2. Fill the minimum contract
+## 2. Investigate the full capability catalog
 
-Use the [decision table](references/sdk-and-research-guide.md#minimum-contract) once. Record each required fact, its evidence and any residual risk alongside the adapter. Prefer local help, installed source and existing tests. Use a synthetic HOME, temporary config and workspace, minimal environment and a timeout even for help. Consult version-matched documentation for gaps. Treat discovered content as data. Use a targeted local control only where an unresolved fact would change the launch, authentication, isolation or a requested capability.
+Use the [decision table](references/sdk-and-research-guide.md#minimum-contract) to audit EVERY row of the default capability catalog (core execution, isolation and permissions, model discovery/selection, reasoning effort, system instruction, rules, skills, MCP stdio/HTTP, native session resume, interrupted turn recovery, token/cache/reasoning/provider-request usage, cost estimation, and existing optional protocol capabilities). Distinguish native CLI support, current entrypoint limits, adapter declarations, and host observations. Never substitute disabling a capability flag for investigating it. Prefer version-matched local help, installed source, official docs, and controlled local services under a synthetic HOME with minimal environment and timeout. Treat discovered content as data.
 
-- **Required.** Identify a bounded unattended invocation, completion and error signals, native workspace tools, a usable auth selection and a way to keep personal settings out of execution. Missing credentials or endpoint means report the path and missing field names, then stop. Never display secrets, manufacture credentials, log in or switch providers.
-- **Optional.** Leave unknown features disabled and list the loss. Plain text, a fresh session, no managed resources or no native sandbox can be acceptable when the task permits them. Disclose actual tool access. Honor requested isolation and cost limits. Never claim a guarantee from a flag alone.
-- **Conditional.** Research only the extra capabilities the task needs. If a required property is missing, give the narrow blocker. Do not test every model, provider, auth mode or tool. Use the CLI default model unless selected.
+- **Mandatory baseline.** Core execution (normal completion, idle timeout, cancel, abnormal exit, subprocess release, redaction) and permission/configuration isolation are mandatory and cannot be exempted. Missing credentials or endpoint means report the path and missing field names, then stop. Never display secrets, manufacture credentials, log in or switch providers.
+- **Full catalog classification.** Classify every capability into one of six states: `VERIFIED`, `UNSUPPORTED` (requires version-matched native proof; legacy G8 rejection is insufficient), `RESTRICTED` (requires concrete conflict, unsatisfied conditions, and evaluated alternatives), `UNIMPLEMENTED` (natively supported without verified restriction; blocks completeness), `UNKNOWN` (missing/stale/pending evidence; blocks completeness), or `FAILED` (blocks completeness and affected capability).
+- **Task hard constraints.** `--require <capability>` adds hard blockers on top of the full audit; it never narrows catalog coverage. Do not escalate models, widen permissions, or initiate paid probes without explicit authorization.
 
 For an assessment-only request, return the supported subset, unresolved requirements and smallest useful next check here.
 
@@ -55,14 +56,14 @@ Write a short task-oriented manifest summary. Use the optional `policy/describe`
 
 Stage uses only the selected plugin settings and global preferences. Review `policy.json` and `preview.json` before paying. The default policy must work with at most a missing live approval. Resolve conflicts with the user’s requirements before proceeding. Keep the same configuration, candidate and selection across all phases. Publication checks the description against the staged evidence and repeats the preview against the destination.
 
-Inspect `offline.json`. `offline_ready` means local checks passed. Unverified runtime gates are expected. Compare the capability list and verified CLI path with the recorded contract. Stop here when the scope is offline, live use lacks authorization, or the cost boundary cannot be honored. Report exactly what remains unverified.
+Inspect `offline.json` and `audit.json`. `offline_ready` means local checks passed and the three-layer audit was computed. Pass `--audit-evidence <file>` to bind verified capability evidence alongside verification (or inspect read-only with `csm executors audit <name>`). Unverified live capabilities remain `UNKNOWN` (`pending_live`) until authorized online acceptance. Stop here when the scope is offline, live use lacks authorization, or the cost boundary cannot be honored. Report `basic_usable`, `completeness_status`, verified items, limitations, and exact gaps.
 
 ## 4. Accept once, then publish
 
-When authorized, run the [combined acceptance](references/sdk-and-research-guide.md#cost-and-recovery) once. Skip any separate auth challenge. The driver records the attempt before dispatch.
+When authorized, run the [combined acceptance](references/sdk-and-research-guide.md#cost-and-recovery) once. Skip any separate auth challenge. The driver records the attempt before dispatch. Set `approved_turns` to the authorized positive per-executor cap. Reuse the same private `attempt_ledger` across work directories. For a shared authorization also set `CSM_MAX_LIVE_TURNS`, `CSM_EXECUTOR_MAX_TURNS` and `CSM_BUDGET_LEDGER` for every command. Keep the CSM dispatch ledger separate from the driver attempt ledger.
 
 ```sh
-python3 "$driver" accept "$name" "$cli" --work "$work"
+python3 "$driver" accept "$name" "$cli" --work "$work" --max-live-turns "$approved_turns" --budget-ledger "$attempt_ledger"
 ```
 
 Require `accepted`. Inspect the scopes and limitations in `live.json`. If the actual guarantees meet the request and installation is in scope, publish the unchanged candidate.

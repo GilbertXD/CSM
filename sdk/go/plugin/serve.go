@@ -32,6 +32,18 @@ type PolicyDescriber interface {
 	DescribePolicy(context.Context, cepp.DescribePolicyParams) (cepp.DescribePolicyResult, error)
 }
 
+// CapabilitiesDescriber optionally reports extended local capability metadata
+// such as supported MCP transports and usage accounting semantics.
+type CapabilitiesDescriber interface {
+	DescribeCapabilities(context.Context, cepp.DescribeCapabilitiesParams) (cepp.DescribeCapabilitiesResult, error)
+}
+
+// UsageDetailReader optionally supplies step-bound extended usage facts
+// without modifying the strict cepp/v2 ExecuteRunResult frame.
+type UsageDetailReader interface {
+	ReadUsageDetail(context.Context, cepp.UsageDetailParams) (cepp.UsageDetailResult, error)
+}
+
 // FixtureProvider optionally supplies developer fixtures for Host verification.
 type FixtureProvider interface {
 	VerifyFixtures(context.Context, cepp.VerifyFixturesParams) (cepp.VerifyFixturesResult, error)
@@ -113,6 +125,30 @@ func dispatch(ctx context.Context, msg cepp.Message, h Handler) (any, error) {
 				return nil, errors.New("invalid policy description")
 			}
 			return description, err
+		}
+	case cepp.MethodDescribeCapabilities:
+		if describer, ok := h.(CapabilitiesDescriber); ok {
+			p, err := DecodeConfig[cepp.DescribeCapabilitiesParams](msg.Params)
+			if err != nil || p.Validate() != nil {
+				return nil, cepp.ErrInvalidBody
+			}
+			res, err := describer.DescribeCapabilities(ctx, p)
+			if err == nil && res.Validate() != nil {
+				return nil, errors.New("invalid capability description")
+			}
+			return res, err
+		}
+	case cepp.MethodReadUsageDetail:
+		if reader, ok := h.(UsageDetailReader); ok {
+			p, err := DecodeConfig[cepp.UsageDetailParams](msg.Params)
+			if err != nil || p.Validate() != nil {
+				return nil, cepp.ErrInvalidBody
+			}
+			res, err := reader.ReadUsageDetail(ctx, p)
+			if err == nil && (res.Validate() != nil || res.StepID != p.StepID || res.BaseUsage != p.BaseUsage) {
+				return nil, errors.New("invalid or mismatched usage detail")
+			}
+			return res, err
 		}
 	case cepp.MethodVerifyFixtures:
 		if fixtures, ok := h.(FixtureProvider); ok {

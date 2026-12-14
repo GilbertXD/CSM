@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
@@ -278,6 +279,8 @@ type BuildOptions struct {
 	Auth         AuthSelector
 	// VerificationHome is a Host-created scratch home used only by verification.
 	VerificationHome string
+	// DispatchBudget optionally enforces a shared hard dispatch turn limit.
+	DispatchBudget *dispatchbudget.Guard
 }
 
 // RunConfig holds adapter settings to pin before writing a new run.

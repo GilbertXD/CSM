@@ -12,8 +12,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/acceptance"
+	"github.com/GilbertXD/CSM/internal/executor/audit"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
@@ -48,7 +50,18 @@ func (app application) selectedBuilder(req workflow.RunRequest) (executor.Execut
 	if err := executor.ValidateSecurityDefaults(reg.SecurityDefaults, policy); err != nil {
 		return nil, err
 	}
-	return reg.Build(raw, registry.BuildOptions{InstanceName: req.ExecutorSelection.BuilderInstance, Auth: req.BuilderAuth})
+	ex, err := reg.Build(raw, registry.BuildOptions{
+		InstanceName:   req.ExecutorSelection.BuilderInstance,
+		Auth:           req.BuilderAuth,
+		DispatchBudget: app.dispatchBudget,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if reg.Plugin == nil && app.dispatchBudget != nil && app.dispatchBudget.IncludeSimulated() {
+		ex = dispatchbudget.WrapExecutor(ex, app.dispatchBudget, req.ExecutorSelection.BuilderInstance)
+	}
+	return ex, nil
 }
 
 type executorVersionError struct {
@@ -168,6 +181,7 @@ type executorInspection struct {
 	AuthContract             registry.AuthContract        `json:"auth_contract"`
 	EnvironmentContract      registry.EnvironmentContract `json:"environment_contract"`
 	VerificationStatus       registry.VerificationStatus  `json:"verification_status"`
+	Audit                    *audit.Report                `json:"audit,omitempty"`
 	EffectiveConfig          any                          `json:"effective_config"`
 	SupportedConfigKeys      []string                     `json:"supported_config_keys"`
 	CommandFlags             map[string][]FlagSpec        `json:"command_flags"`
@@ -206,12 +220,12 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 			return invalid()
 		}
-		if flagValue[bool](flags, "brief") {
-			return app.listBrief(ctx, stdout, stderr)
-		}
 		cfg, _, err := app.loadRuntimeConfig(flags)
 		if err != nil {
 			return commandError(stdout, stderr, "invalid_config", err.Error())
+		}
+		if flagValue[bool](flags, "brief") {
+			return app.listBrief(ctx, cfg, stdout, stderr)
 		}
 		items := make([]executorListItem, 0)
 		for _, reg := range app.registry.List() {
@@ -264,11 +278,22 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		app.resolved.check(ctx, reg, cfg, instance.Definition{}, flags, &req)
 		if live && err == nil {
 			req.Policy.Env = cfg.proxyEnv()
+			guard, budgetErr := resolveCommandDispatchBudget(flags, "", "check-live-auth:"+reg.Name, false)
+			if budgetErr != nil {
+				return commandError(stdout, stderr, "invalid_arguments", budgetErr.Error())
+			}
+			if guard != nil {
+				app.dispatchBudget = guard
+				ctx = dispatchbudget.WithGuard(ctx, guard)
+			}
 		}
 		return app.checkExecutor(ctx, reg, req, "", live, stdout, stderr)
 	}
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_config", err.Error())
+	}
+	if action == "audit" {
+		return app.runExecutorAudit(ctx, reg, flags, raw, auth, stdout, stderr)
 	}
 	if action == "verify" {
 		mode := registry.VerificationMode(flagValue[string](flags, "mode"))
@@ -279,6 +304,14 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		req.Config, req.Auth = raw, auth
 		if mode == registry.VerificationLive {
 			req.Policy.Env = cfg.proxyEnv()
+			guard, budgetErr := resolveCommandDispatchBudget(flags, "", "verify-live:"+reg.Name, false)
+			if budgetErr != nil {
+				return commandError(stdout, stderr, "invalid_arguments", budgetErr.Error())
+			}
+			if guard != nil {
+				app.dispatchBudget = guard
+				ctx = dispatchbudget.WithGuard(ctx, guard)
+			}
 		}
 		req.Policy.Timeout = flagValue[time.Duration](flags, "step-timeout")
 		if req.Policy.Timeout < 0 {
@@ -293,9 +326,62 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 		if err := app.resolved.merge(reg, cfg, instance.Policy{}, flags, ""); err != nil {
 			return commandError(stdout, stderr, executorErrorCode(err, "invalid_arguments"), err.Error())
 		}
+		if flagValue[bool](flags, "bind-existing-verification") {
+			evidencePath := flagValue[string](flags, "audit-evidence")
+			if evidencePath == "" {
+				return commandError(stdout, stderr, "invalid_arguments", "--bind-existing-verification requires --audit-evidence")
+			}
+			if reg.Plugin == nil || app.plugins == nil {
+				return commandError(stdout, stderr, "invalid_audit_evidence", "plugin verification store is unavailable")
+			}
+			pinned, err := prepareExecutorRun(ctx, reg, req.Config, req.Auth, "", req.Workspace)
+			if err != nil {
+				return commandError(stdout, stderr, executorErrorCode(err, "executor_verification"), err.Error())
+			}
+			stored, err := app.plugins.LoadVerification(ctx, reg.Name)
+			if err != nil {
+				return commandError(stdout, stderr, "executor_verification", "no existing verification record to bind: "+err.Error())
+			}
+			if stored.Mode != registry.VerificationLive || !stored.Summary.OK {
+				return commandError(stdout, stderr, "executor_verification", "existing verification record is not a passing live verification")
+			}
+			cliVer := registry.CLIVersionReport{
+				BinaryPath:   stored.CLIVersion.BinaryPath,
+				BinarySHA256: stored.CLIVersion.BinarySHA256,
+				Normalized:   stored.CLIVersion.Normalized,
+				ProbeOK:      true,
+			}
+			if reg.ProbeVersion != nil {
+				if probed := reg.ProbeVersion(ctx, pinned.Config); probed.ProbeOK {
+					cliVer = probed
+				}
+			}
+			curBinding, err := pluginhost.NewVerificationBinding(*reg.Plugin, cliVer, pinned.Config, pinned.Auth)
+			if err != nil {
+				return commandError(stdout, stderr, "executor_verification", err.Error())
+			}
+			if status := stored.ValidateBinding(curBinding); status.Status != "valid" || !status.OK {
+				return commandError(stdout, stderr, "executor_verification", "existing live verification binding is stale or invalid: "+status.Reason)
+			}
+			storedReport := acceptance.Report{
+				Executor: reg.Name, Mode: stored.Mode, CLIVersion: cliVer,
+				Summary: stored.Summary, Gates: stored.Gates,
+			}
+			if err := app.persistAuditEvidence(ctx, reg, req, storedReport, evidencePath); err != nil {
+				return commandError(stdout, stderr, "invalid_audit_evidence", err.Error())
+			}
+			return reportJSON(stdout, stderr, map[string]any{
+				"executor": reg.Name, "bound_existing_live_verification": true, "mode": stored.Mode,
+			})
+		}
 		report, _, err := app.verifyExecutorEnvironment(ctx, reg, req, "", mode)
 		if err != nil {
 			return commandError(stdout, stderr, executorErrorCode(err, "executor_verification"), err.Error())
+		}
+		if evidencePath := flagValue[string](flags, "audit-evidence"); evidencePath != "" {
+			if err := app.persistAuditEvidence(ctx, reg, req, report, evidencePath); err != nil {
+				return commandError(stdout, stderr, "invalid_audit_evidence", err.Error())
+			}
 		}
 		evidence := struct {
 			acceptance.Report
@@ -322,6 +408,8 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 	}
 	inspection.VerificationStatus = verification
 	inspection.PolicyStatus, inspection.PolicyDescription, inspection.PolicyDigest, inspection.PolicyProbed = policy.Status, policy.Description, policy.SHA256, policy.Probed
+	auditReport := app.evaluateStaticAudit(ctx, reg, raw, auth, nil, "")
+	inspection.Audit = &auditReport
 	return reportJSON(stdout, stderr, inspection)
 }
 

@@ -1,0 +1,56 @@
+import unittest
+from pathlib import Path
+from runpy import run_path
+
+estimate = run_path(str(Path(__file__).resolve().parents[1] / "skills/csm/scripts/estimate.py"))["estimate"]
+
+
+class TestEstimate(unittest.TestCase):
+    def test_partial_and_repair(self):
+        rates = {"currency": "TEST", "per_million": {
+            "demo": {"uncached_input": 2, "cached_input": "0.5", "output": 4}}}
+        usage = dict(known=True, input_tokens=100, cached_input_tokens=20,
+                     output_tokens=5, reasoning_output_tokens=3, total_tokens=105)
+        attempt = dict(attempt_id=1, task_id="api", executor="demo", usage=usage, mode="build")
+        status = dict(graph_version="csm-task-plan-v1", run_id="demo",
+                      attempts=[attempt, dict(attempt, attempt_id=2, mode="review_repair")])
+        self.assertEqual(estimate(status, rates)["estimated_total"], "0.00038")
+        for change, reason in [({"usage": None}, "unknown_usage"),
+                               ({"executor": "other"}, "missing_rate"),
+                               ({"usage": dict(usage, cached_input_tokens=200)}, "inconsistent_usage")]:
+            status["attempts"][1] = dict(attempt, **change)
+            result = estimate(status, rates)
+            self.assertIsNone(result["estimated_total"])
+            self.assertEqual(result["estimated_subtotal"], "0.00019")
+            self.assertEqual(result["attempts"][1]["reason"], reason)
+        rates["per_million"]["demo"]["output"] = -1
+        with self.assertRaises(ValueError):
+            estimate(status, rates)
+
+    def test_section5_reconciliation_sample(self):
+        # Input 1,000 (cached 400 + cache_write 100 -> uncached 500),
+        # Output 200 (includes reasoning 80), Total 1,200.
+        # Synthetic per-1k rates: uncached=2, cached=0.5, cache_write=3, output=5 -> 2.5.
+        card = {
+            "version": "test-v1",
+            "rules": [{
+                "id": "synth", "provider": "synthetic", "model": "m1",
+                "rate_version": "2026-12", "currency": "TEST", "unit_tokens": 1000,
+                "uncached_input": "2", "cached_input": "0.5", "cache_write": "3", "output": "5",
+            }],
+        }
+        attempt = {
+            "dispatch_id": "run-1:step-001", "task_id": "api", "executor": "synth",
+            "known": True, "provider": "synthetic", "model": "m1", "billing_mode": "api_metered",
+            "input_tokens": 1000, "uncached_input_tokens": 500, "cached_input_tokens": 400,
+            "cache_write_tokens": 100, "output_tokens": 200, "reasoning_tokens": 80, "total_tokens": 1200,
+        }
+        status = {"run_id": "r1", "usage_summary": {"attempts": [attempt, attempt]}}
+        res = estimate(status, card)
+        self.assertEqual(res["by_currency"]["TEST"]["known_subtotal"], "2.5")
+        self.assertEqual(res["by_currency"]["TEST"]["estimated_total"], "2.5")
+        # Adding one unknown dispatch keeps known_subtotal=2.5 and sets estimated_total=None.
+        status["usage_summary"]["attempts"].append({"dispatch_id": "run-1:step-002", "known": False})
+        res2 = estimate(status, card)
+        self.assertEqual(res2["by_currency"]["TEST"]["known_subtotal"], "2.5")
+        self.assertIsNone(res2["by_currency"]["TEST"]["estimated_total"])

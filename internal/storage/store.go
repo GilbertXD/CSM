@@ -52,12 +52,12 @@ func (s *Store) HasActiveLockedRunForExecutor(name string) (string, bool, error)
 		runID := entry.Name()
 		dir := filepath.Join(s.root, runID)
 		meta, metadataErr := readMetadata(dir)
-		if errors.Is(metadataErr, os.ErrNotExist) || metadataErr == nil && meta.ExecutorSelection.Builder != name {
+		if errors.Is(metadataErr, os.ErrNotExist) || metadataErr == nil && meta.ExecutorSelection.Builder != name && !meta.usesTaskSelection(name, "") {
 			continue
 		}
 		// A usage-limit checkpoint still pins the plugin. Replacing it
 		// while the account resets would strand the next resume.
-		if metadataErr == nil && meta.RunID == runID && meta.Status == workflow.StatusPausedLimit && !meta.BuilderPlugin.IsZero() {
+		if metadataErr == nil && meta.RunID == runID && meta.Status == workflow.StatusPausedLimit && (!meta.BuilderPlugin.IsZero() || meta.usesTaskSelection(name, "")) {
 			return runID, true, nil
 		}
 		active, err := probeRunLock(dir, runID)
@@ -77,6 +77,7 @@ func (s *Store) HasActiveLockedRunForExecutor(name string) (string, bool, error)
 func (*ErrRunLocked) ErrorCode() string { return "lock_conflict" }
 
 type RunMetadata struct {
+	TaskSelections       []workflow.ExecutorSelection   `json:"task_selections,omitempty"`
 	PreResumeBoundary    PreResumeBoundary              `json:"pre_resume_boundary,omitzero"`
 	FailedAttempts       []workflow.FailedAttemptRecord `json:"failed_attempts,omitempty"`
 	RecoveryTracePending []byte                         `json:"recovery_trace_pending,omitempty"`
@@ -628,6 +629,12 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 		}
 	}
 
+	return reserveStep(dir, run, mode, action, envID, true)
+}
+
+func reserveStep(dir string, run RunMetadata, mode workflow.ExecutionMode, action workflow.SessionAction, envID string, publishCursor bool) (_ StepAllocation, allocErr error) {
+	executorName, runID := run.ExecutorSelection.Builder, run.RunID
+	newSession := action == workflow.SessionActionNew
 	allocation := StepPaths(dir, run.ExecutorSelection, run.NextStepSeq, envID)
 	artifactRoot := filepath.Dir(allocation.StepArtifactDir)
 	configDir, stepID := allocation.InstanceConfigDir, allocation.StepID
@@ -697,6 +704,9 @@ func (s *Store) AllocateStepForSession(runID, executorName string, mode workflow
 		if err := syncDirectory(path); err != nil {
 			return StepAllocation{}, fmt.Errorf("sync executor directories: %w", err)
 		}
+	}
+	if !publishCursor {
+		return allocation, nil
 	}
 	run.NextStepSeq++
 	if newSession {

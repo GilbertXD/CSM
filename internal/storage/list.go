@@ -97,6 +97,16 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 		item.Error = metadataErr.Error()
 		return item, true
 	}
+	if isSupportedPlanSchema(run.StorageSchemaVersion) && run.GraphVersion == PlanGraph {
+		_, err := s.ReadPlan(runID)
+		if err != nil {
+			item.Error = err.Error()
+		} else {
+			item.Compatible = true
+			item.Readable = true
+		}
+		return item, true
+	}
 	// Retain readable metadata from older schemas without loading their trace
 	// or validating them against the current snapshot format.
 	if versionErr := validateMetadataVersion(run, s.graphVersion); versionErr != nil {
@@ -130,7 +140,7 @@ func (s *Store) HasActiveLockedRunForInstance(instanceName string) (string, bool
 			continue
 		}
 		run, err := readMetadata(dir)
-		if err != nil || run.RunID != runID || run.ExecutorSelection.BuilderInstance != instanceName {
+		if err != nil || run.RunID != runID || run.ExecutorSelection.BuilderInstance != instanceName && !run.usesTaskSelection("", instanceName) {
 			continue
 		}
 		if active, _ := probeRunLock(dir, runID); active {

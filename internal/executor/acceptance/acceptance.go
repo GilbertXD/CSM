@@ -104,7 +104,20 @@ type SessionRun struct {
 // ErrCleanupLocked identifies a cleanup denied by the step execution lock.
 var ErrCleanupLocked = errors.New("verification cleanup blocked by execution lock")
 
+// TurnUsage contains only measured counters, never the raw receipt, auth or session data.
+type TurnUsage struct {
+	Input        int64  `json:"input_tokens"`
+	Output       int64  `json:"output_tokens"`
+	Total        int64  `json:"total_tokens"`
+	Cached       *int64 `json:"cached_input_tokens,omitempty"`
+	CacheWrite   *int64 `json:"cache_write_tokens,omitempty"`
+	Reasoning    *int64 `json:"reasoning_tokens,omitempty"`
+	Requests     *int64 `json:"provider_requests,omitempty"`
+	RequestScope string `json:"provider_request_scope,omitempty"`
+}
+
 type Report struct {
+	Usage                []TurnUsage                  `json:"turn_usage,omitempty"`
 	AuthOnly             bool                         `json:"auth_only,omitempty"`
 	ProviderRequestLimit int                          `json:"provider_request_limit"` // Zero means not bounded by the adapter.
 	AuthRejected         bool                         `json:"auth_rejected,omitempty"`
@@ -1405,6 +1418,20 @@ func (v *verifier) checkSessions(ctx context.Context) {
 		default:
 			// Freshness across runs is a Host allocator property.
 			return step, executor.SessionRef{}, true
+		}
+		if v.compact() && result.Observed.Usage.Known {
+			u := result.Observed.Usage
+			sample := TurnUsage{Input: u.InputTokens, Output: u.OutputTokens, Total: u.TotalTokens}
+			if d := result.Observed.UsageDetail; d != nil {
+				sample.Cached = d.CachedInputTokens
+				sample.CacheWrite = d.CacheWriteTokens
+				sample.Reasoning = d.ReasoningTokens
+				sample.Requests = d.ProviderRequests
+				if d.ProviderRequests != nil {
+					sample.RequestScope = d.ProviderRequestScope
+				}
+			}
+			v.report.Usage = append(v.report.Usage, sample)
 		}
 		session := result.Observed.Session
 		if !completed(result, err) {

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/builtins"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
@@ -39,6 +40,7 @@ type application struct {
 	pluginRecords     map[string]pluginhost.PluginRecord
 	pluginDiagnostics []pluginhost.Diagnostic
 	pluginStoreError  error
+	dispatchBudget    *dispatchbudget.Guard
 }
 
 // Run executes a CLI command with explicit streams and returns its exit code.
@@ -116,6 +118,19 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		command = cmd.AliasFor
 	}
 	switch command {
+	case "run", "resume", "status", "runs recover", "runs cleanup", "runs checkpoints", "runs verification", "runs diff":
+		probe := cmd.newFlagSet()
+		if probe.Parse(remaining) == nil && probe.NArg() == 0 {
+			store, err := openStore(probe)
+			if err == nil && (command == "run" && flagWasSet(probe, "plan") || command != "run" && store.IsPlan(flagValue[string](probe, "run-id"))) {
+				return app.planCommand(ctx, command, probe, store, stdout, stderr)
+			}
+			if command == "resume" && (flagWasSet(probe, "challenge-file") || flagWasSet(probe, "target") || flagWasSet(probe, "verify-spec") || flagWasSet(probe, "instances-dir") || flagWasSet(probe, "config")) {
+				return commandError(stdout, stderr, "invalid_arguments", "task plan flags require a task plan run")
+			}
+		}
+	}
+	switch command {
 	case "status":
 		result := statusWorkflow(ctx, flags, remaining)
 		if !writeJSON(stdout, stderr, result) || result.Trace == nil {
@@ -132,7 +147,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		}
 	case "resume":
 		result = app.resumeWorkflow(ctx, flags, remaining, stderr)
-	case "executors list", "executors inspect", "executors check", "executors verify":
+	case "executors list", "executors inspect", "executors audit", "executors check", "executors verify":
 		return app.runExecutors(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "runs verification":
 		return runVerificationReports(flags, remaining, stdout, stderr)
@@ -142,12 +157,14 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		return app.recoverRun(ctx, flags, remaining, stdout, stderr)
 	case "runs checkpoints", "runs diff", "runs cleanup":
 		return runWorktreeCommand(ctx, cmd.Name, flags, remaining, stdout, stderr)
-	case "instances list", "instances create", "instances inspect", "instances check", "instances remove":
+	case "instances list", "instances create", "instances update", "instances inspect", "instances check", "instances remove":
 		return app.runInstances(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "config init", "config show", "config validate":
 		return app.runConfig(cmd.Name, flags, remaining, stdout, stderr)
 	case "plugins list", "plugins inspect", "plugins verify", "plugins install", "plugins remove":
 		return app.runPlugins(ctx, cmd.Name, flags, remaining, stdout, stderr)
+	case "resources list", "resources inspect", "resources add", "resources update", "resources remove", "resources prune":
+		return app.runResources(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	default:
 		return unknownCommand(stdout, stderr, args[:depth])
 	}
@@ -282,7 +299,11 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	if err != nil {
 		return app.cliFailure(req, "invalid_arguments", err, stderr)
 	}
-	if assembly != (instance.RunAssemblyInput{}) && req.RoleModes.Builder != workflow.RoleModeExecutor {
+	resRefs, err := parseResourceRefFlags(flags)
+	if err != nil {
+		return app.cliFailure(req, "invalid_arguments", err, stderr)
+	}
+	if (!assembly.IsZero() || len(resRefs) > 0) && req.RoleModes.Builder != workflow.RoleModeExecutor {
 		return app.cliFailure(req, "invalid_arguments", errors.New("Run assembly requires an executor Builder"), stderr)
 	}
 	if flagValue[time.Duration](flags, "builder-idle-timeout") < 0 {
@@ -357,9 +378,30 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	app.resolved.WorkspaceMode = req.WorkspaceMode
 	app.resolved.Deferred = []string{"execution_permissions", "final_workspace", "step_allocation", "builder_preflight"}
 	if req.RoleModes.Builder == workflow.RoleModeExecutor {
+		var mcpTransports []string
+		if len(resRefs) > 0 {
+			resStore, storeErr := openResourceStore(flags)
+			if storeErr != nil {
+				return app.cliFailure(req, "resources_dir", storeErr, stderr)
+			}
+			var cleanupStage func()
+			assembly, _, mcpTransports, cleanupStage, err = resolveAndStageResourceRefs(ctx, resStore, resRefs, nil, assembly)
+			if err != nil {
+				return app.cliFailure(req, executorErrorCode(err, "resource_error"), err, stderr)
+			}
+			defer cleanupStage()
+		}
 		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags, selected, assembly); err != nil {
 			return app.cliFailure(req, executorErrorCode(err, "invalid_request"), err, stderr)
 		}
+		if reg, ok := app.registry.Lookup(req.ExecutorSelection.Builder); ok {
+			if err := app.checkTaskAuditAdmission(ctx, req.TaskID, reg, req.BuilderConfig, req.BuilderAuth, false, assembly, selected, mcpTransports); err != nil {
+				return app.cliFailure(req, executorErrorCode(err, "capability_admission_denied"), err, stderr)
+			}
+		}
+	}
+	if _, err := resolveCommandDispatchBudget(flags, "", "run-validate", true); err != nil {
+		return app.cliFailure(req, "invalid_arguments", err, stderr)
 	}
 	ex, err := app.selectedBuilder(req)
 	if err != nil {
@@ -406,6 +448,19 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		return app.cliFailure(req, storageErrorCode(err), err, stderr)
 	}
 	defer lock.Close()
+	if runDir, dirErr := store.RunDir(req.RunID); dirErr == nil {
+		guard, budgetErr := resolveCommandDispatchBudget(flags, filepath.Join(runDir, "dispatch-budget.json"), "run:"+req.RunID, true)
+		if budgetErr != nil {
+			return app.cliFailure(req, "invalid_arguments", budgetErr, stderr)
+		}
+		if guard != nil {
+			app.dispatchBudget = guard
+			ctx = dispatchbudget.WithGuard(ctx, guard)
+			if ex != nil && req.BuilderPlugin.IsZero() && guard.IncludeSimulated() {
+				ex = dispatchbudget.WrapExecutor(ex, guard, req.ExecutorSelection.BuilderInstance)
+			}
+		}
+	}
 	app.reapAbandonedAuth(ctx, store, stderr)
 	engine, err := orchestration.NewEngineWithStore(ctx, store.BlobStore())
 	if err != nil {
@@ -611,6 +666,14 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		dir, err := store.RunDir(req.RunID)
 		if err != nil {
 			return failure("invalid_run_state", err)
+		}
+		guard, budgetErr := resolveCommandDispatchBudget(flags, filepath.Join(dir, "dispatch-budget.json"), "resume:"+req.RunID, true)
+		if budgetErr != nil {
+			return failure("invalid_arguments", budgetErr)
+		}
+		if guard != nil {
+			app.dispatchBudget = guard
+			ctx = dispatchbudget.WithGuard(ctx, guard)
 		}
 		if err := store.ValidateResumeAllocation(meta); err != nil {
 			return failure("invalid_run_state", err)
@@ -910,7 +973,7 @@ func (app application) prepareRunAssembly(store *storage.Store, req *workflow.Ru
 	scope := req.ExecutorSelection.BuilderInstance
 	if scope == "" {
 		scope = req.ExecutorSelection.Builder
-		if input == (instance.RunAssemblyInput{}) {
+		if input.IsZero() {
 			return nil
 		}
 	}
@@ -922,7 +985,7 @@ func (app application) prepareRunAssembly(store *storage.Store, req *workflow.Ru
 	if err != nil {
 		return err
 	}
-	if baseline == nil && input == (instance.RunAssemblyInput{}) {
+	if baseline == nil && input.IsZero() {
 		return nil
 	}
 	snapshot, err := instance.AssembleRun(dir, baseline, input, reg, req.BuilderAuth)

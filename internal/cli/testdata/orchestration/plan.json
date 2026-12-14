@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "max_parallel": 2,
+  "budgets": {
+    "run": {
+      "max_attempts": 4,
+      "max_replans": 1
+    },
+    "per_task": {
+      "verify_repairs": 1,
+      "review_repairs": 1,
+      "env_retries": 0,
+      "protocol_retries": 0
+    }
+  },
+  "repair_policy": {
+    "verify_resume_rounds": 2,
+    "review_session": "new"
+  },
+  "verification": {
+    "global_paths": [
+      "contract.md",
+      "shared/"
+    ],
+    "checks": [
+      {
+        "id": "api-tests",
+        "paths": [
+          "server/"
+        ],
+        "targets": [
+          "api"
+        ]
+      },
+      {
+        "id": "client-tests",
+        "paths": [
+          "client/"
+        ],
+        "targets": [
+          "client"
+        ]
+      },
+      {
+        "id": "integration-tests",
+        "depends_on": [
+          "api-tests",
+          "client-tests"
+        ],
+        "targets": [
+          "api",
+          "client"
+        ]
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "id": "api",
+      "role": "builder",
+      "instance": "pi-dev",
+      "task": "Read contract.md. Create server/value.txt accordingly. Write only that file. Do not use Git. Keep the response short.",
+      "inputs": [
+        "contract.md"
+      ],
+      "outputs": [
+        "server/"
+      ],
+      "workspace": "worktree"
+    },
+    {
+      "id": "client",
+      "role": "builder",
+      "instance": "hermes-dev",
+      "task": "Read contract.md. Create client/value.txt accordingly. Write only that file. Do not use Git. Keep the response short.",
+      "inputs": [
+        "contract.md"
+      ],
+      "outputs": [
+        "client/"
+      ],
+      "workspace": "worktree"
+    },
+    {
+      "id": "integration",
+      "kind": "join",
+      "depends_on": [
+        "api",
+        "client"
+      ]
+    },
+    {
+      "id": "verify",
+      "role": "verifier",
+      "depends_on": [
+        "integration"
+      ],
+      "checks": [
+        "api-tests",
+        "client-tests",
+        "integration-tests"
+      ]
+    },
+    {
+      "id": "review",
+      "role": "reviewer",
+      "executor": "external",
+      "depends_on": [
+        "integration",
+        "verify"
+      ],
+      "task": "检查集成提交与契约的一致性，指出需要返工的任务"
+    }
+  ]
+}

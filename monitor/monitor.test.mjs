@@ -52,3 +52,35 @@ test("bundled MCP tool, aux_pane entrypoint and resource work over stdio", async
     assert.deepEqual(result.structuredContent,{runs:[],current:null});
   }
 });
+
+test("task plan counters preserve partial and unknown token usage", () => {
+  const data = detail({executor_usage: {known_steps: 1, unknown_steps: 2, total_tokens: 123}});
+  assert.equal(data.tokens, 123);
+  assert.equal(data.partial, true);
+  assert.equal(detail({executor_usage: {known_steps: 0, unknown_steps: 2, total_tokens: 0}}).tokens, null);
+});
+
+test("unified usage_summary and multi-currency cost_report preserve coverage and unknown totals", () => {
+  const data = detail({
+    run_id: "r1",
+    status: "completed",
+    usage_summary: {
+      run_total: {
+        known_attempts: 1,
+        unknown_attempts: 1,
+        workflow_coverage: "partial_external_host_excluded",
+        total_tokens: { known_subtotal: 1200, known_count: 1, unknown_count: 1 }
+      }
+    },
+    cost_report: {
+      by_currency: {
+        TEST: { currency: "TEST", priced_attempts: 1, known_subtotal: "2.5", estimated_total: null }
+      }
+    }
+  });
+  assert.equal(data.tokens, 1200);
+  assert.equal(data.partial, true);
+  assert.equal(data.unknown_attempts, 1);
+  assert.equal(data.workflow_coverage, "partial_external_host_excluded");
+  assert.deepEqual(data.cost, { TEST: { known_subtotal: "2.5", estimated_total: null, priced_attempts: 1 } });
+});

@@ -1,0 +1,543 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/orchestration"
+	"github.com/GilbertXD/CSM/internal/roleadapter"
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/workspace"
+)
+
+func (r *planRun) waves() [][]string {
+	names := map[string]string{}
+	for id, b := range r.state.Bindings {
+		names[id] = b.Executor
+	}
+	return orchestration.PlanWaves(r.state.Plan, r.graph, names)
+}
+
+func (r *planRun) advance(ctx context.Context) error {
+	s := &r.state
+	for s.Status == workflow.StatusRunning {
+		// A failure is returned only after all dispatched siblings have published
+		// their receipts. No next wave can start before this barrier.
+		var failure error
+		again := false
+		err := orchestration.RunTaskGraph(ctx, s.Groups, func(ctx context.Context, id string) error {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if failure != nil || again || s.Status != workflow.StatusRunning {
+				return nil
+			}
+			task := r.graph.Tasks[id]
+			retry, err := r.visit(ctx, task)
+			if err != nil {
+				failure = errors.Join(failure, fmt.Errorf("%s: %w", id, err))
+			}
+			again = again || retry
+			return nil
+		})
+		if err != nil || failure != nil {
+			return errors.Join(failure, err)
+		}
+		if s.Status == workflow.StatusRunning && !again {
+			return r.deliver(ctx)
+		}
+	}
+	return nil
+}
+
+func (r *planRun) confirm(ctx context.Context, res taskResult) error {
+	if res.Source < 0 || res.Source >= len(r.state.Trees) {
+		return errors.New("missing task checkpoint")
+	}
+	tree := r.state.Trees[res.Source]
+	if tree.Head != res.Commit || tree.Cleaned {
+		return errors.New("stale task checkpoint")
+	}
+	if err := workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
+		return err
+	}
+	if err := workspace.VerifyExclusiveState(ctx, tree.Spec, res.Commit, true); err != nil {
+		return err
+	}
+	for _, ref := range res.Reports {
+		report, err := r.store.LoadVerificationReport(r.state.ID, ref)
+		if err != nil {
+			return err
+		}
+		if !report.Passed || !report.GitCommitBound || report.VerifiedCommit != res.Commit || !report.Integrity.AfterChecked {
+			return errors.New("unverified task checkpoint")
+		}
+	}
+	return nil
+}
+
+func (r *planRun) visit(ctx context.Context, t workflow.PlanTask) (bool, error) {
+	s := &r.state
+	var inputs []taskResult
+	var commits []string
+	for _, dep := range t.Depends {
+		res, ok := s.Results[dep]
+		if !ok {
+			return false, fmt.Errorf("dependency %s is not ready", dep)
+		}
+		inputs = append(inputs, res)
+		commits = append(commits, res.Commit)
+	}
+	key := fingerprint([]any{t, inputs})
+	if t.Kind == "join" {
+		key = fingerprint([]any{t, commits})
+	}
+	if t.Role == "verifier" {
+		key = fingerprint([]any{t, commits, s.Plan.Verification, s.Config})
+	}
+	if t.Role == "builder" {
+		var versions any = commits
+		if len(t.Inputs) > 0 && len(inputs) > 0 {
+			v, err := workspace.ArtifactVersions(ctx, s.Trees[inputs[0].Source].Spec, commits[0], t.Inputs)
+			if err != nil {
+				return false, err
+			}
+			versions = v
+		}
+		key = fingerprint([]any{t, versions, s.Bindings[t.ID], s.Base})
+	}
+	old, exists := s.Results[t.ID]
+	request, pending := s.Pending[t.ID]
+	if exists && old.Key == key && !pending && (t.Role != "reviewer" || old.Approval != "") {
+		if err := r.confirm(ctx, old); err != nil {
+			return false, err
+		}
+		if t.Role == "builder" && len(commits) > 0 && s.Trees[old.Source].Base != commits[0] {
+			return false, r.reuseDelta(ctx, t, old, commits[0])
+		}
+		s.Events = append(s.Events, "reuse "+t.ID+" "+old.Commit)
+		return false, nil
+	}
+	if t.Kind == "join" {
+		index, err := r.checkout(ctx, t.ID, commits[0])
+		if err != nil {
+			return false, err
+		}
+		tree := &s.Trees[index]
+		tree.Head, err = workspace.MergeCommits(ctx, tree.Spec, tree.Head, commits[1:])
+		if errors.Is(err, workspace.ErrMergeConflict) {
+			r.pause("merge_conflict", t.ID, err.Error(), tree.Head)
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if err = tree.pin(ctx); err != nil {
+			return false, err
+		}
+		s.Results[t.ID] = taskResult{Source: index, Commit: tree.Head, Key: key}
+		s.Events = append(s.Events, fmt.Sprintf("join %s %v -> %s", t.ID, commits, tree.Head))
+		return false, r.save()
+	}
+	if t.Role == "verifier" {
+		return r.verify(ctx, t, inputs[0], key)
+	}
+	if t.Role == "reviewer" {
+		res := taskResult{Source: inputs[0].Source, Commit: inputs[0].Commit, Key: key}
+		for _, input := range inputs {
+			res.Reports = append(res.Reports, input.Reports...)
+		}
+		if len(res.Reports) == 0 {
+			return false, errors.New("review needs verified results")
+		}
+		if err := r.confirm(ctx, res); err != nil {
+			return false, err
+		}
+		s.Results[t.ID] = res
+		r.pause("review_required", t.ID, t.Task, res.Commit)
+		return false, nil
+	}
+	base := s.Base
+	if len(commits) > 0 {
+		base = commits[0]
+	}
+	idx := old.Source
+	if !exists || s.Trees[idx].Base != base {
+		var err error
+		idx, err = r.checkout(ctx, t.ID, base)
+		if err != nil {
+			return false, err
+		}
+		delete(s.Sessions, t.ID)
+		if exists {
+			request.Mode = workflow.ExecutionModeReplan
+		}
+	}
+	if request.Mode == "" {
+		request.Mode = workflow.ExecutionModeBuild
+	}
+	return r.buildTask(ctx, t, idx, key, request)
+}
+
+func (r *planRun) checkout(ctx context.Context, task, base string) (int, error) {
+	s := &r.state
+	gen := 0
+	for _, tree := range s.Trees {
+		if tree.Task == task {
+			gen++
+		}
+	}
+	dir := filepath.Join(r.dir, "trees", r.branchID(task, gen))
+	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+		return 0, err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return 0, err
+	}
+	spec, err := workspace.CreateWorktree(ctx, s.Repo, dir, r.branchID(task, gen), base)
+	if err != nil {
+		return 0, err
+	}
+	s.Trees = append(s.Trees, taskTree{Task: task, Spec: spec, Base: base, Head: base})
+	return len(s.Trees) - 1, r.save()
+}
+
+func (t *taskTree) pin(ctx context.Context) error {
+	id := fmt.Sprintf("cp-%03d", len(t.Refs)+1)
+	ref, err := workspace.CreateCheckpointRef(ctx, t.Spec, id, t.Head)
+	if err == nil {
+		t.Refs = append(t.Refs, workspace.CheckpointRef{ID: id, Ref: ref, CommitSHA: t.Head})
+		t.Active = append(t.Active, id)
+	}
+	return err
+}
+
+func (r *planRun) exhausted(reason string) {
+	r.state.Status = workflow.StatusMaxStepsExceeded
+	r.state.Interrupt = nil
+	r.state.Events = append(r.state.Events, reason)
+}
+
+func (r *planRun) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key string, request taskRequest) (bool, error) {
+	s := &r.state
+	tree := s.Trees[idx]
+	req := s.Requests[t.ID]
+	req.Workspace = tree.Spec.WorktreePath
+	before, err := workspace.CaptureGitState(ctx, tree.Spec, tree.Head)
+	if err != nil {
+		return false, err
+	}
+	if err = workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
+		return false, err
+	}
+	inVersions, err := workspace.ArtifactVersions(ctx, tree.Spec, tree.Head, t.Inputs)
+	if err != nil {
+		return false, err
+	}
+	if len(s.Attempts) >= s.Plan.Budgets.Run.MaxAttempts {
+		r.exhausted("run max_attempts reached before " + t.ID)
+		return false, nil
+	}
+	used, limit := s.Used[t.ID], s.Plan.Budgets.PerTask
+	mode := string(request.Mode)
+	if request.Retry != "" {
+		mode = "retry"
+	} else {
+		switch request.Mode {
+		case workflow.ExecutionModeVerifyRework:
+			used.Verify++
+			mode = "verify_repair"
+		case workflow.ExecutionModeReviewRework:
+			used.Review++
+			mode = "review_repair"
+		}
+	}
+	if used.Verify > limit.Verify || used.Review > limit.Review || used.Env > limit.Env || used.Protocol > limit.Protocol {
+		r.exhausted("task budget exhausted: " + t.ID + " " + mode)
+		return false, nil
+	}
+	session := s.Sessions[t.ID]
+	continuation := mode == "verify_repair" && s.Bindings[t.ID].Resume && session.SessionID != "" && s.Consecutive[t.ID] <= s.Plan.Repair.ResumeRounds
+	dir, err := r.tasks.RunDir(req.RunID)
+	if err != nil {
+		return false, err
+	}
+	if continuation {
+		if err = session.Validate(); err != nil {
+			return false, err
+		}
+		path := storage.StepPaths(dir, req.ExecutorSelection, len(s.Attempts)+1, session.EnvID).SessionDataDir
+		if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+			continuation = false
+			s.Events = append(s.Events, "session unavailable before dispatch "+t.ID)
+		} else if statErr != nil {
+			return false, statErr
+		}
+	}
+	if !continuation && t.RequireResume && request.Mode == workflow.ExecutionModeVerifyRework {
+		r.pause("session_required", t.ID, "no compatible session", tree.Head)
+		return false, nil
+	}
+	req.VerifierConfig.VerifyRepairSessionAction = workflow.SessionActionNew
+	if continuation {
+		req.VerifierConfig.VerifyRepairSessionAction = workflow.SessionActionContinue
+	}
+	ex, err := r.selectedBuilder(req)
+	if err != nil {
+		return false, err
+	}
+	reg, err := r.selectedRegistration(req.ExecutorSelection.Builder)
+	if err != nil {
+		return false, err
+	}
+	next := len(s.Attempts) + 1
+	envID := fmt.Sprintf("env-%03d", next)
+	if continuation {
+		envID = session.EnvID
+	}
+	if err = validateLayout(reg, req, dir, next, envID); err != nil {
+		return false, err
+	}
+	if req.BuilderEnvironment.RequireLiveVerified != s.RequireLive {
+		return false, errors.New("inconsistent live verification requirement")
+	}
+	if err = reg.ValidatePolicy(executionPolicy(req.BuilderPolicy), managedResources(req.BuilderResources)); err != nil {
+		return false, err
+	}
+	builder := r.executorBuilder(req, withTransport(ex, s.Proxy), r.tasks, false).(*roleadapter.BuilderExecutorAdapter)
+	// Hand off only verified references for direct dependencies. The original
+	// evidence stays bound to the upstream commit even during local repairs.
+	var upstream []workflow.VerificationReportRef
+	for _, id := range t.Depends {
+		res := s.Results[id]
+		if len(res.Reports) == 0 {
+			continue
+		}
+		if res.Commit != tree.Base {
+			return false, errors.New("upstream verification does not match Builder base")
+		}
+		if err := r.confirm(ctx, res); err != nil {
+			return false, err
+		}
+		upstream = append(upstream, res.Reports...)
+	}
+	var seq int
+	builder.AllowPlanChallenge = true
+	builder.AllocateStep = func(_ string, m workflow.ExecutionMode, action workflow.SessionAction, env string) (workflow.StepAllocation, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if s.Status != workflow.StatusRunning || len(s.Attempts) >= s.Plan.Budgets.Run.MaxAttempts {
+			return workflow.StepAllocation{}, errNoSlot
+		}
+		seq = len(s.Attempts) + 1
+		allocation, err := r.tasks.ReserveTaskStep(req, seq, m, action, env)
+		if err != nil {
+			seq = 0
+			return allocation, err
+		}
+		s.Used[t.ID] = used
+		s.Attempts = append(s.Attempts, taskAttempt{
+			ID: seq, Task: t.ID, Executor: req.ExecutorSelection.Builder, Revision: s.Revision,
+			Mode: mode, Session: action, Base: tree.Head, Binding: key, Feedback: request.Feedback,
+			Inputs: inVersions, UpstreamReports: upstream, Started: time.Now().UTC(),
+		})
+		return allocation, r.save()
+	}
+	input := workflow.BuilderInput{TaskID: t.ID, Requirement: t.Task, ExecutionMode: request.Mode, Session: session, Feedback: request.Feedback, RetryHint: request.Retry,
+		Plan: workflow.Plan{Version: s.Revision, Summary: t.Task, Steps: []string{fmt.Sprintf("Baseline %s. Read inputs %v. Output scope %v. Do not change Git state.", tree.Head, inVersions, t.Outputs)}}}
+	for _, c := range s.Plan.Verification.Checks {
+		if slices.Contains(c.Targets, t.ID) {
+			input.Plan.AcceptanceCriteria = append(input.Plan.AcceptanceCriteria, c.ID)
+		}
+	}
+	if reg.Capabilities.OutputSchema {
+		input.Plan.Steps = append(input.Plan.Steps, "For a contradictory contract only, report blocked with error_type plan_challenge and error_detail containing JSON with task_id, plan_revision, claim, evidence (strings), proposal and impact (task IDs).")
+	}
+	if continuation {
+		input.Requirement = "Address only this failure."
+		input.Plan.Summary = "Continue at " + tree.Head
+		input.Plan.Steps = nil
+	}
+	for _, ref := range upstream {
+		input.Plan.Steps = append(input.Plan.Steps, fmt.Sprintf("Upstream check %s passed on %s (report SHA-256 %s).", ref.VerifyID, ref.VerifiedCommit, ref.ReportSHA256))
+	}
+	output, buildErr := func() (workflow.BuilderOutput, error) {
+		r.mu.Unlock()
+		defer r.mu.Lock()
+		return builder.Build(ctx, input)
+	}()
+	if seq == 0 {
+		if errors.Is(buildErr, errNoSlot) && s.Status != workflow.StatusRunning {
+			return false, nil
+		}
+		if errors.Is(buildErr, errNoSlot) {
+			r.exhausted("run max_attempts reached before " + t.ID)
+			return false, nil
+		}
+		return false, buildErr
+	}
+	a := &s.Attempts[seq-1]
+	a.Finished = time.Now().UTC()
+	if err = r.tasks.RequireNoResidualProcesses(req.RunID); err != nil {
+		return false, err
+	}
+	if err = before.VerifyUnchanged(ctx, tree.Spec, tree.Head); err != nil {
+		return false, err
+	}
+	if buildErr != nil {
+		a.Error = executorErrorCode(buildErr, "execution_error")
+		var diag interface {
+			FailureDiagnostics() *workflow.FailureDiagnostics
+		}
+		if errors.As(buildErr, &diag) && diag.FailureDiagnostics() != nil {
+			if usage := diag.FailureDiagnostics().Usage; usage.Known {
+				a.Usage = &usage
+			}
+		}
+		if err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
+			r.pause("uncertain_effects", t.ID, "failed attempt changed workspace, inspect before proceeding", tree.Head)
+			return false, nil
+		}
+		var fault interface{ FaultCategory() workflow.FaultCategory }
+		if errors.As(buildErr, &fault) {
+			switch fault.FaultCategory() {
+			case workflow.FaultPausedLimit:
+				request.Retry = "Provider limit cleared by host. Check prior work before proceeding."
+				s.Pending[t.ID] = request
+				r.pause("paused_limit", t.ID, "provider limit; resume when available", tree.Head)
+				s.Status = workflow.StatusPausedLimit
+				return false, r.save()
+			case workflow.FaultEnvTransient:
+				used.Env++
+			case workflow.FaultProtocol:
+				used.Protocol++
+			default:
+				return false, buildErr
+			}
+			if used.Env > limit.Env || used.Protocol > limit.Protocol {
+				r.exhausted(t.ID + " exhausted retries: " + a.Error)
+				return false, nil
+			}
+			s.Used[t.ID] = used
+			request.Retry = "Previous attempt failed: " + a.Error + ". Inspect the checkpoint first. Do not replay completed operations."
+			s.Pending[t.ID] = request
+			return true, r.save()
+		}
+		return false, buildErr
+	}
+	if output.Observed == nil {
+		return false, errors.New("missing execution receipt")
+	}
+	if output.Observed.Usage.Known {
+		a.Usage = &output.Observed.Usage
+	}
+	a.Boundary = output.Observed.SecurityBoundary
+	cp, err := workspace.CommitCheckpoint(ctx, tree.Spec, tree.Head, "CSM "+t.ID+" "+mode)
+	if err != nil {
+		return false, err
+	}
+	a.Commit = cp.CommitSHA
+	tree.Head = cp.CommitSHA
+	if err = tree.pin(ctx); err != nil {
+		return false, err
+	}
+	s.Trees[idx] = tree
+	if len(t.Outputs) > 0 {
+		paths, err := workspace.ChangedPaths(ctx, tree.Spec, cp.ParentSHA, cp.CommitSHA)
+		if err != nil {
+			return false, err
+		}
+		for _, path := range paths {
+			if !matchesPath(path, t.Outputs) {
+				return false, fmt.Errorf("change outside declared outputs: %s", path)
+			}
+		}
+	}
+	if report := output.Reported; report != nil && report.ErrorType == "plan_challenge" {
+		challenge, parseErr := roleadapter.ParseChallenge([]byte(report.ErrorDetail), t.ID, s.Revision)
+		s.Results[t.ID] = taskResult{Source: idx, Commit: tree.Head}
+		delete(s.Pending, t.ID)
+		delete(s.Sessions, t.ID)
+		if parseErr != nil {
+			r.pause("challenge_evidence_required", t.ID, parseErr.Error(), tree.Head)
+		} else {
+			r.challenge(challenge, tree.Head)
+		}
+		return false, r.save()
+	}
+	artifacts, err := workspace.ArtifactVersions(ctx, tree.Spec, tree.Head, t.Outputs)
+	if err != nil {
+		return false, err
+	}
+	delete(s.Sessions, t.ID)
+	if output.Observed.Session != nil {
+		s.Sessions[t.ID] = *output.Observed.Session
+	}
+	a.Outputs = artifacts
+	s.Results[t.ID] = taskResult{Source: idx, Key: key, Commit: tree.Head, Artifacts: artifacts}
+	delete(s.Pending, t.ID)
+	return false, r.save()
+}
+
+var errNoSlot = errors.New("dispatch budget already reserved")
+
+func matchesPath(path string, patterns []string) bool {
+	return slices.ContainsFunc(patterns, func(p string) bool { return p == path || strings.HasSuffix(p, "/") && strings.HasPrefix(path, p) })
+}
+
+func (r *planRun) reuseDelta(ctx context.Context, t workflow.PlanTask, old taskResult, base string) error {
+	s := &r.state
+	previous := s.Trees[old.Source]
+	idx, err := r.checkout(ctx, t.ID, base)
+	if err != nil {
+		return err
+	}
+	tree := &s.Trees[idx]
+	tree.Head, err = workspace.ReplayDelta(ctx, tree.Spec, base, previous.Base, previous.Head)
+	if errors.Is(err, workspace.ErrMergeConflict) {
+		r.pause("merge_conflict", t.ID, err.Error(), base)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = tree.pin(ctx); err != nil {
+		return err
+	}
+	versions, err := workspace.ArtifactVersions(ctx, tree.Spec, tree.Head, t.Outputs)
+	if err != nil {
+		return err
+	}
+	if fingerprint(versions) != fingerprint(old.Artifacts) {
+		return errors.New("retained output changed during integration")
+	}
+	old.Source, old.Commit = idx, tree.Head
+	delete(s.Sessions, t.ID)
+	s.Results[t.ID] = old
+	s.Events = append(s.Events, "reuse outputs "+t.ID+" on "+base)
+	return r.save()
+}
+
+func (r *planRun) challenge(c roleadapter.PlanChallenge, head string) {
+	s := &r.state
+	for _, id := range c.Impact {
+		if _, ok := r.graph.Tasks[id]; !ok {
+			r.pause("challenge_evidence_required", c.Task, "unknown impact "+id, head)
+			return
+		}
+	}
+	for _, prior := range s.Challenges {
+		if prior.Task == c.Task && prior.Claim == c.Claim && fingerprint(prior.Evidence) == fingerprint(c.Evidence) {
+			r.pause("challenge_evidence_required", c.Task, "duplicate challenge, provide new evidence", head)
+			return
+		}
+	}
+	s.Challenges = append(s.Challenges, c)
+	r.pause("plan_challenge", c.Task, c.Claim, head)
+}

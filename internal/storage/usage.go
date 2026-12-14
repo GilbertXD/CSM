@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/workflow"
@@ -44,7 +45,8 @@ func (s *Store) RecordStepUsage(runID, stepID, executorName string, mode workflo
 	}
 	record := workflow.StepTokenUsage{
 		StepID: stepID, Executor: executorName, ExecutionMode: mode,
-		OK: ok, Known: usage.Known, Usage: usage.Breakdown(),
+		OK: ok, Known: usage.Known, RecordedAt: time.Now().UTC(), Usage: usage.Breakdown(),
+		Detail: usage.Detail.Clone(),
 	}
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -174,6 +176,7 @@ func (s allocatedStep) usage(meta RunMetadata) workflow.StepTokenUsage {
 	return workflow.StepTokenUsage{
 		StepID: s.StepID, Executor: s.Executor, ExecutionMode: s.ExecutionMode,
 		OK: ok, Known: usage.Known, Usage: usage.Breakdown(),
+		Detail: usage.Detail.Clone(),
 	}
 }
 

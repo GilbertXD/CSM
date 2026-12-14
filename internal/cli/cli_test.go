@@ -131,7 +131,10 @@ func TestCLIHelp(t *testing.T) {
 			if _, duration := value.(time.Duration); duration {
 				wantType = "duration"
 			}
-			required := slices.Contains([]string{"interrupt-id", "task", "name", "executor"}, f.Name) || (f.Name == "from" && spec.Name == "install") ||
+			required := slices.Contains([]string{"interrupt-id", "name", "executor"}, f.Name) ||
+				(f.Name == "from" && slices.Contains([]string{"install", "add", "update"}, spec.Name)) ||
+				(f.Name == "type" && spec.Name == "add") ||
+				(f.Name == "if-version" && spec.Name == "update") ||
 				(f.Name == "run-id" && spec.Name != "run")
 			if !ok || option.Type != wantType || fmt.Sprint(option.Default) != f.DefValue ||
 				option.Description != f.Usage || option.Required != required {

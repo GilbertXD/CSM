@@ -223,7 +223,18 @@ func (s *Store) Promote(ctx context.Context, from string, upgrade bool, active A
 	if err != nil || path != record.CLIVersion.BinaryPath || digest != record.CLIVersion.BinarySHA256 {
 		return PluginRecord{}, errors.New("verified target CLI changed or is unavailable")
 	}
-	return s.install(ctx, from, upgrade, active, &record)
+	var scratchAudit *AuditRecord
+	if rec, auditErr := scratch.LoadAudit(ctx, filepath.Base(from)); auditErr == nil && rec.VerificationBinding == record.VerificationBinding {
+		scratchAudit = &rec
+	}
+	installed, err := s.install(ctx, from, upgrade, active, &record)
+	if err != nil {
+		return installed, err
+	}
+	if scratchAudit != nil {
+		_ = s.SaveAudit(ctx, installed.Manifest.Name, *scratchAudit)
+	}
+	return installed, nil
 }
 
 func (s *Store) install(ctx context.Context, from string, upgrade bool, active ActiveRunCheck, approval *VerificationRecord) (record PluginRecord, err error) {
@@ -300,7 +311,7 @@ func (s *Store) install(ctx context.Context, from string, upgrade bool, active A
 		return PluginRecord{}, err
 	}
 	if upgrade && approval == nil {
-		if err := invalidateVerification(root, name); err != nil {
+		if err := errors.Join(invalidateVerification(root, name), invalidateAudit(root, name)); err != nil {
 			return PluginRecord{}, fmt.Errorf("plugin published but could not invalidate old evidence: %w", err)
 		}
 	}
@@ -451,7 +462,7 @@ func (s *Store) Remove(ctx context.Context, name string, active ActiveRunCheck) 
 	if current, err := root.Lstat(name); err != nil || !os.SameFile(info, current) {
 		return ErrPluginChanged
 	}
-	if err := invalidateVerification(root, name); err != nil {
+	if err := errors.Join(invalidateVerification(root, name), invalidateAudit(root, name)); err != nil {
 		return err
 	}
 	removed := stagingPrefix + rand.Text()

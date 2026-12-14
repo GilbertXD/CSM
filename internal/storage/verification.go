@@ -112,24 +112,9 @@ func (s *Store) commitVerificationReport(runID string, report workflow.Verificat
 		report.CheckpointID != run.LastCodeCheckpointID || report.VerifiedCommit != run.ExpectedWorktreeHEAD {
 		return ref, errors.New("verification report does not match the allocated attempt or active checkpoint")
 	}
-	artifact, err := verificationDir(dir, report.VerifyID)
+	ref, err = writeReport(dir, report)
 	if err != nil {
 		return ref, err
-	}
-	if _, err := os.Lstat(filepath.Join(artifact, verificationReportFile)); !errors.Is(err, os.ErrNotExist) {
-		return ref, errors.New("verification report destination already exists or cannot be inspected")
-	}
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return ref, err
-	}
-	data = append(data, '\n')
-	if err := writeAtomic(artifact, verificationReportFile, data); err != nil {
-		return ref, err
-	}
-	ref = workflow.VerificationReportRef{
-		VerifyID: report.VerifyID, CheckpointID: report.CheckpointID, VerifiedCommit: report.VerifiedCommit,
-		PlanVersion: report.PlanVersion, CommandSetSHA256: report.CommandSetSHA256, ReportSHA256: digest(data),
 	}
 	run.VerificationHistory = append(run.VerificationHistory, ref)
 	run.LastVerification = &ref
@@ -308,4 +293,28 @@ func validateLastVerification(dir string, run RunMetadata) error {
 		}
 	}
 	return nil
+}
+
+func writeReport(dir string, report workflow.VerificationReport) (workflow.VerificationReportRef, error) {
+	var ref workflow.VerificationReportRef
+	artifact, err := verificationDir(dir, report.VerifyID)
+	if err != nil {
+		return ref, err
+	}
+	if _, err := os.Lstat(filepath.Join(artifact, verificationReportFile)); !errors.Is(err, os.ErrNotExist) {
+		return ref, errors.New("verification report destination already exists or cannot be inspected")
+	}
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return ref, err
+	}
+	data = append(data, '\n')
+	if err := writeAtomic(artifact, verificationReportFile, data); err != nil {
+		return ref, err
+	}
+	ref = workflow.VerificationReportRef{
+		VerifyID: report.VerifyID, CheckpointID: report.CheckpointID, VerifiedCommit: report.VerifiedCommit,
+		PlanVersion: report.PlanVersion, CommandSetSHA256: report.CommandSetSHA256, ReportSHA256: digest(data),
+	}
+	return ref, nil
 }

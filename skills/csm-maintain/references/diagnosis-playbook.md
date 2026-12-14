@@ -46,6 +46,6 @@ For a real executor, full live acceptance shares one turn across independent can
 
 ## Report formats
 
-**Diagnosis:** plugin and source paths; CLI path/version/digest; `cli_version.status`; `verification_status`; affected gates; observed evidence; proposed scope; no secrets.
+**Diagnosis:** plugin and source paths; CLI path/version/digest; `cli_version.status`; `verification_status`; `csm executors audit <name>` three-layer verdict (`basic_usable`, `completeness_audit.status`, `unimplemented`, `unknown`, `failed`); affected gates; observed evidence; proposed scope; no secrets.
 
 **Repair:** authorization received; branch; changed files; offline test results; scratch checks; backup location; formal upgrade and live acceptance result; rollback/rebinding result; affected instance checks; remaining limitations; no secrets.

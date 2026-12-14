@@ -2,19 +2,21 @@
 
 ## Minimum contract
 
-Start with the required task. Save a short private fact sheet, one row per decision. Reuse previous evidence for the same target version and configuration. Revisit affected rows on drift. Use the manifest as the capability table. A second list of vendor defaults will drift.
+Audit the full default capability catalog (`csm-cap-catalog-v1`) on every onboarding, reuse, or upgrade request. Save a private fact sheet with one row per capability. Reuse previous evidence only when target CLI version, plugin digest, config, auth, and runtime fingerprint match. Revisit affected rows on drift.
 
-| Decision | Cheapest useful evidence | Action if missing |
+| Capability / Decision | Minimum evidence or adaptation requirement | Action if missing |
 | --- | --- | --- |
-| Identity | Resolve launcher, version and underlying package. Check path, SHA-256 and SemVer against CSM readiness. | Locate the installed binary. A launcher can survive a payload update, so also record the actual version. |
-| Unattended turn | Identify stdin or prompt argument, workspace, stdout format, process exit, cancellation and daemon behavior. | Prefer one foreground command. Use plain final text when safe. Block if completion or cancellation cannot be bounded. |
-| Authentication | Determine the CLI's actual selection order and whether one existing credential still works under redirection. | Diagnose missing fields locally. Local readiness cannot establish account access. |
-| Personal configuration | Identify config roots, startup files, managed extensions, IPC and persistent state. Check effective paths using synthetic homes. | Redirect the minimum paths, disable discovery or use documented isolation flags. Stop if personal state is still mutated or loaded. |
-| Workspace tools | Demonstrate a native file read and write in scratch. | A chat-only client cannot meet the current executor contract. Report the gap without emulating tools in the adapter. |
-| Optional behavior | Start with only task-required session, instruction, output, tool policy and resource features. Confirm flags against source or an observable local test. | Leave unproven features false. Never substitute an unrestricted mode for a required permission boundary. |
-| Failure and cost | Use structured errors and fake responses to distinguish bad auth, quota, cancellation and local budgets. | Map ambiguous failures conservatively. Record unknown underlying request counts. |
+| Core execution (`core_execution`, mandatory) | Normal completion, idle timeout, cancel, abnormal exit, subprocess release, credential redaction. | Block basic usability; cannot be exempted. |
+| Isolation and permissions (`isolation_and_permissions`, mandatory) | Personal config, credentials, filesystem, network, proxy, subprocess boundaries; never mark unguaranteed bounds enforced. | Block basic usability; cannot be exempted. |
+| Model discovery & selection (`model_discovery`, `model_selection`, `reasoning_effort`) | Defaults, selectable ranges, fixed models, invalid-value rejection; separate locally selectable from account-available. | Implement `policy/describe` (`plugin.PolicyDescriber`) or record exact gap. |
+| System instruction & Rules (`system_instruction`, `managed_rules`) | Native channel, priority, conflict handling, non-loading when unselected. Never blend into user prompt. | Implement native channel or record version-matched `UNSUPPORTED` / `RESTRICTED`. |
+| Skills (`managed_skills`) | Directory discovery, body read, companion files, subset selection, name conflict, cross-task isolation. | Implement native staging or record `UNIMPLEMENTED` (blocks completeness). |
+| MCP (`managed_mcp`) | Verify `stdio`, `http`, credential forwarding, subprocess permissions; positive tool call + negative unauthorized/residual checks. | Record per-transport status (`VERIFIED` / `UNSUPPORTED` / `RESTRICTED`). |
+| Session continuity (`session_resume`, `interrupted_turn_recovery`) | Compatibility, continuation effect, invalid session rejection, cross-task isolation; separate workflow vs native vs unconfirmed turn recovery. | Record exact scope or `UNSUPPORTED` with native proof. |
+| Usage & cost (`usage_accounting`, `cost_estimation`) | Per-field source (`native_event`/`structured_receipt`/`session_log`), scope (`per_call`/`session_cumulative`), cache/reasoning/provider-request semantics. CSM owns cost calculation. | Implement optional `capabilities/describe` (`plugin.CapabilitiesDescriber`) and step-bound `usage/detail` (`plugin.UsageDetailReader`). |
+| Optional protocol flags (`output_schema`, `streaming_events`, `paused_limit`, `provider_request_limit`) | Verify declared behaviors with positive and negative controls. | Keep false and record native status; never claim without proof. |
 
-For each nontrivial decision, capture `required or optional / selection / evidence / uncertainty`. Stop research when the minimum contract and requested features have evidence. Record a negative result once. Avoid exhaustive flag sweeps and speculative trial calls.
+Legacy G5 passing with empty assembly declarations produces zero verified resource capabilities, and legacy G8 rejections cannot prove native `UNSUPPORTED`. Keep vendor-specific flags and usage extraction inside the standalone adapter.
 
 **Example.** An installed tool accepts stdin, emits final text and can edit files, but its resume flag selects the last global session. Use isolated fresh sessions, record `session_resume=false` and proceed for independent tasks. If the task requires continuation, investigate explicit session IDs and private session storage before proceeding. Never resume a personal session to find out.
 
@@ -69,7 +71,7 @@ Use the second route only when research supports configuration-only startup. An 
 
 Use Go 1.27.2 or newer with `GOWORK=off` and a matching `github.com/GilbertXD/CSM/sdk/go` module. For local development use `replace github.com/GilbertXD/CSM/sdk/go => /absolute/path/to/CSM/sdk/go`. Find examples with `go list -m -f '{{.Dir}}' github.com/GilbertXD/CSM/sdk/go`. Inspect `examples/refplugin` for protocol mechanics only.
 
-- Implement `plugin.Handler` and `plugin.FixtureProvider` with `plugin.Serve`, `plugin.ProbeBinaryVersion` and `plugin.RunCLI`. Use `auth.InspectPrerequisites` and `auth.RedactingWriter` for credential handling.
+- Implement `plugin.Handler` and `plugin.FixtureProvider` with `plugin.Serve`, `plugin.ProbeBinaryVersion` and `plugin.RunCLI`. Optionally implement `plugin.PolicyDescriber`, `plugin.CapabilitiesDescriber`, and `plugin.UsageDetailReader` for local policy, MCP transport, and step-bound extended usage metadata without altering `cepp/v2` execution frames. Use `auth.InspectPrerequisites` and `auth.RedactingWriter` for credential handling.
 - For declared resources, use `resources.LoadSnapshot`, `resources.StageToSession` and `resources.WriteStable`. Test repeated staging into the same `SessionDataDir`.
 - Use `plugintest.Harness`, `plugintest.FakeCLI` and `plugintest.CheckBasics` for contract tests. Run `go vet ./...` and `go test -race -count=1 ./...`. Package with `cepp.StagePackage`.
 

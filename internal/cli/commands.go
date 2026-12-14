@@ -69,20 +69,30 @@ var (
 	runIDFlag                = flagSpec("run-id", "", true, "existing run identifier")
 	builderSessionActionFlag = sessionActionFlag("builder-")
 	instancesDirFlag         = flagSpec("instances-dir", "", false, "instance directory (defaults to ~/.csm/instances)")
+	resourcesDirFlag         = flagSpec("resources-dir", "", false, "resource store directory (overrides CSM_RESOURCES_DIR and ~/.csm/resources)")
 	preflightFlag            = flagSpec("preflight", false, false, "enable adapter-local fixture preflight when supported")
 	liveAuthFlag             = flagSpec("live-auth", false, false, "send at most one isolated authentication challenge without granting environment approval")
+	maxLiveTurnsFlag         = flagSpec("max-live-turns", 0, false, "hard dispatch-layer cap on live executor invocations across retries, rework, and executors (0 disables)")
+	executorMaxTurnsFlag     = flagSpec("executor-max-turns", "", false, "per-executor dispatch caps as comma-separated name=N pairs (e.g. alpha=2,beta=3)")
+	budgetLedgerFlag         = flagSpec("budget-ledger", "", false, "persistent locked JSON ledger file for shared cross-process and cross-executor dispatch budgets")
+	dispatchBudgetFlags      = []FlagSpec{maxLiveTurnsFlag, executorMaxTurnsFlag, budgetLedgerFlag}
 	readinessFlags           = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag, liveAuthFlag}
-	executorCheckFlags       = slices.Concat(readinessFlags, authFlags())
-	executorVerifyFlags      = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
+	executorCheckFlags       = slices.Concat(readinessFlags, authFlags(), dispatchBudgetFlags)
+	executorVerifyFlags = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
 		flagSpec("mode", "offline", false, "verification mode (offline or live)"),
-		flagSpec("step-timeout", time.Duration(0), false, "per-turn timeout (zero uses 90s live or 15s offline)")}, authFlags())
+		flagSpec("step-timeout", time.Duration(0), false, "per-turn timeout (zero uses 90s live or 15s offline)"),
+		flagSpec("audit-evidence", "", false, "JSON file of capability audit evidence to bind and persist alongside verification"),
+		flagSpec("bind-existing-verification", false, false, "bind --audit-evidence to an existing valid live verification without re-running turns")}, authFlags(), dispatchBudgetFlags)
+	executorAuditFlags = slices.Concat([]FlagSpec{configFlag, executorConfigFlag, pluginsDirFlag,
+		flagSpec("evidence", "", false, "optional read-only candidate capability evidence JSON to evaluate without writing")}, authFlags())
 	builderFlags = slices.Concat([]FlagSpec{
 		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
 		flagSpec("builder-executor", "", false, "registered Builder executor type"),
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
 		workspaceFlag, instancesDirFlag, configFlag, executorConfigFlag, pluginsDirFlag,
 	}, executorPolicyFlags("builder-"))
-	statusFlags = []FlagSpec{stateDirFlag, runIDFlag}
+	statusFlags = []FlagSpec{stateDirFlag, runIDFlag,
+		flagSpec("rates", "", false, "optional rate card JSON file for exact decimal cost estimation")}
 
 	basicExitCodes    = []ExitCodeSpec{{0, "Success"}, {1, "Invalid arguments or command failed"}}
 	workflowExitCodes = []ExitCodeSpec{
@@ -127,7 +137,8 @@ func runFlags() []FlagSpec {
 	limits := workflow.DefaultRunLimits()
 	return slices.Concat([]FlagSpec{
 		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
-		flagSpec("task", "", true, "task requirement"),
+		flagSpec("plan", "", false, "task DAG JSON file, or external to pause for a plan (requires --workspace and --verify-spec)"),
+		flagSpec("task", "", false, "task requirement when --plan is absent"),
 		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
 		flagSpec("run-id", "", false, "new run identifier (generated if omitted)"),
 		stateDirFlag,
@@ -148,6 +159,8 @@ func runFlags() []FlagSpec {
 		flagSpec("run-rules-dir", "", false, "directory of temporary managed rules"),
 		flagSpec("run-skills-dir", "", false, "directory of temporary managed skills"),
 		flagSpec("run-mcp-file", "", false, "file of temporary MCP declarations"),
+		resourcesDirFlag,
+		flagSpec("resource-ref", []string{}, false, "resource reference from the user resource store (<type>/<name>[@<version>]), repeatable"),
 		flagSpec("max-rework", 0, false, "set both rework limits unless individually overridden"),
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),
@@ -156,6 +169,9 @@ func runFlags() []FlagSpec {
 		flagSpec("max-env-retries", 0, false, "transient Builder retries (default 1 in worktree mode, 0 in direct mode)"),
 		flagSpec("max-protocol-retries", 0, false, "Builder protocol retries (default 1 in worktree mode, 0 in direct mode)"),
 		flagSpec("retry-backoff", time.Second, false, "delay before retrying a transient Builder fault"),
+		maxLiveTurnsFlag,
+		executorMaxTurnsFlag,
+		budgetLedgerFlag,
 		timeoutFlag,
 		flagSpec("mock-scenario", "happy_path", false, "named mock scenario"),
 		flagSpec("mock-config", "", false, "mock configuration JSON or file path"),
@@ -184,7 +200,7 @@ func commandTree() CommandSpec {
 			},
 			{
 				Name: "run", Summary: "Start a new workflow run.",
-				Usage: "csm run --task <requirement> [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
+				Usage: "csm run (--task <requirement> | --plan <file>) [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
 				Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
 			},
 			{
@@ -193,6 +209,10 @@ func commandTree() CommandSpec {
 				Flags: []FlagSpec{
 					runIDFlag,
 					flagSpec("interrupt-id", "", true, "pending interrupt identifier"),
+					flagSpec("target", "", false, "task plan Builder ID for targeted revision"),
+					flagSpec("challenge-file", "", false, "host-submitted task plan challenge with evidence"),
+					flagSpec("verify-spec", "", false, "trusted replacement checks with a revised task plan"),
+					instancesDirFlag, resourcesDirFlag, configFlag,
 					stateDirFlag,
 					pluginsDirFlag,
 					timeoutFlag,
@@ -201,7 +221,7 @@ func commandTree() CommandSpec {
 					flagSpec("plan-file", "", false, "Planner output JSON file"),
 					flagSpec("review-json", "", false, "inline Reviewer output JSON"),
 					flagSpec("review-file", "", false, "Reviewer output JSON file"),
-					flagSpec("decision", "", false, "review decision (approve, revise, or replan)"),
+					flagSpec("decision", "", false, "review decision (approve, revise, replan, or reject for a task plan challenge)"),
 					flagSpec("summary", "", false, "review summary (with --decision)"),
 					flagSpec("feedback", "", false, "review feedback (with --decision)"),
 					flagSpec("rollback-to", "", false, "reset the managed worktree to base or a code checkpoint ID when replanning"),
@@ -209,6 +229,9 @@ func commandTree() CommandSpec {
 					flagSpec("resume-build", false, false, "retry the Builder after a usage-limit pause"),
 					flagSpec("abort", false, false, "abort the run"),
 					flagSpec("reason", "", false, "abort reason (with --abort)"),
+					maxLiveTurnsFlag,
+					executorMaxTurnsFlag,
+					budgetLedgerFlag,
 				},
 				Examples: []string{"csm resume --run-id example --interrupt-id <id> --plan-file plan.json", `csm resume --run-id example --interrupt-id <id> --decision approve --summary "Plan satisfied"`},
 			},
@@ -219,8 +242,8 @@ func commandTree() CommandSpec {
 			},
 			{
 				Name: "executors", Summary: "Discover registered executors and check readiness.",
-				Usage: "csm executors <list|inspect|check|verify> [options]", ExitCodes: basicExitCodes,
-				Examples: []string{"csm executors list"},
+				Usage: "csm executors <list|inspect|audit|check|verify> [options]", ExitCodes: basicExitCodes,
+				Examples: []string{"csm executors list", "csm executors audit <name>"},
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List registered executors and local binary availability.",
@@ -231,6 +254,11 @@ func commandTree() CommandSpec {
 						Name: "inspect", Summary: "Report an executor's capabilities, configuration, and local prerequisites.",
 						Usage: "csm executors inspect <name> [options]", Flags: slices.Concat([]FlagSpec{configFlag, executorConfigFlag, pluginsDirFlag, flagSpec("refresh-policy", false, false, "refresh local model and effort declarations for this binding without a model call")}, authFlags()), ExitCodes: basicExitCodes,
 						Examples: []string{"csm executors inspect <name>"},
+					},
+					{
+						Name: "audit", Summary: "Evaluate three-layer contract, capability, and completeness audit results read-only without launching plugins.",
+						Usage: "csm executors audit <name> [options]", Flags: executorAuditFlags, ExitCodes: basicExitCodes,
+						Examples: []string{"csm executors audit <name>"},
 					},
 					{
 						Name: "check", Summary: "Check local executor readiness or explicitly request live authentication verification.",
@@ -248,7 +276,7 @@ func commandTree() CommandSpec {
 			},
 			{
 				Name: "instances", Summary: "Manage named executor instances.",
-				Usage: "csm instances <list|create|inspect|check|remove> [options]", ExitCodes: basicExitCodes,
+				Usage: "csm instances <list|create|update|inspect|check|remove> [options]", ExitCodes: basicExitCodes,
 				Examples: []string{"csm instances list"},
 				Subcommands: []CommandSpec{
 					{
@@ -274,6 +302,12 @@ func commandTree() CommandSpec {
 							flagSpec("mcp-file", "", false, "MCP declaration file to copy into the instance"),
 						}, executorPolicyFlags(""), authFlags()),
 						Examples: []string{"csm instances create --name dev --executor <type>"},
+					},
+					{
+						Name: "update", Summary: "Atomically update instance preferences and description.",
+						Usage: "csm instances update <name> [options]", ExitCodes: basicExitCodes,
+						Flags:    slices.Concat([]FlagSpec{instancesDirFlag, pluginsDirFlag, flagSpec("description", "", false, "new description")}, executorPolicyFlags("")),
+						Examples: []string{"csm instances update dev --description 'Go development'"},
 					},
 					{
 						Name: "inspect", Summary: "Read an instance's configuration, resources, and local prerequisites.",
@@ -312,6 +346,81 @@ func commandTree() CommandSpec {
 						Usage: "csm config validate [options]", Flags: []FlagSpec{configFlag, pluginsDirFlag},
 						ExitCodes: []ExitCodeSpec{{0, "Configuration is valid"}, {1, "Configuration or arguments were invalid"}},
 						Examples:  []string{"csm config validate --config config.json"},
+					},
+				},
+			},
+			{
+				Name: "resources", Summary: "Manage user-level reusable skills, MCP declarations, rules, and instructions.",
+				Usage: "csm resources <list|inspect|add|update|remove|prune> [options]", ExitCodes: basicExitCodes,
+				Examples: []string{"csm resources list", "csm resources add --type skill --name api-review --from ./api-review"},
+				Subcommands: []CommandSpec{
+					{
+						Name: "list", Summary: "List active resources by type and query without creating an empty store.",
+						Usage: "csm resources list [options]",
+						Flags: []FlagSpec{
+							resourcesDirFlag,
+							flagSpec("type", "", false, "filter by resource type (skill, mcp, rules, instructions)"),
+							flagSpec("query", "", false, "substring filter over resource ID, name, and purpose"),
+						},
+						ExitCodes: basicExitCodes, Examples: []string{"csm resources list --type skill"},
+					},
+					{
+						Name: "inspect", Summary: "Inspect a resource manifest, redacted content, provenance, versions, and visible references.",
+						Usage: "csm resources inspect <id> [options]",
+						Flags: []FlagSpec{
+							resourcesDirFlag, instancesDirFlag, stateDirFlag,
+							flagSpec("version", 0, false, "specific version number (zero selects current version)"),
+						},
+						ExitCodes: basicExitCodes, Examples: []string{"csm resources inspect skill/api-review"},
+					},
+					{
+						Name: "add", Summary: "Import or register a local resource into the content-addressed store.",
+						Usage: "csm resources add --type <type> --name <name> --from <path> [options]",
+						Flags: []FlagSpec{
+							resourcesDirFlag,
+							flagSpec("type", "", true, "resource type (skill, mcp, rules, instructions)"),
+							flagSpec("name", "", true, "logical resource name"),
+							flagSpec("from", "", true, "local file or directory path to import"),
+							flagSpec("purpose", "", false, "short description of the resource's purpose"),
+							flagSpec("source", "", false, "provenance origin label"),
+							flagSpec("license", "", false, "license identifier or note"),
+							flagSpec("upstream-version", "", false, "upstream version label if imported"),
+						},
+						ExitCodes: basicExitCodes, Examples: []string{"csm resources add --type skill --name api-review --from ./api-review"},
+					},
+					{
+						Name: "update", Summary: "Publish a new version of an existing resource with optimistic version checking.",
+						Usage: "csm resources update <id> --from <path> --if-version <n> [options]",
+						Flags: []FlagSpec{
+							resourcesDirFlag,
+							flagSpec("from", "", true, "local file or directory path for the new version"),
+							flagSpec("if-version", 0, true, "expected current version number"),
+							flagSpec("purpose", "", false, "updated resource purpose"),
+							flagSpec("source", "", false, "provenance origin label"),
+							flagSpec("license", "", false, "license identifier or note"),
+							flagSpec("upstream-version", "", false, "upstream version label if imported"),
+						},
+						ExitCodes: basicExitCodes, Examples: []string{"csm resources update skill/api-review --from ./api-review-v2 --if-version 1"},
+					},
+					{
+						Name: "remove", Summary: "Preview or remove global visibility of a resource without affecting pinned runs.",
+						Usage: "csm resources remove <id> [--apply] [options]",
+						Flags: []FlagSpec{
+							resourcesDirFlag, instancesDirFlag, stateDirFlag,
+							flagSpec("apply", false, false, "execute removal (omit for dry-run preview)"),
+							flagSpec("if-version", 0, false, "optional expected current version number"),
+						},
+						ExitCodes: basicExitCodes, Examples: []string{"csm resources remove skill/api-review", "csm resources remove skill/api-review --apply"},
+					},
+					{
+						Name: "prune", Summary: "Preview or reclaim unreferenced content objects from removed resources.",
+						Usage: "csm resources prune [--apply] [options]",
+						Flags: []FlagSpec{
+							resourcesDirFlag, instancesDirFlag, stateDirFlag,
+							flagSpec("apply", false, false, "reclaim unreferenced objects (omit for dry-run preview)"),
+							flagSpec("preview-digest", "", false, "expected preview digest to prevent stale pruning"),
+						},
+						ExitCodes: basicExitCodes, Examples: []string{"csm resources prune", "csm resources prune --apply --preview-digest <sha256>"},
 					},
 				},
 			},

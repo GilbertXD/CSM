@@ -82,14 +82,57 @@ type SelfReportedSummary struct {
 	ErrorDetail  string   `json:"error_detail,omitempty"`
 }
 
+// UsageDetail persists optional step-bound extended usage facts reported by a
+// CEPP v2 plugin via usage/detail so summary and cost layers never drop fields
+// such as cache_write_tokens, provider_requests, provider/model, or billing_mode.
+type UsageDetail struct {
+	InputIncludesCached      *bool  `json:"input_includes_cached,omitempty"`
+	InputIncludesCacheWrite  *bool  `json:"input_includes_cache_write,omitempty"`
+	OutputIncludesReasoning  *bool  `json:"output_includes_reasoning,omitempty"`
+	CachedInputTokens        *int64 `json:"cached_input_tokens,omitempty"`
+	CacheWriteTokens         *int64 `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens          *int64 `json:"reasoning_tokens,omitempty"`
+	ProviderRequests         *int64 `json:"provider_requests,omitempty"`
+	ProviderRequestScope     string `json:"provider_request_scope,omitempty"`
+	Source                   string `json:"source,omitempty"`
+	Scope                    string `json:"scope,omitempty"`
+	SessionID                string `json:"session_id,omitempty"`
+	Provider                 string `json:"provider,omitempty"`
+	Model                    string `json:"model,omitempty"`
+	BillingMode              string `json:"billing_mode,omitempty"`
+	ProviderReportedCost     string `json:"provider_reported_cost,omitempty"`
+	ProviderReportedCurrency string `json:"provider_reported_currency,omitempty"`
+}
+
+func (d *UsageDetail) Clone() *UsageDetail {
+	if d == nil {
+		return nil
+	}
+	out := *d
+	out.InputIncludesCached = clonePointer(d.InputIncludesCached)
+	out.InputIncludesCacheWrite = clonePointer(d.InputIncludesCacheWrite)
+	out.OutputIncludesReasoning = clonePointer(d.OutputIncludesReasoning)
+	out.CachedInputTokens = clonePointer(d.CachedInputTokens)
+	out.CacheWriteTokens = clonePointer(d.CacheWriteTokens)
+	out.ReasoningTokens = clonePointer(d.ReasoningTokens)
+	out.ProviderRequests = clonePointer(d.ProviderRequests)
+	return &out
+}
+
 type TokenUsage struct {
-	InputTokens           int64 `json:"input_tokens"`
-	CachedInputTokens     int64 `json:"cached_input_tokens"`
-	OutputTokens          int64 `json:"output_tokens"`
-	TotalTokens           int64 `json:"total_tokens"`
-	UncachedInputTokens   int64 `json:"uncached_input_tokens,omitempty"`
-	ReasoningOutputTokens int64 `json:"reasoning_output_tokens,omitempty"`
-	Known                 bool  `json:"known,omitempty"`
+	InputTokens           int64        `json:"input_tokens"`
+	CachedInputTokens     int64        `json:"cached_input_tokens"`
+	OutputTokens          int64        `json:"output_tokens"`
+	TotalTokens           int64        `json:"total_tokens"`
+	UncachedInputTokens   int64        `json:"uncached_input_tokens,omitempty"`
+	ReasoningOutputTokens int64        `json:"reasoning_output_tokens,omitempty"`
+	Known                 bool         `json:"known,omitempty"`
+	Detail                *UsageDetail `json:"detail,omitempty"`
+}
+
+func (u TokenUsage) Clone() TokenUsage {
+	u.Detail = u.Detail.Clone()
+	return u
 }
 
 // TokenUsageBreakdown reports each counter explicitly, including zero counts.

@@ -1,0 +1,136 @@
+# 多执行器任务计划
+
+当前分支提供实验性入口 `csm run --plan`。单 Builder 继续使用原有 `--task` 入口。开发基线和验收范围见[开发计划](orchestration-plan.md)与[验收记录](orchestration-report.md)。
+
+## 从空库进行本地演练
+
+在 CSM 仓库根目录执行下列命令。示例只使用模拟执行器、临时 Git 仓库和本地命令。Fake 不修改文件，因此先在样本库提交期望内容。演练覆盖真实的进程切换、Git 汇合、验证和外部评审。双分支实际写入、冲突和回滚由 Go 测试另行验证。
+
+```sh
+demo=$(mktemp -d)
+fixture="$PWD/internal/cli/testdata/orchestration"
+go build -o "$demo/csm" ./cmd/csm
+export CSM_STATE_DIR="$demo/runs" CSM_PLUGINS_DIR="$demo/plugins"
+export CSM_CONFIG="$demo/config.json"
+printf '{}\n' > "$CSM_CONFIG"
+git init -q "$demo/source"
+mkdir "$demo/source/server" "$demo/source/client"
+cp "$fixture/contract.md" "$fixture/expected.txt" "$demo/source/"
+cp "$fixture/expected.txt" "$demo/source/server/value.txt"
+cp "$fixture/expected.txt" "$demo/source/client/value.txt"
+git -C "$demo/source" add .
+git -C "$demo/source" -c user.name=Demo -c user.email=demo@local commit -qm Contract
+for name in pi-dev hermes-dev; do
+  "$demo/csm" instances create --instances-dir "$demo/instances" --name "$name" --executor fake
+done
+"$demo/csm" run --plan "$fixture/plan.json" --workspace "$demo/source" \
+  --verify-spec "$fixture/checks.json" --instances-dir "$demo/instances" --dry-run
+"$demo/csm" run --run-id demo --plan "$fixture/plan.json" --workspace "$demo/source" \
+  --verify-spec "$fixture/checks.json" --instances-dir "$demo/instances" > "$demo/review.json"
+```
+
+最后一条命令返回 10 时，使用 `status` 读取当前中断。演练故意退回一次 API。真实评审应独立检查改动与报告，确认问题和责任任务后再选择决定。以下命令用 Python 读取 JSON 字段，CSM 本身只依赖 Go 和 Git。
+
+```sh
+"$demo/csm" status --run-id demo
+"$demo/csm" runs diff --run-id demo
+"$demo/csm" runs verification --run-id demo
+pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupt"]["interrupt_id"])' "$demo/review.json")
+"$demo/csm" resume --run-id demo --interrupt-id "$pause_id" --decision revise \
+  --target api --summary "Check API output" --feedback "Confirm final LF in server/value.txt." > "$demo/revised.json"
+"$demo/csm" status --run-id demo
+"$demo/csm" runs verification --run-id demo
+pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["interrupt"]["interrupt_id"])' "$demo/revised.json")
+"$demo/csm" resume --run-id demo --interrupt-id "$pause_id" --decision approve \
+  --summary "Both files match the committed contract and all checks passed."
+"$demo/csm" runs cleanup --run-id demo
+```
+
+第二次评审应出现新的中断 ID。确认 `attempts` 中 api 两次、client 一次，`events` 中包含复用记录。模拟返工没有改变提交，检查仍是三项。交付时 `delivery.final_commit` 与 `delivery.verified_commit` 必须相同。显式清理移除受管工作树和原生会话，保留分支、检查点引用、报告和运行记录。示例中的环境变量只应在演练终端中使用。
+
+## 提交真实计划
+
+- 以[样本计划](../internal/cli/testdata/orchestration/plan.json)和[命令文件](../internal/cli/testdata/orchestration/checks.json)为起点。先用 `instances list` 和 `executors list --brief` 选择现有配置。真实验收在独立实例库使用已通过环境验证的真实插件。可用 `--require-live-verified` 要求已有的在线验证绑定。预检不会启动模型或创建工作树。
+- 计划文件只填写协议版本 `"version": 1`。运行结果的 `revision` 由 CSM 从 1 开始分配，提交或修订计划时都不要填写此字段。未知字段会导致预检失败。
+- 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 3 次、评审返工 1 次、环境及协议重试各 1 次。按实际授权设置预算。使用 `--timeout` 设置含暂停时间的总截止时间。
+- Builder 指定 `workspace: "worktree"`，选择 `instance` 或 `executor` 其中之一。使用已有提交的 Git 仓库，状态根放在仓库外。输入输出为相对路径，目录以斜杠结尾。声明输出时，提交中越界的改动会阻断交付。多个来源先经过 `kind: "join"`。Join 按依赖声明顺序汇合。
+- 任务可使用 `model`、`effort`、`instructions`、`rules_dir`、`skills_dir`、`mcp_file`。使用 `skills` 数组从任务技能目录或宿主 `--run-skills-dir` 中选择名称。单独传任务 `skills_dir` 会加载该目录内全部技能。资源路径按启动命令的工作目录解析。只接受可信的宿主计划和资源。硬性要求可用 `require_native_sandbox`、`require_network_isolation` 和 `require_resume` 声明。
+- Verifier 使用 `checks` 引用宿主 `--verify-spec` 内的命令。检查依赖须在同一 Verifier 中。每个检查的 `targets` 只能指向上游 Builder。评审节点选择 `executor: "external"`，需依赖同版本的验证结果。整个图最终收敛到一位外部 Reviewer。
+- 希望从 Planner 中断开始时，运行 `csm run --plan external --task "需求" --workspace "$repo" --verify-spec checks.json`。以 `resume --plan-file plan.json` 提交计划，在这次选择时传入实例库与配置路径。每次恢复都指定同一状态根、插件库、Run ID 和当前中断 ID。
+
+### 让另一个执行器接手已验证的产物
+
+把接手任务的 `depends_on` 指向上游 Verifier，在 `inputs` 中列出实际读取的文件。CSM 从被测提交创建独立工作树，核对报告完整性，把报告编号、上游提交和报告 SHA-256 交给接手方。`attempts[].upstream_reports` 可与 `runs verification` 逐项比对。原生会话、认证和完整日志不作为交接材料传递。接手任务修改后仍需独立验证新提交。
+
+例如两个 Builder 汇合后先验证草稿，再由第三个任务修复格式，最后验证和评审修复后的提交。两个 Hermes 任务可以使用同一个 Instance，分别获得独立的任务目录和会话。检查各自的 `inputs`、`base`、`session_action` 和 `commit`。强制续接或要求托管技能时，缺少相应能力的插件会在预检时被拒绝。
+
+## 返工与恢复
+
+| 状态或操作 | 宿主处理 |
+|---|---|
+| `review_required` | 核对当前提交和报告。通过时指定 `--decision approve --summary ...`。返工使用 `--decision revise --target api --summary ... --feedback ...`，需要局部回滚时附加 `--rollback-to base` 或任务有效链上的 `cp-001` |
+| `plan_required`、`merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
+| 计划质疑 | 在评审暂停时指定 `--target api --challenge-file challenge.json`。文件包含 `task_id`、`plan_revision`、`claim`、`evidence` 字符串数组、`proposal` 和 `impact` 任务数组。接受使用 replan，驳回使用 `--decision reject --summary ...`。缺证或重复质疑先补充证据 |
+| `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商 |
+| 进程异常退出 | 使用 `runs recover --run-id ...` 检查。无活动锁时可用 `--to-pause`。仅 `recovered` 允许以 `--resume-build` 继续。出现 `uncertain_effects` 时检查现场并中止，不允许自动重放 |
+| 终止 | 暂停期间用独立的 `resume --abort`。运行中断且无法继续时使用 `runs recover --abort`。核对现场后再执行 `runs cleanup` |
+
+任务的 `depends_on` 要求所有上游成功。检查的 `depends_on` 用来传播影响范围，并确定同一阶段内的顺序。检查命令必须能独立运行。以样本的第二轮验证为例，如果只有 `server/` 变化且上一轮全部通过，先跑 `api-tests` 和 `integration-tests`。两者通过后，在同一提交补跑 `client-tests`，原因为 `complete_coverage`。若优先检查失败，暂缓的检查记作 `omitted_by_scope`，此时 `passed` 为 null。详见[两阶段验证规则](orchestration-plan.md#36-验证顺序与最终验收)。
+
+查看 `coverage` 的完整性和通过状态。新集成提交需要完整验证。只改变检查命令时重跑对应检查及依赖检查。同一任务前两轮验证返工在支持且会话相容时续接，其他情况新建。任务级状态与检查报告分别校验摘要。用量只统计执行器，未知用量显示为 null。
+
+工作树共享 Git 数据，私有 HOME 无法保证读取隔离。模型代理可能被工具共享，Shell 可以访问工作区之外的数据。命令验证没有操作系统沙箱。只能对可信仓库、任务和命令使用此入口。任务计划暂不支持 direct、通用 MCP 服务托管或自动提升推理强度。
+
+## 任务级 Skill 与 MCP
+
+向目标 Builder 添加以下字段，其他 Builder 不加这些字段。命名技能取自 `skills_dir` 或本次命令指定的 `--run-skills-dir`。共享目录中每个技能占一个子目录，例如 `api-review/SKILL.md`。只写 `skills_dir` 会选入目录内全部技能。
+
+```json
+{
+  "skills": ["api-review"],
+  "skills_dir": "/absolute/path/to/skills",
+  "mcp_file": "/absolute/path/to/api-mcp.json"
+}
+```
+
+`api-mcp.json` 使用 CSM 的声明格式。示例的命令路径需替换为已批准的本地 MCP 程序。
+
+```json
+{
+  "schema_version": 1,
+  "servers": {
+    "api-docs": {
+      "transport": "stdio",
+      "command": "/absolute/path/to/docs-server",
+      "args": ["--stdio"]
+    }
+  }
+}
+```
+
+- 查看预检及状态的 `task_resources.<任务 ID>.skills` 和 `mcp_servers`，核对合并后的技能目录名与启用的服务器名。未装配的任务可省略。核对 `bindings` 中的实例、插件版本与 `assembly_digest`。预检不启动 MCP，也不能证明模型调用过工具。
+- 2026-12-13 的独立候选适配器中，Pi 0.2.0 支持显式 Skill 和本地 stdio MCP。仅接受可执行文件绝对路径，不支持 HTTP、环境变量转发或动态替换。具体命令及参数由适配器在启动模型前再次检查。MCP 子进程可访问宿主允许的本地资源，务必只使用可信程序与参数。
+- Hermes 0.2.0 把选定技能复制到独立配置目录，只在有技能时启用原生 skills 工具集。安全模式下不启用 MCP。仅用技能时省略 `mcp_file`。两款适配器均要求新会话，技能发现不保证模型实际阅读正文。
+- 这两个候选包仅通过本地控制和离线检查，未替换日常插件。必须完成对应版本的在线验证和安装后才能使用。此前 0.1.0 的验证绑定不能沿用。
+
+## 用量和费用估算
+
+`executor_usage` 汇总 CSM 调用的执行器。`usage_by_task` 与 `usage_by_executor` 从相同派发记录分组，包含返工和重试，两组不能相加。用 `known_steps`、`unknown_steps` 和 `completeness` 判断覆盖度。旧记录缺少执行器名时归入 `unknown`。没有可靠计数的步骤不能从模型回复、文件大小或运行时长还原。
+
+如需估算金额，可提供一个 JSON 费率文件。以下仅为单元测试数据，单位为每百万 tokens。请按实际模型、计费日期和币种替换。脚本假定每个执行器在这次运行中使用同一组单价。跨模型、分段计价、折扣或缓存写入单独收费时应核对账单。
+
+```json
+{
+  "currency": "TEST",
+  "per_million": {
+    "pi": {"uncached_input": 2, "cached_input": 0.5, "output": 4},
+    "hermes": {"uncached_input": 2, "cached_input": 0.5, "output": 4}
+  }
+}
+```
+
+```sh
+csm status --run-id "$id" | python3 skills/csm/scripts/estimate.py prices.json
+```
+
+缓存命中数已包含在输入中，推理数已包含在输出中，均只计费一次。脚本按派发输出估算值。缺少费率、计数未知或不一致时仅列可计价小计 `estimated_subtotal`，总额 `estimated_total` 为 null。估算不含外部 Planner、Reviewer、MCP 服务费用或供应商未报告的请求。

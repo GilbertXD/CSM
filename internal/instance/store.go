@@ -622,3 +622,48 @@ func syncDirectory(root *os.Root, name string) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+// Update serializes read-modify-write with snapshot readers. The executor,
+// authentication references and resource tree stay attached to the preset.
+func (s *Store) Update(name string, edit func(*Policy, *string) error) error {
+	if err := s.validateName(name); err != nil {
+		return err
+	}
+	root, lock, err := s.lockRoot(syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	defer lock.Close()
+	dir, err := s.openInstanceDir(root, name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	def, reg, err := s.readDefinition(dir, name, false)
+	if err != nil {
+		return err
+	}
+	if err = edit(&def.Policy, &def.Description); err != nil {
+		return err
+	}
+	if err = def.validatePolicy(reg); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(def, "", "  ")
+	if err != nil || len(data)+1 > maxJSONSize {
+		return errors.New("invalid or oversized instance definition")
+	}
+	stage, release, err := stagingDir(dir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err = writePrivateFile(stage, configFileName, append(data, '\n')); err != nil {
+		return err
+	}
+	if err = dir.Rename(filepath.Join(filepath.Base(stage.Name()), configFileName), configFileName); err != nil {
+		return err
+	}
+	return syncDirectory(dir, ".")
+}

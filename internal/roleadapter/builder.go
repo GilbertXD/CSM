@@ -48,6 +48,7 @@ type builderReport struct {
 type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction, targetEnvID string) (workflow.StepAllocation, error)
 
 type BuilderExecutorAdapter struct {
+	AllowPlanChallenge        bool
 	Executor                  executor.Executor
 	Workspace                 string
 	Policy                    executor.Policy
@@ -192,6 +193,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	diagnostics.Usage = workflow.TokenUsage{
 		InputTokens: usage.InputTokens, CachedInputTokens: usage.CachedInputTokens, UncachedInputTokens: uncached,
 		OutputTokens: usage.OutputTokens, TotalTokens: usage.TotalTokens, ReasoningOutputTokens: usage.ReasoningOutputTokens, Known: usage.Known,
+		Detail: convertUsageDetail(observed.UsageDetail, redactor),
 	}
 	for _, field := range []string{observed.Session.SessionID, observed.Session.RecoveryKind, observed.Session.RecoveryKey} {
 		if slices.ContainsFunc(privatePaths, func(path string) bool { return strings.Contains(field, path) }) {
@@ -221,7 +223,8 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	if err != nil {
 		return fail("protocol_error", err)
 	}
-	if report.Status != executor.OutcomeCompleted {
+	challenge := a.AllowPlanChallenge && report.Status == "blocked" && report.ErrorType == "plan_challenge"
+	if report.Status != executor.OutcomeCompleted && !challenge {
 		return fail("execution_error", fmt.Errorf("Builder reported %s: %s", report.Status, report.Summary))
 	}
 
@@ -453,6 +456,44 @@ func (e *builderError) Unwrap() error {
 		return context.Canceled
 	default:
 		return e.cause
+	}
+}
+
+func convertUsageDetail(d *executor.UsageDetail, redactor executor.Redactor) *workflow.UsageDetail {
+	if d == nil {
+		return nil
+	}
+	cloneBool := func(p *bool) *bool {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	cloneInt := func(p *int64) *int64 {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	return &workflow.UsageDetail{
+		InputIncludesCached:      cloneBool(d.InputIncludesCached),
+		InputIncludesCacheWrite:  cloneBool(d.InputIncludesCacheWrite),
+		OutputIncludesReasoning:  cloneBool(d.OutputIncludesReasoning),
+		CachedInputTokens:        cloneInt(d.CachedInputTokens),
+		CacheWriteTokens:         cloneInt(d.CacheWriteTokens),
+		ReasoningTokens:          cloneInt(d.ReasoningTokens),
+		ProviderRequests:         cloneInt(d.ProviderRequests),
+		ProviderRequestScope:     redactor.String(d.ProviderRequestScope),
+		Source:                   redactor.String(d.Source),
+		Scope:                    redactor.String(d.Scope),
+		SessionID:                redactor.String(d.SessionID),
+		Provider:                 redactor.String(d.Provider),
+		Model:                    redactor.String(d.Model),
+		BillingMode:              redactor.String(d.BillingMode),
+		ProviderReportedCost:     redactor.String(d.ProviderReportedCost),
+		ProviderReportedCurrency: redactor.String(d.ProviderReportedCurrency),
 	}
 }
 
