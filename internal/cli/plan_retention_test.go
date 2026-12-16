@@ -31,6 +31,7 @@ type forumFixture struct {
 }
 
 func newForumFixture(t *testing.T, enableRevalidate bool, targets []string, verifyRepairs int) *forumFixture {
+	useEmptyCLIConfig(t)
 	t.Helper()
 	t.Setenv("CSM_STATE_DIR", filepath.Join(t.TempDir(), "runs"))
 	repo := t.TempDir()

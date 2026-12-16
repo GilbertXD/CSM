@@ -13,6 +13,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
 )
@@ -42,6 +43,9 @@ func (r *planRun) confirm(ctx context.Context, res taskResult) error {
 	for _, ref := range res.Reports {
 		report, err := r.store.LoadVerificationReport(r.state.ID, ref)
 		if err != nil {
+			return err
+		}
+		if err := verifier.CheckInputs(report.Commands); err != nil {
 			return err
 		}
 		if !report.Passed || !report.GitCommitBound || report.VerifiedCommit != res.Commit || !report.Integrity.AfterChecked {
@@ -305,6 +309,14 @@ func (r *planRun) buildTask(ctx context.Context, t workflow.PlanTask, idx int, k
 		return false, err
 	}
 	if continuation {
+		if reg, lookupErr := r.selectedRegistration(req.ExecutorSelection.Builder); lookupErr != nil {
+			return false, lookupErr
+		} else if reg.Plugin != nil && !reg.Simulated {
+			report := r.evaluateStaticAudit(ctx, reg, req.BuilderConfig, req.BuilderAuth, nil, "")
+			continuation = report.Completeness.BasicUsable && report.Completeness.AuditStatus == "audited" && slices.Contains(report.Completeness.Verified, "session_resume")
+		}
+	}
+	if continuation {
 		if err = session.Validate(); err != nil {
 			return false, err
 		}
@@ -339,6 +351,9 @@ func (r *planRun) buildTask(ctx context.Context, t workflow.PlanTask, idx int, k
 	}
 	if err = validateLayout(reg, req, dir, next, envID); err != nil {
 		return false, err
+	}
+	if req.BuilderEnvironment.WeakIsolation && req.ExecutorSelection.Builder != s.WeakExecutor {
+		return false, errors.New("weak isolation not authorized for this executor")
 	}
 	if req.BuilderEnvironment.RequireLiveVerified != s.RequireLive {
 		return false, errors.New("inconsistent live verification requirement")
@@ -409,8 +424,13 @@ func (r *planRun) buildTask(ctx context.Context, t workflow.PlanTask, idx int, k
 	} else {
 		handoff.WriteString(" No separate output path list was supplied. Follow the task description for file ownership. Limit edits to the assigned work within effective permissions.")
 	}
+	for _, field := range [][2]string{{"Interfaces", t.Interfaces}, {"Local checks", t.SelfCheck}, {"Completion", t.Completion}} {
+		if field[1] != "" {
+			fmt.Fprintf(&handoff, "\n%s: %s", field[0], field[1])
+		}
+	}
 	input := workflow.BuilderInput{TaskID: t.ID, Requirement: t.Task, ExecutionMode: request.Mode, Session: session, Feedback: request.Feedback, RetryHint: request.Retry,
-		Plan: workflow.Plan{Version: s.Revision, Summary: t.Task, Steps: []string{handoff.String()}}}
+		Plan: workflow.Plan{Version: s.Revision, Steps: []string{handoff.String()}}}
 	for _, c := range s.Plan.Verification.Checks {
 		if slices.Contains(c.Targets, t.ID) {
 			input.Plan.AcceptanceCriteria = append(input.Plan.AcceptanceCriteria, c.ID)

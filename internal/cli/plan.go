@@ -23,6 +23,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/usage"
+	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
@@ -104,6 +105,9 @@ type taskStatus struct {
 	RetentionID int       `json:"retention_id,omitempty"`
 }
 type planView struct {
+	RoleVersion   int                         `json:"role_version,omitempty"`
+	Contracts     map[string]string           `json:"role_contracts,omitempty"`
+	WeakExecutor  string                      `json:"allow_weak_isolation,omitempty"`
 	NodeCount     int                         `json:"node_count"`
 	ReworkCount   int                         `json:"rework_count"`
 	Schedule      []map[string]*taskStatus    `json:"schedule_history,omitempty"`
@@ -118,25 +122,25 @@ type planView struct {
 	Requirement   string                      `json:"requirement,omitempty"`
 	DirtyCount    int                         `json:"main_repo_dirty_count"`
 
-	ID        string                         `json:"run_id"`
-	Graph     string                         `json:"graph_version"`
-	Schema    int                            `json:"storage_schema_version"`
-	Status    workflow.Status                `json:"status"`
-	Base      string                         `json:"base_commit"`
-	Dirty     bool                           `json:"main_repo_dirty_at_start"`
-	Revision  int                            `json:"revision"`
-	Groups    [][]string                     `json:"groups"`
-	Bindings  map[string]taskBinding         `json:"bindings"`
-	Attempts  []taskAttempt                  `json:"attempts"`
-	Used      map[string]workflow.TaskBudget `json:"used"`
-	Results   map[string]taskResult          `json:"results"`
-	Trees      []taskTree                `json:"worktrees"`
-	Checks     []checkRecord             `json:"checks"`
-	Retentions []retentionRecord         `json:"retentions,omitempty"`
-	Events     []string                  `json:"events"`
-	Interrupt *planPause                     `json:"interrupt"`
-	Delivery  *workflow.DeliverySummary      `json:"delivery,omitempty"`
-	Limits    []string                       `json:"limitations"`
+	ID         string                         `json:"run_id"`
+	Graph      string                         `json:"graph_version"`
+	Schema     int                            `json:"storage_schema_version"`
+	Status     workflow.Status                `json:"status"`
+	Base       string                         `json:"base_commit"`
+	Dirty      bool                           `json:"main_repo_dirty_at_start"`
+	Revision   int                            `json:"revision"`
+	Groups     [][]string                     `json:"groups"`
+	Bindings   map[string]taskBinding         `json:"bindings"`
+	Attempts   []taskAttempt                  `json:"attempts"`
+	Used       map[string]workflow.TaskBudget `json:"used"`
+	Results    map[string]taskResult          `json:"results"`
+	Trees      []taskTree                     `json:"worktrees"`
+	Checks     []checkRecord                  `json:"checks"`
+	Retentions []retentionRecord              `json:"retentions,omitempty"`
+	Events     []string                       `json:"events"`
+	Interrupt  *planPause                     `json:"interrupt"`
+	Delivery   *workflow.DeliverySummary      `json:"delivery,omitempty"`
+	Limits     []string                       `json:"limitations"`
 }
 type taskBinding struct {
 	Plugin          string                 `json:"plugin_version,omitempty"`
@@ -155,21 +159,22 @@ type taskBinding struct {
 type planState struct {
 	GlobalPermissions permission.Profile `json:"global_permissions,omitempty"`
 	planView
-	Repo        string
-	Plan        workflow.TaskPlan
-	History     []workflow.TaskPlan
-	Config      workflow.VerifierConfig
-	Proxy       *executor.ProxyConfig
-	Requests    map[string]workflow.RunRequest
-	Retired     []workflow.RunRequest
+	Repo             string
+	Plan             workflow.TaskPlan
+	ConfigHistory    []workflow.VerifierConfig `json:"verification_history,omitempty"`
+	History          []workflow.TaskPlan
+	Config           workflow.VerifierConfig
+	Proxy            *executor.ProxyConfig
+	Requests         map[string]workflow.RunRequest
+	Retired          []workflow.RunRequest
 	Sessions         map[string]workflow.SessionRef
 	Pending          map[string]taskRequest
 	Consecutive      map[string]int
 	Origins          map[string]builderOrigin `json:"origins,omitempty"`
 	FailedRetentions map[string]bool          `json:"failed_retentions,omitempty"`
 	Started          time.Time
-	Deadline    time.Time
-	InFlight    string
+	Deadline         time.Time
+	InFlight         string
 }
 type planRun struct {
 	application
@@ -238,6 +243,12 @@ func readTaskPlan(name string) (workflow.TaskPlan, error) {
 	if err == nil {
 		err = jsonv2.Unmarshal(data, &p, jsonv2.RejectUnknownMembers(true))
 	}
+	for i := range p.Tasks {
+		t := &p.Tasks[i]
+		if t.Role == "builder" && t.Workspace == "" {
+			t.Workspace = "worktree"
+		}
+	}
 	return p, err
 }
 
@@ -286,6 +297,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 			defer lock.Close()
+			if err = verifier.PinInputs(dir, s.Config.Commands); err != nil {
+				return fail(err)
+			}
 			if s.Revision == 0 {
 				if err = r.save(); err != nil {
 					return fail(err)
@@ -313,6 +327,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		if s.ID != id || s.Status != h.Status {
 			return fail(errors.New("inconsistent task run header"))
 		}
+		if s.RoleVersion != 0 && !readOnly && (workflow.RoleContracts(s.RoleVersion) == nil || fingerprint(s.Contracts) != fingerprint(workflow.RoleContracts(s.RoleVersion))) {
+			return fail(errors.New("role contract version mismatch"))
+		}
 		if s.Revision > 0 {
 			r.graph, err = s.Plan.Compile(s.Config.Commands)
 			if err != nil {
@@ -323,6 +340,11 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 		} else {
 			r.graph = &workflow.TaskGraph{}
+		}
+		if cmd == "resume" && !flagValue[bool](f, "abort") && !flagWasSet(f, "verify-spec") {
+			if err = verifier.CheckInputs(s.Config.Commands); err != nil {
+				return fail(err)
+			}
 		}
 		if cmd != "status" {
 			proceed, err := r.respond(ctx, cmd, f)
@@ -440,7 +462,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 
 func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, timeout time.Duration) error {
 	external := flagValue[string](f, "plan") == "external"
-	allowed := []string{"plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
+	allowed := []string{"allow-weak-isolation", "plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
 	if external {
 		allowed = append(allowed, "task", "resources-dir")
 	} else {
@@ -471,14 +493,16 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	}
 	s := &r.state
 	s.planView = planView{
-		ID: id, Graph: storage.PlanGraph, Schema: storage.PlanSchema, Status: "ready",
+		RoleVersion: workflow.RoleVersion, Contracts: workflow.RoleContracts(workflow.RoleVersion),
+		WeakExecutor: flagValue[string](f, "allow-weak-isolation"),
+		ID:           id, Graph: storage.PlanGraph, Schema: storage.PlanSchema, Status: "ready",
 		Base: repo.BaseCommit, Dirty: repo.MainRepoDirtyAtStart, DirtyCount: repo.MainRepoDirtyCount,
 		Bindings: map[string]taskBinding{}, Results: map[string]taskResult{}, Used: map[string]workflow.TaskBudget{},
 		CheckCoverage: map[string]coverage{}, RequireLive: flagValue[bool](f, "require-live-verified"),
 		Limits: []string{
 			"Trusted workspace only. Private HOME does not prevent external reads.",
-			"Shell tools may share the model proxy. Check provider_request_scope per attempt. Model turns do not measure HTTP requests.",
-			"Command verification has no OS sandbox.",
+			"File reads and network access may expose data. Model turns do not measure HTTP requests.",
+			"Git-bound command verification restricts writes on macOS. See report for effective boundary.",
 		},
 	}
 	s.Repo, s.Config, s.Started = repo.RepoRoot, cfg, time.Now().UTC()
@@ -628,6 +652,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	req.RoleModes.Verifier = workflow.RoleModeCommand
 	req.RoleModes.Reviewer = workflow.RoleModeExternal
 	req.BuilderEnvironment.RequireLiveVerified = s.RequireLive
+	req.BuilderEnvironment.WeakIsolation = name == s.WeakExecutor
 	tree := commandTree()
 	opts := tree.child("run").newFlagSet()
 	for key, v := range map[string]string{"builder-model": t.Model, "builder-effort": t.Effort} {

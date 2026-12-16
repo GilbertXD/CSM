@@ -99,6 +99,20 @@ func locateConfig(flags *flag.FlagSet) (configLocation, error) {
 
 func (app application) loadRuntimeConfig(flags *flag.FlagSet) (runtimeConfig, configLocation, error) {
 	cfg := runtimeConfig{Executors: make(map[string]json.RawMessage)}
+	// Only inherit credential-free transport values. A supplied legacy block is an explicit override.
+	proxy := new(executor.ProxyConfig)
+	for _, f := range proxyConfigFields(proxy) {
+		val := os.Getenv(f.name)
+		if val == "" {
+			val = os.Getenv(strings.ToUpper(f.name))
+		}
+		if val != "" && isolation.ValidateSafeProxyEnvValue(f.name, val) == nil {
+			*f.value = val
+		}
+	}
+	if *proxy != (executor.ProxyConfig{}) && proxy.Validate() == nil {
+		cfg.Proxy = proxy
+	}
 	location, err := locateConfig(flags)
 	if err != nil || location.ConfigPath == "" {
 		return cfg, location, err

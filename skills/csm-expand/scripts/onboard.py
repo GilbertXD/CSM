@@ -304,7 +304,7 @@ def main():
         if owner == "configuration":
             info["isolation_limit"] = "No workspace write confinement guaranteed."
         if owner == "host":
-            info["isolation_limit"] = "Tools share access to configured loopback proxy ports."
+            info["isolation_limit"] = "Host write restrictions are independent of network access."
             if sys.platform != "darwin":
                 stop("host_sandbox_unavailable")
         missing = [key for key in args.require if info["capabilities"].get(key) is not True]
@@ -337,13 +337,16 @@ def main():
     def preview(flags, filename, pending=False):
         result = csm("run", "--dry-run", "--builder-executor", name, "--task", "Check default policy",
                      "--workspace-mode", "direct", "--state-dir", str(work / "runs"), *flags, *opts,
-                     report=work / filename, offline=pending)
+                     report=work / filename, offline=True)
         if result.get("mode") != "dry_run":
             stop("invalid_preview")
         if result.get("ok"):
             info["preview"] = "passed"
             return
         reason = result.get("error", {}).get("code")
+        if reason == "write_isolation_required":
+            info["preview"] = "user_authorization_required"
+            return
         if not pending or reason != "executor_unverified_environment":
             stop(reason or "preview_failed")
         info["preview"] = "live_verification_required"

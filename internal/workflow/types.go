@@ -285,6 +285,7 @@ type ExecutorSelection struct {
 
 // BuilderPolicy contains only policy settings suitable for persisted metadata.
 type BuilderPolicy struct {
+	RoleVersion             int                  `json:"role_version,omitempty"`
 	Permissions             *permission.Snapshot `json:"effective_permissions,omitempty"`
 	Model                   string               `json:"model,omitempty"`
 	Effort                  string               `json:"effort,omitempty"`
@@ -313,6 +314,7 @@ type CLIVersionSnapshot struct {
 
 // EnvironmentVerification pins admission requirements for all Builder steps.
 type EnvironmentVerification struct {
+	WeakIsolation       bool `json:"weak_isolation,omitempty"`
 	AllowUnverified     bool `json:"allow_unverified,omitempty"`
 	RequireLiveVerified bool `json:"require_live_verified,omitempty"`
 }

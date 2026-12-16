@@ -93,6 +93,13 @@ func (app application) evaluateStaticAudit(
 		}
 		if b, err := pluginhost.NewVerificationBinding(*reg.Plugin, cliReport, rawConfig, resolvedAuth); err == nil {
 			currentBinding = &b
+			// A subsequent offline check must not hide the matching live record.
+			if bound, err := app.plugins.BoundVerification(ctx, reg.Name, b); err == nil {
+				savedVerif = &bound
+			} else {
+				in.EnvStatus = registry.VerificationStatus{Status: "stale", Reason: "unreadable verification binding"}
+				return audit.Evaluate(in)
+			}
 			status := savedVerif.ValidateBinding(b)
 			in.EnvStatus = status
 			in.Legacy = &audit.LegacyVerificationInput{
@@ -184,7 +191,7 @@ func (app application) runExecutorAudit(ctx context.Context, reg registry.Regist
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_config", err.Error())
 	}
-	policy := executor.Policy{SandboxMode: reg.SecurityDefaults.SandboxMode, RequireNetworkIsolation: reg.SecurityDefaults.NetworkIsolated}
+	policy := executor.Policy{SandboxMode: reg.SecurityDefaults.SandboxMode, RequireNetworkIsolation: reg.SecurityDefaults.NetworkIsolated, NetworkAccess: reg.Plugin != nil && !reg.Simulated && !reg.SecurityDefaults.NetworkIsolated}
 	matrix, err := permission.Resolve(reg, policy, cfg.Proxy, executor.ManagedResources{}, nil, nil, nil)
 	if err != nil {
 		return commandError(stdout, stderr, "permission_audit", err.Error())

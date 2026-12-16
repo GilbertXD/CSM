@@ -63,6 +63,20 @@ func (r *resolution) merge(reg registry.Registration, cfg runtimeConfig, base in
 	}
 	p.RequireNativeSandbox = p.RequireNativeSandbox || reg.SecurityDefaults.NativeSandboxEnforced
 	p.RequireNetworkIsolation = p.RequireNetworkIsolation || reg.SecurityDefaults.NetworkIsolated
+	if reg.Plugin != nil && !reg.Simulated && !flagWasSet(flags, prefix+"network-access") && !p.RequireNetworkIsolation && !base.NetworkExplicit {
+		p.NetworkAccess = true
+		var preset permission.Profile
+		if base.Permissions != nil {
+			preset = *base.Permissions
+		}
+		for _, profile := range []permission.Profile{cfg.Permissions, preset} {
+			for _, name := range []string{"internet", "lan", "local_service", "local_listen"} {
+				if d := profile[name]; d.Allow != nil && !*d.Allow {
+					p.NetworkAccess = false
+				}
+			}
+		}
+	}
 	if p.SessionAction == "" {
 		p.SessionAction = executor.SessionActionNew
 	}

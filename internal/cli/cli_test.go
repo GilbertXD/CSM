@@ -401,6 +401,10 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	}
 	run := newProcessRun(t, binary)
 	result, code := start(run, runFlags...)
+	assertRejectedRun(t, result, code, "write_isolation_required")
+	runFlags = append(runFlags, "--allow-weak-isolation", name)
+	run = newProcessRun(t, binary)
+	result, code = start(run, runFlags...)
 	assertRejectedRun(t, result, code, "executor_unverified_environment")
 	run = newProcessRun(t, binary)
 	override := append(slices.Clone(runFlags), "--planner-mode=external", "--allow-unverified-env")
@@ -488,8 +492,15 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	writeWorktreeFixtureFile(t, filepath.Join(skills, "run-skill", "SKILL.md"), "---\nname: run-skill\ndescription: Run layer skill\n---\nRun-layer skill\n")
 	mcp := writeResponseFile(t, `{"schema_version":1,"servers":{"run-fixture":{"transport":"stdio","command":"run-fixture"}}}`)
 	run = newProcessRun(t, binary)
+	blocked, exit := start(run, append(slices.Clone(runFlags), "--run-skills-dir", skills)...)
+	assertRejectedRun(t, blocked, exit, "capability_admission_denied")
+	run = newProcessRun(t, binary)
+	bindFixtureAudit(t, plugins, name)
 	paused, code := start(run, append(slices.Clone(runFlags), "--planner-mode=external", "--require-live-verified",
 		"--run-instructions-file", instructions, "--run-rules-dir", rules, "--run-skills-dir", skills, "--run-mcp-file", mcp)...)
+	if paused.Error != nil {
+		t.Fatalf("audited selection: %+v", *paused.Error)
+	}
 	assertProcessPause(t, paused, code, workflow.InterruptPlanRequired, 1, 0)
 	meta = storage.RunMetadata{}
 	if err := json.Unmarshal(readExecutorFile(t, filepath.Join(run.stateDir, run.id, "run.json")), &meta); err != nil {
@@ -572,7 +583,7 @@ func TestExecutorVerificationRejectsBoundFailedLiveRecord(t *testing.T) {
 	start := func(t *testing.T, id string, extra ...string) (workflow.RunResult, int) {
 		t.Helper()
 		args := []string{"run", "--run-id", id, "--task", "Implement the fixture change", "--planner-mode=external",
-			"--builder-mode=executor", "--builder-executor", reg.Name, "--workspace", workspace, "--workspace-mode=direct", "--auth-mode", string(auth.Mode)}
+			"--builder-mode=executor", "--builder-executor", reg.Name, "--allow-weak-isolation", reg.Name, "--workspace", workspace, "--workspace-mode=direct", "--auth-mode", string(auth.Mode)}
 		return executeWorkflowWithPrefix(t, binary, "[CSM] ", append(args, extra...)...)
 	}
 	modes := []struct {
@@ -3141,6 +3152,9 @@ func TestConfiguredProxyReachesExecutorLaunchPolicy(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	for _, k := range []string{"http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(k, "")
+	}
 	t.Setenv("HTTP_PROXY", "http://ambient.invalid:7897")
 	t.Setenv("HTTPS_PROXY", "http://ambient.invalid:7897")
 	t.Setenv("NO_PROXY", "ambient.invalid")
@@ -3213,6 +3227,12 @@ func TestConfiguredProxyReachesExecutorLaunchPolicy(t *testing.T) {
 			var want map[string]string
 			if test.proxy {
 				want = wantProxy
+			} else if test.name == "run without configured proxy" {
+				want = map[string]string{}
+				for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} {
+					want[k] = os.Getenv(k)
+					want[strings.ToLower(k)] = os.Getenv(k)
+				}
 			}
 			for _, policy := range launched {
 				if !maps.Equal(policy.Env, want) || policy.NetworkAccess || policy.RequireNetworkIsolation != test.requireNetwork {
@@ -3784,7 +3804,7 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 	var configured instance.Inspection
 	readDiscoveryWithRegistry(t, reg, 0, &configured, "instances", "inspect", "policy", "--instances-dir", root)
 	if configured.Policy != (instance.Policy{
-		Model: "offline-model", Effort: "high", IdleTimeoutMs: 1000, SandboxMode: "workspace-write", ApprovalMode: "never",
+		NetworkExplicit: true, Model: "offline-model", Effort: "high", IdleTimeoutMs: 1000, SandboxMode: "workspace-write", ApprovalMode: "never",
 		SessionAction: executor.SessionActionContinue, RequireNativeSandbox: true, RequireNetworkIsolation: true,
 	}) {
 		t.Fatalf("role-neutral instance policy flags were lost: %+v", configured.Policy)
@@ -5390,9 +5410,19 @@ fi
 	t.Run("worktree mutation stops verification and preserves the evidence", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command",
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command", "--max-verify-reworks=0",
 			"--verify-cmd=touch mutated.txt", "--verify-cmd=touch later.txt")
 		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		if runtime.GOOS == "darwin" {
+			if code == 0 || done.Delivery != nil {
+				t.Fatal("write should fail")
+			}
+			report := readVerificationReports(t, run, 1)[0]
+			if report.Passed || !report.SecurityBoundary.OSSandboxEnforced || report.Integrity.WorktreeMutated || report.Results[0].ExitCode == 0 {
+				t.Fatalf("expected prevention before mutation: %+v", report)
+			}
+			return
+		}
 		assertProcessTerminal(t, done, code, 1, workflow.StatusFailed)
 		if done.Error.Code != "verification_worktree_mutated" || done.State.Quotas.VerifyReworkCount != 0 || done.State.VerifyResult != nil {
 			t.Fatalf("mutation did not fail closed: %+v", done)
@@ -5415,9 +5445,19 @@ fi
 	t.Run("index mutation is preserved and fails closed", func(t *testing.T) {
 		run, fixture := newWorktreeFixtureRun(t, binary, successfulStubVersionFixtureBuild)
 		repo, _ := initWorktreeFixtureRepo(t)
-		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command",
+		args := append(worktreeRunArgs(t, run, repo, fixture), "--verifier-mode=command", "--max-verify-reworks=0",
 			"--verify-cmd=git update-index --assume-unchanged source.txt")
 		done, code := executeWorkflowWithPrefix(t, binary, "[CSM] ", args...)
+		if runtime.GOOS == "darwin" {
+			if code == 0 || done.Delivery != nil {
+				t.Fatal("write should fail")
+			}
+			report := readVerificationReports(t, run, 1)[0]
+			if report.Passed || !report.SecurityBoundary.OSSandboxEnforced || report.Integrity.WorktreeMutated || report.Results[0].ExitCode == 0 {
+				t.Fatalf("expected prevention before mutation: %+v", report)
+			}
+			return
+		}
 		assertProcessTerminal(t, done, code, 1, workflow.StatusFailed)
 		if done.Error.Code != "verification_worktree_mutated" || done.State.Quotas.VerifyReworkCount != 0 {
 			t.Fatalf("index mutation did not fail closed: %+v", done)

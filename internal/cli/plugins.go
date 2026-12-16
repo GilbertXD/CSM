@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"io/fs"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -15,7 +16,9 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
 func (app application) persistEnvironmentVerification(ctx context.Context, reg registry.Registration, pinned registry.RunConfig, report acceptance.Report) (registry.VerificationStatus, error) {
@@ -56,6 +59,21 @@ func (app application) boundStatus(ctx context.Context, reg registry.Registratio
 	return record.ValidateBinding(binding)
 }
 
+func hostWrites(reg registry.Registration) bool {
+	return reg.Plugin != nil && runtime.GOOS == "darwin" && reg.EnvironmentContract.SandboxOwner == cepp.SandboxHost
+}
+
+func checkWrites(reg registry.Registration, req workflow.RunRequest) error {
+	if reg.Plugin == nil || reg.Simulated || req.BuilderEnvironment.WeakIsolation {
+		return nil
+	}
+	snap := req.BuilderPolicy.Permissions
+	if hostWrites(reg) && snap != nil && snap.Denied("outside_write") && (*snap)["outside_write"].Enforcement == permission.Enforced {
+		return nil
+	}
+	return executorVersionError{"write_isolation_required", "executor " + reg.Name + " lacks enforced write isolation. Select an isolated executor or obtain explicit user authorization for --allow-weak-isolation " + reg.Name + " for this run"}
+}
+
 func (app application) verifyBuilderEnvironment(ctx context.Context, req workflow.RunRequest) error {
 	reg, err := app.selectedRegistration(req.ExecutorSelection.Builder)
 	if err != nil {
@@ -63,6 +81,9 @@ func (app application) verifyBuilderEnvironment(ctx context.Context, req workflo
 	}
 	if err := app.pluginRecords[reg.Name].CheckSandboxComposition(); err != nil {
 		return executorVersionError{"policy_unsupported", err.Error()}
+	}
+	if err := checkWrites(reg, req); err != nil {
+		return err
 	}
 	opts := req.BuilderEnvironment
 	if opts.AllowUnverified || ((reg.Plugin == nil || reg.Simulated) && !opts.RequireLiveVerified) {

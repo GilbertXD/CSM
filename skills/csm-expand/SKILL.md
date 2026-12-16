@@ -40,7 +40,7 @@ For an assessment-only request, return the supported subset, unresolved requirem
 
 ### Select one sandbox owner
 
-Use the [isolation decision table](references/sdk-and-research-guide.md#sandbox-ownership) to select one owner before assembly. Prefer proven native enforcement when compatible. If a required host restriction conflicts with the native sandbox, check whether the CLI supports delegation. Use configuration-only isolation for a trusted tool only when the task permits its actual access. Keep personal state protected in every mode.
+Use the [isolation decision table](references/sdk-and-research-guide.md#sandbox-ownership) to select one owner before assembly. Keep a proven host or native implementation when compatible. Verify the actual write boundary with positive and negative controls. If a required host restriction conflicts with the native sandbox, check whether the CLI supports delegation. Use configuration-only isolation for a trusted tool only when the task permits its actual access. Keep personal state protected in every mode.
 
 Set `environment_contract.sandbox_owner` in the adapter. Pin the decision by adding `--isolation native`, `--isolation host` or `--isolation configuration` to the driver commands. Check existing bindings with the same flag when a particular mode is required. A mismatch stops onboarding. Run a local write and network control before paid acceptance. Never retry by automatically switching owners.
 

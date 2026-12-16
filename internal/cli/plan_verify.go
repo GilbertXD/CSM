@@ -116,6 +116,9 @@ func (r *planRun) priority(t workflow.PlanTask, previous map[string]checkRecord,
 
 func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskResult, key string) (bool, error) {
 	s := &r.state
+	if err := verifier.CheckInputs(s.Config.Commands); err != nil {
+		return false, err
+	}
 	tree := s.Trees[input.Source]
 	if err := r.confirm(ctx, input); err != nil {
 		return false, err
@@ -287,6 +290,9 @@ func (r *planRun) verify(ctx context.Context, t workflow.PlanTask, input taskRes
 }
 
 func (r *planRun) deliver(ctx context.Context) error {
+	if err := verifier.CheckInputs(r.state.Config.Commands); err != nil {
+		return err
+	}
 	s := &r.state
 	final := s.Results[r.graph.Final]
 	if final.Approval == "" || len(final.Reports) == 0 {

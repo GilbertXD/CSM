@@ -138,6 +138,7 @@ func sessionActionFlag(prefix string) FlagSpec {
 func runFlags() []FlagSpec {
 	limits := workflow.DefaultRunLimits()
 	return slices.Concat([]FlagSpec{
+		flagSpec("allow-weak-isolation", "", false, "explicitly accept unconfined writes for one named executor in this run only"),
 		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
 		flagSpec("plan", "", false, "task DAG JSON file, or external to pause for a plan (requires --workspace and --verify-spec)"),
 		flagSpec("task", "", false, "task requirement when --plan is absent"),

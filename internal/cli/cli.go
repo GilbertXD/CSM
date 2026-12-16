@@ -395,11 +395,15 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 		if err != nil {
 			return app.cliFailure(req, "invalid_arguments", err, stderr)
 		}
+		req.BuilderEnvironment.WeakIsolation = flagValue[string](flags, "allow-weak-isolation") == req.ExecutorSelection.Builder && req.ExecutorSelection.Builder != ""
 		if err := app.configureBuilder(ctx, &req, runtimeCfg, def, flags, selected, assembly, profile); err != nil {
 			return app.cliFailure(req, executorErrorCode(err, "invalid_request"), err, stderr)
 		}
 		if reg, ok := app.registry.Lookup(req.ExecutorSelection.Builder); ok {
-			if err := app.checkTaskAuditAdmission(ctx, req.TaskID, reg, req.BuilderConfig, req.BuilderAuth, false, assembly, selected, mcpTransports); err != nil {
+			if err := checkWrites(reg, req); err != nil {
+				return app.cliFailure(req, "write_isolation_required", err, stderr)
+			}
+			if err := app.checkTaskAuditAdmission(ctx, req.TaskID, reg, req.BuilderConfig, req.BuilderAuth, req.VerifierConfig.VerifyRepairSessionAction == workflow.SessionActionContinue, assembly, selected, mcpTransports); err != nil {
 				return app.cliFailure(req, executorErrorCode(err, "capability_admission_denied"), err, stderr)
 			}
 		}
@@ -453,6 +457,9 @@ func (app application) runWorkflow(ctx context.Context, flags *flag.FlagSet, arg
 	}
 	defer lock.Close()
 	if runDir, dirErr := store.RunDir(req.RunID); dirErr == nil {
+		if err := verifier.PinInputs(runDir, req.VerifierConfig.Commands); err != nil {
+			return app.cliFailure(req, "verification_inputs", err, stderr)
+		}
 		guard, budgetErr := resolveCommandDispatchBudget(flags, filepath.Join(runDir, "dispatch-budget.json"), "run:"+req.RunID, true)
 		if budgetErr != nil {
 			return app.cliFailure(req, "invalid_arguments", budgetErr, stderr)
@@ -614,7 +621,14 @@ func (app application) resumeWorkflow(ctx context.Context, flags *flag.FlagSet, 
 		return failure("invalid_resume", err)
 	}
 	if req.RoleModes.Verifier == workflow.RoleModeCommand && payload.PlanOutput != nil {
-		_, _, err := verifier.MergeCommands(req.VerifierConfig.Commands, payload.PlanOutput.Plan.VerificationCommands)
+		dir, err := store.RunDir(req.RunID)
+		if err != nil {
+			return failure("invalid_run_state", err)
+		}
+		if err = verifier.PinInputs(dir, payload.PlanOutput.Plan.VerificationCommands); err != nil {
+			return failure("verification_inputs", err)
+		}
+		_, _, err = verifier.MergeCommands(req.VerifierConfig.Commands, payload.PlanOutput.Plan.VerificationCommands)
 		if err != nil && !errors.Is(err, verifier.ErrMissingCommands) {
 			return failure("invalid_resume", err)
 		}
@@ -910,7 +924,7 @@ func commitResult(ctx context.Context, store *storage.Store, meta storage.RunMet
 
 func (app application) executorBuilder(req workflow.RunRequest, ex executor.Executor, store *storage.Store, resumeOverride bool) workflow.Builder {
 	return &roleadapter.BuilderExecutorAdapter{
-		Permissions: req.BuilderPolicy.Permissions, VerifierMode: req.RoleModes.Verifier, ReviewerMode: req.RoleModes.Reviewer,
+		RoleVersion: req.BuilderPolicy.RoleVersion, Permissions: req.BuilderPolicy.Permissions, VerifierMode: req.RoleModes.Verifier, ReviewerMode: req.RoleModes.Reviewer,
 		Executor: ex, Workspace: req.Workspace, SessionAction: req.BuilderPolicy.SessionAction, Resources: req.BuilderResources,
 		Policy: executionPolicy(req.BuilderPolicy), Simulated: !app.realBuilder(req),
 		VerifyRepairSessionAction: req.VerifierConfig.VerifyRepairSessionAction,

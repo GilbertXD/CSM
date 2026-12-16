@@ -192,3 +192,13 @@ test("candidate retention projects pending vs confirmed states, distinguishes co
   assert.equal(beConfirmed.verifiedCommit,joined);
   assert.deepEqual(beConfirmed.retentions[0].reports,["verify-003"]);
 });
+
+test("revision dispatches and failed candidates remain distinct from explicit repairs", async () => {
+  const {planDetail}=await import("./plan.mjs");
+  const p=planDetail({plan:{tasks:[{id:"a",role:"builder"},{id:"b",role:"builder"}]},attempts:[{mode:"replan"},{mode:"verify_repair"}],
+    schedule_history:[{a:{disposition:"direct_reuse",reused:true},b:{started_at:"2026-01-01T00:00:00Z"}}],
+    nodes:{a:{disposition:"direct_reuse",reused:true,started_at:"2026-01-01T01:00:00Z"}},
+    retentions:[{disposition:"confirmed"},{disposition:"repairing",reason:"verify_failed_unique_owner"}]});
+  assert.equal(p.reworks,1);
+  assert.deepEqual(p.stats,{replanDispatches:1,directReuse:1,confirmed:1,failed:1});
+});

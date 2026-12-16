@@ -355,10 +355,7 @@ func (app application) checkTaskAuditAdmission(
 		return nil
 	}
 	report := app.evaluateStaticAudit(ctx, reg, rawConfig, authSel, nil, "")
-	if report.Completeness.AuditStatus == "pending_audit" {
-		// No audit record saved yet; legacy manifest capability validation still runs.
-		return nil
-	}
+
 	hasInst := input.Instructions != "" || (base != nil && base.Definition().Resources.PromptEnabled)
 	hasRules := input.RulesDir != ""
 	hasSkills := input.SkillsDir != "" || (base != nil && base.Definition().Resources.SkillsEnabled)
@@ -368,6 +365,9 @@ func (app application) checkTaskAuditAdmission(
 	}, mcpTransports)
 	if len(req.Needs) == 0 {
 		return nil
+	}
+	if report.Completeness.AuditStatus != "audited" {
+		return resourceAssemblyError{code: "capability_admission_denied", msg: "task " + taskID + " needs verified capabilities, audit is " + report.Completeness.AuditStatus}
 	}
 	// Collect alternative executors for helpful non-downgrading error output.
 	var alts []audit.ExecutorAlternative

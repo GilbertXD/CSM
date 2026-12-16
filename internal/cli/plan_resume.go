@@ -14,6 +14,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
 )
@@ -281,6 +282,11 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 			return err
 		}
 	}
+	if flagWasSet(f, "verify-spec") {
+		if err = verifier.PinInputs(r.dir, cfg.Commands); err != nil {
+			return err
+		}
+	}
 	graph, err := p.Compile(cfg.Commands)
 	if err != nil {
 		return err
@@ -319,6 +325,7 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 	}
 	s.Origins = map[string]builderOrigin{}
 	s.FailedRetentions = map[string]bool{}
+	s.ConfigHistory = append(s.ConfigHistory, s.Config.Clone())
 	s.History = append(s.History, s.Plan)
 	s.Revision++
 	s.Plan, s.Config, r.graph = p, cfg, graph

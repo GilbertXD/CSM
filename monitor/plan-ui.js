@@ -179,6 +179,10 @@ export function renderPlan(data) {
     .map(([unit,c])=>unit+" "+(c.estimated_total ?? (c.known_subtotal+"+"))).join(" / ");
   $("usage").textContent=[p.attempts.length+" 次派发","模型回合 "+metric(p.turns),"供应商请求 "+metric(p.requests),
     p.withRetries?"含重试请求 "+metric(p.withRetries):"","估算费用 "+(cost||"未计价")].filter(Boolean).join("  ·  ");
+  if (p.stats) {
+    const s=p.stats;
+    $("usage").append(el("small",`重规划派发 ${s.replanDispatches} · Builder 直接复用 ${s.directReuse} · 候选复验通过 ${s.confirmed} / 失败 ${s.failed}`));
+  }
   if ([p.turns,p.requests,p.withRetries].some(m=>m?.partial)||data.partial||cost.includes("+")) {
     $("usage").append(el("small","＋ 表示仅统计已知部分，— 表示未报告"));
   }

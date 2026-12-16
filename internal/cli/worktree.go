@@ -478,6 +478,9 @@ func (m *worktreeCodeManager) verifyDelivery(state workflow.State, config workfl
 	if err != nil {
 		return &worktreeVerificationError{code: "verification_integrity_error", err: err}
 	}
+	if err := verifier.CheckInputs(report.Commands); err != nil {
+		return &worktreeVerificationError{code: "verification_integrity_error", err: err}
+	}
 	if err := verifier.ValidateReportInvariants(report); err != nil {
 		return &worktreeVerificationError{code: "verification_integrity_error", err: err}
 	}

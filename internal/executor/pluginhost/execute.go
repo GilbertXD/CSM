@@ -173,6 +173,16 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		defer p.write.Close()
 	}
 	scope := e.record.executionScope(req)
+	// AF_UNIX paths are limited to 104 bytes on Darwin. Never grant shared /tmp.
+	var runtimeDir string
+	if scope != nil {
+		runtimeDir, err = os.MkdirTemp("/tmp", "csm-")
+		if err != nil {
+			return result, executionFailure(executor.FailureEnvError, "cannot allocate private runtime directory")
+		}
+		defer os.RemoveAll(runtimeDir)
+		scope.writes = append(scope.writes, runtimeDir)
+	}
 	cmd, err := e.executionProtection().command(e.record.EntryPath, scope)
 	if err != nil {
 		return result, executionFailure(executor.FailureEnvError, "cannot enforce host isolation: "+err.Error())
@@ -197,7 +207,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	cmd.Dir = filepath.Dir(e.record.EntryPath)
 	cmd.Env = append(minimalEnv(e.opts.VerificationHome), cepp.ExecLockEnv+"="+strconv.Itoa(cepp.ExecLockFD))
 	if scope != nil {
-		cmd.Env = append(cmd.Env, "TMPDIR="+dir)
+		cmd.Env = append(cmd.Env, "TMPDIR="+dir, "XDG_RUNTIME_DIR="+runtimeDir)
 		result.Observed.SecurityBoundary.SandboxMode = e.record.Manifest.SecurityDefaults.SandboxMode
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write

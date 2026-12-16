@@ -49,6 +49,9 @@ type ResourceRef struct {
 }
 
 type PlanTask struct {
+	SelfCheck               string             `json:"self_check,omitempty"`
+	Completion              string             `json:"completion,omitempty"`
+	Interfaces              string             `json:"interfaces,omitempty"`
 	Permissions             permission.Profile `json:"permissions,omitempty"`
 	ID                      string             `json:"id"`
 	Role                    string             `json:"role,omitempty"`
@@ -289,7 +292,7 @@ func (g *TaskGraph) validateTask(t PlanTask, used map[string]bool) error {
 	if err := t.Permissions.Validate(); err != nil {
 		return err
 	}
-	if t.Role != "builder" && (t.Permissions != nil || t.Instance != "" || t.Model != "" || t.Effort != "" || t.Workspace != "" || len(t.Inputs)+len(t.Outputs)+len(t.Skills)+len(t.ResourceRefs) > 0 || t.RevalidateWith != nil || t.SkillsDir != "" || t.RulesDir != "" || t.MCPFile != "" || t.Instructions != "" || t.RequireResume || t.RequireNativeSandbox || t.RequireNetworkIsolation) {
+	if t.Role != "builder" && (t.SelfCheck != "" || t.Completion != "" || t.Interfaces != "" || t.Permissions != nil || t.Instance != "" || t.Model != "" || t.Effort != "" || t.Workspace != "" || len(t.Inputs)+len(t.Outputs)+len(t.Skills)+len(t.ResourceRefs) > 0 || t.RevalidateWith != nil || t.SkillsDir != "" || t.RulesDir != "" || t.MCPFile != "" || t.Instructions != "" || t.RequireResume || t.RequireNativeSandbox || t.RequireNetworkIsolation) {
 		return errors.New("only builders accept execution settings")
 	}
 	if t.Role != "reviewer" && t.Role != "builder" && t.Executor != "" || t.Role != "verifier" && len(t.Checks) != 0 {

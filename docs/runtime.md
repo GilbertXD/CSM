@@ -16,7 +16,27 @@ Plan v1、v2 都按真实依赖边运行。前驱发布检查点和交接结果�
 
 多任务 Builder 成功交回后，Core 在建立检查点前将未跟踪且未被 Git 忽略的 `__pycache__/*.pyc` 普通文件移到该工作树旁的私有 `python-cache-*` 目录，并记录数量。已跟踪文件、逐文件声明的产物照常检查。此处理不修改历史检查点。
 
-## Permission Profile
+## 执行环境和协作契约
+
+新计划默认使用独立 Worktree。真实插件的普通任务需要工作区外写入限制。当前已验证的实施路径是 macOS Host Sandbox。它保护原项目、其他任务和 Git 共享元数据，允许当前任务目录、私有会话与步骤目录、私有短路径运行目录和 /dev/null。网络默认开启，审批沿用已验收的非交互预设。允许读取和联网意味着不保证数据保密。仅有配置隔离的执行器需要用户明确授权本 Run 的 `--allow-weak-isolation NAME`，计划不能自行授予或覆盖全局限制。单任务 direct 模式把指定目录作为工作区，请勿把需保护的原仓库作为 direct 的可写目录。
+
+`csm executors list --brief` 的 supported 给出当前选择下的静态能力摘要。Core 对显式要求的续接和托管资源进行逐项准入，按需查询详细验收。旧版 Permission 入口保留为兼容层。无显式 proxy 块时，采用启动环境中通过无凭证格式校验的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY 及小写形式。旧 Run 保留固定的传输配置。不要复制整份个人配置。
+
+Role v1 固定 Planner、Builder、Verifier、Reviewer 的职责。计划固定文本和版本，Builder 首次、修复和续接都收到职责、任务和运行事实。任务只需要描述具体工作，可选字符串 `interfaces`、`self_check`、`completion` 补充交接与结束条件。未提供 workspace 的 Builder 使用 worktree。资源由 Adapter 装配，执行器自主选用。
+
+## Run 级验收
+
+Core 将绝对路径脚本（py、js、mjs、cjs、ts、rb、pl、sh、bash、php、lua、ps1）和 `input_args` 指定的绝对文件参数固定到 Run 下的 acceptance 目录，按 SHA-256 区分内容。每个输入为不超过 32 MiB 的普通文件，不允许符号链接。例子如下。
+
+```json
+{"id":"flow","kind":"custom","argv":["python3","-B","/path/check.py","/path/case.json"],"input_args":[3]}
+```
+
+原文件变动不会影响已创建的快照。修订时重新传入 --verify-spec 才会采纳新内容。检查依赖的其他模块、相对路径文件、解释器、服务及环境不会递归归档。依赖相邻文件的脚本应置于 Git 内并用仓库相对路径运行。macOS 的 Git 绑定验证只允许写私有 HOME 和 TMPDIR，验证输出应写标准输出。快照缺失或内容不符会阻止确认。历史记录没有的输入无法追溯补齐。
+
+Monitor 区分显式返工、计划修订、重规划派发、Builder 直接复用（不计纯批准遍历）以及候选复验通过和失败。重规划派发可能是新工作，不推测业务意图。
+
+## Permission Profile（兼容入口）
 
 使用现有用户配置中的顶层 `permissions` 作为授权上限。以下片段限定 CSM 可以装配的 MCP 服务，其他项继承原运行环境。修改上限必须得到用户明确授权。配置文件、CLI 参数、宿主验证命令和插件属于可信输入，宿主必须使用用户指定的配置。
 

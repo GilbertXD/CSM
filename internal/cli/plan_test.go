@@ -572,14 +572,7 @@ func TestPlanCheckProcess(t *testing.T) {
 	}
 	module := os.Getenv("CSM_FIXTURE_MODULE")
 	head := worktreeFixtureGit(t, ".", "rev-parse", "HEAD")
-	log, err := os.OpenFile(trace, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log.Close()
-	if _, err := fmt.Fprintln(log, module, head); err != nil {
-		t.Fatal(err)
-	}
+	fmt.Println("TRACE", module, head)
 	if data, err := os.ReadFile(module + ".txt"); err != nil || string(data) != "ready" {
 		t.Fatalf("%s is not ready", module)
 	}
@@ -626,9 +619,19 @@ func TestTaskPlanThreeModuleTrace(t *testing.T) {
 	plan, _ := json.Marshal(f.p)
 	spec, _ := json.Marshal(commands)
 	v := f.call(10, "run", "--plan", writeResponseFile(t, string(plan)), "--verify-spec", writeResponseFile(t, string(spec)), "--workspace", f.repo, "--run-id", "three")
-	data, err := os.ReadFile(trace)
-	if err != nil {
-		t.Fatal(err)
+	var data []byte
+	for _, c := range v.Checks {
+		if c.Report != nil {
+			log, err := os.ReadFile(filepath.Join(os.Getenv("CSM_STATE_DIR"), v.ID, "artifacts", c.Report.VerifyID, "check-001-stdout.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(string(log), "\n") {
+				if strings.HasPrefix(line, "TRACE ") {
+					data = append(data, strings.TrimPrefix(line, "TRACE ")+"\n"...)
+				}
+			}
+		}
 	}
 	var want []string
 	for _, c := range v.Checks {
@@ -751,7 +754,7 @@ func TestTaskPermissionsAndContext(t *testing.T) {
 		t.Fatal(snapshot)
 	}
 	for _, call := range f.probe.calls {
-		for _, want := range []string{call.Workspace, "managed_mcp=deny", "local_listen=", "browser=", "Verifier (command)", "Reviewer (external)", "Report blocked operation"} {
+		for _, want := range []string{call.Workspace, "Role Contract", "Task Contract", "Execution Context", "Verifier (command)", "Reviewer (external)", "Report blocked operation"} {
 			if !strings.Contains(call.Prompt, want) {
 				t.Fatalf("missing %q in %s", want, call.Prompt)
 			}
@@ -762,7 +765,7 @@ func TestTaskPermissionsAndContext(t *testing.T) {
 	}
 	f.call(0, "instances", "update", "dev", "--instances-dir", f.instances, "--permissions", `{"shell":{"allow":false}}`)
 	v = f.resume(10, v, "revise", "--target", "api", "--feedback", "include revision")
-	if !strings.Contains(f.probe.calls[2].Prompt, "shell=allow") || !v.Nodes["client"].Reused {
+	if !*(*v.Bindings["api"].Resolution.Permissions)["shell"].Allow || !v.Nodes["client"].Reused {
 		t.Fatal("lost pinned policy or reuse")
 	}
 }

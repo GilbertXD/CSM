@@ -49,6 +49,7 @@ type builderReport struct {
 type StepAllocator func(executorName string, mode workflow.ExecutionMode, action workflow.SessionAction, targetEnvID string) (workflow.StepAllocation, error)
 
 type BuilderExecutorAdapter struct {
+	RoleVersion               int
 	Permissions               *permission.Snapshot
 	VerifierMode              workflow.RoleMode
 	ReviewerMode              workflow.RoleMode
@@ -180,7 +181,7 @@ func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderI
 	}
 
 	result, err := a.Executor.Execute(ctx, executor.ExecuteRequest{
-		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in) + a.executionContext(),
+		StepID: step.StepID, Workspace: a.Workspace, Prompt: builderPrompt(in, a.RoleVersion) + a.executionContext(),
 		Dirs: dirs, Policy: a.Policy, Session: session, Resources: managed, SystemInstruction: instruction,
 		OutputSchema: json.RawMessage(builderOutputSchema), RequireOutputSchema: caps.OutputSchema,
 	})
@@ -415,7 +416,10 @@ func validateObservedArtifacts(dir string, before os.FileInfo, artifacts executo
 	return nil
 }
 
-func builderPrompt(in workflow.BuilderInput) string {
+func builderPrompt(in workflow.BuilderInput, version int) string {
+	if version == 0 {
+		version = workflow.RoleVersion
+	}
 	var purpose string
 	switch in.ExecutionMode {
 	case workflow.ExecutionModeVerifyRework:
@@ -429,6 +433,7 @@ func builderPrompt(in workflow.BuilderInput) string {
 	}
 	plan, _ := json.MarshalIndent(in.Plan, "", "  ")
 	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "Role Contract · Builder v%d\n%s\n\nTask Contract\n", version, workflow.RoleContracts(version)["builder"])
 	fmt.Fprintf(&prompt, "%s\n\nTask ID: %s\nRequirement: %s\nExecution mode: %s\n\nPlan:\n%s\n", purpose, in.TaskID, in.Requirement, in.ExecutionMode, plan)
 	if in.Feedback != "" {
 		fmt.Fprintf(&prompt, "\nFeedback:\n%s\n", in.Feedback)
@@ -518,37 +523,21 @@ func errorCode(err error, fallback string) string {
 // Rebuilt from the pinned policy and this attempt's actual checkout, including
 // continued sessions. Never include auth selectors, proxy URLs or MCP argv.
 func (a *BuilderExecutorAdapter) executionContext() string {
-	if a.Permissions == nil {
-		return ""
-	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n\nCSM execution environment\nWorkspace %q. Sandbox %q, approval %q. Follow task ownership and effective permissions. Leave temporary files and build caches out of the deliverables.\n", a.Workspace, a.Policy.SandboxMode, a.Policy.ApprovalMode)
-	if a.Permissions.Denied("local_listen") {
-		b.WriteString("Do not start a preview server or bind a port. Leave HTTP and browser validation to the host.\n")
-	}
-	if (*a.Permissions)["internet"].Basis == "direct_denied_proxy_shared" {
-		b.WriteString("Direct network blocked. Shared model proxy ports are not permission to use a proxy for tools.\n")
-	}
-	b.WriteString("Permission / guarantee (default means no explicit grant; Unsupported means no trusted control, not tool availability):\n")
-	for _, k := range slices.Sorted(maps.Keys(*a.Permissions)) {
-		d := (*a.Permissions)[k]
-		allowed := "default"
-		if d.Allow != nil {
-			if *d.Allow {
-				allowed = "allow"
-			} else {
-				allowed = "deny"
+	fmt.Fprintf(&b, "\n\nExecution Context\nWorkspace %q. Model %q, effort %q. Tool network enabled=%t. Leave temporary files and caches out of deliverables.\n", a.Workspace, a.Policy.Model, a.Policy.Effort, a.Policy.NetworkAccess)
+	if a.Permissions != nil {
+		d := (*a.Permissions)["outside_write"]
+		if d.Enforcement == "Enforced" && a.Permissions.Denied("outside_write") {
+			b.WriteString("Writes confined to the workspace and private runtime directories.\n")
+		} else {
+			b.WriteString("Workspace write isolation is not guaranteed. Stay inside the assigned workspace.\n")
+		}
+		for _, k := range slices.Sorted(maps.Keys(*a.Permissions)) {
+			d := (*a.Permissions)[k]
+			if d.Allow != nil && !*d.Allow && (d.Source == "task" || d.Source == "instance" || d.Source == "global") {
+				fmt.Fprintf(&b, "%s=deny\n", k)
 			}
 		}
-		fmt.Fprintf(&b, "%s=%s", k, allowed)
-		if len(d.Scope) > 0 {
-			fmt.Fprintf(&b, " %q", d.Scope)
-		}
-		fmt.Fprintf(&b, " [%s", d.Enforcement)
-		if d.Basis != "no_trusted_control" {
-			fmt.Fprintf(&b, " %s", d.Basis)
-		}
-		b.WriteString("]\n")
 	}
 	var skills []string
 	for path := range a.Resources.SkillDigests {
@@ -561,7 +550,7 @@ func (a *BuilderExecutorAdapter) executionContext() string {
 	if a.Resources.MCPEnabled {
 		servers = a.Resources.MCPServerNames
 	}
-	fmt.Fprintf(&b, "Managed skills %q, MCP grants %q, rules %q, system instructions supplied=%t. Native tools depend on the adapter. Model transport and required authentication do not authorize tool networking or credential access.\n", skills, servers, slices.Sorted(maps.Keys(a.Resources.RuleDigests)), a.Resources.InstructionsDigest != "")
+	fmt.Fprintf(&b, "Managed skills %q, MCP grants %q, rules %q, system instructions supplied=%t. Use these resources as needed.\n", skills, servers, slices.Sorted(maps.Keys(a.Resources.RuleDigests)), a.Resources.InstructionsDigest != "")
 	fmt.Fprintf(&b, "Builder: implement and report permitted checks. Verifier (%s) and Reviewer (%s): only command checks and external review count as independent evidence. Host handles remaining acceptance including restricted browser or service checks. Do not retry or bypass denied operations. Report blocked operation, required scope and remaining validation to the host.", a.VerifierMode, a.ReviewerMode)
 	return b.String()
 }

@@ -283,6 +283,9 @@ func applyExecutorPolicyFlags(flags *flag.FlagSet, policy instance.Policy, prefi
 			*field.target = flagValue[bool](flags, field.name)
 		}
 	}
+	if flagWasSet(flags, prefix+"network-access") {
+		policy.NetworkExplicit = true
+	}
 	idleFlag := prefix + "idle-timeout"
 	if flagWasSet(flags, idleFlag) {
 		idleTimeout := flagValue[time.Duration](flags, idleFlag)
@@ -336,6 +339,11 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 	if err := app.resolved.merge(reg, globals, def.Policy, flags, "builder-"); err != nil {
 		return err
 	}
+	for _, name := range []string{"internet", "lan", "local_service", "local_listen"} {
+		if d := task[name]; d.Allow != nil && !*d.Allow {
+			app.resolved.Policy.NetworkAccess = false
+		}
+	}
 	auth := authFlagsSelection(flags, def.Auth)
 	if def.Name != "" {
 		home, err := os.UserHomeDir()
@@ -384,6 +392,7 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		return err
 	}
 	req.BuilderConfig, req.BuilderAuth, req.BuilderPolicy = check.Config, check.Auth, workflowPolicy(app.resolved.Policy)
+	req.BuilderPolicy.RoleVersion = workflow.RoleVersion
 	req.BuilderPolicy.Permissions = app.resolved.Permissions
 	req.ExecutorSelection.BuilderInstance = app.resolved.instanceName
 	req.BuilderCLIVersion = version

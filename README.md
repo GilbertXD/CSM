@@ -14,7 +14,7 @@ For a complete two-Builder Plan v2 example, see the [CSM skill](skills/csm/SKILL
 
 See the [offline walkthrough](docs/orchestration.md), [development plan](docs/orchestration-plan.md) and [acceptance record](docs/orchestration-report.md).
 
-Task plans dispatch on dependency readiness. Inspect `nodes`, `schedule_history` and `bindings.<id>.resolution.effective_permissions` in Core status. See the [runtime guide and forum regression](docs/runtime.md) for permission profiles, enforcement limits and timing comparisons.
+Read the [execution and evidence contract](docs/runtime.md) for the write boundary, optional task fields, and frozen verifier inputs. Task plans dispatch on dependency readiness. Inspect `nodes`, `schedule_history` and `bindings.<id>.resolution.effective_permissions` in Core status. See the [runtime guide and forum regression](docs/runtime.md) for permission profiles, enforcement limits and timing comparisons.
 
 ## Use an installed executor
 
@@ -154,7 +154,7 @@ csm executors check fake --workspace "$PWD"
 
 Use `csm config show` to see the resolved paths, sources, and non-sensitive settings. Use `csm config validate --config <file>` to check the JSON and supported settings. Configuration errors identify the selected file and unknown keys. Discover config keys with `csm help --json`.
 
-For hosts that need a proxy for CLI-to-model API transport, add a top-level `proxy` object to `~/.csm/config.json`. All four fields are optional and appear in config show and validate when set.
+The launch environment supplies credential-free proxy settings by default. For a legacy override, add a top-level `proxy` object to `~/.csm/config.json`. All four fields are optional and appear in config show and validate when set.
 
 ```json
 {
@@ -167,7 +167,7 @@ For hosts that need a proxy for CLI-to-model API transport, add a top-level `pro
 }
 ```
 
-Use credential-free `http`, `https`, `socks5`, or `socks5h` URLs and comma-separated bypass entries without whitespace. CSM forwards the configured uppercase and lowercase proxy variables for `csm run`, `csm executors verify --mode live`, and `csm executors check --live-auth`. The proxy settings apply to model transport. Tool network isolation follows the execution policy.
+Use credential-free `http`, `https`, `socks5`, or `socks5h` URLs and comma-separated bypass entries without whitespace. CSM forwards the configured uppercase and lowercase proxy variables for `csm run`, `csm executors verify --mode live`, and `csm executors check --live-auth`. Network access defaults to open for new real plugin tasks unless restricted. Tools can share this transport.
 
 ## Verify an executor environment
 
@@ -302,7 +302,7 @@ The Verifier executes argv directly and rejects shell entrypoints and shell meta
 
 Command failure, timeout, disallowed skip, or zero tests can trigger Verification Repair. Each repair starts a new Builder session by default. `--verify-repair-session-action continue` requires a saved session and executor resume capability. Review Repair defaults to a new session and honors an explicit Builder session override on the triggering `resume` only.
 
-Private reports are SHA-256 checked and bind the attempt to its plan version, command set, and, in worktree mode, to its checkpoint and commit. A detected verification mutation fails with `verification_worktree_mutated` and preserves the checkout and report without using a repair attempt. Pre/post checks cannot continuously observe immutability. Ignored files, temporary changes, external paths, and processes that escape their process group may go unobserved. Structured argv, private `HOME` and `TMPDIR`, and credential filtering provide process hygiene without OS sandboxing or network isolation. Tests can access host files and the network.
+Private reports are SHA-256 checked and bind the attempt to its plan version, command set, and, in worktree mode, to its checkpoint and commit. A detected verification mutation fails with `verification_worktree_mutated` and preserves the checkout and report without using a repair attempt. Pre/post checks cannot continuously observe immutability. Ignored files, temporary changes, external paths, and processes that escape their process group may go unobserved. On macOS, Git-bound verification limits file writes to private HOME and TMPDIR. Direct mode and other platforms retain process hygiene only. Tests can access host files and the network.
 
 Worktree delivery reloads the saved passing report and checks the plan, locked commands, checkpoint, and final commit. Direct mode runs the same commands and reports `git_commit_bound: false` and `verified_commit: ""`. Direct mode has no Git commit binding or final delivery gate. Use `status` or `runs inspect` for the verifier configuration and latest report reference, and `runs verification` for report history.
 

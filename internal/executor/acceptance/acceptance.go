@@ -583,7 +583,9 @@ func (v *verifier) request(label string) (executor.ExecuteRequest, error) {
 		Session: executor.SessionRef{Action: executor.SessionActionNew, EnvID: "env-001"},
 		Prompt:  "Complete a short verification turn.",
 	}
-	req.Policy.NetworkAccess = false
+	if req.Policy.RequireNetworkIsolation {
+		req.Policy.NetworkAccess = false
+	}
 	if err := os.Mkdir(root, 0o700); err != nil {
 		return req, err
 	}

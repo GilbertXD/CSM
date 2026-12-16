@@ -202,6 +202,9 @@ func (r *planRun) commandDigestByID(id string) (string, bool, error) {
 }
 
 func (r *planRun) reportsCoverChecks(ctx context.Context, reports []workflow.VerificationReportRef, checkIDs []string, commit string) (bool, error) {
+	if err := verifier.CheckInputs(r.state.Config.Commands); err != nil {
+		return false, err
+	}
 	for _, cid := range checkIDs {
 		digest, found, err := r.commandDigestByID(cid)
 		if err != nil || !found {

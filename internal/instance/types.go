@@ -57,6 +57,7 @@ type Policy struct {
 	SandboxMode             string                 `json:"sandbox_mode,omitempty"`
 	RequireNativeSandbox    bool                   `json:"require_native_sandbox"`
 	RequireNetworkIsolation bool                   `json:"require_network_isolation"`
+	NetworkExplicit         bool                   `json:"network_explicit,omitempty"`
 	NetworkAccess           bool                   `json:"network_access"`
 	ApprovalMode            string                 `json:"approval_mode,omitempty"`
 	IdleTimeoutMs           int64                  `json:"idle_timeout_ms,omitempty"`

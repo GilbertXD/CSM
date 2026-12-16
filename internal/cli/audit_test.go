@@ -87,40 +87,7 @@ func TestExecutorsAuditReadOnlyAndBriefSummary(t *testing.T) {
 	}
 
 	// 3. Save complete audit evidence bound to exact verification binding, then re-audit.
-	var completeCaps []audit.CapabilityRecord
-	for _, item := range audit.DefaultCatalog() {
-		declared, hasBit := audit.AdapterDeclares(reg, item.ID)
-		if hasBit && !declared {
-			completeCaps = append(completeCaps, audit.CapabilityRecord{
-				Capability:    item.ID,
-				Status:        audit.StatusUnsupported,
-				NativeSupport: audit.NativeUnsupported,
-				NativeEvidence: []audit.EvidenceRef{{
-					TargetVersion: cli.Normalized, Source: "cli_help", Detail: "not supported natively",
-				}},
-			})
-			continue
-		}
-		completeCaps = append(completeCaps, audit.CapabilityRecord{
-			Capability:      item.ID,
-			Status:          audit.StatusVerified,
-			NativeSupport:   audit.NativeSupported,
-			AdapterDeclared: true,
-			PositiveTested:  true,
-			NegativeTested:  true,
-			LiveVerified:    true,
-			HostObserved:    []registry.EvidenceItem{{Name: "probe", Detail: "verified"}},
-			VerifiedAt:      time.Now().UTC(),
-		})
-	}
-	ab := pluginhost.NewAuditBinding(vb, "", installed.Manifest.EffectiveSandboxOwner())
-	if err := store.SaveAudit(t.Context(), reg.Name, pluginhost.AuditRecord{
-		AuditBinding: ab,
-		Capabilities: completeCaps,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	bindFixtureAudit(t, pluginsDir, reg.Name)
 	var fullAudit audit.Report
 	runProcessDiscovery(t, binary, 0, &fullAudit, "executors", "audit", reg.Name, "--auth-mode", string(auth.Mode))
 	if !fullAudit.Completeness.BasicUsable || !fullAudit.Completeness.OK || fullAudit.Completeness.Status != audit.CompletenessComplete {
@@ -147,4 +114,60 @@ func TestExecutorsAuditReadOnlyAndBriefSummary(t *testing.T) {
 	if candAudit.Completeness.OK {
 		t.Fatalf("candidate evidence with missing capabilities must not pass completeness: %+v", candAudit.Completeness)
 	}
+}
+
+func bindFixtureAudit(t *testing.T, dir, name string) {
+	store, err := pluginhost.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed, err := store.Inspect(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.LoadVerification(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vb := record.VerificationBinding
+	reg := store.Registration(installed)
+	cli := record.CLIVersion
+	var completeCaps []audit.CapabilityRecord
+	for _, item := range audit.DefaultCatalog() {
+		declared, hasBit := audit.AdapterDeclares(reg, item.ID)
+		if hasBit && !declared {
+			completeCaps = append(completeCaps, audit.CapabilityRecord{
+				Capability:    item.ID,
+				Status:        audit.StatusUnsupported,
+				NativeSupport: audit.NativeUnsupported,
+				NativeEvidence: []audit.EvidenceRef{{
+					TargetVersion: cli.Normalized, Source: "cli_help", Detail: "not supported natively",
+				}},
+			})
+			continue
+		}
+		completeCaps = append(completeCaps, audit.CapabilityRecord{
+			Capability:      item.ID,
+			Status:          audit.StatusVerified,
+			NativeSupport:   audit.NativeSupported,
+			AdapterDeclared: true,
+			PositiveTested:  true,
+			NegativeTested:  true,
+			LiveVerified:    true,
+			HostObserved:    []registry.EvidenceItem{{Name: "probe", Detail: "verified"}},
+			VerifiedAt:      time.Now().UTC(),
+		})
+	}
+	digest := ""
+	if pol, err := store.LatestPolicy(t.Context(), name); err == nil && pol.Status == "valid" {
+		digest = pol.SHA256
+	}
+	ab := pluginhost.NewAuditBinding(vb, digest, installed.Manifest.EffectiveSandboxOwner())
+	if err := store.SaveAudit(t.Context(), reg.Name, pluginhost.AuditRecord{
+		AuditBinding: ab,
+		Capabilities: completeCaps,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 }

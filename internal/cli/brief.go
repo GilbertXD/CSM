@@ -28,6 +28,7 @@ type briefAudit struct {
 }
 
 type briefExecutor struct {
+	Supported map[string]bool   `json:"supported"`
 	Name      string            `json:"name"`
 	Simulated bool              `json:"simulated"`
 	Summary   string            `json:"summary"`
@@ -68,6 +69,17 @@ func (app application) listBrief(ctx context.Context, cfg runtimeConfig, stdout,
 		}
 		auditReport := app.evaluateStaticAudit(ctx, reg, rawCfg, registry.AuthSelector{}, nil, "")
 		c := auditReport.Completeness
+		item.Supported = map[string]bool{}
+		for _, cap := range auditReport.Capabilities.Entries {
+			item.Supported[cap.Capability] = c.BasicUsable && c.AuditStatus == "audited" && cap.Status == audit.StatusVerified
+			for _, sub := range cap.Subtypes {
+				item.Supported[cap.Capability+"."+sub.Name] = c.BasicUsable && c.AuditStatus == "audited" && sub.Status == audit.StatusVerified
+			}
+		}
+		item.Supported["write_isolation"] = c.BasicUsable && c.AuditStatus == "audited" && hostWrites(reg)
+		if reg.Plugin != nil && !hostWrites(reg) {
+			item.Limits = append(item.Limits, "user authorization required for weak isolation")
+		}
 		item.Audit = &briefAudit{
 			AuditStatus:        c.AuditStatus,
 			BasicUsable:        c.BasicUsable,

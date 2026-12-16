@@ -124,7 +124,19 @@ export function planDetail(doc) {
     }
   }
   const totals=summary?.run_total;
-  return {tasks, attempts, operations, retentions, revision:number(doc.revision), parallel:number(doc.plan.max_parallel),
+  // Approval walks the graph again without doing any work. Exclude that
+  // pass and system nodes from the Builder reuse count.
+  const builders=tasks.filter(t=>t.role==="builder");
+  const stats={
+    replanDispatches:attempts.filter(a=>a.mode==="replan").length,
+    directReuse:[...(doc.schedule_history ?? []),doc.nodes ?? {}].reduce((n,pass)=>{
+      if (!Object.values(pass).some(t=>t?.started_at && !t.reused)) return n;
+      return n+builders.filter(t=>pass[t.key]?.disposition==="direct_reuse").length;
+    },0),
+    confirmed:retentions.filter(r=>r.disposition==="confirmed").length,
+    failed:retentions.filter(r=>r.disposition==="failed_revalidation" || r.reason.startsWith("verify_failed_")).length
+  };
+  return {tasks, attempts, operations, retentions, stats, revision:number(doc.revision), parallel:number(doc.plan.max_parallel),
     reworks:number(doc.rework_count) ?? attempts.filter(a=>["verify_repair","review_repair"].includes(a.mode)).length,
     turns:metric(totals?.model_turns),
     // Legacy CLI totals combined incompatible units. Never relabel them as requests.

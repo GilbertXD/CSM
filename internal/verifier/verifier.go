@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -73,6 +74,13 @@ func Limitations() []string {
 	}
 }
 
+func reportNotes(bound, sandbox bool) []string {
+	notes := boundaryNotes(bound)
+	if sandbox {
+		notes = append(notes, "macOS restricts writes to private verifier HOME and TMPDIR. Reads and network remain open.")
+	}
+	return notes
+}
 func boundaryNotes(gitBound bool) []string {
 	notes := Limitations()
 	if !gitBound {
@@ -135,11 +143,12 @@ func (r Report) Clone() Report {
 type Runner struct{}
 
 func (Runner) Run(ctx context.Context, req Request) (Report, error) {
+	sandbox := req.GitCommitBound && runtime.GOOS == "darwin"
 	report := Report{
 		VerifyID: req.VerifyID, PlanVersion: req.PlanVersion, CheckpointID: req.CheckpointID,
 		VerifiedCommit: req.VerifiedCommit, GitCommitBound: req.GitCommitBound,
 		CommandSetSHA256: req.CommandSetSHA256, Commands: req.Commands, Results: []CommandResult{},
-		ChangedTestFiles: req.ChangedTestFiles, SecurityBoundary: SecurityBoundary{Notes: boundaryNotes(req.GitCommitBound)},
+		ChangedTestFiles: req.ChangedTestFiles, SecurityBoundary: SecurityBoundary{OSSandboxEnforced: sandbox, Notes: reportNotes(req.GitCommitBound, sandbox)},
 	}
 	report = report.Clone()
 	stop := func(kind FailureKind, err error) (Report, error) {
@@ -151,6 +160,9 @@ func (Runner) Run(ctx context.Context, req Request) (Report, error) {
 	}
 	if len(req.Commands) == 0 {
 		return stop(MissingCommands, ErrMissingCommands)
+	}
+	if err := CheckInputs(req.Commands); err != nil {
+		return stop(IntegrityError, err)
 	}
 	if err := validateCommandSet(req.Commands, req.CommandSetSHA256); err != nil {
 		return stop(IntegrityError, err)
@@ -188,7 +200,7 @@ func (Runner) Run(ctx context.Context, req Request) (Report, error) {
 		if ctx.Err() != nil {
 			return stop(Canceled, ctx.Err())
 		}
-		result, err := runCommand(ctx, workspace, artifact, env, redactor, req.DefaultTimeoutMs, i+1, spec)
+		result, err := runCommand(ctx, workspace, artifact, env, redactor, req.DefaultTimeoutMs, i+1, spec, sandbox)
 		report.Results = append(report.Results, result)
 		if req.CheckIntegrity != nil {
 			if err := req.CheckIntegrity(ctx); err != nil {
@@ -305,7 +317,7 @@ func resolveExecutable(root, dir, path, program string) (string, error) {
 	return "", errors.New("verification executable is unavailable or outside the trusted paths")
 }
 
-func runCommand(ctx context.Context, workspace, artifact string, base map[string]string, redactor executor.Redactor, timeoutMs int64, seq int, spec CommandSpec) (CommandResult, error) {
+func runCommand(ctx context.Context, workspace, artifact string, base map[string]string, redactor executor.Redactor, timeoutMs int64, seq int, spec CommandSpec, sandbox bool) (CommandResult, error) {
 	effective, goTest := InstrumentGoTest(spec.Argv)
 	result := CommandResult{ID: spec.ID, Argv: slices.Clone(spec.Argv), EffectiveArgv: effective, ExitCode: -1}
 	fail := func(kind FailureKind, err error) (CommandResult, error) {
@@ -342,6 +354,21 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 	}
 
 	cmd := exec.Command(path, effective[1:]...)
+	if sandbox {
+		home, e := filepath.EvalSymlinks(base["HOME"])
+		if e != nil {
+			return fail(EnvError, e)
+		}
+		tmp, e := filepath.EvalSymlinks(base["TMPDIR"])
+		if e != nil {
+			return fail(EnvError, e)
+		}
+		profile := `(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null")(subpath (param "HOME"))(subpath (param "TMP")))`
+		args := []string{"-D", "HOME=" + home, "-D", "TMP=" + tmp, "-p", profile, path}
+		cmd = exec.Command("/usr/bin/sandbox-exec", append(args, effective[1:]...)...)
+		base["GOCACHE"] = filepath.Join(tmp, "go-cache")
+		base["PYTHONDONTWRITEBYTECODE"] = "1"
+	}
 	cmd.Dir = dir
 	for name, value := range base {
 		if _, overridden := spec.Env[name]; !overridden {
@@ -629,8 +656,8 @@ func (r Report) Repairable() bool {
 
 func ValidateReportInvariants(r Report) error {
 	if !verifyIDPattern.MatchString(r.VerifyID) || r.PlanVersion < 1 || len(r.Commands) == 0 ||
-		r.Simulated || r.SecurityBoundary.OSSandboxEnforced || r.SecurityBoundary.NetworkIsolated ||
-		!slices.Equal(r.SecurityBoundary.Notes, boundaryNotes(r.GitCommitBound)) {
+		r.Simulated || (r.SecurityBoundary.OSSandboxEnforced && !r.GitCommitBound) || r.SecurityBoundary.NetworkIsolated ||
+		!slices.Equal(r.SecurityBoundary.Notes, reportNotes(r.GitCommitBound, r.SecurityBoundary.OSSandboxEnforced)) {
 		return errors.New("invalid command verification report identity or security boundary")
 	}
 	if r.GitCommitBound {

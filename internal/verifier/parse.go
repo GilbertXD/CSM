@@ -43,6 +43,8 @@ const (
 var ErrMissingCommands = errors.New("no verification commands configured")
 
 type CommandSpec struct {
+	InputArgs []int             `json:"input_args,omitempty"`
+	Pinned    map[string]string `json:"pinned_inputs,omitempty"`
 	ID        string            `json:"id"`
 	Kind      CommandKind       `json:"kind"`
 	Argv      []string          `json:"argv"`
@@ -56,6 +58,8 @@ type CommandSpec struct {
 func (s CommandSpec) Clone() CommandSpec {
 	s.Argv = slices.Clone(s.Argv)
 	s.Env = maps.Clone(s.Env)
+	s.Pinned = maps.Clone(s.Pinned)
+	s.InputArgs = slices.Clone(s.InputArgs)
 	return s
 }
 

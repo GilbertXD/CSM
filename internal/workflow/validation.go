@@ -239,6 +239,9 @@ func (s ExecutorSelection) Validate() error {
 }
 
 func (p BuilderPolicy) Validate() error {
+	if p.RoleVersion != 0 && RoleContracts(p.RoleVersion) == nil {
+		return errors.New("unsupported role contract version")
+	}
 	if p.IdleTimeoutMs < 0 || p.IdleTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
 		return errors.New("builder idle timeout is out of range")
 	}

@@ -38,6 +38,7 @@ func initGitWorkspaceForBudgetTest(t *testing.T, dir string) {
 }
 
 func runCLIForBudgetTest(t *testing.T, args ...string) (map[string]any, int) {
+	useEmptyCLIConfig(t)
 	t.Helper()
 	var out, errBuf bytes.Buffer
 	code := RunWithRegistry(context.Background(), builtins.NewRegistry(), args, &out, &errBuf)
