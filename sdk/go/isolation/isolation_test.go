@@ -253,6 +253,83 @@ func TestExtractSecretValuesWithOptions(t *testing.T) {
 	}
 }
 
+func TestExtractSecretValuesYAML(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "credentials.yaml")
+	write(t, yamlPath, `---
+version: 1
+provider: generic-cloud
+endpoint: https://api.example.com
+enabled: true
+refs:
+  SERVICE_API_KEY: "sk-live-secret-123456"
+  HTTP_PROXY: "http://127.0.0.1:7897"
+records:
+  account/default:
+    kind: grant
+    payload:
+      version: 1
+      issuer: https://auth.example.com
+      id: device-1234
+      token: 'acct-bearer-token-xyz'
+      refresh_token: "refresh-secret-999"
+  session/browser:
+    kind: grant
+    payload:
+      secret: browser-secret-value
+items:
+  - name: primary
+    api_key: "item-api-key-001"
+pem_private_key: |
+  -----BEGIN PRIVATE KEY-----
+  secret-block-line
+  -----END PRIVATE KEY-----
+`)
+	values, err := isolation.ExtractSecretValues(yamlPath)
+	want := []string{
+		"-----BEGIN PRIVATE KEY-----\nsecret-block-line\n-----END PRIVATE KEY-----",
+		"acct-bearer-token-xyz",
+		"browser-secret-value",
+		"item-api-key-001",
+		"refresh-secret-999",
+		"sk-live-secret-123456",
+	}
+	if err != nil || !slices.Equal(values, want) {
+		t.Fatalf("YAML secrets = %q, %v, want %q", values, err, want)
+	}
+
+	// Explicit path exclusion applies to YAML paths as well.
+	excluded, err := isolation.ExtractSecretValuesWithOptions(yamlPath, isolation.SecretExtractOptions{
+		ExcludeJSONPaths: []string{"records.session/browser.payload.secret", "items.0.api_key"},
+	})
+	if err != nil {
+		t.Fatalf("YAML with exclusions failed: %v", err)
+	}
+	if slices.Contains(excluded, "browser-secret-value") || slices.Contains(excluded, "item-api-key-001") {
+		t.Fatalf("excluded YAML paths were still returned: %q", excluded)
+	}
+	if !slices.Contains(excluded, "acct-bearer-token-xyz") {
+		t.Fatalf("expected non-excluded token to remain: %q", excluded)
+	}
+
+	// Reject malformed or unsafe YAML without leaking file contents.
+	for _, bad := range []string{
+		"token: \"unclosed-hidden-secret\n",
+		"token: 'unclosed-hidden-secret\n",
+		"token: first-hidden-secret\ntoken: dup-hidden-secret\n",
+		"\ttoken: tab-hidden-secret\n",
+		"token: &anchor hidden-secret\n",
+		"token: *alias\n",
+		"token: !!js hidden-secret\n",
+	} {
+		write(t, yamlPath, bad)
+		got, err := isolation.ExtractSecretValues(yamlPath)
+		if err == nil || strings.Contains(err.Error(), "hidden-secret") || len(got) != 0 {
+			t.Fatalf("invalid YAML %q produced values or leaked contents: %q, %v", bad, got, err)
+		}
+	}
+}
+
 func TestValidateSafeProxyEnvValue(t *testing.T) {
 	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
 		for _, value := range []string{"http://proxy:7897", "https://proxy.example/", "socks5://127.0.0.1:1080", "socks5h://[::1]:1080"} {

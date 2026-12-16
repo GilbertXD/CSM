@@ -365,9 +365,10 @@ const (
 	maxSecretValues    = 1024
 )
 
-// ExtractSecretValues collects string values from JSON or assignments in a
-// dotenv file. It never expands substitutions or includes file contents in
-// errors. Bounding the file and the number of values also bounds the redactor.
+// ExtractSecretValues collects string values from JSON, credential-bearing
+// string values from YAML, or assignments in a dotenv file. It never expands
+// substitutions or includes file contents in errors. Bounding the file and the
+// number of values also bounds the redactor.
 func ExtractSecretValues(path string) ([]string, error) {
 	return ExtractSecretValuesWithOptions(path, SecretExtractOptions{})
 }
@@ -406,14 +407,16 @@ func ExtractSecretValuesWithOptions(path string, opts SecretExtractOptions) ([]s
 		}
 		return nil
 	}
-	data = bytes.TrimSpace(data)
-	if len(data) == 0 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return nil, nil
 	}
-	if data[0] == '{' || data[0] == '[' || data[0] == '"' || strings.EqualFold(filepath.Ext(path), ".json") {
-		err = collectJSONStrings(data, opts.ExcludeJSONPaths, add)
+	if trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"' || strings.EqualFold(filepath.Ext(path), ".json") {
+		err = collectJSONStrings(trimmed, opts.ExcludeJSONPaths, add)
+	} else if isYAMLExt(filepath.Ext(path)) {
+		err = collectYAMLSecrets(string(data), opts.ExcludeJSONPaths, add)
 	} else {
-		err = collectDotenvValues(string(data), add)
+		err = collectDotenvValues(string(trimmed), add)
 	}
 	if err != nil {
 		return nil, err
