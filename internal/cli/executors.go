@@ -382,6 +382,10 @@ func (app application) runExecutors(ctx context.Context, action string, flags *f
 			if err := app.persistAuditEvidence(ctx, reg, req, report, evidencePath); err != nil {
 				return commandError(stdout, stderr, "invalid_audit_evidence", err.Error())
 			}
+		} else if mode == registry.VerificationLive && report.Summary.OK && reg.Plugin != nil && app.plugins != nil {
+			if err := app.persistLiveGateAudit(ctx, reg, req, report); err != nil {
+				return commandError(stdout, stderr, "invalid_audit_evidence", err.Error())
+			}
 		}
 		evidence := struct {
 			acceptance.Report

@@ -225,6 +225,22 @@ func (app application) persistAuditEvidence(ctx context.Context, reg registry.Re
 	if err != nil {
 		return err
 	}
+	caps := promoteLiveGateCapabilities(file.Capabilities, reg, report)
+	return app.saveBoundAudit(ctx, reg, req, report, file.CatalogVersion, caps)
+}
+
+func (app application) persistLiveGateAudit(ctx context.Context, reg registry.Registration, req registry.CheckRequest, report acceptance.Report) error {
+	if reg.Plugin == nil || app.plugins == nil {
+		return nil
+	}
+	if report.Mode != registry.VerificationLive || !report.Summary.OK {
+		return nil
+	}
+	caps := deriveLiveGateAuditCapabilities(reg, report)
+	return app.saveBoundAudit(ctx, reg, req, report, audit.CatalogVersion, caps)
+}
+
+func (app application) saveBoundAudit(ctx context.Context, reg registry.Registration, req registry.CheckRequest, report acceptance.Report, catalogVersion string, caps []audit.CapabilityRecord) error {
 	pinned, err := prepareExecutorRun(ctx, reg, req.Config, req.Auth, "", req.Workspace)
 	if err != nil {
 		return err
@@ -242,20 +258,46 @@ func (app application) persistAuditEvidence(ctx context.Context, reg registry.Re
 		sandboxOwner = rec.Manifest.EffectiveSandboxOwner()
 	}
 	ab := pluginhost.NewAuditBinding(vb, policyDigest, sandboxOwner)
-	if file.CatalogVersion != "" {
-		ab.CatalogVersion = file.CatalogVersion
+	if catalogVersion != "" {
+		ab.CatalogVersion = catalogVersion
 	}
-	caps := promoteLiveGateCapabilities(file.Capabilities, reg, report)
 	return app.plugins.SaveAudit(ctx, reg.Name, pluginhost.AuditRecord{
 		AuditBinding: ab,
 		Capabilities: caps,
 	})
 }
 
+func deriveLiveGateAuditCapabilities(reg registry.Registration, report acceptance.Report) []audit.CapabilityRecord {
+	catalog := audit.DefaultCatalog()
+	records := make([]audit.CapabilityRecord, 0, len(catalog))
+	for _, item := range catalog {
+		declared, _ := audit.AdapterDeclares(reg, item.ID)
+		rec := audit.CapabilityRecord{
+			Capability:      item.ID,
+			Mandatory:       item.Mandatory,
+			Status:          audit.StatusUnknown,
+			NativeSupport:   audit.NativeUnknown,
+			AdapterDeclared: declared,
+			Limitations:     []string{"No capability audit evidence recorded."},
+		}
+		if item.ID == audit.CapCoreExecution || item.ID == audit.CapIsolationPermissions {
+			rec.Status = audit.StatusVerified
+			rec.NativeSupport = audit.NativeSupported
+			rec.PositiveTested = true
+			rec.NegativeTested = true
+			rec.LiveVerified = true
+			rec.HostObserved = []registry.EvidenceItem{{Name: "live_acceptance_G1_G8", Detail: "Verified in live acceptance gates."}}
+			rec.Limitations = nil
+		}
+		records = append(records, rec)
+	}
+	return promoteLiveGateCapabilities(records, reg, report)
+}
+
 // promoteLiveGateCapabilities promotes ONLY the capabilities directly proven by
-// passing live acceptance gates G5 (layered system instructions, skills, stdio MCP)
+// passing live acceptance gates G5 (layered system instructions, rules, skills, stdio MCP)
 // and G6 (session resume) when they were previously UNKNOWN awaiting live verification.
-// Unexercised capabilities (e.g. http MCP, model_discovery, managed_rules, paused_limit)
+// Unexercised capabilities (e.g. http MCP, model_discovery, paused_limit)
 // are never forged.
 func promoteLiveGateCapabilities(records []audit.CapabilityRecord, reg registry.Registration, report acceptance.Report) []audit.CapabilityRecord {
 	if report.Mode != registry.VerificationLive || !report.Summary.OK {
@@ -282,15 +324,27 @@ func promoteLiveGateCapabilities(records []audit.CapabilityRecord, reg registry.
 		case audit.CapSystemInstruction:
 			if g5 && reg.Capabilities.SystemInstruction && awaitingLive(r.Status, r.LiveVerified) {
 				r.Status = audit.StatusVerified
+				r.NativeSupport = audit.NativeSupported
 				r.LiveVerified = true
 				r.PositiveTested = true
 				r.NegativeTested = true
 				r.HostObserved = append(r.HostObserved, registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Layered system instruction markers verified in live G5."})
 				r.Limitations = nil
 			}
+		case audit.CapManagedRules:
+			if g5 && reg.Capabilities.ManagedRules && awaitingLive(r.Status, r.LiveVerified) {
+				r.Status = audit.StatusVerified
+				r.NativeSupport = audit.NativeSupported
+				r.LiveVerified = true
+				r.PositiveTested = true
+				r.NegativeTested = true
+				r.HostObserved = append(r.HostObserved, registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Managed rule verify.md marker verified in live G5."})
+				r.Limitations = nil
+			}
 		case audit.CapManagedSkills:
 			if g5 && reg.Capabilities.ManagedSkills && awaitingLive(r.Status, r.LiveVerified) {
 				r.Status = audit.StatusVerified
+				r.NativeSupport = audit.NativeSupported
 				r.LiveVerified = true
 				r.PositiveTested = true
 				r.NegativeTested = true
@@ -300,6 +354,7 @@ func promoteLiveGateCapabilities(records []audit.CapabilityRecord, reg registry.
 		case audit.CapManagedMCP:
 			if g5 && reg.Capabilities.ManagedMCP && awaitingLive(r.Status, r.LiveVerified) {
 				r.Status = audit.StatusVerified
+				r.NativeSupport = audit.NativeSupported
 				r.LiveVerified = true
 				r.PositiveTested = true
 				r.NegativeTested = true
@@ -338,6 +393,7 @@ func promoteLiveGateCapabilities(records []audit.CapabilityRecord, reg registry.
 		case audit.CapSessionResume:
 			if g6 && reg.Capabilities.SessionResume && awaitingLive(r.Status, r.LiveVerified) {
 				r.Status = audit.StatusVerified
+				r.NativeSupport = audit.NativeSupported
 				r.LiveVerified = true
 				r.PositiveTested = true
 				r.NegativeTested = true

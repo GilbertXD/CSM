@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/executor/audit"
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -169,5 +171,60 @@ func bindFixtureAudit(t *testing.T, dir, name string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
 
+func TestDeriveLiveGateAuditCapabilities(t *testing.T) {
+	reg := registry.Registration{
+		Name: "test-live",
+		Capabilities: executor.Capabilities{
+			SystemInstruction: true,
+			ManagedRules:      true,
+			ManagedSkills:     true,
+			ManagedMCP:        true,
+			SessionResume:     true,
+		},
+	}
+	report := acceptance.Report{
+		Mode: registry.VerificationLive,
+		Summary: registry.VerificationSummary{
+			OK: true,
+		},
+		Gates: []registry.GateResult{
+			{ID: "G1", Status: registry.GatePassed},
+			{ID: "G2", Status: registry.GatePassed},
+			{ID: "G3", Status: registry.GatePassed},
+			{ID: "G4", Status: registry.GatePassed},
+			{ID: "G5", Status: registry.GatePassed},
+			{ID: "G6", Status: registry.GatePassed},
+			{ID: "G7", Status: registry.GatePassed},
+			{ID: "G8", Status: registry.GatePassed},
+		},
+	}
+	caps := deriveLiveGateAuditCapabilities(reg, report)
+	byID := make(map[string]audit.CapabilityRecord, len(caps))
+	for _, rec := range caps {
+		byID[rec.Capability] = rec
+	}
+	for _, id := range []string{
+		audit.CapCoreExecution,
+		audit.CapIsolationPermissions,
+		audit.CapSystemInstruction,
+		audit.CapManagedRules,
+		audit.CapManagedSkills,
+		audit.CapSessionResume,
+	} {
+		rec, ok := byID[id]
+		if !ok || rec.Status != audit.StatusVerified || !rec.LiveVerified {
+			t.Fatalf("expected %s to be VERIFIED+LiveVerified, got %+v", id, rec)
+		}
+	}
+	mcpRec := byID[audit.CapManagedMCP]
+	if len(mcpRec.Subtypes) != 2 || mcpRec.Subtypes[0].Name != "stdio" || mcpRec.Subtypes[0].Status != audit.StatusVerified || mcpRec.Subtypes[1].Name != "http" || mcpRec.Subtypes[1].Status != audit.StatusUnknown {
+		t.Fatalf("unexpected managed_mcp subtypes: %+v", mcpRec.Subtypes)
+	}
+	for _, id := range []string{audit.CapModelDiscovery, audit.CapPausedLimit} {
+		if rec := byID[id]; rec.Status != audit.StatusUnknown {
+			t.Fatalf("expected unexercised %s to remain UNKNOWN, got %+v", id, rec)
+		}
+	}
 }
