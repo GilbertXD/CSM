@@ -3,10 +3,11 @@ package workflow
 import (
 	"errors"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/permission"
 	"io/fs"
 	"slices"
 	"strings"
+
+	"github.com/GilbertXD/CSM/internal/permission"
 )
 
 // TaskPlan is deliberately separate from the fixed graph's Planner output.

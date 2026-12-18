@@ -2,12 +2,12 @@ package storage
 
 import (
 	"encoding/json"
-	"github.com/GilbertXD/CSM/internal/executor"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -44,6 +44,9 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 		if err != nil {
 			lock.Close()
 			t.Fatal(err)
+		}
+		if h.Schema != StaticSchema && store.SavePlan(PlanHeader{RunID: h.RunID, Schema: StaticSchema}, struct{}{}) == nil {
+			t.Fatal("overwrote historical run using new header")
 		}
 		lock.Close()
 		if !store.IsPlan(tc.id) {

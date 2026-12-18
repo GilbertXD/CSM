@@ -59,6 +59,13 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 		}
 		return Receipt{}, &Failure{code: code, message: redactor.String(err.Error()), cause: err, diagnostics: diagnostics, category: category}
 	}
+	// A panic in an in-process adapter must return through the same receipt
+	// path as any other failure. Its value may contain private launch data.
+	defer func() {
+		if recover() != nil {
+			output, buildErr = fail("executor_panic", errors.New("executor panicked during dispatch"))
+		}
+	}()
 	if a.Executor == nil || a.AllocateStep == nil {
 		return fail("env_error", errors.New("executor and step allocator are required"))
 	}
@@ -230,6 +237,7 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 	ok = true
 	return Receipt{Observed: summary, Output: body, Simulated: result.Simulated}, nil
 }
+
 func (a Request) observedSession(ref executor.SessionRef, envID string) *workflow.SessionRef {
 	if ref.SessionID == "" {
 		return nil

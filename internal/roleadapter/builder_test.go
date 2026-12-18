@@ -34,6 +34,7 @@ func (s stubExecutor) Preflight(context.Context, executor.PreflightRequest) erro
 	}
 	return nil
 }
+
 func (s stubExecutor) Execute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
 	return s.execute(ctx, req)
 }
@@ -104,7 +105,11 @@ func TestBuilderExecutorAdapterReservesEachStepBeforeExecution(t *testing.T) {
 			if err := json.Unmarshal(intent, &parsed); err != nil {
 				t.Fatal(err)
 			}
-			snapshot, err := store.LoadStatus("run")
+			h, err := store.ReadPlan("run")
+			var snapshot storage.RunSnapshot
+			if err == nil {
+				err = json.Unmarshal(h.State, &snapshot.Metadata)
+			}
 			if err != nil || snapshot.Metadata.LastStepID != req.StepID || snapshot.Metadata.NextStepSeq != index+2 {
 				t.Fatalf("step cursor was not published before Execute: %+v, %v", snapshot, err)
 			}
@@ -445,14 +450,16 @@ func newAdapterStore(t *testing.T, setup ...func(*storage.Store) workflow.Resour
 	if len(setup) != 0 {
 		resources = setup[0](store)
 	}
-	if err := store.Commit(storage.RunMetadata{
-		RunID: "run", Status: workflow.StatusRunning, Workspace: workspace, BuilderConfig: json.RawMessage(`{}`), BuilderResources: resources,
-		RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, ExecutorSelection: workflow.ExecutorSelection{Builder: "stub"},
-	}, workflow.ExecutionTrace{}); err != nil {
-		t.Fatal(err)
-	}
+	seq := 0
 	return workspace, store, func(name string, mode workflow.ExecutionMode, action workflow.SessionAction, envID string) (workflow.StepAllocation, error) {
-		return store.AllocateStepForSession("run", name, mode, action, envID)
+		seq++
+		req := workflow.RunRequest{RunID: "run", Workspace: workspace, BuilderResources: resources, RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, ExecutorSelection: workflow.ExecutorSelection{Builder: name}}
+		a, err := store.ReserveTaskStep(req, seq, mode, action, envID)
+		if err != nil {
+			return a, err
+		}
+		header := storage.PlanHeader{RunID: "run", Schema: storage.StaticSchema, Status: workflow.StatusRunning}
+		return a, store.SavePlan(header, storage.RunMetadata{LastStepID: a.StepID, NextStepSeq: seq + 1})
 	}
 }
 

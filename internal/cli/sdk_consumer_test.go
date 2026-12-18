@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-
 	"github.com/GilbertXD/CSM/internal/executor/acceptance"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )

@@ -24,6 +24,7 @@ const PlanGraph = "csm-task-plan-v1"
 func validPlan(schema int, graph string) bool {
 	return schema == StaticSchema && graph == StaticGraph || isSupportedPlanSchema(schema) && graph == PlanGraph
 }
+
 func isSupportedPlanSchema(schema int) bool {
 	return schema == PlanSchema || schema == PlanSchemaV2 || schema == PlanSchemaRevalidate
 }
@@ -56,6 +57,14 @@ func (s *Store) SavePlan(h PlanHeader, state any) error {
 	}
 	if h.Schema != StaticSchema {
 		return errors.New("only static graphs are writable")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, metadataFile)); err == nil {
+		previous, err := s.ReadPlan(h.RunID)
+		if err != nil || previous.Schema != StaticSchema {
+			return errors.New("cannot replace historical or damaged record")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	h.Graph, h.UpdatedAt = StaticGraph, time.Now().UTC()
 	h.State, err = json.Marshal(state)
@@ -106,7 +115,7 @@ func (s *Store) ReserveTaskStep(req workflow.RunRequest, seq int, mode workflow.
 	if err = verifyRunResources(dir, run); err != nil {
 		return StepAllocation{}, err
 	}
-	return reserveStep(dir, run, mode, action, env, false)
+	return reserveStep(dir, run, mode, action, env)
 }
 
 func (s *Store) ReservePlanReport(id string, seq int) (string, string, error) {

@@ -302,8 +302,8 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		tree = s.Trees[idx]
 		req.Workspace = tree.Spec.WorktreePath
 	} else if t.Workspace != "direct" {
-		if err := os.MkdirAll(req.Workspace, 0700); err != nil {
-			return false, err
+		if !privateScratch(r.Dir, req, true) {
+			return false, errors.New("invalid private workspace")
 		}
 	}
 	repairingCandidateID := 0
@@ -491,7 +491,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	if builder.Executor.Capabilities().OutputSchema {
 		input.Plan.Steps = append(input.Plan.Steps, "For a contradictory contract only, report blocked with error_type plan_challenge and error_detail containing JSON with task_id, plan_revision, claim, evidence (strings), proposal and impact (task IDs).")
 	}
-	if continuation {
+	if continuation && !cross {
 		input.Requirement = "Address only this failure. Original goal: " + t.Task
 		input.Plan.Summary = "Continue at " + tree.Head
 		input.Plan.Steps = input.Plan.Steps[:1]
@@ -558,11 +558,6 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
 		return false, err
 	}
-	if idx >= 0 {
-		if err = before.VerifyUnchanged(ctx, tree.Spec, tree.Head); err != nil {
-			return false, err
-		}
-	}
 	if node != nil && s.Nodes[t.ID] != node {
 		a.Error = "superseded"
 		if output.Observed != nil {
@@ -570,6 +565,11 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		s.Events = append(s.Events, fmt.Sprintf("discard stale receipt %s attempt %d", t.ID, seq))
 		return false, r.Save()
+	}
+	if idx >= 0 {
+		if err = before.VerifyUnchanged(ctx, tree.Spec, tree.Head); err != nil {
+			return false, err
+		}
 	}
 	if launchCtx.Err() != nil {
 		buildErr = launchCtx.Err()

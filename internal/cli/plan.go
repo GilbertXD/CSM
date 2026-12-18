@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"github.com/GilbertXD/CSM/internal/orchestration"
-
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -14,12 +12,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/instance"
-
+	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/usage"
@@ -36,19 +33,15 @@ type planRun struct {
 
 func fingerprint(v any) string { return orchestration.Fingerprint(v) }
 
-type planPause = orchestration.PlanPause
 type taskAttempt = orchestration.TaskAttempt
-type taskTree = orchestration.TaskTree
 type taskResult = orchestration.TaskResult
 type taskRequest = orchestration.TaskRequest
 type checkRecord = orchestration.CheckRecord
-type taskStatus = orchestration.TaskStatus
 type planView = orchestration.PlanView
 type taskBinding = orchestration.TaskBinding
 type planState = orchestration.PlanState
 type builderOrigin = orchestration.BuilderOrigin
 type retentionRecord = orchestration.RetentionRecord
-type verifiedProvenance = orchestration.VerifiedProvenance
 type coverage = orchestration.Coverage
 type taskResources = orchestration.TaskResources
 type preferenceWarning = orchestration.PreferenceWarning
@@ -90,6 +83,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			fallback = "invalid_resume"
 		}
 
+		var locked *storage.ErrRunLocked
+		if errors.As(err, &locked) || errors.Is(err, storage.ErrRunExists) {
+			fallback = storageErrorCode(err)
+		}
 		code := executorErrorCode(err, fallback)
 		mode := "task_plan"
 		if flagValue[bool](f, "dry-run") {
@@ -100,13 +97,13 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	}
 	id := flagValue[string](f, "run-id")
 	if id == "" && cmd == "run" && !flagWasSet(f, "run-id") {
-		id = newID()
+		id = orchestration.NewID()
 	}
 	dir, err := store.CandidateRunDir(id)
 	if err != nil {
 		return fail(err)
 	}
-	tasks, err := storage.New(filepath.Join(dir, "tasks"), storage.PlanGraph)
+	tasks, err := storage.New(filepath.Join(dir, "tasks"), storage.StaticGraph)
 	if err != nil {
 		return fail(err)
 	}
@@ -143,7 +140,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 			if s.Revision != 0 {
-				if err = r.pin(ctx, f); err != nil {
+				if err = r.pin(ctx, f, s.Plan.Tasks); err != nil {
 					return fail(err)
 				}
 			}
@@ -219,6 +216,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		} else {
 			r.DAG = &workflow.TaskGraph{}
 		}
+		if flagWasSet(f, "result-version") && (!flagWasSet(f, "result") || flagValue[int](f, "result-version") < 1) {
+			return fail(errors.New("use --result with a positive version"))
+		}
 		if cmd == "status" && flagWasSet(f, "result") {
 			return r.readResult(f, out, stderr)
 		}
@@ -231,22 +231,11 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			commandError(out, stderr, "timed_out", "Run deadline expired")
 			return 124
 		}
-		if cmd != "status" {
-			proceed, err := r.respond(ctx, cmd, f)
-			if err != nil {
-				return fail(err)
-			}
-			if proceed {
-				cmd = "execute"
-				s.ResumeCount++
-			}
-		}
 	}
-	execute := !dry && s.Revision > 0 && (cmd == "run" || cmd == "execute")
-	if cmd == "run" || cmd == "execute" {
+	if cmd == "run" || cmd == "resume" && !flagValue[bool](f, "abort") {
 		var guard *dispatchbudget.Guard
 		var budgetErr error
-		if cmd == "execute" && s.Budget != nil {
+		if cmd == "resume" && s.Budget != nil {
 			guard, budgetErr = dispatchbudget.New(*s.Budget)
 			if len(s.Attempts) > 0 {
 				if _, err := os.Stat(s.Budget.LedgerPath); err != nil {
@@ -271,14 +260,30 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		}
 		if guard != nil {
 			if !dry {
-				if _, err := guard.Snapshot(); err != nil {
+				snap, err := guard.Snapshot()
+				if err != nil {
 					return fail(err)
 				}
+				if snap.TotalConsumed < s.BudgetFloor {
+					return fail(errors.New("bound dispatch ledger lost previous charges"))
+				}
+				s.BudgetFloor = max(s.BudgetFloor, snap.TotalConsumed-snap.UncertainCount)
 			}
 			r.dispatchBudget = guard
 			ctx = dispatchbudget.WithGuard(ctx, guard)
 		}
 	}
+	if cmd != "status" && cmd != "run" {
+		proceed, err := r.respond(ctx, cmd, f)
+		if err != nil {
+			return fail(err)
+		}
+		if proceed {
+			cmd = "execute"
+			s.ResumeCount++
+		}
+	}
+	execute := !dry && s.Revision > 0 && (cmd == "run" || cmd == "execute")
 	if !dry && cmd == "run" && s.Revision == 0 {
 		if err = r.Save(); err != nil {
 			return fail(err)
@@ -322,6 +327,13 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 			s.Events = append(s.Events, err.Error())
 		}
+		if guard := r.dispatchBudget; guard != nil {
+			snap, err := guard.Snapshot()
+			if err != nil {
+				return fail(err)
+			}
+			s.BudgetFloor = max(s.BudgetFloor, snap.TotalConsumed-snap.UncertainCount)
+		}
 		if saveErr := r.Save(); saveErr != nil {
 			return fail(saveErr)
 		}
@@ -331,7 +343,13 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	}
 	s.UpdateCounters()
 	s.Usage = storage.PlanUsage(s.UsageRecords())
-	unifiedUsage := buildTaskPlanUsageSummary(s.ID, s.Attempts, s.Bindings)
+	// Static attempts carry their selected model. An absent value must not
+	// inherit a later graph's binding for a node with the same local ID.
+	var legacyBindings map[string]taskBinding
+	if s.Schema != storage.StaticSchema {
+		legacyBindings = s.Bindings
+	}
+	unifiedUsage := buildTaskPlanUsageSummary(s.ID, s.Attempts, legacyBindings)
 	costReport, costErr := loadAndEstimateCost(flagValue[string](f, "rates"), unifiedUsage)
 	if costErr != nil {
 		return fail(costErr)
@@ -432,7 +450,7 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	if err := onlyFlags(f, allowed...); err != nil {
 		return err
 	}
-	cfg, err := readVerifierConfig(f, workflow.RoleModeCommand)
+	cfg, err := readVerifierConfig(f)
 	if err != nil {
 		return err
 	}
@@ -474,7 +492,7 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	s.PlanView = planView{
 		RoleVersion: workflow.RoleVersion, Contracts: workflow.RoleContracts(workflow.RoleVersion),
 		WeakExecutor: flagValue[string](f, "allow-weak-isolation"),
-		ID:           id, Graph: storage.StaticGraph, Schema: storage.StaticSchema, DeliveryMode: "engineering", Status: "ready",
+		ID:           id, Graph: storage.StaticGraph, Schema: storage.StaticSchema, DeliveryMode: flagValue[string](f, "delivery"), Status: "ready",
 		Base: repo.BaseCommit, Dirty: repo.MainRepoDirtyAtStart, DirtyCount: repo.MainRepoDirtyCount,
 		Bindings: map[string]taskBinding{}, Results: map[string]taskResult{}, Used: map[string]workflow.TaskBudget{},
 		CheckCoverage: map[string]coverage{}, RequireLive: flagValue[bool](f, "require-live-verified"),
@@ -528,10 +546,13 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 		return err
 	}
 	s.Plan, s.Revision = p, 1
-	if r.DAG.Final == "" && flagValue[string](f, "delivery") != "engineering" {
+	if s.DeliveryMode == "" {
 		s.DeliveryMode = "ordinary"
+		if r.DAG.Final != "" {
+			s.DeliveryMode = "engineering"
+		}
 	}
-	if r.DAG.Final != "" && flagValue[string](f, "delivery") == "ordinary" {
+	if r.DAG.Final != "" && s.DeliveryMode == "ordinary" {
 		return errors.New("engineering plan cannot downgrade delivery")
 	}
 	if s.DeliveryMode == "engineering" && s.Base == "" {
@@ -562,17 +583,15 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 			return fmt.Errorf("builder %s: %w", t.ID, err)
 		}
 	}
-	for name := range p.ExecutorLimits {
-		if !slices.ContainsFunc(p.Tasks, func(t workflow.PlanTask) bool { return s.Bindings[t.ID].Executor == name }) {
-			return fmt.Errorf("unknown executor limit %q", name)
-		}
+	if err = r.CheckLimits(); err != nil {
+		return err
 	}
 	s.Groups = r.Waves()
 	return nil
 }
 
-func (r *planRun) pin(ctx context.Context, f *flag.FlagSet) error {
-	for _, t := range r.Record.Plan.Tasks {
+func (r *planRun) pin(ctx context.Context, f *flag.FlagSet, tasks []workflow.PlanTask) error {
+	for _, t := range tasks {
 		if !t.Dispatch() {
 			continue
 		}
@@ -656,7 +675,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	}
 	req := workflow.RunRequest{RunID: t.ID, TaskID: t.ID, Requirement: t.Task, Workspace: s.Repo, WorkspaceMode: workflow.WorkspaceModeWorktree, RoleModes: workflow.DefaultRoleModes(), ExecutorSelection: workflow.ExecutorSelection{Builder: name, BuilderInstance: t.Instance}}
 	if s.Revision > 1 {
-		req.RunID = newID()
+		req.RunID = orchestration.NewID()
 	}
 	if t.Plain() {
 		req.WorkspaceMode = workflow.WorkspaceModeDirect
@@ -765,6 +784,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	s.Requests[t.ID] = req
 	return nil
 }
+
 func groupUsage(attempts []taskAttempt, key func(taskAttempt) string) map[string]workflow.ExecutorTokenTotal {
 	groups := make(map[string][]*workflow.TokenUsage)
 	for _, attempt := range attempts {
@@ -795,6 +815,7 @@ func (r *planRun) canContinue(ctx context.Context, req workflow.RunRequest) bool
 	report := r.evaluateStaticAudit(ctx, reg, req.BuilderConfig, req.BuilderAuth, nil, "")
 	return report.Completeness.BasicUsable && report.Completeness.AuditStatus == "audited" && slices.Contains(report.Completeness.Verified, "session_resume")
 }
+
 func (r *planRun) prepareStep(ctx context.Context, req workflow.RunRequest, dir string, next int, env string) (*roleadapter.BuilderExecutorAdapter, error) {
 	ex, err := r.selectedBuilder(req)
 	if err != nil {
@@ -810,5 +831,5 @@ func (r *planRun) prepareStep(ctx context.Context, req workflow.RunRequest, dir 
 	if err = reg.ValidatePolicy(executionPolicy(req.BuilderPolicy), managedResources(req.BuilderResources)); err != nil {
 		return nil, err
 	}
-	return r.executorBuilder(req, withTransport(ex, r.Record.Proxy), r.Tasks, false).(*roleadapter.BuilderExecutorAdapter), nil
+	return r.executorBuilder(req, withTransport(ex, r.Record.Proxy), r.Tasks), nil
 }

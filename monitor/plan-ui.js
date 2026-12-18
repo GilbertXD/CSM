@@ -112,14 +112,17 @@ function inspect(p,key) {
   };
   const badge=t.disposition ? " · "+title(t.disposition) : (t.reused ? " · 有复用记录" : "");
   box.append(el("strong",t.key+" · "+title(t.state)+badge));
+  if (t.version) line("结果版本","v"+t.version);
   line("前驱",t.deps.join(" + "));
   line("等待",[title(t.wait),...t.blocked].filter(Boolean).join(" · "));
   if (t.start && t.ready) line("就绪至启动",duration(t.start-t.ready));
   if (t.executor) line("执行器",[t.executor,t.instance].filter(Boolean).join(" / "));
-  if (t.role==="builder") {
-    line("输入范围",t.declaredInputs ? t.declaredInputs+" 个声明路径" : "工作树基线");
-    line("输出范围",t.declaredOutputs ? t.declaredOutputs+" 个声明路径" : "依任务说明，未单列路径");
-    line("复验策略",t.revalidateWith?.length ? t.revalidateWith.join(", ") : "未启用");
+  if (t.role==="builder" || t.role==="executor") {
+    if (t.role==="builder") {
+      line("输入范围",t.declaredInputs ? t.declaredInputs+" 个声明路径" : "工作树基线");
+      line("输出范围",t.declaredOutputs ? t.declaredOutputs+" 个声明路径" : "依任务说明，未单列路径");
+      line("复验策略",t.revalidateWith?.length ? t.revalidateWith.join(", ") : "未启用");
+    }
     line("模型 / 强度",[t.model || "原生默认",t.effort || "原生默认"].join(" / "));
     line("技能",t.skills.join(", "));line("MCP",t.mcp.join(", "));
     line("规则",t.rules.join(", "));if(t.instructions) line("指令","已装配");

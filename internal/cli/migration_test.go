@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/storage"
-	"github.com/GilbertXD/CSM/internal/workflow"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 func graphProcess(t *testing.T, binary string, args ...string) (workflow.RunResult, int) {
@@ -28,6 +29,7 @@ func graphProcess(t *testing.T, binary string, args ...string) (workflow.RunResu
 	}
 	return v, code
 }
+
 func readPlanState(t *testing.T, id string) planState {
 	t.Helper()
 	var h storage.PlanHeader
@@ -40,11 +42,13 @@ func readPlanState(t *testing.T, id string) planState {
 	}
 	return s
 }
+
 func boundRequest(t *testing.T, path string, req *workflow.RunRequest) error {
 	s := readPlanState(t, filepath.Base(filepath.Dir(path)))
 	*req = s.Requests["task"]
 	return nil
 }
+
 func assertPinned(t *testing.T, v workflow.RunResult, code int) {
 	t.Helper()
 	if code != 10 || v.Status != workflow.StatusInterrupted || v.Interrupt == nil || v.Interrupt.InterruptID == "" || string(v.Interrupt.Kind) != "task_ready" {
@@ -66,6 +70,7 @@ func assertReview(t *testing.T, v workflow.RunResult, code, graph, resumes int) 
 		t.Fatalf("invalid review: %+v", s.Interrupt)
 	}
 }
+
 func taskText(t *testing.T, id string) string {
 	t.Helper()
 	var out bytes.Buffer
@@ -75,6 +80,7 @@ func taskText(t *testing.T, id string) string {
 	}
 	return v.Text
 }
+
 func treeSnapshot(t *testing.T, root string) map[string]string {
 	t.Helper()
 	files := map[string]string{}
@@ -95,6 +101,7 @@ func treeSnapshot(t *testing.T, root string) map[string]string {
 	}
 	return files
 }
+
 func updatedPlan(t *testing.T, s planState) string {
 	t.Helper()
 	s.Plan.Tasks[0].Task += " with an additional test"
@@ -313,6 +320,7 @@ func TestCrossProcessP7aWorktrees(t *testing.T) {
 		t.Fatal("history lost")
 	}
 }
+
 func TestCrossProcessP7bCommandVerification(t *testing.T) {
 	binary := buildCSM(t)
 	run := newProcessRun(t, binary)
@@ -344,6 +352,7 @@ func TestCrossProcessP7bCommandVerification(t *testing.T) {
 		t.Fatal(failure.Error)
 	}
 }
+
 func TestCrossProcessP7cBuilderFaults(t *testing.T) {
 	binary := buildCSM(t)
 	for _, scenario := range []string{"protocol_error_always", "transient_tls_then_pass", "dirty_paused_limit_then_pass", "permanent_auth_error", "protocol_error"} {

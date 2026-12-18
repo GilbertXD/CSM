@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"github.com/GilbertXD/CSM/internal/orchestration"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
@@ -39,7 +39,7 @@ func (r *resolution) merge(reg registry.Registration, cfg runtimeConfig, base in
 		default:
 			source = "native_default"
 		}
-		r.Effective[name] = policyField{*value, source}
+		r.Effective[name] = policyField{Value: *value, Source: source}
 	}
 	inherit("model", &p.Model, cfg.DefaultModel)
 	inherit("effort", &p.Effort, cfg.DefaultEffort)
@@ -71,7 +71,7 @@ func (r *resolution) merge(reg registry.Registration, cfg runtimeConfig, base in
 	r.Policy = p
 	r.Unchecked = []string{"account_model_access", "quota", "runtime_tool_access"}
 	if p.SessionAction != executor.SessionActionNew {
-		return executorVersionError{"policy_unsupported", "session_action requires a saved session. Start with new and request continuation on resume."}
+		return executorVersionError{"policy_unsupported", "session_action requires a saved session. Start with new and select a compatible session in a graph import."}
 	}
 	return reg.ValidatePolicy(p.ExecutionPolicy(), executor.ManagedResources{})
 }

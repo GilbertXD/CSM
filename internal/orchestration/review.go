@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/storage"
-	"github.com/GilbertXD/CSM/internal/workflow"
-	"github.com/GilbertXD/CSM/internal/workspace"
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/workspace"
 )
 
 func (r *Run) Decide(ctx context.Context, decision, target, summary, feedback, rollback string) error {
@@ -87,6 +88,7 @@ func (r *Run) Decide(ctx context.Context, decision, target, summary, feedback, r
 	}
 	return nil
 }
+
 func (r *Run) rollback(ctx context.Context, id, to string) error {
 	s := &r.Record
 	res := s.Results[id]
@@ -166,7 +168,7 @@ func (r *Run) Cleanup(ctx context.Context, dirty bool) error {
 }
 
 func (s *PlanState) AllRequests() []workflow.RunRequest {
-	reqs := slices.Clone(s.Retired)
+	var reqs []workflow.RunRequest
 	for _, a := range s.Archives {
 		for _, req := range a.Requests {
 			reqs = append(reqs, req)

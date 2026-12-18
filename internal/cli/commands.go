@@ -67,7 +67,7 @@ var (
 	workspaceFlag            = flagSpec("workspace", "", false, "existing repository for Git tasks or explicit direct directory")
 	timeoutFlag              = flagSpec("timeout", time.Duration(0), false, "command timeout (zero disables the overall deadline)")
 	runIDFlag                = flagSpec("run-id", "", true, "existing run identifier")
-	builderSessionActionFlag = sessionActionFlag("builder-")
+	builderSessionActionFlag = flagSpec("builder-session-action", "", false, "removed on resume, select a compatible session in a graph import")
 	instancesDirFlag         = flagSpec("instances-dir", "", false, "instance directory (defaults to ~/.csm/instances)")
 	resourcesDirFlag         = flagSpec("resources-dir", "", false, "resource store directory (overrides CSM_RESOURCES_DIR and ~/.csm/resources)")
 	preflightFlag            = flagSpec("preflight", false, false, "enable adapter-local fixture preflight when supported")
@@ -93,7 +93,8 @@ var (
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
 		workspaceFlag, instancesDirFlag, configFlag, executorConfigFlag, pluginsDirFlag,
 	}, executorPolicyFlags("builder-"))
-	statusFlags = []FlagSpec{flagSpec("result", "", false, "read the given node output"), flagSpec("result-version", 0, false, "published version (default current)"), flagSpec("graph", 0, false, "graph number (default active)"), stateDirFlag, runIDFlag,
+	evidenceFlags = []FlagSpec{stateDirFlag, runIDFlag, flagSpec("graph", 0, false, "graph number (default active)")}
+	statusFlags   = []FlagSpec{flagSpec("result", "", false, "read the given node output"), flagSpec("result-version", 0, false, "published version (default current)"), flagSpec("graph", 0, false, "graph number (default active)"), stateDirFlag, runIDFlag,
 		flagSpec("rates", "", false, "optional rate card JSON file for exact decimal cost estimation")}
 
 	basicExitCodes    = []ExitCodeSpec{{0, "Success"}, {1, "Invalid arguments or command failed"}}
@@ -150,7 +151,7 @@ func runFlags() []FlagSpec {
 		flagSpec("verify-spec", "", false, "command JSON object, array, or file. Each command requires id, kind (test, lint, build, custom) and argv (string array)"),
 		flagSpec("verify-cmd", []string{}, false, "one complete trusted command string per flag, e.g. 'go test ./...'. Use --verify-spec for complex arguments"),
 		flagSpec("verify-timeout", 2*time.Minute, false, "default timeout per verification command"),
-		flagSpec("verify-repair-session-action", "new", false, "explicit new or required continuation for verification repair"),
+		flagSpec("verify-repair-session-action", "new", false, "override the first two automatic verification continuations with new or required continue"),
 		flagSpec("planner-mode", "", false, "removed, use --plan external or --start-paused"),
 		flagSpec("reviewer-mode", "external", false, "engineering delivery uses external review"),
 	}, builderFlags, authFlags(), []FlagSpec{
@@ -168,8 +169,8 @@ func runFlags() []FlagSpec {
 		flagSpec("max-rework", 0, false, "set both rework limits unless individually overridden"),
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),
-		flagSpec("max-replans", limits.MaxReplans, false, "replan limit"),
-		flagSpec("max-steps", limits.MaxSteps, false, "total dispatch limit for shorthand"),
+		flagSpec("max-replans", workflow.DefaultTaskPlan().Budgets.Run.MaxReplans, false, "replan limit"),
+		flagSpec("max-steps", workflow.DefaultTaskPlan().Budgets.Run.MaxAttempts, false, "total dispatch limit for shorthand"),
 		flagSpec("max-env-retries", 0, false, "transient Builder retries (default 1 in worktree mode, 0 in direct mode)"),
 		flagSpec("max-protocol-retries", 0, false, "Builder protocol retries (default 1 in worktree mode, 0 in direct mode)"),
 		flagSpec("retry-backoff", time.Second, false, "delay before retrying a transient Builder fault"),
@@ -487,27 +488,27 @@ func commandTree() CommandSpec {
 					},
 					{
 						Name: "verification", Summary: "Read integrity-checked command verification reports.",
-						Usage: "csm runs verification --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+						Usage: "csm runs verification --run-id <id> [--state-dir <directory>]", Flags: evidenceFlags, ExitCodes: basicExitCodes,
 						Examples: []string{"csm runs verification --run-id example"},
 					},
 					{
 						Name: "checkpoints", Summary: "Read the code checkpoint and rollback history of a managed worktree.",
-						Usage: "csm runs checkpoints --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+						Usage: "csm runs checkpoints --run-id <id> [--state-dir <directory>]", Flags: evidenceFlags, ExitCodes: basicExitCodes,
 						Examples: []string{"csm runs checkpoints --run-id example"},
 					},
 					{
 						Name: "diff", Summary: "Read the Git patch and diff statistics for code checkpoint commits.",
 						Usage: "csm runs diff --run-id <id> [--state-dir <directory>] [--from <base|cp-XXX>] [--to <head|cp-XXX>]",
-						Flags: slices.Concat(statusFlags, []FlagSpec{
-							flagSpec("from", "base", false, "base commit or code checkpoint ID"),
-							flagSpec("to", "head", false, "active head commit or code checkpoint ID"),
+						Flags: slices.Concat(evidenceFlags, []FlagSpec{
+							flagSpec("from", "base", false, "base commit (cp-XXX for legacy runs only)"),
+							flagSpec("to", "head", false, "final head (cp-XXX for legacy runs only)"),
 						}),
-						ExitCodes: basicExitCodes, Examples: []string{"csm runs diff --run-id example --from cp-001 --to head"},
+						ExitCodes: basicExitCodes, Examples: []string{"csm runs diff --run-id example --from base --to head"},
 					},
 					{
 						Name: "recover", Summary: "Diagnose an abandoned workflow using inherited Executor locks, restore an untouched pause, or abort. Detached descendants that close the inherited lock can go undetected.",
 						Usage: "csm runs recover --run-id <id> [--state-dir <directory>] [--to-pause | --abort] [--reason <text>]",
-						Flags: slices.Concat(statusFlags, []FlagSpec{pluginsDirFlag,
+						Flags: slices.Concat([]FlagSpec{stateDirFlag, runIDFlag}, []FlagSpec{pluginsDirFlag,
 							flagSpec("to-pause", false, false, "restore the committed pause after a crash before Builder or Verifier allocation"),
 							flagSpec("abort", false, false, "abort an abandoned run and preserve worktree evidence"),
 							flagSpec("reason", "", false, "explanation for a recovery action"),
@@ -518,7 +519,7 @@ func commandTree() CommandSpec {
 					{
 						Name: "cleanup", Summary: "Remove the managed worktree of a terminal run and preserve its delivery branch.",
 						Usage: "csm runs cleanup --run-id <id> [--state-dir <directory>] [--discard-dirty]",
-						Flags: slices.Concat(statusFlags, []FlagSpec{flagSpec("discard-dirty", false, false, "allow removal of dirty worktree files after a terminal failure or abort")}), ExitCodes: basicExitCodes,
+						Flags: slices.Concat([]FlagSpec{stateDirFlag, runIDFlag}, []FlagSpec{flagSpec("discard-dirty", false, false, "allow removal of dirty worktree files after a terminal failure or abort")}), ExitCodes: basicExitCodes,
 						Examples: []string{"csm runs cleanup --run-id example"},
 					},
 				},
@@ -578,6 +579,7 @@ func (s *repeatableStrings) String() string {
 	}
 	return "[" + strings.Join(*s, ", ") + "]"
 }
+
 func (s *repeatableStrings) Get() any { return append([]string{}, (*s)...) }
 func (s *repeatableStrings) Set(value string) error {
 	*s = append(*s, value)

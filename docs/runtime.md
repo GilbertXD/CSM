@@ -4,17 +4,19 @@
 
 ## 调度和交接
 
-Plan v1、v2 都按真实依赖边运行。前驱发布检查点和交接结果后，Eino 立即触发满足全部依赖的后继。就绪任务按计划声明顺序竞争名额，达到单个 Executor 上限时可跳过该任务。Join 按依赖声明顺序汇合。验证命令校验整个仓库的引用摘要，期间独占 Git 引用，已派发的 Builder 可继续在各自工作树中运行。局部验证失败时，重新计算目标和后继。无关任务保留执行位置，先前已派发的同一任务必须交回执行结果后才可再次启动。
+Plan 1、2 和 3 都按真实依赖边运行。前驱发布结果后，Eino 立即触发满足全部依赖的后继。就绪任务按计划声明顺序竞争名额，达到单个 Executor 上限时可跳过该任务。Join 按依赖声明顺序汇合。验证命令校验整个仓库的引用摘要，期间独占 Git 引用，已派发的 Builder 可继续在各自工作树中运行。局部验证失败时，重新计算目标和后继。无关任务保留执行位置，先前已派发的同一任务必须交回执行结果后才可再次启动。
 
-`groups` 仅保留为兼容预览。使用 `csm status --run-id ID` 中的 `nodes` 查看实时状态、阻塞前驱、等待原因和就绪时间。`schedule_history` 记录恢复或局部复验前被替换的节点状态。`attempts` 记录实际派发，含重试。只有 `review_repair` 和 `verify_repair` 计入 `rework_count`。工作树、验证报告和交付仍由 Core 绑定到提交。
+`groups` 仅保留为兼容预览。使用 `csm status --run-id ID` 中的 `nodes` 查看实时状态、阻塞前驱、等待原因和就绪时间。`schedule_history` 记录恢复或局部复验前被替换的节点状态。`attempts` 保留预留与重试。统计派发时排除 `not_dispatched: true`。只有 `review_repair` 和 `verify_repair` 计入 `rework_count`。工作树、验证报告和交付仍由 Core 绑定到提交。
+
+默认 `status` 返回活动图以及整个 Run 的尝试与检查。指定 `--graph N` 后，尝试、检查和用量只覆盖选定图。不同图同名节点的身份由图号区分。历史图保留封存时的提交与活动链，实际工作树可能已被后图显式续用或在收尾后清理。使用 `status --graph N --result ID --result-version V` 查询该版本的输出。已撤销的版本保留审计用途，不能作为下一图的有效输入。
 
 ### 文件归属与返工
 
 使用 `--plan external` 时同时传入 `--task`。已知文件归属时，在 Builder 上填写 `outputs`，例如 `["app.py", "README.md", ".gitignore"]`。目录路径以 `/` 结尾。Core 校验提交差异是否在列表内，并要求每个声明产物在交接时存在。省略或留空时由任务正文约定归属，没有额外的路径校验。产物校验不能替代文件系统权限。
 
-`inputs` 可列出实际依赖的上游文件或目录。未列出时，上游提交整体参与失效判断。上游返工导致输入变化时，下游默认在新基线上重新派发；此时尝试模式也可能为 `replan`，计划修订号不一定变化。Monitor 按修订号统计重规划。
+`inputs` 可列出实际依赖的上游文件或目录。未列出时，上游提交整体参与失效判断。上游返工导致输入变化时，下游默认在新基线上重新派发；此时尝试模式也可能为 `replan`，计划修订号不一定变化。Monitor 从 `replans` 读取接受的重规划次数，另按尝试模式统计由重规划或依赖失效触发的派发。
 
-在 Plan v2 Builder 上显式声明 `inputs`、`outputs`、`depends_on` 与 `revalidate_with`（引用同一候选来源上经零个或多个系统 Join 可达的可信检查 ID，并把契约与验收脚本列入 `verification.global_paths`）后，若上游变更全部落在显式输入内且原产物来自同 Run、同计划修订、同有效绑定的已验证链，Core 会将原任务差异 `old.Base..old.Head` 重放到新上游基线生成待复验候选（存储 Schema 16 隔离，避免旧 CLI 误交付），随原 DAG 进入 Join 与 Verifier 完整复验后才进入 `review_required`。全局路径变更、未映射改动、绑定或修订变化会回退到重新构建；引用损坏、工作树污染或产物漂移直接阻断；复验失败按唯一目标与预算定向修复，责任不明暂停交回 Planner。`status` 的 `retentions` 与只读 Monitor 区分产物提交与集成验证提交，待复验候选不会显示为已完成或已验证。
+在 Plan 2 或 3 的 Builder 上显式声明 `inputs`、`outputs`、`depends_on` 与 `revalidate_with`（引用同一候选来源上经零个或多个系统 Join 可达的可信检查 ID，并把契约与验收脚本列入 `verification.global_paths`）后，若上游变更全部落在显式输入内且原产物来自同 Run、同计划修订、同有效绑定的已验证链，Core 会将原任务差异 `old.Base..old.Head` 重放到新上游基线生成待复验候选（新 Run 统一使用 Schema 17，历史 Schema 16 只读），随原 DAG 进入 Join 与 Verifier 完整复验后才进入 `review_required`。全局路径变更、未映射改动、绑定或修订变化会回退到重新构建；引用损坏、工作树污染或产物漂移直接阻断；复验失败按唯一目标与预算定向修复，责任不明暂停交回 Planner。`status` 的 `retentions` 与只读 Monitor 区分产物提交与集成验证提交，待复验候选不会显示为已完成或已验证。
 
 多任务 Builder 成功交回后，Core 在建立检查点前将未跟踪且未被 Git 忽略的 `__pycache__/*.pyc` 普通文件移到该工作树旁的私有 `python-cache-*` 目录，并记录数量。已跟踪文件、逐文件声明的产物照常检查。此处理不修改历史检查点。
 

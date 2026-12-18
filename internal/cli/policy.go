@@ -45,9 +45,9 @@ func (r *resolution) field(name string, rule cepp.PolicyRule) error {
 		// Native defaults are evidence about execution, not launch overrides.
 		if f.Source == "native_default" {
 			if rule.Mode == "fixed" {
-				r.Effective[name] = policyField{rule.Values[0], "adapter_fixed"}
+				r.Effective[name] = policyField{Value: rule.Values[0], Source: "adapter_fixed"}
 			} else if rule.Default != "" {
-				r.Effective[name] = policyField{rule.Default, "adapter_default"}
+				r.Effective[name] = policyField{Value: rule.Default, Source: "adapter_default"}
 			}
 		}
 		return nil
@@ -60,8 +60,8 @@ func (r *resolution) field(name string, rule cepp.PolicyRule) error {
 		reason = "unsupported"
 	}
 	if name == "effort" && f.Source == "global.default_effort" {
-		r.Warnings = append(r.Warnings, preferenceWarning{name, f.Source, f.Value, reason})
-		r.Effective[name] = policyField{"", "omitted"}
+		r.Warnings = append(r.Warnings, preferenceWarning{Field: name, Source: f.Source, Requested: f.Value, Reason: reason})
+		r.Effective[name] = policyField{Source: "omitted"}
 		r.Policy.Effort = ""
 		return nil
 	}

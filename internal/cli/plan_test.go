@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/orchestration"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +16,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/fake"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
@@ -95,6 +95,7 @@ func newPlanFixture(t *testing.T) *planFixture {
 	}
 	return &planFixture{t: t, repo: repo, instances: filepath.Join(t.TempDir(), "instances"), p: p, probe: &planProbe{Executor: fake.New(fake.Config{}), write: writeModule}}
 }
+
 func (f *planFixture) call(code int, args ...string) planView {
 	f.t.Helper()
 	reg := registry.New()
@@ -114,6 +115,7 @@ func (f *planFixture) call(code int, args ...string) planView {
 	}
 	return v
 }
+
 func (f *planFixture) start(code int, id string, extra ...string) planView {
 	f.t.Helper()
 	data, err := json.Marshal(f.p)
@@ -122,6 +124,7 @@ func (f *planFixture) start(code int, id string, extra ...string) planView {
 	}
 	return f.call(code, append([]string{"run", "--plan", writeResponseFile(f.t, string(data)), "--verify-spec", "testdata/orchestration/checks.json", "--run-id", id, "--workspace", f.repo, "--instances-dir", f.instances}, extra...)...)
 }
+
 func (f *planFixture) resume(code int, old planView, decision string, options ...string) planView {
 	f.t.Helper()
 	return f.call(code, append([]string{"resume", "--run-id", old.ID, "--interrupt-id", old.Interrupt.ID, "--decision", decision, "--summary", "review evidence"}, options...)...)
@@ -188,6 +191,7 @@ func TestTaskPlanParallelReviewRollback(t *testing.T) {
 	f.call(0, "runs", "cleanup", "--run-id", first.ID)
 	f.call(0, "runs", "verification", "--run-id", first.ID)
 }
+
 func TestTaskPlanLastSlot(t *testing.T) {
 	f := newPlanFixture(t)
 	f.p.Budgets.Run.MaxAttempts = 1
@@ -196,6 +200,7 @@ func TestTaskPlanLastSlot(t *testing.T) {
 		t.Fatal("oversubscribed")
 	}
 }
+
 func TestTaskPlanInstanceAndEvidence(t *testing.T) {
 	f := newPlanFixture(t)
 	f.call(0, "instances", "create", "--instances-dir", f.instances, "--name", "dev", "--executor", "fake", "--model", "original")

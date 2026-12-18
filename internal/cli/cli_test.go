@@ -1225,6 +1225,7 @@ func checkOutcome(t *testing.T, v workflow.RunResult, code, want int, status wor
 		t.Fatalf("exit=%d status=%s ok=%v error=%+v, want %d %s %s", code, v.Status, v.OK, v.Error, want, status, err)
 	}
 }
+
 func assertProcessTerminal(t *testing.T, v workflow.RunResult, code, want int, status workflow.Status) {
 	t.Helper()
 	checkOutcome(t, v, code, want, status, "")
@@ -2404,12 +2405,13 @@ func TestCLIRunsListResilience(t *testing.T) {
 		} else {
 			defer lock.Close()
 		}
-		run := storage.RunMetadata{RunID: id, Status: status, RoleModes: workflow.DefaultRoleModes()}
-		if err := store.Commit(run, workflow.ExecutionTrace{StartedAt: base}); err != nil {
+		path := filepath.Join(root, id, "run.json")
+		var run storage.RunMetadata
+		if err := json.Unmarshal(readExecutorFile(t, "testdata/legacy/demo13/run.json"), &run); err != nil {
 			t.Fatal(err)
 		}
-		path := filepath.Join(root, id, "run.json")
-		if err := json.Unmarshal(readExecutorFile(t, path), &run); err != nil {
+		run.RunID, run.Status, run.StartedAt = id, status, base
+		if err := os.WriteFile(filepath.Join(root, id, "trace.jsonl"), readExecutorFile(t, "testdata/legacy/demo13/trace.jsonl"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		run.UpdatedAt = base.Add(time.Duration(minute) * time.Minute)
@@ -2868,11 +2870,8 @@ func TestCLIInstanceSecurityAndRemoval(t *testing.T) {
 	if _, err := runs.PrepareInstanceSnapshotDir("held", "dev"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runs.Commit(storage.RunMetadata{
-		RunID: "held", Status: workflow.StatusRunning, RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor},
-		Workspace: t.TempDir(), ExecutorSelection: workflow.ExecutorSelection{Builder: "fake", BuilderInstance: "dev"},
-		BuilderConfig: json.RawMessage(`{"scenario":"happy_path"}`),
-	}, workflow.ExecutionTrace{}); err != nil {
+	h := storage.PlanHeader{RunID: "held", Schema: storage.StaticSchema, Status: workflow.StatusRunning, Selections: []workflow.ExecutorSelection{{Builder: "fake", BuilderInstance: "dev"}}}
+	if err := runs.SavePlan(h, planState{PlanView: planView{ID: "held", Status: h.Status}}); err != nil {
 		t.Fatal(err)
 	}
 	remove := []string{"instances", "remove", "dev", "--instances-dir", root, "--state-dir", state}

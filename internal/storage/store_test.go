@@ -19,7 +19,6 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/executor/teststub"
 	"github.com/GilbertXD/CSM/internal/instance"
-	"github.com/GilbertXD/CSM/internal/mockagent"
 	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
@@ -740,8 +739,8 @@ func pausedRun() (RunMetadata, workflow.ExecutionTrace) {
 		RunID: testRunID, TaskID: "task-1", Requirement: "implement storage", Status: workflow.StatusInterrupted,
 		Limits: workflow.DefaultRunLimits(), RoleModes: workflow.RoleModes{Planner: workflow.RoleModeExternal}.WithDefaults(),
 		ExecutorMode: "hybrid", Simulated: true, Disclaimer: workflow.SimulatedRunDisclaimer,
-		MockConfig:  mockagent.Config{Verifier: mockagent.AgentConfig{Calls: []mockagent.CallConfig{{Outcome: "fail"}}}},
-		MockCursors: mockagent.Cursors{Builder: 1},
+		MockConfig:  LegacyConfig{Verifier: LegacyAgentConfig{Calls: []LegacyCallConfig{{Outcome: "fail"}}}},
+		MockCursors: LegacyCursors{Builder: 1},
 		PendingInterrupt: &workflow.PendingInterrupt{
 			InterruptID: interruptID, Kind: workflow.InterruptPlanRequired, Node: "planner", PlanVersion: 2,
 			AllowedActions: []string{"plan", "abort"},

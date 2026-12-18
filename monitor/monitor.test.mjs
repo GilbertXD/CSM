@@ -201,7 +201,7 @@ test("revision dispatches and failed candidates remain distinct from explicit re
     nodes:{a:{disposition:"direct_reuse",reused:true,started_at:"2026-01-01T01:00:00Z"}},
     retentions:[{disposition:"confirmed"},{disposition:"repairing",reason:"verify_failed_unique_owner"}]});
   assert.equal(p.reworks,1);
-  assert.deepEqual(p.stats,{replanDispatches:1,directReuse:1,confirmed:1,failed:1});
+  assert.deepEqual(p.stats,{retries:0,repairs:1,replanDispatches:1,directReuse:1,confirmed:1,failed:1});
 });
 
 test("static graphs isolate repeated IDs, private bodies and blocked dispatches",async()=>{

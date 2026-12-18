@@ -19,7 +19,6 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
-	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
@@ -75,6 +74,7 @@ func (err executorVersionError) ErrorCode() string { return err.code }
 func probeBuilderVersion(ctx context.Context, reg registry.Registration, config json.RawMessage) (registry.CLIVersionReport, error) {
 	return validateVersionReport(reg, reg.ProbeVersion(ctx, config))
 }
+
 func validateVersionReport(reg registry.Registration, report registry.CLIVersionReport) (registry.CLIVersionReport, error) {
 	if !report.ProbeOK || report.ProbeError != "" || report.Status == registry.CompatibilityProbeFailed {
 		reason := report.ProbeError
@@ -651,7 +651,7 @@ func (app application) verificationAssembly(_ context.Context, req acceptance.As
 }
 
 func verificationSessions(_ context.Context, req acceptance.SessionRunRequest, pinned registry.RunConfig) (acceptance.SessionRun, error) {
-	store, err := storage.New(req.Root, orchestration.GraphVersion)
+	store, err := storage.New(req.Root, storage.StaticGraph)
 	if err != nil {
 		return acceptance.SessionRun{}, err
 	}
@@ -660,17 +660,12 @@ func verificationSessions(_ context.Context, req acceptance.SessionRunRequest, p
 	if err != nil {
 		return acceptance.SessionRun{}, err
 	}
-	if err := store.Commit(storage.RunMetadata{
-		RunID: id, Status: workflow.StatusRunning, Workspace: req.Workspace,
-		RoleModes:         workflow.RoleModes{Builder: workflow.RoleModeExecutor},
-		ExecutorSelection: workflow.ExecutorSelection{Builder: req.Registration.Name},
-		BuilderConfig:     pinned.Config, BuilderAuth: pinned.Auth,
-	}, workflow.ExecutionTrace{}); err != nil {
-		return acceptance.SessionRun{}, errors.Join(err, lock.Close())
-	}
+	selection := workflow.RunRequest{RunID: id, Workspace: req.Workspace, RoleModes: workflow.RoleModes{Builder: workflow.RoleModeExecutor}, ExecutorSelection: workflow.ExecutorSelection{Builder: req.Registration.Name}, BuilderConfig: pinned.Config, BuilderAuth: pinned.Auth}
+	var seq int
 	return acceptance.SessionRun{
 		Allocate: func(_ context.Context, session executor.SessionRef) (acceptance.Step, error) {
-			step, err := store.AllocateStepForSession(id, req.Registration.Name, workflow.ExecutionModeBuild,
+			seq++
+			step, err := store.ReserveTaskStep(selection, seq, workflow.ExecutionModeBuild,
 				workflow.SessionAction(session.Action), session.EnvID)
 			return acceptance.Step{ID: step.StepID, EnvID: step.SessionEnvID, Dirs: executor.ExecutionDirs{
 				InstanceConfigDir: step.InstanceConfigDir, SessionDataDir: step.SessionDataDir, StepArtifactDir: step.StepArtifactDir,

@@ -50,10 +50,7 @@ func TestExtendedUsageDetailPersistenceAndCostClosure(t *testing.T) {
 		ExecutorSelection: workflow.ExecutorSelection{Builder: "pi"},
 		BuilderConfig:     json.RawMessage(`{}`),
 	}
-	if err := store.Commit(meta, workflow.ExecutionTrace{}); err != nil {
-		t.Fatal(err)
-	}
-	step, err := store.AllocateStepForSession("run-usage-detail", "pi", workflow.ExecutionModeBuild, workflow.SessionActionNew, "")
+	step, err := store.ReserveTaskStep(workflow.RunRequest{RunID: meta.RunID, Workspace: meta.Workspace, RoleModes: meta.RoleModes, ExecutorSelection: meta.ExecutorSelection}, 1, workflow.ExecutionModeBuild, workflow.SessionActionNew, "")
 	if err != nil {
 		t.Fatal(err)
 	}

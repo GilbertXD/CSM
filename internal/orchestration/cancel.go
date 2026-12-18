@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/storage"
-	"github.com/GilbertXD/CSM/internal/workflow"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 // Only an exact in-flight attempt can be targeted. Its owner reaps children
@@ -29,6 +30,7 @@ func (r *Run) Cancel(graph int, node string, attempt int) error {
 	}
 	return file.Close()
 }
+
 func watchCancel(ctx context.Context, dir string, seq int) (context.Context, func()) {
 	child, stop := context.WithCancel(ctx)
 	done := make(chan struct{})

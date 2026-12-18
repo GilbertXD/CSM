@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/storage"
-	"github.com/GilbertXD/CSM/internal/workflow"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/workspace"
 )
 
 // Trees, checks and attempts keep their Run-wide indices across graph switches.
@@ -41,32 +44,32 @@ func (s *PlanState) Graphs() []GraphSummary {
 }
 
 func (s *PlanState) SelectGraph(g int) error {
-	if g == s.Revision && g > 0 {
-		return nil
-	}
-	if g < 1 || g > len(s.Archives) {
+	if g < 1 || g > s.Revision {
 		return errors.New("unknown graph")
 	}
-	a := s.Archives[g-1]
-	attempts, checks, trees := s.Attempts, s.Checks, s.Trees
-	s.PlanView, s.Config, s.Plan, s.Requests = a.PlanView, a.Config, a.Plan, a.Requests
+	attempts, checks := s.Attempts, s.Checks
+	if g != s.Revision {
+		if g > len(s.Archives) || s.Archives[g-1].Revision != g {
+			return errors.New("missing graph archive")
+		}
+		a := s.Archives[g-1]
+		s.PlanView, s.Config, s.Plan, s.Requests = a.PlanView, a.Config, a.Plan, a.Requests
+	}
 	s.Attempts = slices.DeleteFunc(attempts, func(x TaskAttempt) bool { return x.Revision != g })
 	s.Checks = slices.DeleteFunc(checks, func(c CheckRecord) bool { return c.Graph != g })
-	// Preserve source indices without exposing worktrees from later graphs.
-	for _, tree := range trees {
-		if tree.Graph <= g {
-			s.Trees = append(s.Trees, tree)
-		}
-	}
 	return nil
 }
+
 func (r *Run) Seal(reason string) error {
 	s := &r.Record
 	if s.InFlight != "" || len(s.Archives)+1 != s.Revision || slices.ContainsFunc(s.Attempts, func(a TaskAttempt) bool { return a.Finished.IsZero() }) {
 		return errors.New("unfinished operations block graph switch")
 	}
 	view := s.PlanView
-	view.Attempts, view.Checks, view.Trees, view.Events = nil, nil, nil, nil
+	view.Attempts, view.Checks, view.Events = nil, nil, nil
+	// Keep original source indices and heads even if a later graph explicitly
+	// continues a session on one of these trees.
+	view.Trees = slices.Clone(s.Trees)
 	if reason == "replan" {
 		view.GraphStatus = "canceled"
 	}
@@ -81,6 +84,7 @@ func (r *Run) Seal(reason string) error {
 		return err
 	}
 	s.Archives = append(s.Archives, frozen)
+	s.Invalidated = nil
 	s.Versions = nil
 	s.Nodes = nil
 	s.Schedule = nil
@@ -97,6 +101,7 @@ func (r *Run) Seal(reason string) error {
 	s.Revision++
 	return nil
 }
+
 func (r *Run) importResult(ctx context.Context, ref workflow.InputRef) (TaskResult, error) {
 	s := &r.Record
 	if ref.Graph < 1 || ref.Graph > len(s.Archives) {
@@ -116,6 +121,7 @@ func (r *Run) importResult(ctx context.Context, ref workflow.InputRef) (TaskResu
 	}
 	return res, r.Confirm(ctx, res)
 }
+
 func (r *Run) ValidateImports(ctx context.Context) error {
 	for _, t := range r.Record.Plan.Tasks {
 		for _, ref := range t.Imports {
@@ -126,6 +132,7 @@ func (r *Run) ValidateImports(ctx context.Context) error {
 	}
 	return nil
 }
+
 func (r *Run) Imported(ctx context.Context, t workflow.PlanTask) (string, string, error) {
 	var text strings.Builder
 	var commit string
@@ -148,6 +155,25 @@ func (r *Run) Imported(ctx context.Context, t workflow.PlanTask) (string, string
 		text.Write(body.Structured)
 	}
 	return text.String(), commit, nil
+}
+
+func privateScratch(root string, req workflow.RunRequest, create bool) bool {
+	parent := filepath.Join(root, "scratch")
+	if workflow.ValidateRunID(req.RunID) != nil || req.Workspace != filepath.Join(parent, req.RunID) {
+		return false
+	}
+	for _, name := range []string{parent, req.Workspace} {
+		if create {
+			if err := os.Mkdir(name, 0700); err != nil && !os.IsExist(err) {
+				return false
+			}
+		}
+		info, err := os.Lstat(name)
+		if err != nil || info.Mode() != os.ModeDir|0700 {
+			return false
+		}
+	}
+	return true
 }
 
 // Explicit continuation is exclusive to the immediately preceding graph. It
@@ -178,7 +204,7 @@ func (r *Run) BindContinuations(ctx context.Context) error {
 			}
 			if t.Plain() {
 				i := slices.IndexFunc(a.Plan.Tasks, func(v workflow.PlanTask) bool { return v.ID == ref.Node })
-				ok = ok && i >= 0 && res.Source == -1 && t.Workspace != "direct" && a.Plan.Tasks[i].Workspace != "direct"
+				ok = ok && privateScratch(r.Dir, old, false) && i >= 0 && res.Source == -1 && t.Workspace != "direct" && a.Plan.Tasks[i].Workspace != "direct"
 			} else {
 				ok = ok && ref.Kind == "git" && res.Source >= 0
 			}
@@ -194,6 +220,129 @@ func (r *Run) BindContinuations(ctx context.Context) error {
 			s.Sessions[t.ID] = session
 			s.Continued[t.ID] = res.Source
 			taken[old.RunID] = true
+		}
+	}
+	return nil
+}
+
+// PrepareGraph modifies the in-memory working copy only. The caller holds the
+// Run lock through binding, input pinning and the single publication of the
+// new active graph. A rejected submission leaves the old interrupt usable.
+func (r *Run) PrepareGraph(ctx context.Context, p workflow.TaskPlan, cfg workflow.VerifierConfig, reason string) ([]workflow.PlanTask, error) {
+	s := &r.Record
+	if p.Budgets.Run != s.Plan.Budgets.Run {
+		return nil, errors.New("cannot replace Run budgets")
+	}
+	kind := "next"
+	if reason != "" {
+		kind = "replan"
+		if s.Interrupt.Kind == "challenge_evidence_required" {
+			return nil, errors.New("supply evidence before accepting a challenge")
+		}
+		if s.Replans >= s.Plan.Budgets.Run.MaxReplans || p.Budgets != s.Plan.Budgets {
+			return nil, errors.New("replan budget exhausted or modified")
+		}
+	}
+	dag, err := p.Compile(cfg.Commands)
+	if err != nil {
+		return nil, err
+	}
+	if dag.Final != "" && s.DeliveryMode == "ordinary" {
+		return nil, errors.New("start the Run with --delivery engineering for verified delivery")
+	}
+	// Recheck external effects at the boundary even if the host is not
+	// importing that particular publication into the next graph.
+	for _, tree := range s.Trees {
+		if tree.Cleaned || tree.Graph != s.Revision {
+			continue
+		}
+		if err = workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
+			return nil, err
+		}
+		if err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
+			return nil, err
+		}
+	}
+	if err = r.Seal(kind); err != nil {
+		return nil, err
+	}
+	prior := s.Archives[len(s.Archives)-1]
+	old := r.DAG
+	s.Plan, s.Config, r.DAG = p, cfg, dag
+	s.Requests = map[string]workflow.RunRequest{}
+	s.Bindings = map[string]TaskBinding{}
+	s.Results = map[string]TaskResult{}
+	if err = r.ValidateImports(ctx); err != nil {
+		return nil, err
+	}
+	if kind == "next" {
+		s.Used = map[string]workflow.TaskBudget{}
+		return slices.DeleteFunc(slices.Clone(p.Tasks), func(t workflow.PlanTask) bool { return !t.Dispatch() }), nil
+	}
+	// A revision keeps the original per-node quotas. Only identical contracts
+	// and confirmed publications may seed the next pass. visit checks the
+	// dependency identities again, including file scope and command snapshots.
+	s.Replans++
+	var pending []workflow.PlanTask
+	for _, t := range p.Tasks {
+		id := t.ID
+		orig, exists := old.Tasks[id]
+		if exists && (orig.Role != t.Role || orig.Kind != t.Kind) {
+			return nil, fmt.Errorf("role changed for %s; choose a new ID", id)
+		}
+		changed := Fingerprint(orig) != Fingerprint(t)
+		if t.Dispatch() {
+			if changed || id == s.Interrupt.Task {
+				s.Pending[id] = TaskRequest{Mode: workflow.ExecutionModeReplan, Feedback: reason}
+			}
+			orig.Task, orig.Depends, orig.Inputs, orig.Outputs, orig.RevalidateWith = t.Task, t.Depends, t.Inputs, t.Outputs, t.RevalidateWith
+			if !exists || Fingerprint(orig) != Fingerprint(t) {
+				pending = append(pending, t)
+			} else {
+				s.Requests[id], s.Bindings[id] = prior.Requests[id], prior.Bindings[id]
+			}
+		}
+		res := prior.Results[id]
+		if changed || id == s.Interrupt.Task || t.Role == "reviewer" || res.PendingRevalidation || res.Key == "" || slices.Contains(prior.Invalidated, id) {
+			continue
+		}
+		if t.Role == "verifier" && (Fingerprint(cfg) != Fingerprint(prior.Config) || Fingerprint(p.Verification) != Fingerprint(prior.Plan.Verification)) {
+			continue
+		}
+		if err = r.Confirm(ctx, res); err != nil {
+			return nil, err
+		}
+		if res.Body != nil {
+			body, e := r.Store.LoadResult(s.ID, *res.Body)
+			if e != nil {
+				return nil, e
+			}
+			ref, e := r.Store.SaveResult(s.ID, s.Revision, id, 1, body)
+			if e != nil {
+				return nil, e
+			}
+			res.Body = &ref
+		}
+		res.Version = 0
+		s.Results[id] = res
+	}
+	// A cached descendant still needs to prove its inputs in visit before
+	// it can be handed off. This includes changes to verification commands.
+	for id := range s.Results {
+		for dep := range dag.Ancestors[id] {
+			if _, ok := s.Results[dep]; !ok {
+				s.Invalidated = append(s.Invalidated, id)
+				break
+			}
+		}
+	}
+	return pending, nil
+}
+
+func (r *Run) CheckLimits() error {
+	for name := range r.Record.Plan.ExecutorLimits {
+		if !slices.ContainsFunc(r.Record.Plan.Tasks, func(t workflow.PlanTask) bool { return r.Record.Bindings[t.ID].Executor == name }) {
+			return fmt.Errorf("unknown executor limit %q", name)
 		}
 	}
 	return nil

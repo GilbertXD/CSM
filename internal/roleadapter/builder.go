@@ -213,6 +213,7 @@ func builderPrompt(in workflow.BuilderInput, version int) string {
 func (a *BuilderExecutorAdapter) Step(mode workflow.ExecutionMode, session executor.SessionRef, prompt string) execruntime.Request {
 	return execruntime.Request{Executor: a.Executor, Workspace: a.Workspace, Policy: a.Policy, Resources: a.Resources, Session: session, Mode: mode, Prompt: prompt, VerifyBinaries: a.VerifyBinaries, AllocateStep: a.AllocateStep, OnStepUsage: a.OnStepUsage}
 }
+
 func errorCode(err error, fallback string) string { return execruntime.ErrorCode(err, fallback) }
 
 // Rebuilt from the pinned policy and this attempt's actual checkout, including

@@ -5,16 +5,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/storage"
 	"io"
 	"os"
-
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/roleadapter"
-
+	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
@@ -57,13 +55,23 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 			return false, err
 		}
 	}
-	if cmd == "runs cleanup" {
-		return false, r.Cleanup(ctx, flagValue[bool](f, "discard-dirty"))
-	}
 	if cmd == "runs recover" {
 		if s.Status != workflow.StatusRunning {
 			return false, errors.New("not an abandoned run")
 		}
+		if flagValue[bool](f, "abort") && flagValue[bool](f, "to-pause") {
+			return false, errors.New("choose one recovery action")
+		}
+		for _, req := range s.AllRequests() {
+			if err := r.clearTaskAuth(r.Tasks, req); err != nil {
+				return false, err
+			}
+		}
+	}
+	if cmd == "runs cleanup" {
+		return false, r.Cleanup(ctx, flagValue[bool](f, "discard-dirty"))
+	}
+	if cmd == "runs recover" {
 		if flagValue[bool](f, "abort") {
 			s.Status = workflow.StatusAborted
 			s.CrashAborted = true
@@ -77,6 +85,9 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	pause := s.Interrupt
 	if pause == nil || pause.ID != flagValue[string](f, "interrupt-id") || s.Status != workflow.StatusInterrupted && s.Status != workflow.StatusPausedLimit {
 		return false, executorVersionError{"invalid_resume", "no matching plan interrupt"}
+	}
+	if flagWasSet(f, "builder-session-action") {
+		return false, executorVersionError{"invalid_arguments", "use imports with session on a new graph or the graph repair policy"}
 	}
 	if flagWasSet(f, "confirm-transport-from") {
 		return false, executorVersionError{"invalid_arguments", "use matching legacy CLI for schema 12"}
@@ -106,7 +117,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		if err := r.selectTasks(ctx, flagValue[string](f, "plan-file"), f); err != nil {
 			return false, err
 		}
-		if err := r.pin(ctx, f); err != nil {
+		if err := r.pin(ctx, f, s.Plan.Tasks); err != nil {
 			return false, err
 		}
 		s.Interrupt = nil
@@ -126,6 +137,9 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	if decision == "stop" || decision == "finish" || decision == "next" {
 		if !flagWasSet(f, "graph") || flagWasSet(f, "resume-build") || target != "" || rollback != "" || flagWasSet(f, "challenge-file") {
 			return false, errors.New("graph action requires --graph and current interrupt")
+		}
+		if decision != "next" && (flagWasSet(f, "verify-spec") || flagWasSet(f, "plan-file")) {
+			return false, errors.New("replacement plan and checks require next or replan")
 		}
 		if decision == "stop" {
 			if pause.Kind == "graph_complete" || pause.Kind == "graph_stopped" || s.InFlight != "" {
@@ -158,7 +172,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 			s.Interrupt = nil
 			return false, r.Save()
 		}
-		if err := r.next(ctx, f); err != nil {
+		if err := r.changeGraph(ctx, f, ""); err != nil {
 			return false, err
 		}
 		s.Interrupt = nil
@@ -226,11 +240,11 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 					if e != nil {
 						return false, e
 					}
-					meta := storage.RunMetadata{NextStepSeq: len(s.Attempts) + 1, NextSessionEnvSeq: len(s.Attempts) + 1}
-					if e = checkResumeBuilder(ctx, reg, req, meta, dir); e != nil {
+					next := len(s.Attempts) + 1
+					if e = checkResumeBuilder(ctx, reg, req, next, dir); e != nil {
 						return false, e
 					}
-					path := storage.StepPaths(dir, req.ExecutorSelection, meta.NextStepSeq, fmt.Sprintf("env-%03d", meta.NextSessionEnvSeq))
+					path := storage.StepPaths(dir, req.ExecutorSelection, next, fmt.Sprintf("env-%03d", next))
 					if _, e = os.Lstat(path.SessionDataDir); !os.IsNotExist(e) {
 						return false, executorVersionError{"invalid_run_state", "unexpected session directory"}
 					}
@@ -246,7 +260,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		}
 		switch decision {
 		case "replan":
-			if err := r.replan(ctx, f, summary); err != nil {
+			if err := r.changeGraph(ctx, f, summary); err != nil {
 				return false, err
 			}
 		default:
@@ -260,193 +274,61 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	return true, nil
 }
 
-func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) error {
-	s := &r.Record
-	if s.Interrupt.Kind == "challenge_evidence_required" {
-		return errors.New("supply evidence before accepting a challenge")
-	}
-	if s.Replans >= s.Plan.Budgets.Run.MaxReplans {
-		return errors.New("replan budget exhausted")
-	}
-	p, err := readTaskPlan(flagValue[string](f, "plan-file"))
-	if err != nil {
-		return err
-	}
-	if p.Budgets != s.Plan.Budgets {
-		return errors.New("replan cannot change reserved budgets")
-	}
-	cfg := s.Config
-	if flagWasSet(f, "verify-spec") {
-		tree := commandTree()
-		opts := tree.child("run").newFlagSet()
-		opts.Set("verify-spec", flagValue[string](f, "verify-spec"))
-		opts.Set("verify-timeout", (time.Duration(cfg.DefaultTimeoutMs) * time.Millisecond).String())
-		cfg, err = readVerifierConfig(opts, workflow.RoleModeCommand)
-		if err != nil {
-			return err
-		}
-	}
-	if flagWasSet(f, "verify-spec") {
-		if err = verifier.PinInputs(r.Dir, cfg.Commands); err != nil {
-			return err
-		}
-	}
-	graph, err := p.Compile(cfg.Commands)
-	if err != nil {
-		return err
-	}
-	if err = r.Seal("replan"); err != nil {
-		return err
-	}
-	s.Replans++
-	for id, res := range s.Results {
-		if res.PendingRevalidation || res.Key == "" || r.DAG.Tasks[id].Role == "reviewer" {
-			delete(s.Results, id)
-			continue
-		}
-		if res.Body != nil {
-			body, err := r.Store.LoadResult(s.ID, *res.Body)
-			if err != nil {
-				return err
-			}
-			ref, err := r.Store.SaveResult(s.ID, s.Revision, id, 1, body)
-			if err != nil {
-				return err
-			}
-			res.Body = &ref
-		}
-		res.Version = 0
-		s.Results[id] = res
-	}
-	var changed []workflow.PlanTask
-	for _, t := range p.Tasks {
-		old, found := r.DAG.Tasks[t.ID]
-		if found && (old.Role != t.Role || old.Kind != t.Kind) {
-			return fmt.Errorf("role changed for %s; choose a new ID", t.ID)
-		}
-		if !t.Dispatch() {
-			continue
-		}
-		if fingerprint(old) == fingerprint(t) {
-			continue
-		}
-		s.Pending[t.ID] = taskRequest{Mode: workflow.ExecutionModeReplan, Feedback: reason}
-		old.Task, old.Depends, old.Inputs, old.Outputs, old.RevalidateWith = t.Task, t.Depends, t.Inputs, t.Outputs, t.RevalidateWith
-		if fingerprint(old) != fingerprint(t) {
-			changed = append(changed, t)
-		}
-	}
-	for id := range s.Results {
-		if _, ok := graph.Tasks[id]; !ok {
-			delete(s.Results, id)
-			delete(s.Pending, id)
-			delete(s.Sessions, id)
-			delete(s.Bindings, id)
-		}
-	}
-	for id, res := range s.Results {
-		if res.PendingRevalidation {
-			r.RevokePendingRetention(id, "replan")
-			delete(s.Results, id)
-		}
-	}
-	s.Origins = map[string]builderOrigin{}
-	s.FailedRetentions = map[string]bool{}
-
-	s.Plan, s.Config, r.DAG = p, cfg, graph
-	if err = r.ValidateImports(ctx); err != nil {
-		return err
-	}
-	if len(changed) > 0 {
-		globals, _, err := r.loadRuntimeConfig(f)
-		if err != nil {
-			return err
-		}
-		// A replacement plan may not relax the original user ceiling or
-		// switch the proxy used by the pinned execution environment.
-		globals.Permissions, globals.Proxy = s.GlobalPermissions, s.Proxy
-		for _, t := range changed {
-			if old, ok := s.Requests[t.ID]; ok {
-				s.Retired = append(s.Retired, old)
-			}
-			if err = r.resolveTask(ctx, t, f, globals, false); err != nil {
-				return err
-			}
-
-		}
-		for _, t := range changed {
-			if err = r.resolveTask(ctx, t, f, globals, true); err != nil {
-				return err
-			}
-			delete(s.Sessions, t.ID)
-		}
-	}
-	if r.DAG.Tasks[s.Interrupt.Task].Role == "builder" {
-		s.Pending[s.Interrupt.Task] = taskRequest{Mode: workflow.ExecutionModeReplan, Feedback: reason}
-	} else {
-		delete(s.Results, s.Interrupt.Task)
-	}
-	s.Groups = r.Waves()
-	return nil
-}
-
-func (r *planRun) next(ctx context.Context, f *flag.FlagSet) error {
+// Preparation stays private to this invocation until the new graph is saved.
+func (r *planRun) changeGraph(ctx context.Context, f *flag.FlagSet, revisionReason string) error {
 	s := &r.Record
 	p, err := readTaskPlan(flagValue[string](f, "plan-file"))
 	if err != nil {
 		return err
-	}
-	if p.Budgets.Run != s.Plan.Budgets.Run {
-		return errors.New("next graph must retain the Run budget")
 	}
 	cfg := workflow.VerifierConfig{}
+	if revisionReason != "" {
+		cfg = s.Config
+	}
 	if flagWasSet(f, "verify-spec") {
 		tree := commandTree()
 		opts := tree.child("run").newFlagSet()
 		if err = opts.Set("verify-spec", flagValue[string](f, "verify-spec")); err != nil {
 			return err
 		}
-		cfg, err = readVerifierConfig(opts, workflow.RoleModeCommand)
+		if cfg.DefaultTimeoutMs > 0 {
+			opts.Set("verify-timeout", (time.Duration(cfg.DefaultTimeoutMs) * time.Millisecond).String())
+		}
+		cfg, err = readVerifierConfig(opts)
 		if err != nil {
 			return err
 		}
 	}
-	graph, err := p.Compile(cfg.Commands)
+	pending, err := r.PrepareGraph(ctx, p, cfg, revisionReason)
 	if err != nil {
 		return err
 	}
-	if err = r.Seal("next"); err != nil {
-		return err
-	}
-	s.Plan, s.Config, r.DAG = p, cfg, graph
-	s.Requests = map[string]workflow.RunRequest{}
-	s.Results = map[string]taskResult{}
-	s.Bindings = map[string]taskBinding{}
-	s.Used = map[string]workflow.TaskBudget{}
 	if err = r.validateWorkspaces(); err != nil {
 		return err
 	}
-	if err = r.ValidateImports(ctx); err != nil {
-		return err
-	}
-	globals, _, err := r.loadRuntimeConfig(f)
-	if err != nil {
-		return err
-	}
-	globals.Permissions, globals.Proxy = s.GlobalPermissions, s.Proxy
-	for _, t := range p.Tasks {
-		if t.Dispatch() {
+	if len(pending) > 0 {
+		globals, _, e := r.loadRuntimeConfig(f)
+		if e != nil {
+			return e
+		}
+		globals.Permissions, globals.Proxy = s.GlobalPermissions, s.Proxy
+		for _, t := range pending {
 			if err = r.resolveTask(ctx, t, f, globals, false); err != nil {
 				return err
 			}
 		}
 	}
+	if err = r.CheckLimits(); err != nil {
+		return err
+	}
 	if err = r.BindContinuations(ctx); err != nil {
 		return err
 	}
-	if err = verifier.PinInputs(r.Dir, cfg.Commands); err != nil {
-		return err
+	if flagWasSet(f, "verify-spec") {
+		if err = verifier.PinInputs(r.Dir, s.Config.Commands); err != nil {
+			return err
+		}
 	}
 	s.Groups = r.Waves()
-	return r.pin(ctx, f)
+	return r.pin(ctx, f, pending)
 }

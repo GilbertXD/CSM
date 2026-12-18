@@ -22,6 +22,7 @@ func (o *observedBuilder) Preflight(_ context.Context, r executor.PreflightReque
 	o.preflight = append(o.preflight, r.Policy)
 	return nil
 }
+
 func (o *observedBuilder) Execute(ctx context.Context, r executor.ExecuteRequest) (executor.ExecuteResult, error) {
 	o.executed = append(o.executed, r.Policy)
 	return o.dummyCLIExecutor.Execute(ctx, r)

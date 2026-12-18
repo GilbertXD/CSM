@@ -7,12 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/permission"
@@ -171,20 +171,18 @@ type TaskBinding struct {
 	CLI             string                 `json:"cli_version"`
 }
 type PlanState struct {
-	Archives  []Archive              `json:"archives,omitempty"`
-	Budget    *dispatchbudget.Config `json:"budget,omitempty"`
-	Continued map[string]int         `json:"continued,omitempty"`
+	Archives    []Archive              `json:"archives,omitempty"`
+	Budget      *dispatchbudget.Config `json:"budget,omitempty"`
+	BudgetFloor int                    `json:"budget_floor,omitempty"`
+	Continued   map[string]int         `json:"continued,omitempty"`
 
 	GlobalPermissions permission.Profile `json:"global_permissions,omitempty"`
 	PlanView
 	Repo             string
 	Plan             workflow.TaskPlan
-	ConfigHistory    []workflow.VerifierConfig `json:"verification_history,omitempty"`
-	History          []workflow.TaskPlan
 	Config           workflow.VerifierConfig
 	Proxy            *executor.ProxyConfig
 	Requests         map[string]workflow.RunRequest
-	Retired          []workflow.RunRequest
 	Sessions         map[string]workflow.SessionRef
 	Pending          map[string]TaskRequest
 	Consecutive      map[string]int
@@ -214,7 +212,7 @@ func Fingerprint(value any) string {
 }
 
 func (s *PlanState) UpdateCounters() {
-	if s.Schema == storage.StaticSchema {
+	if s.Schema == storage.StaticSchema && (s.Revision == 0 || s.Revision > len(s.Archives)) {
 		s.GraphStatus = string(s.Status)
 		if s.Interrupt != nil && s.Interrupt.Kind == "graph_complete" {
 			s.GraphStatus = "completed"
@@ -226,7 +224,7 @@ func (s *PlanState) UpdateCounters() {
 	s.NodeCount = len(s.Plan.Tasks)
 	s.ReworkCount = 0
 	for _, a := range s.Attempts {
-		if a.Mode == "verify_repair" || a.Mode == "review_repair" {
+		if !a.Blocked && (a.Mode == "verify_repair" || a.Mode == "review_repair") {
 			s.ReworkCount++
 		}
 	}
@@ -235,13 +233,21 @@ func (s *PlanState) UpdateCounters() {
 func (r *Run) Save() error {
 	r.Record.UpdateCounters()
 	s := &r.Record
+	// Revocation outlives the repair request until this exact node has
+	// successfully recomputed or revalidated its dependency identities.
+	previous := s.Invalidated
 	s.Invalidated = nil
 	for _, task := range s.Plan.Tasks {
+		node := s.Nodes[task.ID]
+		invalid := slices.Contains(previous, task.ID) && (node == nil || node.State != "completed")
 		for target := range s.Pending {
 			if task.ID == target || r.DAG.Ancestors[task.ID][target] {
-				s.Invalidated = append(s.Invalidated, task.ID)
+				invalid = true
 				break
 			}
+		}
+		if invalid {
+			s.Invalidated = append(s.Invalidated, task.ID)
 		}
 	}
 	s.Schema = storage.StaticSchema
@@ -361,6 +367,7 @@ func (s *PlanState) publish(id string, res TaskResult) TaskResult {
 	s.Versions[id] = append(s.Versions[id], res)
 	return res
 }
+
 func (s *PlanState) round(id, mode string) (int, string) {
 	for i := len(s.Attempts) - 1; i >= 0; i-- {
 		a := s.Attempts[i]

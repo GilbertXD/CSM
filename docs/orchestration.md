@@ -32,6 +32,10 @@ csm resume --run-id survey --graph 2 --interrupt-id "$second_pause" --decision f
 
 用 `--plan external --task "需求"` 代替旧 Planner 参数，以 `resume --plan-file` 提交完整图。单节点冻结配置使用 `--start-paused` 和 `resume --resume-build`。Schema 12–16 可经 list、inspect 和 status 查询，写入使用原二进制与原状态根。新版本不迁移旧暂停。
 
+Run 在启动时确定交付要求。需要先分析再验收的任务，从第一图就使用 `--delivery engineering`。下一图必须沿用相同的 Run 预算，另行声明本图的每任务额度。总额、重规划计数、授权和截止时间不会因换图重置。正常 `next` 不占用重规划额度。重规划保留原每任务额度和用量。每次只可导入尚有效的已发布版本。跨图默认不继承评审结论。
+
+`--executor` 简写默认使用私有目录。指定 `--workspace-mode worktree --workspace "$repo"` 可以生成单独的 Git 产物。单任务需要在指定目录直接操作时使用 `--workspace-mode direct --workspace "$dir"`。显式 direct 和普通私有目录缺少 Git 回滚依据，传输或协议失败后不会自动重放。单任务工程简写默认允许验证返工 4 次、评审返工 3 次。明确调整时分别使用 `--max-verify-reworks` 和 `--max-review-reworks`。
+
 ## 从空库进行本地演练
 
 在 CSM 仓库根目录用同一个临时终端执行两段命令。示例会在评审时返回 10，请使用不会因非零退出码自动结束的交互式 Shell。示例只使用模拟执行器、临时 Git 仓库和本地命令。Fake 不修改文件，因此先在样本库提交期望内容。演练覆盖真实的进程切换、Git 汇合、验证和外部评审。双分支实际写入、冲突和回滚由 Go 测试另行验证。
@@ -99,17 +103,18 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 | 状态或操作 | 宿主处理 |
 |---|---|
 | `review_required` | 核对当前提交和报告。通过时指定 `--decision approve --summary ...`。返工使用 `--decision revise --target api --summary ... --feedback ...`，需要局部回滚时附加 `--rollback-to base` 或任务有效链上的 `cp-001` |
-| `plan_required`、`merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
+| `plan_required` | 初次提交使用 `--plan-file plan.json`，不传评审决定。 |
+| `merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
 | 计划质疑 | 在评审暂停时指定 `--target api --challenge-file challenge.json`。文件包含 `task_id`、`plan_revision`、`claim`、`evidence` 字符串数组、`proposal` 和 `impact` 任务数组。接受使用 replan，驳回使用 `--decision reject --summary ...`。缺证或重复质疑先补充证据 |
 | `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商 |
 | 进程异常退出 | 使用 `runs recover --run-id ...` 检查。无活动锁时可用 `--to-pause`。仅 `recovered` 允许以 `--resume-build` 继续。出现 `uncertain_effects` 时检查现场并中止，不允许自动重放 |
 | 终止 | 暂停期间用独立的 `resume --abort`。运行中断且无法继续时使用 `runs recover --abort`。核对现场后再执行 `runs cleanup` |
 
-任务的 `depends_on` 要求所有上游成功。检查的 `depends_on` 用来传播影响范围，并确定同一阶段内的顺序。检查命令必须能独立运行。以样本的第二轮验证为例，如果只有 `server/` 变化且上一轮全部通过，先跑 `api-tests` 和 `integration-tests`。两者通过后，在同一提交补跑 `client-tests`，原因为 `complete_coverage`。若优先检查失败，暂缓的检查记作 `omitted_by_scope`，此时 `passed` 为 null。全局路径变化、无法归类的改动等情况会触发全量检查，见[验证优先级与交付检查](../internal/cli/plan_verify.go)。
+任务的 `depends_on` 要求所有上游成功。检查的 `depends_on` 用来传播影响范围，并确定同一阶段内的顺序。检查命令必须能独立运行。以样本的第二轮验证为例，如果只有 `server/` 变化且上一轮全部通过，先跑 `api-tests` 和 `integration-tests`。两者通过后，在同一提交补跑 `client-tests`，原因为 `complete_coverage`。若优先检查失败，暂缓的检查记作 `omitted_by_scope`，此时 `passed` 为 null。全局路径变化、无法归类的改动等情况会触发全量检查，见[验证优先级与交付检查](../internal/orchestration/plan_verify.go)。
 
 查看 `coverage` 的完整性和通过状态。新集成提交需要完整验证。只改变检查命令时重跑对应检查及依赖检查。同一任务连续验证返工时，默认前两轮在支持且会话相容时续接。可用 `repair_policy.verify_resume_rounds` 调整。评审返工新建会话。任务级状态与检查报告分别校验摘要。用量只统计执行器，未知用量显示为 null。
 
-工作树共享 Git 数据，私有 HOME 无法保证读取隔离。模型代理可能被工具共享，Shell 可以访问工作区之外的数据。macOS 上绑定 Git 提交的命令验证限制写入，其他平台不提供这项保障。详见[验收输入与边界](runtime.md#run-级验收)。只能对可信仓库、任务和命令使用此入口。任务计划暂不支持 direct、通用 MCP 服务托管或自动提升推理强度。
+工作树共享 Git 数据，私有 HOME 无法保证读取隔离。模型代理可能被工具共享，Shell 可以访问工作区之外的数据。macOS 上绑定 Git 提交的命令验证限制写入，其他平台不提供这项保障。详见[验收输入与边界](runtime.md#run-级验收)。只能对可信仓库、任务和命令使用此入口。Plan 3 的单个普通节点可用 `"workspace":"direct"` 配合明确的 `--workspace`。工程任务使用独立工作树。CSM 不托管通用 MCP 服务，也不会自动提升推理强度。
 
 ## 任务级 Skill 与 MCP
 

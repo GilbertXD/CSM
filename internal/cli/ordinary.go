@@ -4,11 +4,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/workflow"
 	"io"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
@@ -47,12 +48,8 @@ func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
 				t.Workspace = "direct"
 			} else if s.Base != "" {
 				t.Workspace = "worktree"
-			} else if s.Repo != "" && name != "" && inst == "" {
-				if reg, err := r.selectedRegistration(name); err == nil && reg.Simulated {
-					t.Workspace = "direct"
-				} else {
-					return p, errors.New("Builder requires a Git repository or explicit --workspace-mode direct")
-				}
+			} else if s.Repo != "" && inst == "" {
+				return p, errors.New("Builder requires a Git repository or explicit --workspace-mode direct")
 			}
 		}
 	}
@@ -135,6 +132,7 @@ func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
 	}
 	return p, nil
 }
+
 func (r *planRun) validateWorkspaces() error {
 	for _, t := range r.Record.Plan.Tasks {
 		if !t.Plain() && r.Record.Base == "" {
@@ -146,6 +144,7 @@ func (r *planRun) validateWorkspaces() error {
 	}
 	return nil
 }
+
 func (r *planRun) readResult(f *flag.FlagSet, out, stderr io.Writer) int {
 	s := &r.Record
 	id := flagValue[string](f, "result")

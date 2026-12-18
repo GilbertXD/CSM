@@ -153,22 +153,6 @@ func requiresWorktreeCheckForInspection(status workflow.Status) bool {
 	}
 }
 
-func cleanupStatusAllowed(status workflow.Status) (string, string, bool) {
-	if status.AllowsWorktreeCleanup() {
-		return "", "", true
-	}
-	switch status {
-	case workflow.StatusRunning:
-		return "run_running", "cannot clean up a running workflow", false
-	case workflow.StatusPausedLimit:
-		return "run_paused_limit", "abort the paused workflow via resume --abort before cleanup", false
-	case workflow.StatusInterrupted:
-		return "run_interrupted", "cannot clean up an interrupted workflow; abort it via resume --abort first, then run cleanup", false
-	default:
-		return "cleanup_not_allowed", fmt.Sprintf("cannot clean up a workflow with non-terminal status %q", status), false
-	}
-}
-
 func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
 	if err := parseRunFlags(flags, args); err != nil {
 		return commandError(stdout, stderr, "invalid_arguments", err.Error())
@@ -178,16 +162,6 @@ func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet
 	if err != nil {
 		return commandError(stdout, stderr, "state_dir", err.Error())
 	}
-	if command == "cleanup" {
-		lock, err := store.LockRun(runID)
-		if err != nil {
-			return commandError(stdout, stderr, storageErrorCode(err), err.Error())
-		}
-		defer lock.Close()
-		if err := store.RequireNoResidualProcesses(runID); err != nil {
-			return commandError(stdout, stderr, executorErrorCode(err, "invalid_run_state"), err.Error())
-		}
-	}
 	snapshot, err := store.LoadStatus(runID)
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_run_state", err.Error())
@@ -196,21 +170,11 @@ func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet
 	if manifest == nil {
 		return commandError(stdout, stderr, "worktree_required", "this command requires a managed worktree run")
 	}
-	discardDirty := command == "cleanup" && flagValue[bool](flags, "discard-dirty")
-	if command == "cleanup" {
-		if code, message, ok := cleanupStatusAllowed(meta.Status); !ok {
-			return commandError(stdout, stderr, code, message)
-		}
-		if discardDirty && !meta.Status.AllowsDiscardDirtyCleanup() {
-			return commandError(stdout, stderr, "discard_dirty_not_allowed", "--discard-dirty requires a terminal failure or abort")
-		}
-	}
 	spec, err := savedWorktreeSpec(store, meta)
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_run_state", err.Error())
 	}
-	if (command == "cleanup" && !meta.WorktreeCleanedAt.IsZero()) ||
-		(command != "cleanup" && !meta.CrashAborted && requiresWorktreeCheckForInspection(meta.Status)) {
+	if !meta.CrashAborted && requiresWorktreeCheckForInspection(meta.Status) {
 		if err := verifySavedWorktree(ctx, spec, meta, *manifest, true); err != nil {
 			return commandError(stdout, stderr, executorErrorCode(err, "invalid_run_state"), err.Error())
 		}
@@ -238,23 +202,6 @@ func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet
 			RunID: runID, From: from, To: to, FromSHA: fromSHA, ToSHA: toSHA,
 			Patch: diff.Patch, DiffStat: workflow.DiffStat(diff.DiffStat),
 		}
-	case "cleanup":
-		if meta.WorktreeCleanedAt.IsZero() {
-			if err := workspace.CleanupWorktreeWithOptions(ctx, spec, meta.ExpectedWorktreeHEAD, discardDirty, checkpointRefExpectations(*manifest)...); err != nil {
-				return commandError(stdout, stderr, executorErrorCode(err, "worktree_cleanup"), err.Error())
-			}
-			if err := store.MarkWorktreeCleaned(runID); err != nil {
-				return commandError(stdout, stderr, "storage_error", err.Error())
-			}
-			snapshot, err := store.LoadStatus(runID)
-			if err != nil {
-				return commandError(stdout, stderr, "storage_error", err.Error())
-			}
-			meta = snapshot.Metadata
-		}
-		result = runCleanupResult{
-			OK: true, RunID: runID, WorktreePath: spec.WorktreePath, Branch: spec.Branch, WorktreeCleanedAt: meta.WorktreeCleanedAt,
-		}
 	}
 	if !writeJSON(stdout, stderr, result) {
 		return 1
@@ -270,14 +217,6 @@ type runDiffResult struct {
 	ToSHA    string            `json:"to_sha"`
 	Patch    string            `json:"patch"`
 	DiffStat workflow.DiffStat `json:"diff_stat"`
-}
-
-type runCleanupResult struct {
-	OK                bool      `json:"ok"`
-	RunID             string    `json:"run_id"`
-	WorktreePath      string    `json:"worktree_path"`
-	Branch            string    `json:"branch"`
-	WorktreeCleanedAt time.Time `json:"worktree_cleaned_at"`
 }
 
 func diffEndpoint(manifest workflow.CodeCheckpointManifest, endpoint, defaultName, defaultSHA string) (string, error) {

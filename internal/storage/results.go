@@ -3,10 +3,11 @@ package storage
 import (
 	"encoding/json"
 	"errors"
-	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/workflow"
 	"os"
 	"path/filepath"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 // ResultRef binds the content and its origin. A snapshot is published before

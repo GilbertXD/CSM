@@ -3,9 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/fake"
-	"github.com/GilbertXD/CSM/internal/storage"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +11,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/fake"
+	"github.com/GilbertXD/CSM/internal/storage"
 )
 
 func TestOrdinaryShorthandAndGraph(t *testing.T) {
@@ -40,6 +41,7 @@ func TestOrdinaryShorthandAndGraph(t *testing.T) {
 		f.call(1, "status", "--run-id", v.ID, "--result", "task", "--result-version", "2")
 	}
 }
+
 func TestOrdinaryParallelAndFanIn(t *testing.T) {
 	for _, sum := range []bool{false, true} {
 		f := newPlanFixture(t)
@@ -62,6 +64,7 @@ func TestOrdinaryParallelAndFanIn(t *testing.T) {
 		}
 	}
 }
+
 func TestPlainInvalidGraph(t *testing.T) {
 	f := newPlanFixture(t)
 	f.probe.write = func(string, int, executor.ExecuteRequest) error { t.Fatal("unexpected execution"); return nil }
@@ -78,6 +81,7 @@ func (p cancelProbe) Execute(ctx context.Context, req executor.ExecuteRequest) (
 	}
 	return p.Executor.Execute(ctx, req)
 }
+
 func TestCancelOneAttempt(t *testing.T) {
 	f := newPlanFixture(t)
 	f.probe.write = nil
@@ -124,4 +128,16 @@ func TestCancelOneAttempt(t *testing.T) {
 		}
 	}
 	t.Fatal("missing grandchild")
+}
+
+func TestRecoveredNodePanic(t *testing.T) {
+	f := newPlanFixture(t)
+	f.probe.write = func(string, int, executor.ExecuteRequest) error { panic("private adapter state") }
+	a := f.call(1, "run", "--executor", "fake", "--task", "read")
+	if len(f.probe.calls) != 1 || len(a.Attempts) != 1 || a.Attempts[0].Error != "executor_panic" || a.Attempts[0].Finished.IsZero() || len(a.Results) != 0 || a.Delivery != nil || a.Nodes["task"].State != "failed" {
+		t.Fatal(a.Attempts)
+	}
+	if strings.Contains(string(readExecutorFile(t, filepath.Join(os.Getenv("CSM_STATE_DIR"), a.ID, "run.json"))), "private adapter state") {
+		t.Fatal("panic value leaked")
+	}
 }

@@ -69,3 +69,13 @@ TestSerialGraphInputsAndSessions 三图累计 2+2+1 次。重名 api、显式选
 CLI 短矩阵先出现策略来源、预演错误响应、旧断言字段及直接目录多余 Git 探测等问题，逐项修复。TestDispatchBudgetBlocksRetryBeforeSecondExecution 改用不写文件的 protocol_error，原 protocol_error_always 会写入半成品，单列为禁止自动重放。评审和验证额度用真实 Git + 本地命令。TestCrossProcessP2/P3/P4、TestCLIRunsInspectMultiStep、TestCrossProcessP5InstanceSnapshotAndIsolation、TestCEPPProductionWorkflow、TestCEPPTransportResume、TestSDKExternalConsumerLocalReplace、TestResumeRefusalPreservesCheckpoint、TestSkillDriverStagesAndReusesWithoutReplay 通过。P6 综合过滤 20 通过、1 项旧 Planner 参数失败，迁移为 --start-paused 后 TestPlanSingleBuilderBaseline 及另外 8 项通过。TestLegacyReadOnlyMatrix 对 12–16 各查两次、拒绝 5 类写操作，含损坏样本，文件集合及内容不变。TestCrossProcessP7aWorktrees 修正夹具快照时点后通过，P7b 真实失败报告和篡改、P7c 脏工作树与新会话重试均通过。Monitor 临时目录 npm ci、build、test 共 12 项通过。首次从仓库以 --prefix 指向外部副本时 npm 误报缺少 monitor，自副本目录执行成功。未改动用户安装。
 
 对应前五阶段提交依次为 77b1ea4、9a0efa6、e9488a3、98eb8c7、a586054，P5 为 5e375f4。
+
+## P7 · 退役固定引擎
+
+P6 提交 40c6d3d。完成入口替换及对照后，移除固定 Eino 图、专用路由、旧回调与恢复入口、Mock 角色脚本执行器和 CLI 中的固定流程。保留 Fake、隔离测试插件及只读历史解码。旧快照、旧存储恢复和检查点写入夹具仅编译进 storage 测试，继续验证历史摘要和损坏条件。生产代码中 `csm-m01.4-v1` 用于旧快照读取，`csm-task-plan-v1` 用于历史版本识别和估算输入。更早图号用于列表的不兼容诊断。旧参数只用于迁移报错，CEPP、实例协议和执行器准入未改。
+
+一次执行只有一条主路径。CLI 解析配置和授权、预检并固定资源，workflow 校验两层 DAG，orchestration 持有 Run、图调度和交付策略，roleadapter 负责工程角色约束，execruntime 完成每次调用。Eino 触发实际任务边、并发执行回调并传递有版本的发布引用。CSM 处理名额、互斥、Git、验证和持久化。中断后由同一份记录重编译，没有第二个恢复游标。旧计划输入仍上工程图，在线验收代码只改用单次步骤预留，未改变能力证据判断。
+
+新增故障检查覆盖图间锁和脏目录、外仓提交、缺失会话、过期代次、损坏正文、执行业务前的账本替换和回退、适配器 panic。封存后按图读取当时的工作树描述和本图计量。旧版本可定址，失效标志保持到节点重新确认。临时运行目录逐级核对权限与目录类型。任何未确认的尝试或在途副作用都不能直接切图。生产快照写入对已有记录再次检查版本与摘要。
+
+开发时根模块 go vet 首轮发现 5 处跨包未命名字段，改为按字段赋值。曾对非 Git Instance 提前检查工作区，导致策略冲突来源被遮蔽，恢复先解析实例的顺序后 TestCLIInstanceSecurityAndRemoval 和 TestPolicySelection 原断言通过。TestRecoveredNodePanic、TestPreflightPanicDoesNotAllocateOrExposeLaunch 通过，异常值不进入 Run。首次从临时路径使用 npm 的 --prefix 报缺少 monitor，macOS 下同一副本用物理路径 pwd -P 成功。Monitor 新加重试及返工计数后，原完整对象断言缺少两项，增加精确的 0 和 1 断言后 12 项全过。没有修改依赖锁的数据来规避错误。
