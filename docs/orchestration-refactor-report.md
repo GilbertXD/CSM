@@ -268,7 +268,7 @@ TestP8ResolutionCrash 再增加两个断点对照。保存 Accept 或 Rollback �
 
 ### 宿主操作、Monitor 和打包
 
-CLI 帮助列出 --attempt、--scene、--continue-session 及四种决定。更新三个 Skills、README、架构说明、编排说明和[运行手册](runtime.md#异常现场处置)。f026725 的临时 CLI 执行手册演练，现场有四项操作，Accept 后只有 1 次失败尝试，保留原错误。候选 83a5d526651641310dc4cc9f16b21fa81634307c 通过独立 cmp，停在 review_required，没有 delivery。
+CLI 帮助列出 --attempt、--scene、--continue-session 及四种决定。更新三个 Skills、README、架构说明、编排说明和[运行手册](runtime.md#异常恢复)（链接现指向 P9 流程）。f026725 的临时 CLI 执行手册演练，现场有四项操作，Accept 后只有 1 次失败尝试，保留原错误。候选 83a5d526651641310dc4cc9f16b21fa81634307c 通过独立 cmp，停在 review_required，没有 delivery。
 
 另用六个独立 Git 仓库、单独记账、原生 CLI 和 Fake 复验。每次处置后再提交相同授权均被拒。源分支 HEAD 均未推进。
 
@@ -388,3 +388,134 @@ go test -race -count=1 -timeout=20m -json ./...
 - 最终根模块竞态复跑从 00:43:07 至 00:51:40，生产代码和测试对应 6758e36。377 个顶层测试中 376 通过，P8 15/15，子项 36/36，TestHandshakeTimeoutTerminatesGroup 通过。没有用例跳过或数据竞争报告。21 个包通过，cmd/csm 无测试文件，internal/cli 仍有一项基线失败，命令退出 1。唯一失败为 [cli_test.go 第 486 行](../internal/cli/cli_test.go#L486) 的 TestExecutorEnvironmentVerificationCLI/skills_admission_after_environment_verification，预期 capability_admission_denied，实际退出 0。原测试、准入逻辑、SDK 及模块依赖未改动。
 
 这两处修复可以进入评审。保留原合并建议，先明确接受既有差异或另行处理准入策略。未合并 main、推送或发布。
+
+## P9 程序恢复与发布边界
+
+2026-12-19，`codex/static-graphs`。实施依据为[收尾计划](orchestration-closeout-plan.md)。起点与行为基线均为 `59e07f2a2b3df06e186e9eec96169a103d6d8465`。开工时有两份已修改的文档（导航、原计划）和未跟踪的收尾计划。保留原有内容，更新入口、链接与执行状态。上文 P8 的人工处置、命令和成本记录仅描述当时的版本。
+
+### 实现与评审入口
+
+| 本地提交 | 变更与核对位置 |
+| --- | --- |
+| `d40ef71` | P9.1 在 [Attempt](../internal/orchestration/attempt.go)、[发布](../internal/orchestration/plan_execution.go)与[存储](../internal/storage/taskplan.go)区分静态图可读性和写入版本。步骤分配、派发意图和账本预留先于执行。在独立 Git 索引中准备对象，先保存目标，再改变引用。正文、受保护提交、Session、请求消费和精确版本通过同一份 `run.json` 确认 |
+| `91daf30` | P9.2 [调度器](../internal/orchestration/plan_scheduler.go)收齐已派发回执后，和 CLI 重启共用[按尝试恢复](../internal/orchestration/recovery.go)。[Git 恢复](../internal/workspace/recovery.go)核对独占权、基线、引用、现场摘要及已发生的引用变更。暂停分别保留，重试仍使用原运行层证据与预算 |
+| `8dfe41b` | P9.2 复核修复。恢复写入不为缓存生成新版本。核验迁移或复验形成的后续版本，撤销下游检查的复用资格。补充并发保存失败、错图、缺失版本、截止时间及论坛返工测试 |
+| `5a3fc9d` | P9.3 切换 CLI、三份仓内 Skills、Monitor、手册及打包检查。版本为 Schema 18、`csm-static-v1`、Plan v1–v3、Skill `m01.6`、`cepp/v2` |
+| `11b2207` | P9.3 将双版本对照、正常派发成本及旧状态副本回退演练保留为[独立夹具](../internal/cli/testdata/verify_p9_compat.py) |
+
+保存返回错误后，同一运行者停止派发和后续写入，在 Run 锁内重读磁盘。即使重命名已经成功，迟到的兄弟回执也不能再把未经确认的内存状态刷回。接管时由磁盘上的发布记录及其对象决定能否复用。故障注入只存在于临时测试构建。
+
+恢复过程中只把能证明归属的受管树还原到本次 Attempt 的 `base`。保存的现场引用供审计，不进入活动链。核验或还原成功只说明本地基线可信。缺失重放证据时仍失败。若证据、故障类型、预算、Session 约束和截止时间都允许，则沿用 Node 和 Round 追加 Attempt。旧尝试和已消费账本保留，回滚后不沿用旧 Session。
+
+### A26–A31 验收证据
+
+| 编号 | 场景及结果 |
+| --- | --- |
+| A26 | [TestP9PublicationWindows](../internal/cli/attempt_crash_test.go) 的 14 个窗口覆盖分配前、分配后、意图、Git 准备、引用、HEAD、正文、发布以及破坏与重入。发布后复用版本 1，执行、独立文件记录、账本各 1，后继只做 1 次真实 `cmp`，等待新评审。缺正文或引用时为 `publication_integrity`，零后继。[TestP9WrongGraphPublication](../internal/cli/recovery_actions_test.go) 拒绝旧图同名版本、版本号缺失和无关的新版本，版本总数不增加 |
+| A27 | 首轮还原到起始提交，TestP9RetryAndRepair 还原到上一成功版本，TestP9CrossGraphRollback 还原到导入提交 A，原图引用仍读到 A。强制续接失去有效 Session 时失败。保全的文件可用 `git show` 读取。TestP9UnownedHead 构造同父、同说明的其他提交，保留未知 HEAD。再次编辑或替换同计数账本均阻断还原 |
+| A28 | [TestP8ExternalReceiptGap](../internal/cli/replay_test.go) 覆盖缺输出、畸形、Schema、适配器及传输错误。每项 Execute、独立模拟操作、消费账本均为 1，已知用量 30，零重试、零版本、零交付。TestP8ReplayEvidenceCrash 在重试决定落盘后杀进程，丢失证明时保持 1 次，有证明时累计 2 次且协议预算只扣 1。TestP9RetryAndRepair 的协议额度 0/1 分别累计 3/4 次，含独立兄弟。重试仍在第 2 轮且使用新 Session。TestP9DeadlineDuringRetry 在退避中到期，退出 124。TestP9UnmanagedAndRemoteBudget 证明 direct 和私有目录保留原文件，远端报额度错误仍算执行过 |
+| A29 | TestP9PublicationSyncFailure 和 TestP9PublicationSyncParallel 在原子替换后仅注入一次保存错误。单节点复用，双节点共 2 次执行和 2 条消费，只确认 1 个版本。两个进程争锁时后到者退出 1。在回滚意图落盘后、还原已执行但尚未记账时分别终止进程，重入不重复消费。并发成功与丢失回执组合保留成功提交，两条丢失回执分别记录失败。受影响的旧检查标记为 `revoked`，旧批准被拒，失败节点无交付 |
+| A30 | TestP9ParallelRecoveryAndPauses 使用屏障让两个 Builder 都进入 Execute，以第一个回执落盘控制返回顺序。9 组组合各跑两种顺序。每次响应重新加载状态。无决定时每节点 1 次。两条质疑只驳回第一条时仍各 1 次。正常完成搭配限额或质疑的对照组处理后累计 3 次，只有待办节点再执行。安全重试搭配暂停或双质疑处理完后累计 4 次，均经 3 项检查后重新等待评审 |
+| A31 | TestP9RetiredDecisions 覆盖 3 个旧参数和 4 个旧决定，逐项退出 1，状态树不变，零追加执行。TestLegacyReadOnlyMatrix、TestPlanSchemaVersionsAndIsolation 和下文两版 CLI 对照验证历史查询与写入边界。CLI 帮助、三份 Skills、只读 Monitor 和打包检查同步 |
+
+### 原有约束的回归
+
+- A01–A13 按[原验收表](#验收证据)逐名比对根模块测试事件，覆盖普通与工程图、依赖交接、并发、定向返工、候选复验、预算、隔离、历史读取与交付。A08 使用仓内自包含论坛样本，未读取个人项目。
+- A14–A18 由 TestP8AttemptCrash 的 7 项覆盖。意图保存失败无消费，绑定失败的账本项未消费。只有分配或未绑定意图时不复用步骤号。预留已经绑定且回执未知时保守记 1 次。direct 编辑和失败落盘窗口都保留原字节，发布后不重复执行。
+- A19–A20 的人工交互由 A27–A31 取代。保留进程终止、保全、再入、现场变化、独立副作用及旧响应拒绝检查。验证、合并和候选迁移缺少可确认事实时保持 `recovery_blocked`，只允许诊断和终止。
+- A21–A23 由 TestP8ContinuedRepairs、TestP8SharedImport、TestP8InheritedBoundary 覆盖。续接后的定向返工、同一历史输入的两种消费顺序及并发、继承树上未确认写入的跨图阻断均保留。
+- A24 由 TestP9RecoveryDownstream 将原人工接受改为受控故障、自动还原和安全重试。重建后端与复验候选分别共 6/5 次，包含一次没有发布的故障尝试。保留前端提交，数据库旧版仍有 bug，新版为 fixed，候选绑定新集成提交，旧审批失效，最终 SHA 与验证 SHA 一致。无故障对照仍为 5/4 次。
+- A25 由 TestP8ExternalReceiptGap、TestP8ReplayEvidenceCrash、TestP9UnmanagedAndRemoteBudget 与 TestCrossProcessP7cBuilderFaults 覆盖。普通私有目录和 direct 都不虚构还原，真实执行后的错误不能当作派发前拒绝。
+
+### 双版本、派发成本和回退
+
+在同一个临时 Git 仓库运行两版 CLI，各自使用隔离状态根。普通图为 `run --executor fake --task "Check contract"`，工程图另加 `--workspace DIR --workspace-mode worktree --verify-cmd "cmp expected.txt value.txt"`。都绑定独立账本，`--max-live-turns 2`。在仓库根目录可复跑以下命令。
+
+```sh
+(
+  set -eu
+  umask 077
+  lab="$(mktemp -d)"
+  mkdir "$lab/p8"
+  git archive 59e07f2 | tar -xf - -C "$lab/p8"
+  (cd "$lab/p8" && go build -o "$lab/csm17" ./cmd/csm)
+  go build -o "$lab/csm18" ./cmd/csm
+  python3 -B internal/cli/testdata/verify_p9_compat.py "$lab/csm17" "$lab/csm18"
+)
+```
+
+最后一次对照使用基线归档和 `11b2207` 的 CLI，退出 0。预演均不创建 Run 或账本。两版普通图均退出 0，取回相同文本，无工程交付。两版工程图均先退出 10，批准后退出 0，批准前后账本字节相同。合法空差异的验证提交、交付提交和原仓库 HEAD 均为 `470ccbbee30189332ec0336596e69e0102a11f2a`，原工作区干净。
+
+| 样本 | 步骤意图 / Attempt / 已消费账本（两版各自） | Fake 报告用量 | 真实检查 | run.json 字节 17 → 18 |
+| --- | --- | --- | --- | --- |
+| 普通图 | 1 / 1 / 1 | 30 tokens | 0 | 10,511 → 10,647 |
+| 工程图 | 1 / 1 / 1 | 30 tokens | 1 | 17,566 → 17,701 |
+
+两类正常任务都没有新增派发。字节数受路径和时间戳影响。上述用量是 Fake 固定回执，没有测量真实 API 价格、模型延迟或吞吐量。
+
+另从[最小 CLI 实测](#最小-cli-实测)原样提取两段完整示例，在同一临时环境用 Schema 18 复跑，脚本退出 0。note 预演为 ready，0 次执行。delivery 在新建的另一份样本上通过 1 次 `cmp`，批准后的提交与 `git rev-parse HEAD` 相同。以下为实际输出选取的字段。
+
+```jsonl
+{"run_id":"note","storage_schema_version":18,"status":"completed"}
+{"graph_id":1,"node_id":"task","text":"Fake Executor simulated agent work."}
+{"run_id":"delivery","storage_schema_version":18,"status":"completed","delivery":{"final_commit":"5d8555b17472ad953147a2fefdb0cd30e4dbfc78","verified_commit":"5d8555b17472ad953147a2fefdb0cd30e4dbfc78"}}
+```
+
+交叉调用 `resume --abort`、`runs recover --to-pause`、`runs recover --abort`、`runs cleanup` 和 `cancel --attempt`。两个方向各 5 次都退出 1，每次均比对整个状态根的相对路径和文件内容摘要。P9 查 Schema 17 的两图同名任务时，`status`、`runs inspect` 的尝试、版本、结果、图摘要及用量与 P8 一致。两张图的版本 1 正文、列表中 4 个 Run 及旧终止审计均可读。
+
+| 状态根 | 路径条目 | 交叉操作及只读查询前后相同的 SHA-256 |
+| --- | --- | --- |
+| Schema 17 | 138 | `82f3915c2e3d81297b4c21165b51541798a81bb83079d3e8a39f738981057a25` |
+| Schema 18 | 110 | `b637125bac2105ded82f1684026da74eaf565a61260dd85e7f42865d52be762c` |
+
+**迁移与回退。** 新任务用新状态根。Schema 12–17 在新 CLI 中只读，历史查询无需原地改写。继续旧暂停任务时，保留新状态根，用匹配的旧二进制、旧插件、原状态及工作树的可信副本恢复。不要直接改 Schema、摘要或路径绑定。夹具把 Schema 17 的普通暂停任务复制到独立根，用旧 CLI 完成第 2 图，累计仍为 2 次，原目录摘要不变。未对真实工程工作树做跨路径迁移。Schema 18 任务须保留匹配的二进制和状态。
+
+**宿主切换。** 移除 `resume --decision accept|continue|rollback|abort`、`resume --scene`、`resume --attempt`、`resume --continue-session`、异常续做提示和可执行的 `recovery.actions`。保留通用 `resume --abort`、`runs recover --abort`、`cancel --attempt`、评审返工 `--rollback-to`、常规会话续接和业务决定。历史审计仍可解码。新的操作顺序见[运行手册](runtime.md#异常恢复)。
+
+1. 调用方重启 CLI 后先用 `runs recover --run-id ID` 只读检查。活跃锁或进程租约阻止接管。
+2. 可接管时用 `runs recover --run-id ID --to-pause` 持锁核验，期间零派发。失败时检查非零退出码、`error.node`、尝试和恢复记录。已还原本地基线与外部影响已确认是两个独立事实。
+3. 只有 `recovered` 才按恢复流程提交 `resume --run-id ID --interrupt-id CURRENT --resume-build`。遇到限额、质疑、评审等业务暂停时逐条响应当下的 ID。终态不可通过重提激活。
+
+### 验证环境和实际命令
+
+macOS arm64，Go 1.27.2、Git 2.54.0、Python 3.15.2、Node 24.21.0、npm 11.19.0。Go 使用已有模块缓存，`GOPROXY=off`，`GORACE=atexit_sleep_ms=0`。状态、插件、资源、配置、实例、构建及 Git 样本均在临时目录。并行运行的测试命令使用不同状态根。以 `-json` 收集全量和 SDK 的通过、失败及跳过事件，父测试和子用例分开计数。
+
+```sh
+go test -race -count=1 -timeout=10m -v ./internal/cli -run '^Test(P9|P8|TaskPlan|DispatchBudget|GraphRecovery|RoundRetry)'
+go test -race -count=1 -timeout=20m -json ./...
+go vet ./...
+(cd sdk/go && GOWORK=off go test -race -count=1 -json ./... && GOWORK=off go vet ./...)
+go test -count=1 -v ./internal/cli -run '^Test(InstalledSkills|Skill|CLIHelp|CLIVersion)'
+python3 -B -m unittest discover -s packaging -p 'test_*.py'
+git diff --check
+git status --short
+```
+
+额外使用 `go test -race -count=1 -v ./internal/cli -run '^TestP9RecoveryDownstream$'` 复测论坛，1 个顶层、2 个子用例通过，退出 0。该用例加入时根模块复跑已启动，因此另用包含它的完整 CLI 过滤组复跑。单独运行结果不重复计入全量。
+
+**单列的 Skills 准入差异。** 在独立的 `git archive 59e07f2` 副本运行下列命令，确实选中 1 个父测试和 1 个子用例，退出 1。基线与 P9 均在 [cli_test.go](../internal/cli/cli_test.go) 第 486 行预期 `capability_admission_denied`，实际命令退出 0、状态 `completed`。保留原策略和断言。环境校验后的能力准入需另案处理。
+
+```sh
+go test -count=1 -v ./internal/cli -run '^TestExecutorEnvironmentVerificationCLI$/^skills_admission_after_environment_verification$'
+```
+
+**构建及配套检查。** 两处 `go vet` 均退出 0。关闭工作区后的 SDK 竞态测试退出 0，67 个顶层、88 个子用例通过，7 个包通过，另 1 个包无测试文件。CLI 和 Skills 过滤组退出 0，10 个顶层测试通过。Python 打包退出 0，6/6。临时副本执行 `npm ci --offline`、`npm run build`、`npm test` 均退出 0，Monitor 14/14。用临时 HOME 和替身 `codex` 运行打包脚本，逐文件比对 3 个 Skills 目录和 2 个 Monitor 构建产物，一致。只检查生成的安装内容，未实际安装。
+
+临时 CLI 的 `version`、`help --json` 和带隔离 `--instances-dir` 的 `instances list` 均退出 0。逐项检查帮助中的保留、删除参数。执行[离线演练](runtime.md#离线演练)的 shell 片段退出 0，其中 Fake 命令如期退出 1，定位到 task 的一次 `env_error`，基线已还原，外部影响未知。
+
+### 调试记录及边界
+
+- macOS 临时路径存在 `/var` 与 `/private/var` 两种表示。最初受管树归属检查会拒绝同一路径。比较前解析实际目录，继续核验注册、分支、基线和引用。未知 HEAD 用例仍保留现场并失败。
+- 初版保存失败注入也影响接管进程。调整为重命名后只失败一次，随后允许正常存储，由并发测试核实运行者本身能阻止迟到写入。重试证据丢失注入也限定在重试决定形成之后。
+- 复核发现，通用保存逻辑可给缺失版本的缓存补版本。恢复阶段关闭自动发布并校验当前版本来源。发现撤掉下游结果后旧检查仍可能进入复用候选，增加撤销标记和复验断言。一次临时过滤表达式写错导致命令退出 1，修正后重新执行并核对命中，未将该次作为验收。
+- 验证范围为 macOS arm64、本地 Fake、受控测试插件和临时 Git，未验证其他平台、真实模型、已安装宿主、硬件断电持久性或外部系统幂等性。测试进程在明确窗口被终止，目录同步错误用替身模拟。无法凭进程租约发现已主动关闭租约的脱离进程，不能用本地回滚撤销外部操作。引用、索引、Git 历史或内容无法核实时保留现场并失败。
+- 本机缺少可选的 `/Users/hiya/csm-test5`，未做带标签的历史回放。依赖 sonic 在当前 Go 版本提示回退到 encoding/json。未写入个人配置、真实历史 Run 或已安装软件，未合并、推送或发布。
+
+### 最终回归与交付判断
+
+- 首轮根模块竞态测试于 02:36:18–02:46:51 运行，退出 1，顶层 377/378 通过。随后对恢复发布、已撤销检查和迟到写入做了上述补强，在相同隔离条件下另起根模块复跑。
+- 指定的 CLI 竞态过滤组最初为 41 个顶层、54 个子用例。补强后为 42 个顶层、57 个子用例。纳入 A24 的最后一次为 02:46:52–02:54:31，退出 0，43 个顶层、59 个子用例全部通过。实际选中 TestP9 12 项、TestP8 6 项、TestTaskPlan 19 项、TestDispatchBudget 4 项、TestGraphRecovery 1 项、TestRoundRetry 1 项。其中 TestP9 有 42 个子用例，TestP8 有 17 个子用例。
+- 最终根模块复跑为 02:44:10–02:57:51，退出 **1**。379 个顶层测试中 378 通过，1,100 个子用例中 1,099 通过。父、子失败均对应同一项已知 Skills 准入差异。21 个包通过，`cmd/csm` 无测试文件，`internal/cli` 失败。无测试跳过，无数据竞争报告。按包和用例名核对，全量中的 CLI 过滤集合与 42 项那轮完全一致。最后 43 项那轮仅多出 A24 和它的两个子用例。原 A01–A13 表中的 50 个不同测试或子用例名均有通过事件。
+- 11 份文档及 Skills 共 154 处本地链接，其中 39 处带标题锚点，检查通过。修正了旧处置章节链接。变更的 Go 文件均通过 `gofmt -l` 检查，工作区与相对 `59e07f2` 的 `git diff --check` 均退出 0。提交本报告前 `git status --short` 仅列出本文件。
+
+**交付本地评审。** A26–A31 和保留的回归约束已在上述离线范围验证。未发现新增失败。全量仍有一项已复现的基线差异，不能标为全绿。合并、推送和发布留待单独决定。
