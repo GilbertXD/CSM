@@ -462,6 +462,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	builder.AllocateStep = func(_ string, m workflow.ExecutionMode, action workflow.SessionAction, env string) (workflow.StepAllocation, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		if r.saveErr != nil {
+			return workflow.StepAllocation{}, r.saveErr
+		}
 		if node != nil && s.Nodes[t.ID] != node {
 			return workflow.StepAllocation{}, errors.New("retired before launch")
 		}
@@ -474,19 +477,29 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			}
 		}
 		seq = len(s.Attempts) + 1
-		allocation, err := r.Tasks.ReserveTaskStep(req, seq, m, action, env)
-		if err != nil {
-			seq = 0
-			return allocation, err
-		}
-		s.Used[t.ID] = used
+		allocation := storage.StepPaths(dir, req.ExecutorSelection, seq, env)
 		round, reason := s.round(t.ID, mode)
-		s.Attempts = append(s.Attempts, TaskAttempt{GitGuard: before.Evidence(), Step: allocation.StepID, Tree: tree.Spec.RunID, Round: round, Reason: reason, Retry: request.Retry,
+		s.Attempts = append(s.Attempts, TaskAttempt{Disposition: "allocating", GitGuard: before.Evidence(), Step: allocation.StepID, Tree: tree.Spec.RunID, Round: round, Reason: reason, Retry: request.Retry,
 			Model: s.Bindings[t.ID].Resolution.Effective["model"].Value, Effort: s.Bindings[t.ID].Resolution.Effective["effort"].Value, Instance: t.Instance,
 			ID: seq, Task: t.ID, Executor: req.ExecutorSelection.Builder, Revision: s.Revision,
 			Mode: mode, Session: action, Base: tree.Head, Binding: key, Feedback: request.Feedback,
 			Inputs: inVersions, UpstreamReports: upstream, Started: time.Now().UTC(),
 		})
+		// Burn the sequence before creating its private step directory. A
+		// crash on either side of mkdir cannot alias the next allocation.
+		if err = r.Save(); err != nil {
+			seq = 0
+			return allocation, err
+		}
+		allocation, err = r.Tasks.ReserveTaskStep(req, seq, m, action, env)
+		a := &s.Attempts[seq-1]
+		if err != nil {
+			a.Blocked, a.Error, a.Disposition, a.Finished = true, "allocation_failed", "not_started", time.Now().UTC()
+			seq = 0
+			return allocation, err
+		}
+		s.Used[t.ID] = used
+		a.Disposition = "intent"
 		if repairingCandidateID > 0 {
 			if rec := r.findRetention(repairingCandidateID); rec != nil {
 				rec.RepairAttemptID = seq
@@ -590,6 +603,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		return builder.Build(launchCtx, input)
 	}()
+	if r.saveErr != nil {
+		return false, r.saveErr
+	}
 	if seq == 0 {
 		if errors.Is(buildErr, errNoSlot) && s.Status != workflow.StatusRunning {
 			return false, nil
@@ -711,18 +727,13 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		} else if count > 0 {
 			s.Events = append(s.Events, fmt.Sprintf("isolated %d Python cache files before checkpoint for %s attempt %d", count, t.ID, seq))
 		}
-		cp, err := workspace.CommitCheckpoint(ctx, tree.Spec, tree.Head, "CSM "+t.ID+" "+mode)
+		prepared, err := workspace.PrepareCheckpoint(ctx, tree.Spec, tree.Head, fmt.Sprintf("cp-%03d", len(tree.Refs)+1), "CSM "+t.ID+" "+mode)
 		if err != nil {
 			return false, err
 		}
-		a.Commit = cp.CommitSHA
-		tree.Head = cp.CommitSHA
-		if err = tree.pin(ctx); err != nil {
-			return false, err
-		}
-		s.Trees[idx] = tree
+		tree.Head = prepared.Pin.CommitSHA
 		if len(t.Outputs) > 0 {
-			paths, err := workspace.ChangedPaths(ctx, tree.Spec, cp.ParentSHA, cp.CommitSHA)
+			paths, err := workspace.ChangedPaths(ctx, tree.Spec, a.Base, tree.Head)
 			if err != nil {
 				return false, err
 			}
@@ -732,7 +743,30 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 				}
 			}
 		}
-		if report := output.Reported; report != nil && report.ErrorType == "plan_challenge" {
+		report := output.Reported
+		challengeReported := report != nil && report.ErrorType == "plan_challenge"
+		if !challengeReported {
+			a.Outputs, err = workspace.ArtifactVersions(ctx, tree.Spec, tree.Head, t.Outputs)
+			if err != nil {
+				return false, err
+			}
+		}
+		if err = before.VerifyUnchanged(ctx, tree.Spec, a.Base); err != nil {
+			return false, err
+		}
+		a.Prepared = prepared
+		if err = r.Save(); err != nil {
+			return false, err
+		}
+		if err = workspace.InstallCheckpoint(ctx, tree.Spec, a.Base, tree.Refs, *prepared); err != nil {
+			return false, err
+		}
+		tree.Refs = append(tree.Refs, prepared.Pin)
+		tree.Active = append(tree.Active, prepared.Pin.ID)
+		if challengeReported {
+			s.Trees[idx] = tree
+			a.Commit = tree.Head
+			a.Prepared = nil
 			a.Disposition = "challenge"
 			challenge, parseErr := roleadapter.ParseChallenge([]byte(report.ErrorDetail), t.ID, s.Revision)
 			s.Results[t.ID] = TaskResult{Source: idx, Commit: tree.Head}
@@ -745,14 +779,26 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			}
 			return false, r.Save()
 		}
-		artifacts, err := workspace.ArtifactVersions(ctx, tree.Spec, tree.Head, t.Outputs)
-		if err != nil {
-			return false, err
-		}
-		a.Outputs = artifacts
 		body.Text = output.Summary
 	}
-
+	res := TaskResult{Source: idx, Key: key, Commit: tree.Head, Artifacts: a.Outputs, Recovery: request.Recovery}
+	if body.Text != "" || len(body.Structured) > 0 {
+		ref, err := r.Store.SaveResult(s.ID, s.Revision, t.ID, len(s.Versions[t.ID])+1, body)
+		if err != nil {
+			r.saveErr = err
+			return false, err
+		}
+		if _, err = r.Store.LoadResult(s.ID, ref); err != nil {
+			r.saveErr = err
+			return false, err
+		}
+		res.Body = &ref
+	}
+	if idx >= 0 {
+		s.Trees[idx] = tree
+		a.Commit = tree.Head
+		a.Prepared = nil
+	}
 	delete(s.Sessions, t.ID)
 	if output.Observed.Session != nil {
 		s.Sessions[t.ID] = *output.Observed.Session
@@ -767,14 +813,12 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			node.RetentionID = repairingCandidateID
 		}
 	}
-	res := TaskResult{Source: idx, Key: key, Commit: tree.Head, Artifacts: a.Outputs, Recovery: request.Recovery}
-	if body.Text != "" || len(body.Structured) > 0 {
-		ref, err := r.Store.SaveResult(s.ID, s.Revision, t.ID, len(s.Versions[t.ID])+1, body)
-		if err != nil {
-			return false, err
-		}
-		res.Body = &ref
+	if s.Versions == nil {
+		s.Versions = map[string][]TaskResult{}
 	}
+	res = s.publish(t.ID, res)
+	a.Version = res.Version
+	a.Publication = a.publicationDigest(s.ID, res)
 	a.Disposition = "published"
 	s.Results[t.ID] = res
 	delete(s.Pending, t.ID)

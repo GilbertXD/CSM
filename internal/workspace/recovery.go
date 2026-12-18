@@ -141,3 +141,96 @@ func (s GitStateSnapshot) Evidence() string {
 	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%x%x%x%x", s.gitFileDigest, s.headLog, s.branchLog, s.checkpointRefs))))
 }
+
+// PreparedCheckpoint binds an immutable object and checkout to one intent.
+// Preparation never stages into the real index or moves a branch.
+type PreparedCheckpoint struct {
+	Pin    CheckpointRef `json:"pin"`
+	Digest string        `json:"checkout_sha256"`
+	Index  string        `json:"index_tree"`
+}
+
+func PrepareCheckpoint(ctx context.Context, spec WorktreeSpec, base, id, message string) (*PreparedCheckpoint, error) {
+	if err := VerifyExclusiveState(ctx, spec, base, false); err != nil {
+		return nil, err
+	}
+	ref, err := CheckpointRefName(spec.RunID, id)
+	if err != nil {
+		return nil, err
+	}
+	path := spec.WorktreePath
+	digest, err := InspectionDigest(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	index, err := gitLine(ctx, path, "write-tree")
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp(spec.RunDir, ".checkpoint-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	run := func(args ...string) ([]byte, error) {
+		cmd := gitCommand(ctx, path, args...)
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+filepath.Join(dir, "index"))
+		return runGit(cmd, args[0])
+	}
+	if _, err = run("read-tree", base); err != nil {
+		return nil, err
+	}
+	if _, err = run("add", "-A", "--", "."); err != nil {
+		return nil, err
+	}
+	tree, err := run("write-tree")
+	if err != nil {
+		return nil, err
+	}
+	sha := base
+	parentTree, err := gitLine(ctx, path, "rev-parse", base+"^{tree}")
+	if err != nil {
+		return nil, err
+	}
+	target := string(bytes.TrimSpace(tree))
+	if index != parentTree && index != target {
+		return nil, errors.New("unconfirmed staged changes")
+	}
+	if target != parentTree {
+		sha, err = gitLine(ctx, path, "commit-tree", target, "-p", base, "-m", message)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &PreparedCheckpoint{Pin: CheckpointRef{ID: id, Ref: ref, CommitSHA: sha}, Digest: digest, Index: index}, nil
+}
+
+// InstallCheckpoint only updates the index and HEAD after the intended SHA
+// is durable. A crash can leave the original index, the pin, or the new HEAD.
+func InstallCheckpoint(ctx context.Context, spec WorktreeSpec, base string, refs []CheckpointRef, p PreparedCheckpoint) error {
+	if err := VerifyExclusiveState(ctx, spec, base, false); err != nil {
+		return err
+	}
+	if err := VerifyCheckpointRefs(ctx, spec, refs); err != nil {
+		return err
+	}
+	path := spec.WorktreePath
+	if d, err := InspectionDigest(ctx, path); err != nil || d != p.Digest {
+		return errors.New("checkout changed before checkpoint")
+	}
+	if index, err := gitLine(ctx, path, "write-tree"); err != nil || index != p.Index {
+		return errors.New("index changed before checkpoint")
+	}
+	if _, err := CreateCheckpointRef(ctx, spec, p.Pin.ID, p.Pin.CommitSHA); err != nil {
+		return err
+	}
+	if base != p.Pin.CommitSHA {
+		if _, err := git(ctx, path, "reset", "--mixed", "--no-recurse-submodules", p.Pin.CommitSHA, "--"); err != nil {
+			return err
+		}
+	}
+	if err := VerifyCheckpointRefs(ctx, spec, append(append([]CheckpointRef{}, refs...), p.Pin)); err != nil {
+		return err
+	}
+	return VerifyExclusiveState(ctx, spec, p.Pin.CommitSHA, true)
+}

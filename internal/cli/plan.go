@@ -388,7 +388,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	// Static attempts carry their selected model. An absent value must not
 	// inherit a later graph's binding for a node with the same local ID.
 	var legacyBindings map[string]taskBinding
-	if s.Schema != storage.StaticSchema {
+	if !storage.IsStaticSchema(s.Schema) {
 		legacyBindings = s.Bindings
 	}
 	unifiedUsage := buildTaskPlanUsageSummary(s.ID, s.Attempts, legacyBindings)

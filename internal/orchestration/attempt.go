@@ -33,7 +33,11 @@ func (s *PlanState) Unresolved() *TaskAttempt {
 			}) {
 				continue
 			}
-		case "published", "paused", "challenge", "superseded", "not_started":
+		case "published":
+			if _, err := s.publication(a); err == nil {
+				continue
+			}
+		case "paused", "challenge", "superseded", "not_started":
 			continue
 		case "":
 			// Pre-P8 schema 17. Require positive publication evidence, never just
@@ -86,4 +90,25 @@ func (s *PlanState) CheckReservations(g *dispatchbudget.Guard) error {
 		}
 	}
 	return g.CheckReservations(bound)
+}
+
+func (a TaskAttempt) publicationDigest(run string, res TaskResult) string {
+	return Fingerprint([]any{run, a.Revision, a.Task, a.ID, a.Step, a.Tree, a.Base, a.Binding, res})
+}
+
+// Validate the exact version published by this attempt. A migration or
+// candidate revalidation may later create another version without a dispatch.
+func (s *PlanState) publication(a *TaskAttempt) (TaskResult, error) {
+	versions := s.Versions[a.Task]
+	if a.Finished.IsZero() || a.Blocked || a.Version < 1 || a.Version > len(versions) || a.Revision != s.Revision || a.Step == "" || a.Binding == "" {
+		return TaskResult{}, errors.New("missing published attempt binding")
+	}
+	v := versions[a.Version-1]
+	if v.Version != a.Version || v.Commit != a.Commit || v.Key != a.Binding || a.publicationDigest(s.ID, v) != a.Publication ||
+		v.Body != nil && (v.Body.Graph != a.Revision || v.Body.Node != a.Task || v.Body.Version != v.Version) ||
+		v.Source < 0 && (v.Body == nil || a.Tree != "") ||
+		v.Source >= 0 && (v.Source >= len(s.Trees) || s.Trees[v.Source].Spec.RunID != a.Tree || v.Commit == "") {
+		return TaskResult{}, errors.New("published result does not match attempt")
+	}
+	return v, nil
 }

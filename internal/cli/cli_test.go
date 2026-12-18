@@ -212,7 +212,7 @@ func TestCLIVersion(t *testing.T) {
 	}
 	wantExecutors := builtins.NewRegistry().Names()
 	if version.Name != "CSM" || version.Version == "" || version.Commit == "" ||
-		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 17 ||
+		version.GoVersion != runtime.Version() || version.StorageSchemaVersion != 18 ||
 		version.GraphVersion != "csm-static-v1" || version.SkillProtocolVersion != "m01.6" ||
 		version.DefaultStateDir != filepath.Join(home, ".csm", "runs") ||
 		version.DefaultConfigPath != filepath.Join(home, ".csm", "config.json") ||
@@ -1096,7 +1096,7 @@ func TestCleanCoreProductionBinary(t *testing.T) {
 		Executors            []string `json:"executors"`
 	}
 	runProcessDiscovery(t, binary, 0, &version, "version")
-	if version.StorageSchemaVersion != 17 || version.GraphVersion != "csm-static-v1" ||
+	if version.StorageSchemaVersion != 18 || version.GraphVersion != "csm-static-v1" ||
 		version.SkillProtocolVersion != "m01.6" || !slices.Equal(version.Executors, []string{"fake"}) {
 		t.Fatalf("unexpected production version: %+v", version)
 	}
@@ -2506,7 +2506,7 @@ func TestCLIRunsListResilience(t *testing.T) {
 	}
 	if !items["active"].ActiveLock || items["crashed"].ActiveLock ||
 		items["active"].Status != workflow.StatusRunning || items["crashed"].Status != workflow.StatusRunning ||
-		items["pending"].PendingInterruptKind != workflow.InterruptPlanRequired || items["pending"].StorageSchemaVersion != 17 || items["pending"].GraphVersion != storage.StaticGraph || !items["pending"].Compatible || !items["pending"].Readable {
+		items["pending"].PendingInterruptKind != workflow.InterruptPlanRequired || items["pending"].StorageSchemaVersion != 18 || items["pending"].GraphVersion != storage.StaticGraph || !items["pending"].Compatible || !items["pending"].Readable {
 		t.Fatalf("incorrect status or lock details: %+v", items)
 	}
 	for _, id := range []string{"broken-trace", "missing-trace"} {

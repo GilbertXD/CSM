@@ -30,13 +30,16 @@ type PlanPause struct {
 	Commit string `json:"commit,omitempty"`
 }
 type TaskAttempt struct {
-	GitGuard    string `json:"git_guard_sha256,omitempty"`
-	Step        string `json:"step_id,omitempty"`
-	Charge      string `json:"reservation_id,omitempty"`
-	Tree        string `json:"worktree_id,omitempty"`
-	Disposition string `json:"disposition,omitempty"`
-	ReplaySafe  bool   `json:"replay_safe,omitempty"`
-	Resolution  string `json:"resolution,omitempty"`
+	Version     int                           `json:"result_version,omitempty"`
+	Publication string                        `json:"publication_sha256,omitempty"`
+	Prepared    *workspace.PreparedCheckpoint `json:"prepared_checkpoint,omitempty"`
+	GitGuard    string                        `json:"git_guard_sha256,omitempty"`
+	Step        string                        `json:"step_id,omitempty"`
+	Charge      string                        `json:"reservation_id,omitempty"`
+	Tree        string                        `json:"worktree_id,omitempty"`
+	Disposition string                        `json:"disposition,omitempty"`
+	ReplaySafe  bool                          `json:"replay_safe,omitempty"`
+	Resolution  string                        `json:"resolution,omitempty"`
 
 	Blocked bool   `json:"not_dispatched,omitempty"`
 	Round   int    `json:"round,omitempty"`
@@ -216,6 +219,7 @@ type Run struct {
 	DAG          *workflow.TaskGraph
 	Record       PlanState
 	mu           sync.Mutex
+	saveErr      error
 	Prepare      func(context.Context, workflow.RunRequest, string, int, string) (*roleadapter.BuilderExecutorAdapter, error)
 	CanContinue  func(context.Context, workflow.RunRequest) bool
 }
@@ -229,7 +233,7 @@ func Fingerprint(value any) string {
 }
 
 func (s *PlanState) UpdateCounters() {
-	if s.Schema == storage.StaticSchema && (s.Revision == 0 || s.Revision > len(s.Archives)) {
+	if storage.IsStaticSchema(s.Schema) && (s.Revision == 0 || s.Revision > len(s.Archives)) {
 		s.GraphStatus = string(s.Status)
 		if s.Interrupt != nil && s.Interrupt.Kind == "graph_complete" {
 			s.GraphStatus = "completed"
@@ -247,7 +251,32 @@ func (s *PlanState) UpdateCounters() {
 	}
 }
 
+// The caller owns the Run lock and (while scheduling) the scheduler mutex.
+// A failed directory sync may follow a successful rename. Never flush another
+// in-memory copy, including one from a sibling that was already executing.
 func (r *Run) Save() error {
+	if r.saveErr != nil {
+		return r.saveErr
+	}
+	if err := r.save(); err != nil {
+		h, readErr := r.Store.ReadPlan(r.Record.ID)
+		var disk PlanState
+		if readErr == nil {
+			readErr = json.Unmarshal(h.State, &disk)
+		}
+		switch {
+		case readErr != nil:
+			r.saveErr = fmt.Errorf("save failed: %w (read back: %v)", err, readErr)
+		case h.Schema != storage.StaticSchema || disk.ID != h.RunID || disk.Schema != h.Schema || disk.Graph != h.Graph || disk.Status != h.Status:
+			r.saveErr = fmt.Errorf("save failed: %w (inconsistent persisted header)", err)
+		default:
+			r.saveErr = fmt.Errorf("save failed: %w (intended state visible: %t)", err, Fingerprint(disk) == Fingerprint(r.Record))
+		}
+	}
+	return r.saveErr
+}
+
+func (r *Run) save() error {
 	r.Record.UpdateCounters()
 	s := &r.Record
 	// Revocation outlives the repair request until this exact node has
@@ -267,7 +296,9 @@ func (r *Run) Save() error {
 			s.Invalidated = append(s.Invalidated, task.ID)
 		}
 	}
-	s.Schema = storage.StaticSchema
+	if s.Schema != storage.StaticSchema {
+		return fmt.Errorf("read-only storage schema %d", s.Schema)
+	}
 	if s.Versions == nil {
 		s.Versions = map[string][]TaskResult{}
 	}

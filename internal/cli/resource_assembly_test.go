@@ -164,8 +164,8 @@ func TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock(t *testin
 	paused := call(10, "run", "--run-id", "t05-run", "--plan", planFile, "--workspace", f.repo,
 		"--instances-dir", f.instances, "--resources-dir", resDir, "--state-dir", stateDir,
 		"--verify-spec", "testdata/orchestration/checks.json")
-	if paused.Schema != 17 {
-		t.Fatalf("Plan v2 should persist under storage schema 17, got %d", paused.Schema)
+	if paused.Schema != 18 {
+		t.Fatalf("Plan v2 should persist under storage schema 18, got %d", paused.Schema)
 	}
 	if paused.Interrupt == nil || paused.Interrupt.Kind != "review_required" {
 		t.Fatalf("expected review_required pause, got %+v", paused.Interrupt)

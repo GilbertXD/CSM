@@ -46,10 +46,15 @@ func crashBinary(t *testing.T) string {
     // Reproduce a pre-fix schema 17 retry with no independent replay evidence.
     if point=="old-retry" && len(s.Attempts)>0 {s.Attempts[0].ReplaySafe=false}
     if err:=r.Store.SavePlan(h,s);err!=nil{return err}
+    if point=="sync-error" && len(s.Results)>0 {return fmt.Errorf("injected directory sync failure after rename")}
+    if point=="before-intent" && len(s.Attempts)==0 && len(s.Nodes)>0 {
+        if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
+        time.Sleep(20*time.Second)
+    }
     if len(s.Attempts)==0{return nil}
     a:=s.Attempts[0]
     if (point=="old-retry" || point=="safe-retry") && a.Disposition=="retry" ||
-       point=="bound" && a.Charge!="" || point=="intent"&&a.Finished.IsZero() || point=="failed"&&s.Status==workflow.StatusRunning&&s.Nodes[a.Task].State=="failed" ||
+       point=="bound" && a.Charge!="" || point=="intent"&&a.Disposition=="intent" || point=="prepared"&&a.Prepared!=nil || point=="failed"&&s.Status==workflow.StatusRunning&&s.Nodes[a.Task].State=="failed" ||
        point=="published"&&s.Status==workflow.StatusRunning&&s.Results[a.Task].Version>0 ||
        point=="resolving"&&strings.HasPrefix(s.InFlight,"resolve ") {
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
@@ -310,4 +315,26 @@ func TestP8ResolutionCrash(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A26. Even a reported failure after rename must not let the scheduler
+// publish the in-memory failure state over the confirmed result.
+func TestP9PublicationSyncFailure(t *testing.T) {
+	binary := crashBinary(t)
+	orchestrationRepo(t)
+	t.Setenv("TEST_CRASH", "sync-error")
+	ledger := filepath.Join(t.TempDir(), "charges")
+	runProcessDiscovery(t, binary, 1, new(map[string]any), "run", "--run-id", "sync", "--plan", "testdata/ordinary.json", "--budget-ledger", ledger, "--max-live-turns", "2")
+	t.Setenv("TEST_CRASH", "")
+	s := readPlanState(t, "sync")
+	if s.Status != workflow.StatusRunning || len(s.Attempts) != 1 || s.Attempts[0].Disposition != "published" || s.Results[s.Attempts[0].Task].Version != 1 {
+		t.Fatal(s.Status, s.Attempts)
+	}
+	var v planView
+	runProcessDiscovery(t, binary, 0, &v, "runs", "recover", "--run-id", "sync", "--to-pause")
+	runProcessDiscovery(t, binary, 0, &v, "resume", "--run-id", "sync", "--interrupt-id", v.Interrupt.ID, "--resume-build")
+	if len(v.Attempts) != 1 || !v.Nodes[s.Attempts[0].Task].Reused {
+		t.Fatal(v.Attempts)
+	}
+	checkCharges(t, ledger, 1)
 }

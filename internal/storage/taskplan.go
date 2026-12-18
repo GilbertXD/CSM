@@ -14,7 +14,11 @@ import (
 // A task plan is never a compatible checkpoint for the fixed graph.
 // Schema 14 stores Plan v1 task graphs; schema 15 adds Plan v2 resource_refs;
 // schema 16 adds candidate retention and revalidation state.
-const StaticSchema = 17
+// Schema 17 introduced static graphs. Only 18 has recoverable publication intents.
+const StaticSchema = 18
+
+func IsStaticSchema(schema int) bool { return schema == 17 || schema == StaticSchema }
+
 const StaticGraph = "csm-static-v1"
 const PlanSchema = 14
 const PlanSchemaV2 = 15
@@ -22,7 +26,7 @@ const PlanSchemaRevalidate = 16
 const PlanGraph = "csm-task-plan-v1"
 
 func validPlan(schema int, graph string) bool {
-	return schema == StaticSchema && graph == StaticGraph || isSupportedPlanSchema(schema) && graph == PlanGraph
+	return IsStaticSchema(schema) && graph == StaticGraph || isSupportedPlanSchema(schema) && graph == PlanGraph
 }
 
 func isSupportedPlanSchema(schema int) bool {

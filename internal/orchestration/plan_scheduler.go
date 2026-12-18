@@ -118,7 +118,7 @@ func (q *planScheduler) invalidate(verifier string) {
 }
 
 func (q *planScheduler) stopped() bool {
-	return q.failure != nil || q.ctx.Err() != nil || q.Record.Status != workflow.StatusRunning
+	return q.saveErr != nil || q.failure != nil || q.ctx.Err() != nil || q.Record.Status != workflow.StatusRunning
 }
 
 // Reserve available slots in declaration order. A saturated executor never

@@ -20,7 +20,7 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 		id     string
 		schema int
 	}{
-		{"static", StaticSchema},
+		{"static", StaticSchema}, {"historical-static", 17},
 		{"plan-v1", PlanSchema},
 		{"plan-v2", PlanSchemaV2},
 		{"plan-reval", PlanSchemaRevalidate},
@@ -38,6 +38,9 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 			h.State = json.RawMessage("{}")
 			h.SHA = digest(h.State)
 			h.Graph = PlanGraph
+			if IsStaticSchema(h.Schema) {
+				h.Graph = StaticGraph
+			}
 			b, _ := json.Marshal(h)
 			err = writeAtomic(filepath.Join(store.root, h.RunID), metadataFile, b)
 		}
@@ -61,8 +64,8 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs.Runs) != 4 {
-		t.Fatalf("expected 4 runs, got %d", len(runs.Runs))
+	if len(runs.Runs) != 5 {
+		t.Fatalf("expected 5 runs, got %d", len(runs.Runs))
 	}
 	for _, r := range runs.Runs {
 		if !r.Compatible || !r.Readable {
