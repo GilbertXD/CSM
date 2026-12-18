@@ -1,0 +1,4 @@
+{"sequence":1,"timestamp":"2026-12-18T21:19:01.754369+08:00","type":"state_updated","plan_version":0,"status":"running","duration_ms":0,"summary":"Workflow started.","details":{"execution_mode":"build","replan_count":0,"review_rework_count":0,"rework_count":0,"verify_rework_count":0}}
+{"sequence":2,"timestamp":"2026-12-18T21:19:01.75439+08:00","type":"route_selected","node":"start","from_node":"start","to_node":"planner","plan_version":0,"status":"running","duration_ms":0}
+{"sequence":3,"timestamp":"2026-12-18T21:19:01.754402+08:00","type":"node_started","node":"planner","from_node":"start","plan_version":0,"status":"running","duration_ms":0}
+{"sequence":4,"timestamp":"2026-12-18T21:19:01.761355+08:00","type":"interrupted","node":"planner","interrupt_id":"d29442b2-53af-47ac-966b-e4956d646c71","plan_version":1,"status":"interrupted","duration_ms":6,"summary":"A plan is required from the external planner."}

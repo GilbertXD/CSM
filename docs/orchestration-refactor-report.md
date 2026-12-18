@@ -1,0 +1,27 @@
+# 编排重构开发记录
+
+## P0 · 基线
+
+2026-12-18，从干净 main da6c62804c6c 创建 codex/static-graphs。相对 b8e9e54 仅 docs 两个文件变化，后者与 e642227 同行为。macOS arm64，Go 1.27.2，Git 2.54.0，Node 24.21。原生产 Go 46,348 行（git ls-files '*.go' ':!*_test.go' | xargs wc -l）。独立临时根下设 CSM_CONFIG、CSM_PLUGINS_DIR、CSM_RESOURCES_DIR、CSM_STATE_DIR 和实例目录，未使用个人安装。基线用 go build -o "$scratch/old" ./cmd/csm，保存 version、help --json、退出码与 stdout。版本摘录如下。
+
+```json
+{"graph_version":"csm-m01.4-v1","storage_schema_version":13,"task_plan_graph_version":"csm-task-plan-v1","skill_protocol_version":"m01.5","plugin_protocol_version":"cepp/v2"}
+```
+
+internal/cli/testdata/legacy 是脱敏离线查询夹具。12 和 13 用 Mock 暂停与完成记录构造，14–16 从本地双 Fake 评审状态裁剪合成，16 含 pending_revalidation，broken 截断。只用于读取，不含有效私有绑定。旧 CLI 对五个 status 均退出 0。旧 run --plan internal/cli/testdata/ordinary.json --dry-run 退出 1，返回 task_plan，要求可信检查。旧 revision 替换当前计划，没有按图取回同名节点版本的能力。
+
+| 入口 | 迁移约定 |
+|---|---|
+| run --task，Instance 与临时资源 | 翻译成单节点，保留配置来源、权限及绑定核验。普通任务预期 0 次预演、1 次执行，返回 results.task.version=1，无 delivery |
+| run --plan，--plan external | 旧 Plan 1/2 保持工程语义。Plan 3 允许普通任务。统一新存储 17，图 csm-static-v1。与 CEPP 和 Instance 无关 |
+| Planner 单步 JSON、Mock 管线及固定流续接参数 | 停用后提示 --plan / --plan-file 和图级评审操作。工程任务不得改成普通任务交付 |
+| direct / worktree、代理、授权、预算 | 宿主明确选择 direct，Git Builder 默认独立树，保留隔离边界与总额 |
+| resume、runs recover/cleanup | 仅新记录可写。拒绝旧审批、未知意图及未完成图切换。旧版继续用匹配二进制 |
+| status、runs list/inspect/verification/diff/checkpoints | 兼容旧记录的现有证据。按图号、节点、版本取新结果，缺失或错配报错 |
+| help、csm、csm-expand、csm-maintain、Monitor | 同步命令、版本及只读边界。保留 executor 安装、验收、诊断流程 |
+
+按计划 §5.1 前四组命令，第二组另含 T05AndT06。第一组退出 1，TestExecutorEnvironmentVerificationCLI 原第 496 行预期拒绝 Skills，实得 0。保留原断言和 G5 准入策略。TestDeriveLiveGateAuditCapabilities 和 TestHandshakeTimeoutTerminatesGroup 通过。Sonic 在此 Go 上提示回退。
+
+以 docs/orchestration.md 双 Fake 示例实跑，评审退出 10。两次派发，api-tests、client-tests、integration-tests 顺序验证，Fake 无修改，HEAD 和产出均 05204f2，树 6a37eed。另用 planProbe 直接计数有写入的 Execute。TestTaskPlanParallelReviewRollback 并行峰值 2，评审只重做 api，累计 3，回滚后父提交为 base，client 不变，再查 api、integration、client，旧审批拒绝，批准不派发。候选对照 TestCandidateRetentionBaselineVsEnabled 为 5 / 4 次。
+
+独立复跑 TestTaskPlanLastSlot、TestTaskPlanVerifyRepairs、TestTaskPlanCrashBoundaries、TestTaskPlanParallelReviewRollback、TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock 全过。最后名额 1 次，验证修复动作 continue、continue、new，恢复前后均 2 次，未确认回执阻断。另有长矩阵在基线测试进程继续运行。

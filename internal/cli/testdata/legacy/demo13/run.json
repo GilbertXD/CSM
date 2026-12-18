@@ -1,0 +1,138 @@
+{
+  "storage_schema_version": 13,
+  "graph_version": "csm-m01.4-v1",
+  "run_id": "demo13",
+  "task_id": "6dd489dc9984df21971a4b30eeed9bb2",
+  "requirement": "offline",
+  "status": "completed",
+  "limits": {
+    "max_env_retries": 0,
+    "max_protocol_retries": 0,
+    "retry_backoff_ms": 1000,
+    "max_verify_reworks": 4,
+    "max_review_reworks": 3,
+    "max_replans": 2,
+    "max_steps": 64
+  },
+  "role_modes": {
+    "planner": "mock",
+    "builder": "mock",
+    "verifier": "mock",
+    "reviewer": "mock"
+  },
+  "workspace_spec": {
+    "mode": "direct",
+    "main_repo_dirty_at_start": false,
+    "main_repo_dirty_count": 0
+  },
+  "builder_snapshot_sha256": "d76c86acae31f89bd27ded6aa418ad44056ede0c94eec087cdecca3c8c55c6c7",
+  "executor_mode": "mock",
+  "simulated": true,
+  "disclaimer": "This run simulates code development with mock agents.",
+  "mock_config": {
+    "planner": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    },
+    "builder": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    },
+    "verifier": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    },
+    "reviewer": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    }
+  },
+  "mock_cursors": {
+    "planner": 1,
+    "builder": 1,
+    "verifier": 1,
+    "reviewer": 1
+  },
+  "completed_steps": 5,
+  "resume_count": 0,
+  "pending_interrupt": null,
+  "state_snapshot": {
+    "task_id": "6dd489dc9984df21971a4b30eeed9bb2",
+    "requirement": "offline",
+    "plan": {
+      "version": 1,
+      "summary": "Mock plan for requirement \"offline\".",
+      "steps": [
+        "Simulate building the requested change.",
+        "Simulate verifying and reviewing the build."
+      ],
+      "acceptance_criteria": [
+        "The mock verifier passes and the mock reviewer approves."
+      ]
+    },
+    "plan_version": 1,
+    "plan_history": [
+      {
+        "version": 1,
+        "summary": "Mock plan for requirement \"offline\".",
+        "steps": [
+          "Simulate building the requested change.",
+          "Simulate verifying and reviewing the build."
+        ],
+        "acceptance_criteria": [
+          "The mock verifier passes and the mock reviewer approves."
+        ]
+      }
+    ],
+    "build_result": {
+      "plan_version": 1,
+      "execution_mode": "build",
+      "feedback": "",
+      "summary": "Mock builder simulated build for plan v1 of task \"6dd489dc9984df21971a4b30eeed9bb2\".",
+      "simulated": true
+    },
+    "verify_result": {
+      "plan_version": 1,
+      "passed": true,
+      "feedback": "",
+      "summary": "Mock verifier reported pass for the simulated build of plan v1.",
+      "simulated": true
+    },
+    "review_result": {
+      "plan_version": 1,
+      "decision": "approve",
+      "feedback": "",
+      "summary": "Mock reviewer chose approve for verified plan v1 after a simulated build.",
+      "simulated": true
+    },
+    "quotas": {
+      "env_retry_count": 0,
+      "max_env_retries": 0,
+      "protocol_retry_count": 0,
+      "max_protocol_retries": 0,
+      "verify_rework_count": 0,
+      "max_verify_reworks": 4,
+      "review_rework_count": 0,
+      "max_review_reworks": 3,
+      "rework_count": 0,
+      "replan_count": 0,
+      "max_replans": 2
+    },
+    "execution_mode": "build",
+    "last_feedback": "",
+    "status": "completed",
+    "error": null
+  },
+  "error": null,
+  "checkpoint_sha256": "",
+  "trace_sha256": "b3c3175b9724a686f116fa2fcd28c78da5d0350891274dc9ffb28f33f4ff9855",
+  "trace_event_count": 23,
+  "trace_last_sequence": 23,
+  "started_at": "2026-12-18T21:19:01.715362+08:00",
+  "finished_at": "2026-12-18T21:19:01.715486+08:00",
+  "updated_at": "2026-12-18T13:19:01.721427Z"
+}

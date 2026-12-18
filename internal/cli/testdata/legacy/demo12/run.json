@@ -1,0 +1,115 @@
+{
+  "storage_schema_version": 12,
+  "graph_version": "csm-m01.4-v1",
+  "run_id": "demo12",
+  "task_id": "a2b38439574282c096580d7c9866b9dc",
+  "requirement": "offline",
+  "status": "interrupted",
+  "limits": {
+    "max_env_retries": 0,
+    "max_protocol_retries": 0,
+    "retry_backoff_ms": 1000,
+    "max_verify_reworks": 4,
+    "max_review_reworks": 3,
+    "max_replans": 2,
+    "max_steps": 64
+  },
+  "role_modes": {
+    "planner": "external",
+    "builder": "mock",
+    "verifier": "mock",
+    "reviewer": "mock"
+  },
+  "workspace_spec": {
+    "mode": "direct",
+    "main_repo_dirty_at_start": false,
+    "main_repo_dirty_count": 0
+  },
+  "builder_snapshot_sha256": "d76c86acae31f89bd27ded6aa418ad44056ede0c94eec087cdecca3c8c55c6c7",
+  "executor_mode": "hybrid",
+  "simulated": true,
+  "disclaimer": "This run simulates code development with mock agents.",
+  "mock_config": {
+    "planner": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    },
+    "builder": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    },
+    "verifier": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    },
+    "reviewer": {
+      "delay_ms": 0,
+      "default_outcome": "",
+      "calls": null
+    }
+  },
+  "mock_cursors": {
+    "planner": 0,
+    "builder": 0,
+    "verifier": 0,
+    "reviewer": 0
+  },
+  "completed_steps": 0,
+  "resume_count": 0,
+  "pending_interrupt": {
+    "interrupt_id": "d29442b2-53af-47ac-966b-e4956d646c71",
+    "node": "planner",
+    "kind": "plan_required",
+    "reason": "external_planner",
+    "summary": "A plan is required from the external planner.",
+    "allowed_actions": [
+      "plan",
+      "abort"
+    ],
+    "plan_version": 1,
+    "planner_input": {
+      "task_id": "a2b38439574282c096580d7c9866b9dc",
+      "requirement": "offline",
+      "plan_version": 1,
+      "feedback": ""
+    }
+  },
+  "state_snapshot": {
+    "task_id": "a2b38439574282c096580d7c9866b9dc",
+    "requirement": "offline",
+    "plan": null,
+    "plan_version": 0,
+    "plan_history": null,
+    "build_result": null,
+    "verify_result": null,
+    "review_result": null,
+    "quotas": {
+      "env_retry_count": 0,
+      "max_env_retries": 0,
+      "protocol_retry_count": 0,
+      "max_protocol_retries": 0,
+      "verify_rework_count": 0,
+      "max_verify_reworks": 4,
+      "review_rework_count": 0,
+      "max_review_reworks": 3,
+      "rework_count": 0,
+      "replan_count": 0,
+      "max_replans": 2
+    },
+    "execution_mode": "build",
+    "last_feedback": "",
+    "status": "interrupted",
+    "error": null
+  },
+  "error": null,
+  "checkpoint_sha256": "703f39102ebdbe8c47d326fc8f18571103d48d9f9d253acbb0b08ecac397989e",
+  "trace_sha256": "f127e1a1b1e842f38acf2e6df4d5c076b960e39b8c074995199c1949be564bda",
+  "trace_event_count": 4,
+  "trace_last_sequence": 4,
+  "started_at": "2026-12-18T21:19:01.754362+08:00",
+  "finished_at": "0001-01-01T00:00:00Z",
+  "updated_at": "2026-12-18T13:19:01.768498Z"
+}
