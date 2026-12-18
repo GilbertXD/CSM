@@ -119,7 +119,18 @@ func (r *Run) importResult(ctx context.Context, ref workflow.InputRef) (TaskResu
 	} else if res.Body == nil || res.Body.Graph != ref.Graph || res.Body.Node != ref.Node || res.Body.Version != ref.Version {
 		return TaskResult{}, errors.New("unbound result body")
 	}
-	return res, r.Confirm(ctx, res)
+	if res.Source >= 0 {
+		if res.Source >= len(a.Trees) || res.Source >= len(s.Trees) {
+			return TaskResult{}, errors.New("missing historical source")
+		}
+		frozen, live := a.Trees[res.Source], s.Trees[res.Source]
+		if frozen.Spec != live.Spec || !slices.ContainsFunc(frozen.Refs, func(pin workspace.CheckpointRef) bool {
+			return pin.Ref != "" && pin.CommitSHA == res.Commit && slices.Contains(live.Refs, pin)
+		}) {
+			return TaskResult{}, errors.New("historical checkpoint identity mismatch")
+		}
+	}
+	return res, r.confirmResult(ctx, res, false)
 }
 
 func (r *Run) ValidateImports(ctx context.Context) error {
@@ -206,7 +217,16 @@ func (r *Run) BindContinuations(ctx context.Context) error {
 				i := slices.IndexFunc(a.Plan.Tasks, func(v workflow.PlanTask) bool { return v.ID == ref.Node })
 				ok = ok && privateScratch(r.Dir, old, false) && i >= 0 && res.Source == -1 && t.Workspace != "direct" && a.Plan.Tasks[i].Workspace != "direct"
 			} else {
-				ok = ok && ref.Kind == "git" && res.Source >= 0
+				ok = ok && ref.Kind == "git" && res.Source >= 0 && r.Confirm(ctx, res) == nil
+				if ok {
+					tree := &s.Trees[res.Source]
+					ok = tree.BoundGraph != s.Revision && (tree.BoundTask == "" || tree.BoundTask == ref.Node)
+					if ok {
+						// Keep every pin, but begin a new rollback chain at the imported commit.
+						tree.Base, tree.Active = res.Commit, nil
+						tree.BoundGraph, tree.BoundTask = s.Revision, t.ID
+					}
+				}
 			}
 			if !ok {
 				if ref.Session == "require" {
@@ -253,14 +273,17 @@ func (r *Run) PrepareGraph(ctx context.Context, p workflow.TaskPlan, cfg workflo
 	// Recheck external effects at the boundary even if the host is not
 	// importing that particular publication into the next graph.
 	for _, tree := range s.Trees {
-		if tree.Cleaned || tree.Graph != s.Revision {
+		if tree.Cleaned {
 			continue
 		}
-		if err = workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
-			return nil, err
+		if tree.Spec.RepoRoot != s.Repo {
+			return nil, errors.New("foreign managed tree")
 		}
-		if err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
-			return nil, err
+		if err = workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err == nil {
+			err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("inspect worktree %s with runs recover --run-id %s before retrying this interrupt: %w", tree.Spec.RunID, s.ID, err)
 		}
 	}
 	if err = r.Seal(kind); err != nil {

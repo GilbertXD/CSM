@@ -58,14 +58,17 @@ type TaskAttempt struct {
 	Executor        string                           `json:"executor"`
 }
 type TaskTree struct {
-	Graph   int                       `json:"graph_id,omitempty"`
-	Task    string                    `json:"task_id"`
-	Spec    workspace.WorktreeSpec    `json:"spec"`
-	Base    string                    `json:"base"`
-	Head    string                    `json:"head"`
-	Refs    []workspace.CheckpointRef `json:"refs"`
-	Active  []string                  `json:"active_chain"`
-	Cleaned bool                      `json:"cleaned,omitempty"`
+	// Graph/Task identify the creator. These fields track the current lease.
+	BoundGraph int                       `json:"bound_graph,omitempty"`
+	BoundTask  string                    `json:"bound_task,omitempty"`
+	Graph      int                       `json:"graph_id,omitempty"`
+	Task       string                    `json:"task_id"`
+	Spec       workspace.WorktreeSpec    `json:"spec"`
+	Base       string                    `json:"base"`
+	Head       string                    `json:"head"`
+	Refs       []workspace.CheckpointRef `json:"refs"`
+	Active     []string                  `json:"active_chain"`
+	Cleaned    bool                      `json:"cleaned,omitempty"`
 }
 type TaskResult struct {
 	Verdict string             `json:"verdict,omitempty"`

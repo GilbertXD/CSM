@@ -29,6 +29,12 @@ func (r *Run) Waves() [][]string {
 }
 
 func (r *Run) Confirm(ctx context.Context, res TaskResult) error {
+	return r.confirmResult(ctx, res, true)
+}
+
+// A historical input is a protected Git object. Only active reuse, approval
+// and delivery additionally require the live checkout to be at that commit.
+func (r *Run) confirmResult(ctx context.Context, res TaskResult, active bool) error {
 	if res.Body != nil {
 		if _, err := r.Store.LoadResult(r.Record.ID, *res.Body); err != nil {
 			return err
@@ -41,14 +47,21 @@ func (r *Run) Confirm(ctx context.Context, res TaskResult) error {
 		return errors.New("missing task checkpoint")
 	}
 	tree := r.Record.Trees[res.Source]
-	if tree.Head != res.Commit || tree.Cleaned {
+	if tree.Spec.RepoRoot != r.Record.Repo || !slices.ContainsFunc(tree.Refs, func(ref workspace.CheckpointRef) bool {
+		return ref.Ref != "" && ref.CommitSHA == res.Commit
+	}) {
+		return errors.New("unprotected task checkpoint")
+	}
+	if active && (tree.Head != res.Commit || tree.Cleaned) {
 		return errors.New("stale task checkpoint")
 	}
 	if err := workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
 		return err
 	}
-	if err := workspace.VerifyExclusiveState(ctx, tree.Spec, res.Commit, true); err != nil {
-		return err
+	if active {
+		if err := workspace.VerifyExclusiveState(ctx, tree.Spec, res.Commit, true); err != nil {
+			return err
+		}
 	}
 	for _, ref := range res.Reports {
 		report, err := r.Store.LoadVerificationReport(r.Record.ID, ref)
@@ -274,7 +287,7 @@ func (r *Run) checkout(ctx context.Context, task, base string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	s.Trees = append(s.Trees, TaskTree{Graph: s.Revision, Task: task, Spec: spec, Base: base, Head: base})
+	s.Trees = append(s.Trees, TaskTree{Graph: s.Revision, Task: task, BoundGraph: s.Revision, BoundTask: task, Spec: spec, Base: base, Head: base})
 	return len(s.Trees) - 1, r.Save()
 }
 

@@ -220,3 +220,15 @@ git -C "$repo" rev-parse HEAD
 唯一失败是 TestExecutorEnvironmentVerificationCLI 的 skills_admission_after_environment_verification 子项（当前 internal/cli/cli_test.go 第 486 行，原第 496 行）。原断言要求 capability_admission_denied，实际退出 0，与 P0 同条件复现。显式图的 MCP 传输证据检查、TestDeriveLiveGateAuditCapabilities、TestResumeRefusalPreservesCheckpoint、TestHandshakeTimeoutTerminatesGroup 和 TestExternalGoPlugin/faults/unknown_field 在此次全量回归中均通过。
 
 P0–P7 开发及 A01–A13 离线验收完成，可提交代码评审。根模块仍有上述基线失败，建议合并前明确接受该已知例外，或在独立的准入评审中解决。插件进程组回收的单次异常仍需关注。本次只在 codex/static-graphs 形成了本地提交，main 保留 da6c628。未合并、推送、安装或发布。
+
+## P8 · 异常恢复及跨图产物
+
+从干净的 codex/static-graphs e7316d5 开始。只读对照 Daphnis-Code 的 tool_state.py、agent.py 和架构文档。借鉴执行前屏障、已保存结果复用和未知结果交还宿主三点，保留 CSM 的执行意图与 Run 记录。
+
+### 跨图对照
+
+先在未改生产代码时运行新测试。TestP8ContinuedRepairs 在验证返工报 api: stale task checkpoint，TestP8SharedImport 只有续接节点先完成的顺序报 other: stale task checkpoint，TestP8InheritedBoundary 带未确认文件提交图 3 实得退出 10，预期 1。原 Confirm 要求每个输入都与活动 HEAD 相等，之前的树又保留旧 Base 和 Active。PrepareGraph 仅按创建图检查工作树，遗漏了实际沿用的工作树。
+
+新实现用封存和当前清单中的同一条私有引用验证历史输入，仍核对来源仓库、结果版本、正文、验证证据和全部受保护引用。当前复用、交付和 Session 续接额外核对活动 HEAD、工作树和独占状态。创建信息保留，单独记录逻辑使用者，重新从导入提交建立本图活动链。图边界检查全部未清理工作树。原 CLI 仍在锁内探测所有历史和当前任务的进程。
+
+`go test -count=1 ./internal/cli -run '^Test(P8|GraphBoundaryLockAndSource|TaskPlanParallelReviewRollback|SerialGraphInputsAndSessions|GraphCorruptionAndMissingSession)'` 通过。A21 观察到三次图 2 派发，回滚后父提交为 A，拒绝旧图的 cp-001。A22 两种顺序及并发峰值 2 均有独立提交且父提交为 A，篡改受保护引用后拒绝导入。A23 拒绝后文件字节和原中断未变，清除测试改动后原响应可重提。
