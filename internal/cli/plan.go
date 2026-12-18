@@ -69,6 +69,9 @@ type taskTree struct {
 	Cleaned bool                      `json:"cleaned,omitempty"`
 }
 type taskResult struct {
+	Version int                `json:"version,omitempty"`
+	Body    *storage.ResultRef `json:"body,omitempty"`
+
 	Source              int                              `json:"source"`
 	Commit              string                           `json:"commit"`
 	Key                 string                           `json:"input_sha256"`
@@ -105,6 +108,9 @@ type taskStatus struct {
 	RetentionID int       `json:"retention_id,omitempty"`
 }
 type planView struct {
+	Versions     map[string][]taskResult `json:"versions,omitempty"`
+	DeliveryMode string                  `json:"delivery_mode,omitempty"`
+
 	RoleVersion   int                         `json:"role_version,omitempty"`
 	Contracts     map[string]string           `json:"role_contracts,omitempty"`
 	WeakExecutor  string                      `json:"allow_weak_isolation,omitempty"`
@@ -215,15 +221,19 @@ func (r *planRun) save() error {
 			}
 		}
 	}
-	schema := storage.PlanSchema
-	if s.Plan.Version == 2 {
-		schema = storage.PlanSchemaV2
+	s.Schema = storage.StaticSchema
+	if s.Versions == nil {
+		s.Versions = map[string][]taskResult{}
 	}
-	if s.usesRevalidationSchema() {
-		schema = storage.PlanSchemaRevalidate
+	for id, res := range s.Results {
+		if res.Version != 0 || res.Key == "" || res.PendingRevalidation {
+			continue
+		}
+		res.Version = len(s.Versions[id]) + 1
+		s.Versions[id] = append(s.Versions[id], res)
+		s.Results[id] = res
 	}
-	s.Schema = schema
-	h := storage.PlanHeader{RunID: s.ID, Schema: schema, StartedAt: s.Started, Status: s.Status}
+	h := storage.PlanHeader{RunID: s.ID, Schema: s.Schema, StartedAt: s.Started, Status: s.Status}
 	for _, t := range s.Plan.Tasks {
 		if req, ok := s.Requests[t.ID]; ok {
 			h.Selections = append(h.Selections, req.ExecutorSelection)
@@ -311,6 +321,13 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	} else {
 		readOnly := cmd == "status" || cmd == "runs verification" || cmd == "runs diff" || cmd == "runs checkpoints"
 		if !readOnly {
+			h, err := store.ReadPlan(id)
+			if err != nil {
+				return fail(err)
+			}
+			if h.Schema != storage.StaticSchema {
+				return fail(errors.New("read-only historical run: use matching original CLI and state root"))
+			}
 			lock, err := store.LockRun(id)
 			if err != nil {
 				return fail(err)
@@ -324,7 +341,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		if err = json.Unmarshal(h.State, s); err != nil {
 			return fail(err)
 		}
-		if s.ID != id || s.Status != h.Status {
+		if s.ID != id || s.Status != h.Status || s.Graph != h.Graph || s.Schema != h.Schema || (!readOnly && h.Schema != storage.StaticSchema) {
 			return fail(errors.New("inconsistent task run header"))
 		}
 		if s.RoleVersion != 0 && !readOnly && (workflow.RoleContracts(s.RoleVersion) == nil || fingerprint(s.Contracts) != fingerprint(workflow.RoleContracts(s.RoleVersion))) {
@@ -495,7 +512,7 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	s.planView = planView{
 		RoleVersion: workflow.RoleVersion, Contracts: workflow.RoleContracts(workflow.RoleVersion),
 		WeakExecutor: flagValue[string](f, "allow-weak-isolation"),
-		ID:           id, Graph: storage.PlanGraph, Schema: storage.PlanSchema, Status: "ready",
+		ID:           id, Graph: storage.StaticGraph, Schema: storage.StaticSchema, DeliveryMode: "engineering", Status: "ready",
 		Base: repo.BaseCommit, Dirty: repo.MainRepoDirtyAtStart, DirtyCount: repo.MainRepoDirtyCount,
 		Bindings: map[string]taskBinding{}, Results: map[string]taskResult{}, Used: map[string]workflow.TaskBudget{},
 		CheckCoverage: map[string]coverage{}, RequireLive: flagValue[bool](f, "require-live-verified"),
@@ -537,12 +554,6 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 		return err
 	}
 	s.Plan, s.Revision = p, 1
-	if p.Version == 2 {
-		s.Schema = storage.PlanSchemaV2
-	}
-	if s.usesRevalidationSchema() {
-		s.Schema = storage.PlanSchemaRevalidate
-	}
 	globals, _, err := r.loadRuntimeConfig(f)
 	if err != nil {
 		return err

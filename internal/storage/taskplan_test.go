@@ -1,6 +1,10 @@
 package storage
 
 import (
+	"encoding/json"
+	"github.com/GilbertXD/CSM/internal/executor"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,6 +20,7 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 		id     string
 		schema int
 	}{
+		{"static", StaticSchema},
 		{"plan-v1", PlanSchema},
 		{"plan-v2", PlanSchemaV2},
 		{"plan-reval", PlanSchemaRevalidate},
@@ -25,7 +30,18 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		h := PlanHeader{RunID: tc.id, Schema: tc.schema, StartedAt: time.Now().UTC(), Status: workflow.StatusCompleted}
-		if err := store.SavePlan(h, map[string]any{"run_id": tc.id, "status": "completed"}); err != nil {
+		err = store.SavePlan(h, map[string]any{"run_id": tc.id, "status": "completed"})
+		if h.Schema != StaticSchema {
+			if err == nil {
+				t.Fatal("legacy write accepted")
+			}
+			h.State = json.RawMessage("{}")
+			h.SHA = digest(h.State)
+			h.Graph = PlanGraph
+			b, _ := json.Marshal(h)
+			err = writeAtomic(filepath.Join(store.root, h.RunID), metadataFile, b)
+		}
+		if err != nil {
 			lock.Close()
 			t.Fatal(err)
 		}
@@ -42,8 +58,8 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs.Runs) != 3 {
-		t.Fatalf("expected 3 runs, got %d", len(runs.Runs))
+	if len(runs.Runs) != 4 {
+		t.Fatalf("expected 4 runs, got %d", len(runs.Runs))
 	}
 	for _, r := range runs.Runs {
 		if !r.Compatible || !r.Readable {
@@ -52,5 +68,41 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 	}
 	if isSupportedPlanSchema(PlanSchemaRevalidate + 1) {
 		t.Fatal("unsupported future plan schema must be rejected")
+	}
+}
+
+func TestVersionedResultIsolation(t *testing.T) {
+	s, _ := New(t.TempDir(), StaticGraph)
+	lock, err := s.CreateRun("id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	a, err := s.SaveResult("id", 1, "api", 1, executor.AgentOutput{Text: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.SaveResult("id", 1, "api", 2, executor.AgentOutput{Structured: json.RawMessage(`{"n":2}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.SaveResult("id", 2, "api", 1, executor.AgentOutput{Text: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := s.LoadResult("id", a); err != nil || out.Text != "one" {
+		t.Fatal(err, out)
+	}
+	c.SHA = a.SHA
+	if _, err = s.LoadResult("id", c); err == nil {
+		t.Fatal("wrong graph")
+	}
+	dir, _ := s.RunDir("id")
+	path := filepath.Join(dir, "results", b.SHA)
+	if err = os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.LoadResult("id", b); err == nil {
+		t.Fatal("drift")
 	}
 }

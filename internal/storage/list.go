@@ -97,7 +97,7 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 		item.Error = metadataErr.Error()
 		return item, true
 	}
-	if isSupportedPlanSchema(run.StorageSchemaVersion) && run.GraphVersion == PlanGraph {
+	if validPlan(run.StorageSchemaVersion, run.GraphVersion) {
 		_, err := s.ReadPlan(runID)
 		if err != nil {
 			item.Error = err.Error()

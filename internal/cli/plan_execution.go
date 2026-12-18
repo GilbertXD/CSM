@@ -618,6 +618,7 @@ func (r *planRun) reuseDelta(ctx context.Context, t workflow.PlanTask, old taskR
 	if fingerprint(versions) != fingerprint(old.Artifacts) {
 		return errors.New("retained output changed during integration")
 	}
+	old.Version = 0
 	old.Source, old.Commit = idx, tree.Head
 	delete(s.Sessions, t.ID)
 	s.Results[t.ID] = old

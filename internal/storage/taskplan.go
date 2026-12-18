@@ -14,11 +14,16 @@ import (
 // A task plan is never a compatible checkpoint for the fixed graph.
 // Schema 14 stores Plan v1 task graphs; schema 15 adds Plan v2 resource_refs;
 // schema 16 adds candidate retention and revalidation state.
+const StaticSchema = 17
+const StaticGraph = "csm-static-v1"
 const PlanSchema = 14
 const PlanSchemaV2 = 15
 const PlanSchemaRevalidate = 16
 const PlanGraph = "csm-task-plan-v1"
 
+func validPlan(schema int, graph string) bool {
+	return schema == StaticSchema && graph == StaticGraph || isSupportedPlanSchema(schema) && graph == PlanGraph
+}
 func isSupportedPlanSchema(schema int) bool {
 	return schema == PlanSchema || schema == PlanSchemaV2 || schema == PlanSchemaRevalidate
 }
@@ -41,7 +46,7 @@ func (s *Store) IsPlan(id string) bool {
 		return false
 	}
 	m, err := readMetadata(dir)
-	return err == nil && isSupportedPlanSchema(m.StorageSchemaVersion) && m.GraphVersion == PlanGraph
+	return err == nil && validPlan(m.StorageSchemaVersion, m.GraphVersion)
 }
 
 func (s *Store) SavePlan(h PlanHeader, state any) error {
@@ -49,10 +54,10 @@ func (s *Store) SavePlan(h PlanHeader, state any) error {
 	if err != nil {
 		return err
 	}
-	if !isSupportedPlanSchema(h.Schema) {
-		h.Schema = PlanSchema
+	if h.Schema != StaticSchema {
+		return errors.New("only static graphs are writable")
 	}
-	h.Graph, h.UpdatedAt = PlanGraph, time.Now().UTC()
+	h.Graph, h.UpdatedAt = StaticGraph, time.Now().UTC()
 	h.State, err = json.Marshal(state)
 	if err != nil {
 		return err
@@ -78,7 +83,7 @@ func (s *Store) ReadPlan(id string) (PlanHeader, error) {
 	if err = json.Unmarshal(data, &h); err != nil {
 		return h, err
 	}
-	if !isSupportedPlanSchema(h.Schema) || h.Graph != PlanGraph || h.RunID != id || h.SHA != digest(h.State) {
+	if !validPlan(h.Schema, h.Graph) || h.RunID != id || h.SHA != digest(h.State) {
 		return h, errors.New("invalid task graph version, identity or state SHA-256")
 	}
 	return h, nil

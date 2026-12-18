@@ -149,14 +149,14 @@ func (ff *forumFixture) startForum(code int, id string, extra ...string) planVie
 }
 
 func TestCandidateRetentionBaselineVsEnabled(t *testing.T) {
-	// Control group: revalidate_with omitted -> preserves legacy 5-dispatch behavior & schema 15.
+	// Control group: revalidate_with omitted -> preserves legacy 5-dispatch behavior in the unified schema.
 	ctrl := newForumFixture(t, false, nil, 0)
 	c1 := ctrl.startForum(10, "forum-ctrl")
-	if c1.Schema != storage.PlanSchemaV2 || len(ctrl.probe.calls) != 3 || c1.Interrupt.Kind != "review_required" {
+	if c1.Schema != storage.StaticSchema || len(ctrl.probe.calls) != 3 || c1.Interrupt.Kind != "review_required" {
 		t.Fatalf("control round 1: schema=%d calls=%d interrupt=%+v", c1.Schema, len(ctrl.probe.calls), c1.Interrupt)
 	}
 	c2 := ctrl.resume(10, c1, "revise", "--target", "database", "--feedback", "raise IntegrityError on missing author")
-	if len(ctrl.probe.calls) != 5 || len(c2.Retentions) != 0 || c2.Schema != storage.PlanSchemaV2 {
+	if len(ctrl.probe.calls) != 5 || len(c2.Retentions) != 0 || c2.Schema != storage.StaticSchema {
 		t.Fatalf("control round 2: calls=%d retentions=%d schema=%d", len(ctrl.probe.calls), len(c2.Retentions), c2.Schema)
 	}
 	c3 := ctrl.resume(0, c2, "approve")
@@ -167,7 +167,7 @@ func TestCandidateRetentionBaselineVsEnabled(t *testing.T) {
 	// Experimental group: backend declares revalidate_with -> 4 dispatches, byte-for-byte retained server.py & README.md, re-verified & approved.
 	exp := newForumFixture(t, true, nil, 0)
 	e1 := exp.startForum(10, "forum-exp")
-	if e1.Schema != storage.PlanSchemaRevalidate || len(exp.probe.calls) != 3 || e1.Interrupt.Kind != "review_required" {
+	if e1.Schema != storage.StaticSchema || len(exp.probe.calls) != 3 || e1.Interrupt.Kind != "review_required" {
 		t.Fatalf("exp round 1: schema=%d calls=%d interrupt=%+v", e1.Schema, len(exp.probe.calls), e1.Interrupt)
 	}
 	origBackendTree := e1.Trees[e1.Results["backend"].Source]

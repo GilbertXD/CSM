@@ -65,30 +65,6 @@ type retentionRecord struct {
 	UpdatedAt            time.Time                        `json:"updated_at,omitzero"`
 }
 
-func (s *planState) usesRevalidationSchema() bool {
-	for _, t := range s.Plan.Tasks {
-		if len(t.RevalidateWith) > 0 {
-			return true
-		}
-	}
-	for _, h := range s.History {
-		for _, t := range h.Tasks {
-			if len(t.RevalidateWith) > 0 {
-				return true
-			}
-		}
-	}
-	if len(s.Retentions) > 0 {
-		return true
-	}
-	for _, res := range s.Results {
-		if res.PendingRevalidation || res.RetentionID > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func pathsOverlap(a, b string) bool {
 	if a == b {
 		return true
