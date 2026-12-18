@@ -353,11 +353,11 @@ func TestTaskPlanCrashBoundaries(t *testing.T) {
 		t.Fatal("replayed confirmed work")
 	}
 	crash(true)
-	unknown := f.call(0, "runs", "recover", "--run-id", v.ID, "--to-pause")
-	if unknown.Interrupt.Kind != "uncertain_effects" {
+	unknown := f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+	if unknown.Status != workflow.StatusFailed || unknown.Error == nil || unknown.Error.Code != "publication_integrity" {
 		t.Fatal(unknown.Interrupt)
 	}
-	f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", unknown.Interrupt.ID, "--resume-build")
+	f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", recovered.Interrupt.ID, "--resume-build")
 	if len(f.probe.calls) != 2 {
 		t.Fatal("replayed unconfirmed work")
 	}
@@ -545,12 +545,15 @@ func TestTaskPlanDirtyFailureDoesNotReplay(t *testing.T) {
 		}
 		return &executor.ExecutionError{Kind: executor.FailureProtocolError, Message: "missing receipt"}
 	}
-	v := f.start(10, "unknown")
-	if v.Interrupt.Kind != "uncertain_effects" || len(f.probe.calls) != 1 || v.Delivery != nil {
+	v := f.start(1, "unknown")
+	if v.Status != workflow.StatusFailed || len(v.Recoveries) != 1 || !v.Recoveries[0].Applied || v.Recoveries[0].Pin == nil || len(f.probe.calls) != 1 || v.Delivery != nil {
 		t.Fatal("dirty attempt replayed")
 	}
-	f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--resume-build")
-	f.call(2, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--abort")
+	f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", "stale", "--resume-build")
+	f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+	if worktreeFixtureGit(t, f.repo, "show", v.Recoveries[0].Pin.Ref+":server/value.txt") != "ready" {
+		t.Fatal("missing preserved edits")
+	}
 	f.call(0, "runs", "cleanup", "--run-id", v.ID, "--discard-dirty")
 }
 

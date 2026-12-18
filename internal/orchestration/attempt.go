@@ -1,6 +1,7 @@
 package orchestration
 
 import (
+	"context"
 	"errors"
 	"slices"
 
@@ -8,59 +9,46 @@ import (
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
-// Unresolved returns the first attempt requiring an explicit host decision.
-// Absence of an attempt is pending. A persisted attempt without a disposition
-// is running, even when a separate usage record has already been written.
+// Only schema 18 is writable. Absence of a disposition or a finish time
+// cannot prove a publication, even when a runtime receipt exists.
 func (s *PlanState) Unresolved() *TaskAttempt {
 	for i := range s.Attempts {
 		a := &s.Attempts[i]
-		if a.Revision != s.Revision || a.Resolution != "" {
+		if a.Revision != s.Revision {
 			continue
 		}
 		if a.Finished.IsZero() {
 			return a
 		}
 		switch a.Disposition {
-		case "exhausted":
-			if s.Status == workflow.StatusMaxStepsExceeded {
-				continue
+		case "published":
+			if _, err := s.publication(a); err != nil {
+				return a
 			}
 		case "retry":
-			// Earlier schema 17 writers authorized retry from the fault
-			// category alone. Only an unspent request can still replay it.
-			if a.ReplaySafe || s.Pending[a.Task].Retry == "" || slices.ContainsFunc(s.Attempts[i+1:], func(later TaskAttempt) bool {
-				return later.Revision == a.Revision && later.Task == a.Task
-			}) {
-				continue
+			if !a.ReplaySafe && s.Pending[a.Task].RetryOf == a.ID {
+				return a
 			}
-		case "published":
-			if _, err := s.publication(a); err == nil {
-				continue
-			}
-		case "paused", "challenge", "superseded", "not_started":
-			continue
-		case "":
-			// Pre-P8 schema 17. Require positive publication evidence, never just
-			// a finish time. Old failures have no durable retry authorization.
-			if a.Blocked {
-				continue
-			}
-			if a.Step == "" && a.Error == "" && a.Binding != "" {
-				confirmed := false
-				for _, v := range s.Versions[a.Task] {
-					if v.Key == a.Binding && v.Commit == a.Commit && (v.Commit != "" || v.Body != nil) {
-						confirmed = true
-						break
-					}
-				}
-				if confirmed {
-					continue
-				}
-			}
+		case "paused", "challenge", "superseded", "not_started", "exhausted", "failed", "canceled":
+		default:
+			return a
 		}
-		return a
 	}
 	return nil
+}
+
+func (s *PlanState) CanRecover() bool {
+	return s.Status == workflow.StatusRunning || (s.Status == workflow.StatusPausedLimit || s.Status == workflow.StatusInterrupted) && s.Unresolved() != nil
+}
+
+func (s *PlanState) slotsUsed() int {
+	n := 0
+	for _, a := range s.Attempts {
+		if !a.Blocked {
+			n++
+		}
+	}
+	return n
 }
 
 // Called outside the ledger lock, before either a plugin or a builtin starts.
@@ -86,6 +74,9 @@ func (s *PlanState) CheckReservations(g *dispatchbudget.Guard) error {
 	bound := map[string]string{}
 	for _, a := range s.Attempts {
 		if a.Charge != "" {
+			if _, exists := bound[a.Charge]; exists {
+				return errors.New("duplicate reservation")
+			}
 			bound[a.Charge] = a.Step
 		}
 	}
@@ -111,4 +102,56 @@ func (s *PlanState) publication(a *TaskAttempt) (TaskResult, error) {
 		return TaskResult{}, errors.New("published result does not match attempt")
 	}
 	return v, nil
+}
+
+// ValidatePublications checks the immutable publication separately from
+// the current cache. Revoked versions are never promoted back into Results.
+func (r *Run) ValidatePublications(ctx context.Context) error {
+	s := &r.Record
+	last := map[string]int{}
+	for i := range s.Attempts {
+		a := &s.Attempts[i]
+		if a.Revision == s.Revision && !a.Blocked {
+			last[a.Task] = i
+		}
+	}
+	for _, task := range s.Plan.Tasks {
+		id := task.ID
+		i, ok := last[id]
+		if !ok {
+			continue
+		}
+		a := &s.Attempts[i]
+		fail := func(err error) error {
+			r.failRecovery(id, "publication_integrity", err.Error())
+			return err
+		}
+		if a.ID != i+1 {
+			return fail(errors.New("attempt identity mismatch"))
+		}
+		if a.Disposition == "retry" {
+			if !a.ReplaySafe || s.Pending[id].RetryOf != a.ID || s.Pending[id].Retry == "" {
+				return fail(errors.New("missing retry authorization"))
+			}
+			continue
+		}
+		if a.Disposition != "published" {
+			continue
+		}
+		published, err := s.publication(a)
+		if err != nil {
+			return fail(err)
+		}
+		if _, pending := s.Pending[id]; pending || slices.Contains(s.Invalidated, id) {
+			continue
+		}
+		res, ok := s.Results[id]
+		if !ok || res.Version < published.Version || res.Version != len(s.Versions[id]) || Fingerprint(res) != Fingerprint(s.Versions[id][res.Version-1]) {
+			return fail(errors.New("missing or stale published result"))
+		}
+		if err = r.Confirm(ctx, res); err != nil {
+			return fail(err)
+		}
+	}
+	return nil
 }

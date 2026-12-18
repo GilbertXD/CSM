@@ -376,19 +376,19 @@ func TestCrossProcessP7cBuilderFaults(t *testing.T) {
 					t.Fatal(s.Attempts)
 				}
 			default:
-				if len(s.Attempts) != 1 || c != 10 || s.Interrupt == nil || s.Interrupt.Kind != "uncertain_effects" {
-					t.Fatal(s.Attempts, s.Interrupt, c)
+				assertProcessTerminal(t, v, c, 1, workflow.StatusFailed)
+				if len(s.Attempts) != 1 || s.Interrupt != nil || len(s.Recoveries) != 1 || !s.Recoveries[0].Applied || s.Recoveries[0].Pin == nil {
+					t.Fatal(s.Attempts, s.Recoveries, c)
 				}
 				file := filepath.Join(s.Trees[0].Spec.WorktreePath, "failed-edit.txt")
-				before := readExecutorFile(t, file)
-				if _, c = run.resume(t, s.Interrupt.ID, "--resume-build"); c != 1 || !bytes.Equal(before, readExecutorFile(t, file)) {
+				assertWorktreeFixtureAbsent(t, file)
+				if worktreeFixtureGit(t, repo, "show", s.Recoveries[0].Pin.Ref+":failed-edit.txt") != "half-finished simulated edit" {
+					t.Fatal("missing preserved edit")
+				}
+				if _, c = run.resume(t, "stale", "--resume-build"); c != 1 {
 					t.Fatal("unsafe replay")
 				}
-				done, c := run.resume(t, s.Interrupt.ID, "--abort")
-				assertProcessTerminal(t, done, c, 2, workflow.StatusAborted)
-				args := []string{"runs", "cleanup", "--run-id", run.id}
-				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
-				runProcessDiscovery(t, binary, 0, new(map[string]any), append(args, "--discard-dirty")...)
+				runProcessDiscovery(t, binary, 0, new(map[string]any), "runs", "cleanup", "--run-id", run.id)
 				assertWorktreeFixtureAbsent(t, file)
 			}
 		})

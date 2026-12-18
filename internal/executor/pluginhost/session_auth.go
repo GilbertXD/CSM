@@ -60,11 +60,11 @@ func removeAuthFile(root *os.Root, path string) error {
 
 // ClearAbandonedAuth must run under the run lock, after checking inherited
 // process locks. Only files declared by the pinned plugin are eligible.
-func ClearAbandonedAuth(runDir, scope string, files []string) error {
+func ClearAbandonedAuth(runDir, scope, envID string, files []string) error {
 	if len(files) == 0 {
 		return nil
 	}
-	if !fs.ValidPath(scope) || scope == "." || strings.Contains(scope, "/") {
+	if !fs.ValidPath(envID) || !strings.HasPrefix(envID, "env-") || strings.Contains(envID, "/") || !fs.ValidPath(scope) || scope == "." || strings.Contains(scope, "/") {
 		return errors.New("invalid session scope")
 	}
 	dir, err := openDir(nil, runDir, true)
@@ -72,7 +72,7 @@ func ClearAbandonedAuth(runDir, scope string, files []string) error {
 		return err
 	}
 	defer dir.Close()
-	for _, component := range []string{"executors", scope, "sessions"} {
+	for _, component := range []string{"executors", scope, "sessions", envID} {
 		dir, err = openDir(dir, component, true)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -82,21 +82,5 @@ func ClearAbandonedAuth(runDir, scope string, files []string) error {
 		}
 		defer dir.Close()
 	}
-	entries, err := fs.ReadDir(dir.FS(), ".")
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "env-") {
-			continue
-		}
-		session, err := openDir(dir, entry.Name(), true)
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(clearSessionAuth(session, files), session.Close()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return clearSessionAuth(dir, files)
 }

@@ -192,16 +192,15 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 			assessment.ResidualProcessActive = len(assessment.ResidualProcessSteps) > 0
 			assessment.CanAbort = !active && !assessment.ResidualProcessActive && s.Status == workflow.StatusRunning
-			assessment.CanRecoverToPause = !active && !assessment.ResidualProcessActive && (s.Status == workflow.StatusRunning || s.Status == workflow.StatusFailed && s.Unresolved() != nil)
+			assessment.CanRecoverToPause = !active && !assessment.ResidualProcessActive && s.CanRecover()
 			assessment.ProcessDetectionScope = "Run lock and inherited task leases"
 			assessment.ProcessDetectionLimitation = "Detached external processes and external effects require host inspection."
-			var recovery *orchestration.RecoveryEvidence
 			if !active && !assessment.ResidualProcessActive && s.Schema == storage.StaticSchema && s.Revision > 0 {
 				r.DAG, err = s.Plan.Compile(s.Config.Commands)
 				if err != nil {
 					return fail(err)
 				}
-				recovery = r.InspectRecovery(ctx)
+				assessment.Error = s.Error
 				assessment.BlockingDetails = map[string]string{}
 				assessment.CheckpointRefsIntact, assessment.WorktreeOwnershipIntact, assessment.WorktreeClean = true, true, true
 				for _, tree := range s.Trees {
@@ -227,9 +226,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 			return reportJSON(out, stderr, struct {
 				storage.RecoveryAssessment
-				Recovery  *orchestration.RecoveryEvidence `json:"recovery,omitempty"`
-				Interrupt *orchestration.PlanPause        `json:"interrupt,omitempty"`
-			}{assessment, recovery, s.Interrupt})
+				Recoveries []orchestration.RecoveryRecord `json:"recoveries,omitempty"`
+				Interrupt  *orchestration.PlanPause       `json:"interrupt,omitempty"`
+			}{assessment, s.Recoveries, s.Interrupt})
 		}
 		if cmd == "cancel" && h.Schema != storage.StaticSchema {
 			return fail(errors.New("read-only historical graph"))
@@ -275,7 +274,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		var budgetErr error
 		if cmd == "resume" && s.Budget != nil {
 			guard, budgetErr = dispatchbudget.New(*s.Budget)
-			if len(s.Attempts) > 0 {
+			if slices.ContainsFunc(s.Attempts, func(a taskAttempt) bool { return a.Charge != "" }) {
 				if _, err := os.Stat(s.Budget.LedgerPath); err != nil {
 					return fail(errors.New("bound dispatch ledger missing"))
 				}
@@ -428,9 +427,6 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		}),
 		UsageByExecutor: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor }),
 		UsageSummary:    &unifiedUsage, CostReport: costReport}
-	if cmd != "status" && s.Interrupt != nil && s.Interrupt.Kind == "uncertain_effects" {
-		result.Recovery = r.InspectRecovery(ctx)
-	}
 	if len(s.Plan.Tasks) == 1 {
 		b := s.Bindings[s.Plan.Tasks[0].ID]
 		result.Resolution = b.Resolution
@@ -445,10 +441,13 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		return 1
 	}
 	if !execute {
+		if cmd == "runs recover" && flagValue[bool](f, "to-pause") && (s.Status == workflow.StatusFailed || s.Status == workflow.StatusMaxStepsExceeded || s.Status == workflow.StatusCanceled || s.Interrupt != nil && s.Interrupt.Kind == "recovery_blocked") {
+			return 1
+		}
 		if cmd == "resume" && s.Status == workflow.StatusAborted {
 			return 2
 		}
-		if (cmd == "run" || cmd == "resume") && s.Status == workflow.StatusInterrupted && !dry {
+		if (cmd == "run" || cmd == "resume") && (s.Status == workflow.StatusInterrupted || s.Status == workflow.StatusPausedLimit) && !dry {
 			return 10
 		}
 		return 0

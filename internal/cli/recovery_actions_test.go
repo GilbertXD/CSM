@@ -1,396 +1,327 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/fake"
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
-func resolveArgs(t *testing.T, v planView, choice string) []string {
-	t.Helper()
-	e := v.Recovery
-	if e == nil || v.Interrupt == nil || e.Scene == "" || v.Interrupt.Kind != "uncertain_effects" {
-		t.Fatalf("missing recovery %+v %+v", v.Interrupt, e)
-	}
-	args := []string{"resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--graph", fmt.Sprint(e.Graph), "--target", e.Task, "--attempt", fmt.Sprint(e.Attempt), "--scene", e.Scene, "--decision", choice, "--summary", "Local changes inspected. External state checked."}
-	if choice == "continue" {
-		args = append(args, "--feedback", "check existing edits and finish validation")
-	}
-	return args
+// The enclosing planProbe barrier guarantees both independent workers are
+// inside Execute. Delay the second receipt until the first is durable.
+type parallelReceipts struct {
+	executor.Executor
+	mu       sync.Mutex
+	calls    map[string]int
+	outcomes map[string]string
+	first    string
+	file     string
 }
-func dirtyProbe(f *planFixture) {
-	f.p.MaxParallel = 1
-	f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
-		if err := writeModule(name, n, req); err != nil {
-			return err
+
+func (p *parallelReceipts) Execute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	id, module := "api", "server"
+	if strings.Contains(req.Prompt, "Task ID: client\n") {
+		id, module = "client", "client"
+	}
+	p.mu.Lock()
+	p.calls[id]++
+	n := p.calls[id]
+	p.mu.Unlock()
+	result, err := p.Executor.Execute(ctx, req)
+	if err != nil {
+		return result, err
+	}
+	if n == 1 && id != p.first {
+		for deadline := time.Now().Add(15 * time.Second); ; {
+			var h storage.PlanHeader
+			var s planState
+			data, e := os.ReadFile(p.file)
+			if e != nil || json.Unmarshal(data, &h) != nil || json.Unmarshal(h.State, &s) != nil {
+				return result, errors.New("cannot observe sibling")
+			}
+			ready := false
+			for _, a := range s.Attempts {
+				if a.Task == p.first && !a.Finished.IsZero() && a.Prepared == nil {
+					ready = true
+				}
+			}
+			if ready {
+				break
+			}
+			if time.Now().After(deadline) {
+				return result, errors.New("missing first receipt")
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		if n == 1 {
-			return &executor.ExecutionError{Kind: executor.FailureProtocolError, Message: "lost output"}
+	}
+	if n == 1 {
+		switch p.outcomes[id] {
+		case "lost", "safe":
+			if err := writeModule(module, n, req); err != nil {
+				return result, err
+			}
+			result.OK, result.Outcome, result.FailureKind, result.Output = false, executor.OutcomeFailed, executor.FailureProtocolError, nil
+			return result, &executor.ExecutionError{Kind: executor.FailureProtocolError, ReplaySafe: p.outcomes[id] == "safe", Message: "receipt gap"}
+		case "limit":
+			return executor.ExecuteResult{}, &executor.ExecutionError{Kind: executor.FailurePausedLimit, Message: "quota"}
+		case "challenge":
+			var report map[string]any
+			if err = json.Unmarshal(result.Output.Structured, &report); err != nil {
+				return result, err
+			}
+			report["status"], report["error_type"] = "blocked", "plan_challenge"
+			report["error_detail"] = fmt.Sprintf(`{"task_id":%q,"plan_revision":1,"claim":"inconsistent","proposal":"clarify","evidence":["contract.md"],"impact":[%q]}`, id, id)
+			result.Output.Structured, err = json.Marshal(report)
+			return result, err
 		}
-		return nil
+	}
+	return result, writeModule(module, n, req)
+}
+
+func TestP9ParallelRecoveryAndPauses(t *testing.T) {
+	for _, pair := range [][2]string{{"ok", "lost"}, {"lost", "lost"}, {"lost", "limit"}, {"lost", "challenge"}, {"safe", "limit"}, {"safe", "challenge"}, {"challenge", "challenge"}, {"ok", "limit"}, {"ok", "challenge"}} {
+		for _, first := range []string{"api", "client"} {
+			t.Run(strings.Join(pair[:], "-")+"/"+first, func(t *testing.T) {
+				f := newPlanFixture(t)
+				f.p.Budgets.PerTask.Protocol = 1
+				f.probe.write = nil
+				f.probe.overlap = make(chan struct{})
+				p := &parallelReceipts{Executor: f.probe.Executor, calls: map[string]int{}, outcomes: map[string]string{"api": pair[0], "client": pair[1]}, first: first, file: filepath.Join(os.Getenv("CSM_STATE_DIR"), "mixed", "run.json")}
+				f.probe.Executor = p
+				ledger := filepath.Join(t.TempDir(), "ledger")
+				code := 10
+				if pair[0] == "lost" || pair[1] == "lost" {
+					code = 1
+				}
+				v := f.start(code, "mixed", "--budget-ledger", ledger, "--max-live-turns", "4")
+				if f.probe.peak != 2 || p.calls["api"] != 1 || p.calls["client"] != 1 || len(v.Checks) != 0 || v.Delivery != nil {
+					t.Fatal(p.calls, v.Checks)
+				}
+				checkCharges(t, ledger, 2)
+				for _, a := range v.Attempts {
+					switch p.outcomes[a.Task] {
+					case "lost", "safe":
+						if a.Resolution != "restored" || len(v.Versions[a.Task]) > 0 || v.Trees[0].Head == "" {
+							t.Fatal(a, v.Recoveries)
+						}
+					case "ok":
+						if a.Version != 1 || v.Results[a.Task].Commit != a.Commit {
+							t.Fatal("lost confirmed sibling")
+						}
+					}
+				}
+				if code == 1 {
+					if v.Status != "failed" || v.Error == nil || v.Nodes[v.Error.Node].State != "failed" {
+						t.Fatal(v.Error)
+					}
+					if pair[0] == "lost" && pair[1] == "lost" && len(v.Recoveries) != 2 {
+						t.Fatal(v.Recoveries)
+					}
+					f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+					f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", "stale", "--resume-build")
+					if len(f.probe.calls) != 2 {
+						t.Fatal("replayed failed operation")
+					}
+					checkCharges(t, ledger, 2)
+					return
+				}
+				for i := 0; i < 2 && v.Interrupt.Kind != "review_required"; i++ {
+					pause := v.Interrupt
+					if pair[0] == "challenge" && i == 0 && pause.Task != first {
+						t.Fatal("overwritten pause", pause)
+					}
+					args := []string{"resume", "--run-id", v.ID, "--interrupt-id", pause.ID}
+					if p.outcomes[pause.Task] == "limit" && pause.Kind == "paused_limit" {
+						args = append(args, "--resume-build")
+					} else if p.outcomes[pause.Task] == "challenge" && pause.Kind == "plan_challenge" {
+						args = append(args, "--decision", "reject", "--summary", "proceed")
+					} else {
+						t.Fatal("lost independent pause", pause)
+					}
+					f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+					if len(f.probe.calls) != 2 {
+						t.Fatal("premature dispatch")
+					}
+					v = f.call(10, args...)
+					f.call(1, args...)
+					if pair[0] == "challenge" && i == 0 && (v.Interrupt.Kind != "plan_challenge" || v.Interrupt.Task == first || p.calls["api"] != 1 || p.calls["client"] != 1) {
+						t.Fatal("dismissed sibling", p.calls, v.Interrupt)
+					}
+				}
+				if v.Interrupt.Kind != "review_required" || len(v.Checks) != 3 {
+					t.Fatal(v.Interrupt)
+				}
+				want := 4
+				if pair[0] == "ok" {
+					want = 3
+				}
+				if p.calls["api"] != want-2 || p.calls["client"] != 2 {
+					t.Fatal(p.calls)
+				}
+				checkCharges(t, ledger, want)
+			})
+		}
 	}
 }
 
-func TestP8Resolution(t *testing.T) {
-	for _, choice := range []string{"accept", "continue", "rollback", "abort"} {
-		t.Run(choice, func(t *testing.T) {
+func TestP9RetryAndRepair(t *testing.T) {
+	for _, limit := range []int{0, 1} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			f := newPlanFixture(t)
-			dirtyProbe(f)
+			f.p.MaxParallel = 1
+			f.p.Budgets.PerTask.Protocol = limit
 			ledger := filepath.Join(t.TempDir(), "charges")
-			v := f.start(10, "repair", "--budget-ledger", ledger, "--max-live-turns", "6")
-			args := resolveArgs(t, v, choice)
-			e := v.Recovery
-			if !slices.Contains(e.Actions, choice) || e.Receipt != "failure" || len(e.Downstream) < 2 || e.Ledger == nil || e.Ledger.TotalConsumed != 1 {
-				t.Fatalf("evidence %+v", e)
-			}
-			path := f.probe.calls[0].Workspace
-			file := filepath.Join(path, "server/value.txt")
-			writeWorktreeFixtureFile(t, file, "new changes")
-			f.call(1, args...)
-			if string(readExecutorFile(t, file)) != "new changes" {
-				t.Fatal("stale decision modified checkout")
-			}
-			writeWorktreeFixtureFile(t, file, "ready\n")
-			for _, field := range []string{"--target", "--attempt", "--interrupt-id", "--graph", "--scene"} {
-				stale := slices.Clone(args)
-				stale[slices.Index(stale, field)+1] = "9"
-				f.call(1, stale...)
-			}
-			if len(f.probe.calls) != 1 {
-				t.Fatal("unauthorized execution")
-			}
-			checkCharges(t, ledger, 1)
-			if choice == "abort" {
-				b := f.call(2, args...)
-				if len(b.Recoveries) != 1 || b.Delivery != nil || string(readExecutorFile(t, file)) != "ready\n" {
-					t.Fatal("lost abort evidence")
+			a := f.start(10, "repair", "--budget-ledger", ledger, "--max-live-turns", "4")
+			old := a.Results["api"]
+			f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
+				if n == 3 {
+					if err := os.WriteFile(filepath.Join(req.Workspace, "unowned"), []byte("unpublished"), 0600); err != nil {
+						return err
+					}
+					return &executor.ExecutionError{Kind: executor.FailureProtocolError, Message: "controlled retry", ReplaySafe: true}
 				}
-				f.call(1, args...)
-				if after := f.call(0, "runs", "recover", "--run-id", v.ID); after.Recovery != nil || after.Status != "aborted" || b.Attempts[0].Resolution != "abort" {
-					t.Fatal("terminal run still advertises recovery", after)
+				return writeModule(name, n, req)
+			}
+			code := 10
+			if limit == 0 {
+				code = 2
+			}
+			b := f.resume(code, a, "revise", "--target", "api", "--feedback", "revise")
+			f.resume(1, a, "approve")
+			if b.Delivery != nil || len(b.Recoveries) != 1 || b.Recoveries[0].Pin == nil || b.Attempts[2].Base != old.Commit || b.Attempts[2].Resolution != "restored" || len(f.probe.calls) != 3+limit || b.Used["api"].Protocol != limit || b.Used["api"].Review != 1 {
+				t.Fatal(b.Attempts, b.Recoveries)
+			}
+			if worktreeFixtureGit(t, f.repo, "show", b.Recoveries[0].Pin.Ref+":unowned") != "unpublished" {
+				t.Fatal("missing evidence")
+			}
+			assertWorktreeFixtureAbsent(t, filepath.Join(f.probe.calls[2].Workspace, "unowned"))
+			checkCharges(t, ledger, 3+limit)
+			if limit == 0 {
+				if b.Status != "max_steps_exceeded" || len(b.Versions["api"]) != 1 {
+					t.Fatal(b.Status)
 				}
 				return
 			}
-			if choice == "continue" {
-				f.call(1, append(args, "--continue-session")...)
+			last := b.Attempts[3]
+			if last.Round != 2 || b.Attempts[2].Round != 2 || last.Mode != "retry" || last.Session != "new" || last.Base != old.Commit || last.Tree != b.Attempts[2].Tree || last.Version != 2 || b.Interrupt.Kind != "review_required" || len(b.Checks) != 6 || b.Results["client"].Commit != a.Results["client"].Commit || b.Interrupt.Commit == a.Interrupt.Commit {
+				t.Fatal(b.Attempts, b.Interrupt)
 			}
-			b := f.call(10, args...)
-			f.call(1, args...)
-			if len(b.Recoveries) != 1 || !b.Recoveries[0].Applied || b.Attempts[0].Error == "" || b.Attempts[0].Resolution != choice {
-				t.Fatal(b.Recoveries, b.Attempts)
-			}
-			count := 3
-			if choice == "rollback" {
-				if b.Interrupt.Kind != "recovered" || len(f.probe.calls) != 1 || worktreeFixtureGit(t, path, "rev-parse", "HEAD") != v.Base {
-					t.Fatal("wrong rollback")
-				}
-				assertWorktreeFixtureAbsent(t, file)
-				pin := b.Recoveries[0].Pin
-				if worktreeFixtureGit(t, f.repo, "show", pin.Ref+":server/value.txt") != "ready" {
-					t.Fatal("lost preserved snapshot")
-				}
-				b = f.call(10, "resume", "--run-id", b.ID, "--interrupt-id", b.Interrupt.ID, "--resume-build")
-			}
-			if choice == "accept" {
-				count = 2
-				if b.Results["api"].Recovery != 1 || b.Attempts[0].Commit != "" || b.Results["api"].Commit != b.Recoveries[0].Pin.CommitSHA {
-					t.Fatal("lost provenance or forged receipt")
-				}
-			} else {
-				req := f.probe.calls[1]
-				if req.Workspace != path || req.Session.Action != "new" || choice == "continue" && (!strings.Contains(req.Prompt, "Attempt 1") || !strings.Contains(req.Prompt, "server/value.txt") || !strings.Contains(req.Prompt, "finish validation")) {
-					t.Fatal("no context or wrong checkout", req.Prompt)
-				}
-			}
-			if b.Interrupt.Kind != "review_required" || len(b.Checks) != 3 || len(f.probe.calls) != count || b.Delivery != nil {
-				t.Fatal("bypassed review", b.Interrupt)
-			}
-			done := f.resume(0, b, "approve")
-			if done.Delivery.FinalCommit != done.Delivery.VerifiedCommit || worktreeFixtureGit(t, f.repo, "show", done.Delivery.FinalCommit+":server/value.txt") != "ready" {
-				t.Fatal(done.Delivery)
-			}
-			checkCharges(t, ledger, count)
-		})
-	}
-}
-
-func TestP8AcceptScopeAndBudget(t *testing.T) {
-	f := newPlanFixture(t)
-	dirtyProbe(f)
-	f.probe.write = func(_ string, _ int, req executor.ExecuteRequest) error {
-		if err := os.WriteFile(filepath.Join(req.Workspace, "unowned"), []byte("bad"), 0600); err != nil {
-			return err
-		}
-		return errors.New("error")
-	}
-	a := f.start(10, "unowned", "--max-live-turns", "1")
-	f.call(1, resolveArgs(t, a, "accept")...)
-	f.call(1, resolveArgs(t, a, "continue")...)
-	if slices.Contains(a.Recovery.Actions, "accept") || len(f.probe.calls) != 1 || worktreeFixtureGit(t, f.probe.calls[0].Workspace, "rev-parse", "HEAD") != a.Base {
-		t.Fatal(a.Recovery)
-	}
-}
-
-func TestP8RecoveryDownstream(t *testing.T) {
-	for _, retain := range []bool{false, true} {
-		t.Run(fmt.Sprint(retain), func(t *testing.T) {
-			f := newForumFixture(t, retain, nil, 0)
-			a := f.startForum(10, "forum")
-			f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
-				if err := f.defaultWrite(name, n, req); err != nil {
-					return err
-				}
-				if strings.Contains(req.Prompt, "Task ID: database\n") {
-					return errors.New("interrupted repair")
-				}
-				return nil
-			}
-			b := f.resume(10, a, "revise", "--target", "database", "--feedback", "fix invalid author")
-			c := f.call(10, resolveArgs(t, b, "accept")...)
-			if c.Results["database"].Version != 2 || c.Results["database"].Commit == a.Results["database"].Commit || c.Results["frontend"].Commit != a.Results["frontend"].Commit || !c.Nodes["frontend"].Reused || c.Results["backend"].Commit == a.Results["backend"].Commit || c.Interrupt.Kind != "review_required" || c.Interrupt.ID == a.Interrupt.ID || c.Interrupt.Commit == a.Interrupt.Commit {
-				t.Fatal("incorrect invalidation", c.Interrupt)
-			}
-			f.resume(1, a, "approve")
-			if retain {
-				if len(f.probe.calls) != 4 || len(c.Retentions) != 1 || c.Retentions[0].Disposition != "confirmed" || c.Retentions[0].VerifiedCommit != c.Interrupt.Commit {
-					t.Fatal("candidate unverified", c.Retentions)
-				}
-			} else if len(f.probe.calls) != 5 {
-				t.Fatal("stale dependent retained")
-			}
-			d := f.resume(0, c, "approve")
-			if d.Delivery.VerifiedCommit != c.Interrupt.Commit || !strings.Contains(worktreeFixtureGit(t, f.repo, "show", d.Delivery.FinalCommit+":db.py"), "fixed") || !strings.Contains(worktreeFixtureGit(t, f.repo, "show", a.Results["database"].Commit+":db.py"), "bug") {
-				t.Fatal("lost version")
+			if f.resume(0, b, "approve").Delivery == nil {
+				t.Fatal("no verified delivery")
 			}
 		})
 	}
 }
 
-func TestP8DirectRecovery(t *testing.T) {
-	f := newPlanFixture(t)
-	dir := t.TempDir()
-	file := filepath.Join(dir, "external")
-	f.probe.write = func(_ string, n int, req executor.ExecuteRequest) error {
-		if n == 1 {
-			if err := os.WriteFile(file, []byte("external action already sent"), 0600); err != nil {
-				return err
-			}
-			return errors.New("unknown external acknowledgement")
-		}
-		if !strings.Contains(req.Prompt, "finish validation") || !strings.Contains(req.Prompt, "Do not repeat") {
-			return errors.New("blind replay")
-		}
-		return nil
-	}
-	ledger := filepath.Join(t.TempDir(), "ledger")
-	v := f.call(1, "run", "--workspace", dir, "--task", "record response", "--executor", "fake", "--workspace-mode", "direct", "--budget-ledger", ledger)
-	if before := f.call(0, "runs", "recover", "--run-id", v.ID); before.Recovery == nil || len(before.Recovery.Actions) != 0 {
-		t.Fatal("unbound recovery actions before pause", before)
-	}
-	a := f.call(0, "runs", "recover", "--run-id", v.ID, "--to-pause")
-	for _, choice := range []string{"accept", "rollback"} {
-		f.call(1, resolveArgs(t, a, choice)...)
-	}
-	f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", a.Interrupt.ID, "--resume-build")
-	args := resolveArgs(t, a, "continue")
-	writeWorktreeFixtureFile(t, file, "changed")
-	f.call(1, args...)
-	if len(f.probe.calls) != 1 || string(readExecutorFile(t, file)) != "changed" {
-		t.Fatal("unapproved changes")
-	}
-	checkCharges(t, ledger, 1)
-	updated := f.call(0, "runs", "recover", "--run-id", v.ID)
-	if updated.Recovery == nil || updated.Recovery.Scene == a.Recovery.Scene {
-		t.Fatal("did not refresh evidence")
-	}
-	args = resolveArgs(t, updated, "continue")
-	b := f.call(0, args...)
-	if len(f.probe.calls) != 2 || b.Delivery != nil || b.Results["task"].Recovery != 1 {
-		t.Fatal("bad explicit continuation")
-	}
-	checkCharges(t, ledger, 2)
-}
-
-func TestP8ParallelDecisions(t *testing.T) {
-	f := newPlanFixture(t)
-	f.probe.overlap = make(chan struct{})
-	f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
-		if err := writeModule(name, n, req); err != nil {
-			return err
-		}
-		return errors.New("missing receipt")
-	}
-	a := f.start(10, "both")
-	if len(a.Attempts) != 2 || f.probe.peak != 2 {
-		t.Fatal(a.Attempts)
-	}
-	one := resolveArgs(t, a, "accept")
-	b := f.call(10, one...)
-	f.call(1, one...)
-	if b.Recovery == nil || b.Recovery.Attempt == a.Recovery.Attempt || len(f.probe.calls) != 2 || len(b.Checks) > 0 {
-		t.Fatal("lost another intent", b.Recovery)
-	}
-	c := f.call(10, resolveArgs(t, b, "accept")...)
-	if len(c.Recoveries) != 2 || len(f.probe.calls) != 2 || c.Interrupt.Kind != "review_required" || len(c.Checks) != 3 {
-		t.Fatal(c.Interrupt)
-	}
-}
-
-func TestP8ContinueBoundSession(t *testing.T) {
+func TestP9CrossGraphRollback(t *testing.T) {
 	f, a := seedGraph(t)
 	f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
 		if err := writeModule(name, n, req); err != nil {
 			return err
 		}
-		if n == 2 {
-			return errors.New("lost acknowledgement")
-		}
-		return nil
+		return &executor.ExecutionError{Kind: executor.FailureProtocolError, ReplaySafe: true, Message: "controlled fault"}
 	}
-	b := f.nextGraph(10, a, "["+continuedAPI+"]")
-	args := append(resolveArgs(t, b, "continue"), "--continue-session")
-	if !b.Recovery.Session {
-		t.Fatal(b.Recovery)
+	b := f.nextGraph(1, a, "["+continuedAPI+"]")
+	seed := a.Results["seed"]
+	if len(f.probe.calls) != 2 || b.Attempts[1].Resolution != "restored" || b.Error == nil || !strings.Contains(b.Error.Message, "required session") || b.Attempts[1].Base != seed.Commit || b.Trees[0].Head != seed.Commit || worktreeFixtureGit(t, b.Trees[0].Spec.WorktreePath, "rev-parse", "HEAD") != seed.Commit || len(b.Versions["api"]) != 0 || b.Delivery != nil {
+		t.Fatal(b.Attempts, b.Error)
 	}
-	c := f.call(10, args...)
-	if c.Interrupt.Kind != "graph_complete" || len(f.probe.calls) != 3 || f.probe.calls[2].Session.Action != "continue" || f.probe.calls[2].Dirs.SessionDataDir != f.probe.calls[0].Dirs.SessionDataDir || worktreeFixtureGit(t, f.repo, "rev-parse", c.Results["api"].Commit+"^") != a.Results["seed"].Commit {
-		t.Fatal("failed to continue bound session")
+	if _, ok := readPlanState(t, b.ID).Sessions["api"]; ok {
+		t.Fatal("reused rolled-back session")
+	}
+	historic := f.call(0, "status", "--run-id", b.ID, "--graph", "1")
+	if historic.Results["seed"].Commit != seed.Commit || worktreeFixtureGit(t, f.repo, "show", historic.Trees[0].Refs[0].Ref+":seed") != "A" {
+		t.Fatal("modified sealed graph")
 	}
 }
 
-// A CEPP executor can report the same failure kind as a local admission
-// refusal. Once Execute has run, a provider's label is not proof of zero work.
-func TestP8ExecutorReportsBudgetAfterWrite(t *testing.T) {
-	for _, capped := range []bool{false, true} {
-		t.Run(fmt.Sprint(capped), func(t *testing.T) {
+func TestP9UnmanagedAndRemoteBudget(t *testing.T) {
+	for _, mode := range []string{"direct", "private", "worktree"} {
+		t.Run(mode, func(t *testing.T) {
 			f := newPlanFixture(t)
-			f.p.MaxParallel = 1
-			f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
-				if err := writeModule(name, n, req); err != nil {
+			ledger := filepath.Join(t.TempDir(), "ledger")
+			effects := 0
+			f.probe.write = func(_ string, _ int, req executor.ExecuteRequest) error {
+				effects++
+				if err := os.WriteFile(filepath.Join(req.Workspace, "external"), []byte("preserve"), 0600); err != nil {
 					return err
 				}
-				return &executor.ExecutionError{Outcome: executor.OutcomeFailed, Kind: executor.FailureRequestBudget, Message: "remote budget depleted"}
+				return &executor.ExecutionError{Kind: executor.FailureRequestBudget, Message: "remote quota"}
 			}
-			ledger := filepath.Join(t.TempDir(), "charges")
-			var options []string
-			if capped {
-				options = []string{"--budget-ledger", ledger, "--max-live-turns", "1"}
+			args := []string{"run", "--executor", "fake", "--task", "test", "--budget-ledger", ledger, "--max-live-turns", "2"}
+			if mode != "private" {
+				args = append(args, "--workspace", f.repo, "--workspace-mode", mode)
 			}
-			v := f.start(10, "remote-budget", options...)
-			if len(f.probe.calls) != 1 || v.Attempts[0].Blocked || v.Attempts[0].Disposition != "halt" || v.Recovery == nil || v.Recovery.Receipt != "failure" {
-				t.Fatal("lost actual dispatch", v.Attempts, v.Recovery)
+			v := f.call(1, args...)
+			if effects != 1 || len(f.probe.calls) != 1 || v.Attempts[0].Blocked || len(v.Recoveries) != 1 || v.Status != workflow.StatusFailed {
+				t.Fatal(v.Attempts)
 			}
-			f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--resume-build")
-			if capped {
-				f.call(1, resolveArgs(t, v, "continue")...)
-				checkCharges(t, ledger, 1)
+			if mode == "worktree" {
+				if !v.Recoveries[0].Applied || v.Recoveries[0].Pin == nil {
+					t.Fatal(v.Recoveries)
+				}
+			} else if v.Recoveries[0].Applied || string(readExecutorFile(t, filepath.Join(f.probe.calls[0].Workspace, "external"))) != "preserve" {
+				t.Fatal("unmanaged workspace changed")
 			}
-			if len(f.probe.calls) != 1 || string(readExecutorFile(t, filepath.Join(f.probe.calls[0].Workspace, "server/value.txt"))) != "ready\n" {
-				t.Fatal("unapproved execution")
-			}
+			f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+			checkCharges(t, ledger, 1)
 		})
 	}
 }
 
-// A20. Restart the CLI in a different process with the same pinned test
-// executable and a fresh probe. The parent also checks the on-disk charges.
-func TestP8MixedResolution(t *testing.T) {
-	if pause := os.Getenv("CSM_TEST_MIXED_PAUSE"); pause != "" {
-		f := &planFixture{t: t, probe: &planProbe{Executor: fake.New(fake.Config{}), write: writeModule}}
-		v := f.call(10, "resume", "--run-id", "mixed", "--interrupt-id", pause, "--resume-build")
-		if len(f.probe.calls) != len(v.Attempts)-2 || v.Interrupt.Kind != "review_required" {
-			t.Fatal("wrong execution count after restart", len(f.probe.calls), v.Interrupt)
-		}
-		return
+// A26. Even a real, intact result with the same local ID, binding and
+// version from an earlier graph cannot replace the current publication.
+func TestP9WrongGraphPublication(t *testing.T) {
+	f := newPlanFixture(t)
+	f.probe.write = nil
+	v := f.call(10, "run", "--hold", "--plan", "testdata/ordinary.json")
+	next := f.nextGraph(10, v, `[{"id":"task","executor":"fake","task":"Read the provided text"}]`)
+	s := readPlanState(t, next.ID)
+	s.Results["task"] = v.Results["task"]
+	s.Versions["task"] = v.Versions["task"]
+	s.Status, s.Interrupt = workflow.StatusRunning, nil
+	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), storage.StaticGraph)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, pair := range [][2]string{{"rollback", "accept"}, {"accept", "rollback"}, {"rollback", "continue"}, {"continue", "rollback"}, {"rollback", "rollback"}} {
-		t.Run(strings.Join(pair[:], "-"), func(t *testing.T) {
-			f := newPlanFixture(t)
-			f.probe.overlap = make(chan struct{})
-			f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
-				if err := writeModule(name, n, req); err != nil {
-					return err
-				}
-				return errors.New("missing receipt")
-			}
-			ledger := filepath.Join(t.TempDir(), "charges")
-			want := 4
-			if slices.Contains(pair[:], "accept") {
-				want--
-			}
-			v := f.start(10, "mixed", "--budget-ledger", ledger, "--max-live-turns", fmt.Sprint(want))
-			var accepted, pin string
-			waiting := map[string]string{}
-			for _, choice := range pair {
-				args := resolveArgs(t, v, choice)
-				task := v.Recovery.Task
-				v = f.call(10, args...)
-				f.call(1, args...)
-				if len(f.probe.calls) != 2 || len(v.Attempts) != 2 || len(v.Checks) != 0 {
-					t.Fatal("dispatch before authorization", v.Interrupt)
-				}
-				checkCharges(t, ledger, 2)
-				if choice == "accept" {
-					accepted, pin = task, v.Results[task].Commit
-				} else {
-					waiting[task] = choice
-				}
-			}
-			// Either worker can start first. The recovered interrupt names
-			// the first pending rollback in graph declaration order.
-			var rollback string
-			for _, task := range f.p.Tasks {
-				if waiting[task.ID] == "rollback" {
-					rollback = task.ID
-					break
-				}
-			}
-			if len(waiting) != want-2 || rollback == "" || v.Interrupt.Kind != "recovered" || v.Interrupt.Task != rollback || len(v.Recoveries) != 2 {
-				t.Fatal(v.Interrupt, waiting)
-			}
-			for range 2 {
-				q := f.call(0, "runs", "recover", "--run-id", v.ID)
-				if q.Interrupt.ID != v.Interrupt.ID || q.Recovery != nil {
-					t.Fatal("changed pending authorization", q.Interrupt)
-				}
-				f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
-			}
-			checkCharges(t, ledger, 2)
-			bin, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.CommandContext(t.Context(), bin, "-test.run=^TestP8MixedResolution$")
-			cmd.Env = append(os.Environ(), "CSM_TEST_MIXED_PAUSE="+v.Interrupt.ID)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("restart: %s %v", out, err)
-			}
-			f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--resume-build")
-			done := f.call(0, "status", "--run-id", v.ID)
-			if len(done.Attempts) != want || len(done.Checks) != 3 || done.Interrupt.Kind != "review_required" || done.Delivery != nil {
-				t.Fatal("invalid review after restart", done.Interrupt)
-			}
-			if accepted != "" && (pin == "" || done.Results[accepted].Commit != pin || !done.Nodes[accepted].Reused) {
-				t.Fatal("rebuilt accepted sibling")
-			}
-			for _, a := range done.Attempts[2:] {
-				if a.Mode != "recovery" || a.Task == accepted || waiting[a.Task] == "" {
-					t.Fatal("unexpected or duplicate attempt after restart", a)
-				}
-				delete(waiting, a.Task)
-			}
-			if len(waiting) != 0 {
-				t.Fatal("missing authorized attempts", waiting)
-			}
-			checkCharges(t, ledger, want)
-		})
+	h, err := store.ReadPlan(v.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Status = s.Status
+	if err = store.SavePlan(h, s); err != nil {
+		t.Fatal(err)
+	}
+	recovered := f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+	if recovered.Error == nil || recovered.Error.Node != "task" || recovered.Error.Code != "publication_integrity" || recovered.Status != "failed" || len(f.probe.calls) != 2 {
+		t.Fatal(recovered.Error)
+	}
+	f.finish(1, next)
+}
+
+func TestP9UnownedHead(t *testing.T) {
+	f := newPlanFixture(t)
+	f.probe.write = func(_ string, _ int, req executor.ExecuteRequest) error {
+		if err := os.WriteFile(filepath.Join(req.Workspace, "foreign"), []byte("other"), 0600); err != nil {
+			return err
+		}
+		worktreeFixtureGit(t, req.Workspace, "add", "foreign")
+		worktreeFixtureGit(t, req.Workspace, "-c", "user.name=Other", "-c", "user.email=other@local", "commit", "-qm", "CSM task build")
+		return errors.New("unexpected commit")
+	}
+	v := f.call(1, "run", "--workspace", f.repo, "--workspace-mode", "worktree", "--executor", "fake", "--task", "test")
+	path := f.probe.calls[0].Workspace
+	if v.Status != "failed" || len(v.Recoveries) != 1 || v.Recoveries[0].Applied || worktreeFixtureGit(t, path, "show", "HEAD:foreign") != "other" || worktreeFixtureGit(t, path, "rev-parse", "HEAD^") != v.Base || len(f.probe.calls) != 1 {
+		t.Fatal(v.Error, v.Recoveries)
 	}
 }

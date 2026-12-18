@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +27,41 @@ type planScheduler struct {
 }
 
 func (r *Run) Advance(ctx context.Context) error {
+	s := &r.Record
+	for {
+		if len(s.Waiting) > 0 || s.Interrupt != nil || s.Status != workflow.StatusRunning {
+			return errors.New("unconsumed plan interrupt")
+		}
+		r.settling = false
+		err := r.pass(ctx)
+		if r.saveErr != nil {
+			return r.saveErr
+		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return errors.Join(err, ctx.Err())
+		}
+		if !r.settling {
+			return err
+		}
+		if e := r.settle(ctx); e != nil {
+			return errors.Join(err, e)
+		}
+		if err != nil || s.Status != workflow.StatusRunning {
+			return err
+		}
+		if s.Backoff > 0 && slices.ContainsFunc(s.Attempts, func(a TaskAttempt) bool {
+			return a.Revision == s.Revision && s.Pending[a.Task].RetryOf == a.ID && a.Fault == workflow.FaultEnvTransient
+		}) {
+			select {
+			case <-time.After(s.Backoff):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+}
+
+func (r *Run) pass(ctx context.Context) error {
 	q := &planScheduler{Run: r, ctx: ctx, changed: sync.NewCond(&r.mu), active: map[string]bool{}, counts: map[string]int{}}
 	s := &r.Record
 	if a := s.Unresolved(); a != nil {
@@ -58,11 +94,8 @@ func (r *Run) Advance(ctx context.Context) error {
 	if s.Status == workflow.StatusMaxStepsExceeded {
 		return nil
 	}
-	if a := s.Unresolved(); a != nil {
-		// Late receipts may have installed another pause. Settle every
-		// unresolved attempt in allocation order before scheduling more work.
-		r.Pause("uncertain_effects", a.Task, "inspect with runs recover before choosing a resolution", a.Base)
-		return r.Save()
+	if r.settling {
+		return nil
 	}
 	if s.Status == workflow.StatusRunning {
 		return r.deliver(ctx)
@@ -118,7 +151,7 @@ func (q *planScheduler) invalidate(verifier string) {
 }
 
 func (q *planScheduler) stopped() bool {
-	return q.saveErr != nil || q.failure != nil || q.ctx.Err() != nil || q.Record.Status != workflow.StatusRunning
+	return q.settling || q.saveErr != nil || q.failure != nil || q.ctx.Err() != nil || q.Record.Status != workflow.StatusRunning
 }
 
 // Reserve available slots in declaration order. A saturated executor never
@@ -211,26 +244,8 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int, in I
 	}
 	err := q.Save()
 	var retry bool
-	for err == nil {
-		before := s.Used[id].Env
+	if err == nil {
 		retry, err = q.visit(ctx, task, n, generation)
-		if !retry || !task.Dispatch() || q.stopped() || s.Nodes[id] != n {
-			break
-		}
-		if err == nil && s.Backoff > 0 && before < s.Used[id].Env {
-			timer := time.NewTimer(s.Backoff)
-			q.mu.Unlock()
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				err = ctx.Err()
-			}
-			q.mu.Lock()
-			if q.stopped() || s.Nodes[id] != n {
-				break
-			}
-		}
 	}
 	delete(q.active, id)
 	q.counts[name]--
@@ -247,6 +262,8 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int, in I
 			q.invalidate(id)
 			q.startGraph()
 		}
+	case q.settling && slices.ContainsFunc(s.Attempts, func(a TaskAttempt) bool { return a.Task == id && a.Revision == s.Revision && a.Disposition == "halt" }):
+		n.State = "failed"
 	case s.Interrupt != nil && s.Interrupt.Task == id:
 		n.State, n.Wait = "waiting", s.Interrupt.Kind
 	case s.Nodes[id] != n:

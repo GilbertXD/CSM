@@ -59,12 +59,17 @@ func TestAbandonedAuthDoesNotFollowLinks(t *testing.T) {
 	secret := filepath.Join(outside, "auth.json")
 	must(t, os.WriteFile(secret, []byte("personal"), 0600))
 	must(t, os.Symlink(outside, filepath.Join(path, "home")))
-	if err := ClearAbandonedAuth(root, "example", []string{"home/auth.json"}); err == nil {
+	if err := ClearAbandonedAuth(root, "example", "env-001", []string{"home/auth.json"}); err == nil {
 		t.Fatal("followed linked home")
 	}
 	_, err := os.Stat(secret)
 	must(t, err)
 	must(t, os.WriteFile(filepath.Join(path, "auth.json"), []byte("copy"), 0600))
-	must(t, ClearAbandonedAuth(root, "example", []string{"auth.json"}))
+	other := filepath.Join(filepath.Dir(path), "env-002")
+	must(t, os.Mkdir(other, 0700))
+	must(t, os.WriteFile(filepath.Join(other, "auth.json"), []byte("unrelated"), 0600))
+	must(t, ClearAbandonedAuth(root, "example", "env-001", []string{"auth.json"}))
 	assertMissing(t, filepath.Join(path, "auth.json"))
+	_, err = os.Stat(filepath.Join(other, "auth.json"))
+	must(t, err)
 }

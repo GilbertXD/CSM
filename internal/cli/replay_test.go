@@ -3,8 +3,6 @@ package cli
 import (
 	"context"
 	"path/filepath"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -52,41 +50,28 @@ func TestP8ExternalReceiptGap(t *testing.T) {
 			f.probe.Executor = probe
 			f.probe.write = nil
 			ledger := filepath.Join(t.TempDir(), "ledger")
-			v := f.call(10, "run", "--workspace", f.repo, "--executor", "fake", "--workspace-mode", "worktree", "--task", "Perform the simulated operation once", "--budget-ledger", ledger, "--max-live-turns", "2")
+			v := f.call(1, "run", "--workspace", f.repo, "--executor", "fake", "--workspace-mode", "worktree", "--task", "Perform the simulated operation once", "--budget-ledger", ledger, "--max-live-turns", "2")
 			code := "protocol_error"
 			if fault == "transient" {
 				code = "env_error"
 			}
-			if len(v.Attempts) != 1 || v.Attempts[0].Error != code || v.Attempts[0].Disposition != "halt" || v.Attempts[0].Blocked || v.Attempts[0].ReplaySafe || v.Attempts[0].Usage == nil || v.Attempts[0].Usage.TotalTokens != 30 ||
+			if len(v.Attempts) != 1 || v.Attempts[0].Error != code || v.Attempts[0].Disposition != "failed" || v.Attempts[0].Blocked || v.Attempts[0].ReplaySafe || v.Attempts[0].Usage == nil || v.Attempts[0].Usage.TotalTokens != 30 ||
 				v.Used["task"].Protocol != 0 || v.Used["task"].Env != 0 || v.Delivery != nil || len(v.Checks) > 0 || len(v.Versions["task"]) != 0 {
 				t.Fatal("wrong failure or accounting", v.Attempts, v.Used)
 			}
-			ev := v.Recovery
-			if ev == nil || ev.Receipt != "failure" || len(ev.Changed) != 0 || !slices.Contains(ev.Actions, "continue") || slices.Contains(ev.Actions, "accept") || slices.Contains(ev.Actions, "rollback") {
-				t.Fatal("unexpected evidence", ev)
+			if v.Status != "failed" || v.Error.Node != "task" || len(v.Recoveries) != 1 || v.Recoveries[0].External != "unknown" || v.Recoveries[0].Stage != "verified" || v.Recoveries[0].Receipt != "failure" {
+				t.Fatal(v.Recoveries, v.Error)
 			}
 			if worktreeFixtureGit(t, f.probe.calls[0].Workspace, "status", "--porcelain") != "" {
 				t.Fatal("expected clean worktree")
 			}
-			f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--resume-build")
+			f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", "stale", "--resume-build")
+			f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
 			again := f.call(0, "runs", "recover", "--run-id", v.ID)
-			if again.Recovery == nil || again.Recovery.Scene != ev.Scene || probe.effects != 1 || len(f.probe.calls) != 1 {
-				t.Fatal("replayed an unconfirmed effect", probe.effects)
+			if len(again.Recoveries) != 1 || probe.effects != 1 || len(f.probe.calls) != 1 {
+				t.Fatal("replayed unconfirmed effect", probe.effects)
 			}
 			checkCharges(t, ledger, 1)
-			if fault != "missing" {
-				f.call(2, resolveArgs(t, v, "abort")...)
-				checkCharges(t, ledger, 1)
-				return
-			}
-			args := resolveArgs(t, v, "continue")
-			done := f.call(0, args...)
-			f.call(1, args...)
-			if probe.effects != 2 || len(f.probe.calls) != 2 || len(done.Attempts) != 2 || done.Attempts[1].Mode != "recovery" || done.Attempts[0].Error != code ||
-				!strings.Contains(f.probe.calls[1].Prompt, "Do not repeat") || f.probe.calls[1].Session.Action != "new" {
-				t.Fatal("unexpected authorized continuation", done.Attempts)
-			}
-			checkCharges(t, ledger, 2)
 		})
 	}
 }
@@ -107,16 +92,16 @@ func TestP8ReplayEvidenceCrash(t *testing.T) {
 			}
 			checkCharges(t, ledger, 1)
 			var v planView
-			runProcessDiscovery(t, binary, 0, &v, "runs", "recover", "--run-id", "evidence", "--to-pause")
-			args := []string{"resume", "--run-id", "evidence", "--interrupt-id", v.Interrupt.ID, "--resume-build"}
 			if stage == "old-retry" {
-				if v.Interrupt.Kind != "uncertain_effects" || v.Recovery == nil {
+				runProcessDiscovery(t, binary, 1, &v, "runs", "recover", "--run-id", "evidence", "--to-pause")
+				if v.Status != "failed" || v.Interrupt != nil {
 					t.Fatal("unproven retry authorized", v.Interrupt)
 				}
-				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
 				checkCharges(t, ledger, 1)
 				return
 			}
+			runProcessDiscovery(t, binary, 0, &v, "runs", "recover", "--run-id", "evidence", "--to-pause")
+			args := []string{"resume", "--run-id", "evidence", "--interrupt-id", v.Interrupt.ID, "--resume-build"}
 			if v.Interrupt.Kind != "recovered" {
 				t.Fatal("lost retry proof", v.Interrupt)
 			}

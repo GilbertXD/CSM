@@ -259,8 +259,8 @@ func TestGraphRecoveryIntents(t *testing.T) {
 			t.Fatal(err)
 		}
 		lock.Close()
-		b := f.call(0, "runs", "recover", "--run-id", a.ID, "--to-pause")
-		if b.Interrupt.Kind != "uncertain_effects" {
+		b := f.call(1, "runs", "recover", "--run-id", a.ID, "--to-pause")
+		if b.Interrupt.Kind != "recovery_blocked" {
 			t.Fatal(intent, b.Interrupt)
 		}
 		f.call(1, "resume", "--run-id", a.ID, "--interrupt-id", b.Interrupt.ID, "--resume-build")

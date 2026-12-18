@@ -37,54 +37,66 @@ func InspectEdits(ctx context.Context, spec WorktreeSpec, base string) (digest s
 	return fmt.Sprintf("%x", sha256.Sum256(append(state, content...))), paths, nil
 }
 
-// A Continue authorization permits initial edits only. Git identity and
-// checkpoint integrity must still be unchanged when the executor returns.
-func CaptureContinuedState(ctx context.Context, spec WorktreeSpec, base string) (GitStateSnapshot, error) {
-	return captureGitState(ctx, spec, base, false)
-}
-
-// PrepareRecovery creates an unreferenced object via a disposable index. No
-// branch or worktree can move until its exact SHA is in a durable decision.
-func PrepareRecovery(ctx context.Context, spec WorktreeSpec, base, digest string) (string, error) {
+// PrepareRecovery produces a complete, unreferenced snapshot. The caller
+// persists it against the attempt before creating the ref or touching HEAD.
+func PrepareRecovery(ctx context.Context, spec WorktreeSpec, base, id, digest string) (*PreparedCheckpoint, error) {
 	got, paths, err := InspectEdits(ctx, spec, base)
 	if err != nil || got != digest || len(paths) == 0 {
-		return "", errors.New("changed or empty recovery scene")
+		return nil, errors.New("changed or empty recovery scene")
 	}
-	dirty, err := CaptureDirtyPatch(ctx, spec, base, MaxDirtyPatchBytes)
+	p, err := PrepareCheckpoint(ctx, spec, base, id, "CSM preserved recovery scene")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if dirty.PatchStatus != "complete" || !commitPattern.MatchString(dirty.TreeSHA) {
-		return "", errors.New("incomplete recovery snapshot")
+	if p.Pin.CommitSHA == base {
+		return nil, errors.New("incomplete recovery snapshot")
 	}
-	// Refuse lossy filters, symlinks, nested repositories and special files.
+	if got, _, err = InspectEdits(ctx, spec, base); err != nil || got != digest {
+		return nil, errors.New("checkout changed while preserving edits")
+	}
+	return p, verifyFiles(ctx, spec, p.Pin.CommitSHA, paths)
+}
+
+// A clean Git status alone may hide a lossy clean filter. Check actual bytes
+// before discarding any file, including on re-entry after moving HEAD.
+func verifyFiles(ctx context.Context, spec WorktreeSpec, sha string, paths []string) error {
 	for _, name := range paths {
 		file, err := os.Lstat(filepath.Join(spec.WorktreePath, name))
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil || !file.Mode().IsRegular() {
-			return "", errors.New("cannot preserve non-regular file")
+			return errors.New("cannot preserve non-regular file")
 		}
 		raw, err := gitLine(ctx, spec.WorktreePath, "hash-object", "--no-filters", "--", name)
 		if err != nil {
-			return "", err
+			return err
 		}
-		stored, err := gitLine(ctx, spec.WorktreePath, "rev-parse", "--verify", dirty.TreeSHA+":"+name)
+		stored, err := gitLine(ctx, spec.WorktreePath, "rev-parse", "--verify", sha+":"+name)
 		if err != nil || stored != raw {
-			return "", errors.New("Git cannot preserve exact file content")
+			return errors.New("Git cannot preserve exact file content")
 		}
 	}
-	return gitLine(ctx, spec.WorktreePath, "commit-tree", dirty.TreeSHA, "-p", base, "-m", "CSM preserved recovery scene")
+	return nil
 }
 
-// ApplyRecovery accepts only three observable states: the approved edits,
-// their clean pinned snapshot, or the already-restored base. --mixed changes
-// only the index and branch. --keep refuses conflicting edits; never git clean.
-func ApplyRecovery(ctx context.Context, spec WorktreeSpec, base, digest string, refs []CheckpointRef, pin CheckpointRef, rollback bool) error {
-	parent, err := gitLine(ctx, spec.RepoRoot, "show", "-s", "--format=%P", pin.CommitSHA, "--")
-	if err != nil || parent != base {
-		return errors.New("invalid recovery parent")
+// ApplyRecovery recognizes only the original checkout, the exact prepared
+// object (including its pin) and the clean, already restored base. Never
+// force a reset or clean untracked files. Incomplete index writes fail closed.
+func ApplyRecovery(ctx context.Context, spec WorktreeSpec, base, guard string, refs []CheckpointRef, p PreparedCheckpoint) error {
+	pin := p.Pin
+	if !commitPattern.MatchString(pin.CommitSHA) || pin.ID != fmt.Sprintf("cp-%03d", len(refs)+1) {
+		return errors.New("invalid prepared checkpoint")
+	}
+	ref, err := CheckpointRefName(spec.RunID, pin.ID)
+	if err != nil || ref != pin.Ref {
+		return errors.New("invalid recovery ref")
+	}
+	if pin.CommitSHA != base {
+		parent, err := gitLine(ctx, spec.RepoRoot, "show", "-s", "--format=%P", pin.CommitSHA, "--")
+		if err != nil || parent != base {
+			return errors.New("invalid recovery parent")
+		}
 	}
 	all := append(append([]CheckpointRef{}, refs...), pin)
 	pinned := VerifyCheckpointRefs(ctx, spec, all) == nil
@@ -93,44 +105,99 @@ func ApplyRecovery(ctx context.Context, spec WorktreeSpec, base, digest string, 
 			return err
 		}
 	}
-	if VerifyExclusiveState(ctx, spec, pin.CommitSHA, true) != nil {
-		if pinned && rollback && VerifyExclusiveState(ctx, spec, base, true) == nil {
-			return nil
+	path := spec.WorktreePath
+	head, err := gitLine(ctx, path, "rev-parse", "--verify", "HEAD")
+	if err != nil || head != base && (!pinned || head != pin.CommitSHA) {
+		return errors.New("unknown worktree HEAD")
+	}
+	state, err := captureGitState(ctx, spec, head, false)
+	if err != nil {
+		return err
+	}
+	// Reconstruct the launch guard by removing only our recorded ref and
+	// the exact reset entries that this operation could have appended.
+	var resets []string
+	if pinned && pin.CommitSHA != base {
+		if head == pin.CommitSHA {
+			resets = []string{head}
+		} else if VerifyExclusiveState(ctx, spec, base, true) == nil {
+			resets = []string{base, pin.CommitSHA}
 		}
-		seen, _, err := InspectEdits(ctx, spec, base)
-		if err != nil || seen != digest {
-			return errors.New("recovery scene changed before publication")
-		}
-		if !pinned {
-			if _, err = CreateCheckpointRef(ctx, spec, pin.ID, pin.CommitSHA); err != nil {
-				return err
-			}
-		}
-		if _, err = git(ctx, spec.WorktreePath, "reset", "--mixed", "--no-recurse-submodules", pin.CommitSHA, "--"); err != nil {
+	}
+	if pinned {
+		if err = state.removeRecoveryChanges(ctx, spec, pin, resets); err != nil {
 			return err
 		}
 	}
-	if err := VerifyCheckpointRefs(ctx, spec, all); err != nil {
+	if state.Evidence() != guard {
+		return errors.New("Git identity, history or refs changed since dispatch")
+	}
+	if len(resets) == 2 {
+		return nil
+	}
+	if d, err := InspectionDigest(ctx, path); err != nil || d != p.Digest {
+		return errors.New("recovery scene changed")
+	}
+	index, err := gitLine(ctx, path, "write-tree")
+	if err != nil {
 		return err
 	}
-	if err := VerifyExclusiveState(ctx, spec, pin.CommitSHA, true); err != nil {
+	target, err := gitLine(ctx, path, "rev-parse", pin.CommitSHA+"^{tree}")
+	if err != nil || index != p.Index && (!pinned || index != target) {
+		return errors.New("unexpected recovery index")
+	}
+	paths, err := ChangedPaths(ctx, spec, base, pin.CommitSHA)
+	if err != nil {
 		return err
 	}
-	if rollback {
-		if _, err := git(ctx, spec.WorktreePath, "reset", "--keep", "--no-recurse-submodules", base); err != nil {
+	if err = verifyFiles(ctx, spec, pin.CommitSHA, paths); err != nil {
+		return err
+	}
+	if !pinned {
+		if _, err = CreateCheckpointRef(ctx, spec, pin.ID, pin.CommitSHA); err != nil {
 			return err
 		}
-		return VerifyExclusiveState(ctx, spec, base, true)
 	}
-	return nil
+	if head != pin.CommitSHA {
+		if _, err = git(ctx, path, "reset", "--mixed", "--no-recurse-submodules", pin.CommitSHA, "--"); err != nil {
+			return err
+		}
+	}
+	if err = VerifyCheckpointRefs(ctx, spec, all); err != nil {
+		return err
+	}
+	if err = VerifyExclusiveState(ctx, spec, pin.CommitSHA, true); err != nil {
+		return err
+	}
+	if pin.CommitSHA != base {
+		if _, err = git(ctx, path, "reset", "--keep", "--no-recurse-submodules", base); err != nil {
+			return err
+		}
+	}
+	return VerifyExclusiveState(ctx, spec, base, true)
 }
 
-func DirectDigest(ctx context.Context, dir string) (string, error) {
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || !filepath.IsAbs(dir) {
-		return "", errors.New("missing or replaced workspace")
+func (s *GitStateSnapshot) removeRecoveryChanges(ctx context.Context, spec WorktreeSpec, pin CheckpointRef, resets []string) error {
+	refs, err := git(ctx, spec.RepoRoot, "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/csm/"+spec.RunID+"/")
+	if err != nil {
+		return err
 	}
-	return contentDigest(ctx, dir, false)
+	s.checkpointRefs = sha256.Sum256(bytes.Replace(refs, []byte(pin.Ref+"\x00"+pin.CommitSHA+"\n"), nil, 1))
+	for name, sum := range map[string]*[sha256.Size]byte{"HEAD": &s.headLog, "refs/heads/" + spec.Branch: &s.branchLog} {
+		log, err := git(ctx, spec.WorktreePath, "reflog", "show", "--format=%H%x00%gs", name)
+		if err != nil {
+			return err
+		}
+		for _, sha := range resets {
+			prefix := []byte(sha + "\x00reset: moving to " + sha + "\n")
+			if !bytes.HasPrefix(log, prefix) {
+				return errors.New("unexpected worktree reflog during recovery")
+			}
+			log = log[len(prefix):]
+		}
+		*sum = sha256.Sum256(log)
+	}
+	return nil
 }
 
 // Evidence preserves the launch-time Git guard across process death, even
@@ -233,4 +300,8 @@ func InstallCheckpoint(ctx context.Context, spec WorktreeSpec, base string, refs
 		return err
 	}
 	return VerifyExclusiveState(ctx, spec, p.Pin.CommitSHA, true)
+}
+
+func CaptureAttemptState(ctx context.Context, spec WorktreeSpec, base string) (GitStateSnapshot, error) {
+	return captureGitState(ctx, spec, base, false)
 }

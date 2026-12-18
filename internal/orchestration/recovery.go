@@ -4,25 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
-	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
 )
 
-// RecoveryEvidence is a live observation. Only the host decision, with its
-// observation, is durable. No session data, environment or file bodies here.
+// RecoveryEvidence also decodes historical schema 17 audit entries.
 type RecoveryEvidence struct {
 	Graph         int                      `json:"graph_id"`
 	Task          string                   `json:"task_id"`
 	Attempt       int                      `json:"attempt_id"`
 	Interrupt     string                   `json:"interrupt_id,omitempty"`
-	Scene         string                   `json:"scene_sha256"`
+	Scene         string                   `json:"scene_sha256,omitempty"`
 	Workspace     string                   `json:"workspace"`
 	Digest        string                   `json:"workspace_sha256,omitempty"`
 	Changed       []string                 `json:"changed_paths,omitempty"`
@@ -33,19 +30,22 @@ type RecoveryEvidence struct {
 	Receipt       string                   `json:"runtime_receipt"`
 	ReceiptDigest string                   `json:"receipt_sha256,omitempty"`
 	Disposition   string                   `json:"disposition,omitempty"`
-	Attempts      int                      `json:"reserved_attempts"`
-	Limit         int                      `json:"max_attempts"`
-	Used          workflow.TaskBudget      `json:"task_used"`
+	Attempts      int                      `json:"reserved_attempts,omitempty"`
+	Limit         int                      `json:"max_attempts,omitempty"`
+	Used          workflow.TaskBudget      `json:"task_used,omitzero"`
 	Ledger        *dispatchbudget.Snapshot `json:"dispatch_budget,omitempty"`
 	Session       bool                     `json:"session_available,omitempty"`
-	Actions       []string                 `json:"actions"`
-	Limits        []string                 `json:"limitations"`
+	Actions       []string                 `json:"actions,omitempty"`
+	Limits        []string                 `json:"limitations,omitempty"`
 }
 
 type RecoveryRecord struct {
+	Stage    string `json:"stage,omitempty"`
+	External string `json:"external_effects,omitempty"`
+
 	RecoveryEvidence
 	Decision string                   `json:"decision"`
-	Summary  string                   `json:"summary"`
+	Summary  string                   `json:"summary,omitempty"`
 	At       time.Time                `json:"decided_at"`
 	Pin      *workspace.CheckpointRef `json:"preserved,omitempty"`
 	Applied  bool                     `json:"applied"`
@@ -57,352 +57,313 @@ func (s *PlanState) treeFor(a *TaskAttempt) int {
 	})
 }
 
-// This also covers a direct or private workspace. Neither permits Git repair.
-func (r *Run) inspectWorkspace(ctx context.Context, a *TaskAttempt) (string, []string, error) {
+// Recovery is serialized under the Run lock, after all worker callbacks
+// return. An interrupted rollback is represented by the same attempt and
+// recovery record on every invocation.
+func (r *Run) settle(ctx context.Context) error {
 	s := &r.Record
-	t := r.DAG.Tasks[a.Task]
-	if t.Plain() {
-		req := s.Requests[a.Task]
-		if t.Workspace != "direct" && !privateScratch(r.Dir, req, false) {
-			return "", nil, errors.New("invalid private workspace")
-		}
-		digest, err := workspace.DirectDigest(ctx, req.Workspace)
-		return digest, nil, err
-	}
-	i := s.treeFor(a)
-	if i < 0 || s.Trees[i].Head != a.Base {
-		return "", nil, errors.New("no matching active checkpoint")
-	}
-	tree := s.Trees[i]
-	if err := workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
-		return "", nil, err
-	}
-	guard, err := workspace.CaptureContinuedState(ctx, tree.Spec, a.Base)
-	if err != nil || guard.Evidence() != a.GitGuard && a.Resolution != "rollback" {
-		return "", nil, errors.New("Git identity, history or protected refs changed since launch")
-	}
-	return workspace.InspectEdits(ctx, tree.Spec, a.Base)
-}
-
-func (r *Run) InspectRecovery(ctx context.Context) *RecoveryEvidence {
-	s := &r.Record
-	paused := s.Status == workflow.StatusInterrupted && s.Interrupt != nil && s.Interrupt.Kind == "uncertain_effects"
-	if !paused && s.Status != workflow.StatusRunning && s.Status != workflow.StatusFailed {
-		return nil
-	}
-	a := s.Unresolved()
-	if a == nil {
-		return nil
-	}
-	e := &RecoveryEvidence{Graph: s.Revision, Task: a.Task, Attempt: a.ID, Base: a.Base, Version: s.Results[a.Task].Version, Error: a.Error, Receipt: "unknown", Disposition: a.Disposition, Attempts: len(s.Attempts), Limit: s.Plan.Budgets.Run.MaxAttempts, Used: s.Used[a.Task], Workspace: "worktree", Actions: []string{"abort"}, Limits: []string{"External effects are unknown. Check them independently. Git recovery affects managed files only."}}
-	if paused {
-		e.Interrupt = s.Interrupt.ID
-	}
-	t, exists := r.DAG.Tasks[a.Task]
-	req := s.Requests[a.Task]
-	if t.Plain() {
-		e.Workspace = t.Workspace
-		if e.Workspace == "" {
-			e.Workspace = "private"
-		}
-		e.Limits = append(e.Limits, "No managed Git checkpoint. Cannot accept or roll back this workspace.")
-	} else if i := s.treeFor(a); i >= 0 {
-		req.Workspace = s.Trees[i].Spec.WorktreePath
-	}
-	for _, node := range s.Plan.Tasks {
-		if r.DAG.Ancestors[node.ID][a.Task] {
-			e.Downstream = append(e.Downstream, node.ID)
-		}
-	}
-	defer func() {
-		if !paused {
-			e.Actions = []string{}
-			e.Limits = append(e.Limits, "Use runs recover --to-pause and inspect the resulting interrupt before deciding.")
-		}
-		e.Scene = Fingerprint([]any{s.ID, a, e})
-	}()
-	block := func(reason string) *RecoveryEvidence { e.Limits = append(e.Limits, reason); return e }
-	if !exists || !t.Dispatch() || s.InFlight != "" || a.Error == "superseded" || a.Step == "" {
-		return block("No independently recoverable executor intent.")
-	}
-	var err error
-	e.Digest, e.Changed, err = r.inspectWorkspace(ctx, a)
-	if err != nil {
-		return block(err.Error())
-	}
-	e.Receipt, e.ReceiptDigest, err = r.Tasks.InspectAttempt(req, a.ID, a.Step, a.Session)
-	if err != nil {
-		return block(err.Error())
-	}
-	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
-		return block("A task process still holds a lease.")
-	}
-	room := e.Attempts < e.Limit
+	var guard *dispatchbudget.Guard
+	var ledgerErr error
 	if s.Budget != nil {
-		if _, err = os.Stat(s.Budget.LedgerPath); err != nil {
-			return block("Bound ledger missing.")
+		guard, ledgerErr = dispatchbudget.New(*s.Budget)
+		if ledgerErr == nil {
+			ledgerErr = s.CheckReservations(guard)
 		}
-		g, err := dispatchbudget.New(*s.Budget)
-		if err != nil || s.CheckReservations(g) != nil {
-			return block("Dispatch ledger could not be verified.")
-		}
-		snap, err := g.Snapshot()
-		if err != nil || snap.TotalConsumed < s.BudgetFloor {
-			return block("Dispatch count could not be verified.")
-		}
-		snap.LedgerPath = ""
-		e.Ledger = &snap
-		n := snap.EffectivePerExec[a.Executor]
-		room = room && (snap.EffectiveMaxTurns == 0 || snap.TotalConsumed < snap.EffectiveMaxTurns) && (n == 0 || snap.ConsumedByExecutor[a.Executor] < n)
-	}
-	if a.ID < 1 || a.ID > len(s.Attempts) || a.Binding == "" || req.ExecutorSelection.Builder != a.Executor || req.TaskID != a.Task || req.BuilderEnvironment.RequireLiveVerified != s.RequireLive || req.BuilderEnvironment.WeakIsolation && a.Executor != s.WeakExecutor {
-		return block("Invalid execution binding.")
-	}
-	if !t.Plain() && len(e.Changed) > 0 {
-		e.Actions = append(e.Actions, "rollback")
-		if err = checkEdits(t, req, e.Changed); err != nil {
-			return block(err.Error())
-		}
-		e.Actions = append(e.Actions, "accept")
-	}
-	if !room {
-		return block("No remaining dispatch budget.")
-	}
-	if a.Session == workflow.SessionActionContinue && s.Bindings[a.Task].Resume && t.Workspace != "direct" {
-		session := s.Sessions[a.Task]
-		dir, err := r.Tasks.RunDir(req.RunID)
-		if err == nil && session.SessionID != "" && session.Validate() == nil && session.Executor == a.Executor {
-			p := storage.StepPaths(dir, req.ExecutorSelection, len(s.Attempts)+1, session.EnvID)
-			info, statErr := os.Lstat(p.SessionDataDir)
-			e.Session = statErr == nil && info.Mode() == os.ModeDir|0700
-		}
-	}
-	e.Actions = append(e.Actions, "continue")
-	return e
-}
-
-func checkEdits(t workflow.PlanTask, req workflow.RunRequest, paths []string) error {
-	p := req.BuilderPolicy
-	if p.SandboxMode == "read-only" || p.Permissions != nil && p.Permissions.Denied("workspace_write") {
-		return errors.New("workspace write not authorized")
-	}
-	for _, path := range paths {
-		if len(t.Outputs) > 0 && !matchesPath(path, t.Outputs) {
-			return fmt.Errorf("change outside declared outputs: %s", path)
-		}
-		if p.Permissions != nil {
-			scope := (*p.Permissions)["workspace_write"].Scope
-			if len(scope) > 0 && !slices.ContainsFunc(scope, func(name string) bool { return name == "." || path == name || strings.HasPrefix(path, name+"/") }) {
-				return errors.New("change outside authorized workspace scope")
+		if ledgerErr == nil {
+			var snap dispatchbudget.Snapshot
+			snap, ledgerErr = guard.Snapshot()
+			if ledgerErr == nil && snap.TotalConsumed < s.BudgetFloor {
+				ledgerErr = errors.New("bound ledger lost previous charges")
 			}
 		}
 	}
-	return nil
-}
-
-// Resolve uses the existing interrupt and Run lock. Re-read everything after
-// authorization checks; never accept a caller-supplied path, SHA or binding.
-func (r *Run) Resolve(ctx context.Context, decision, task, token, summary, feedback string, attempt int, resume bool) (bool, error) {
-	s := &r.Record
-	e := r.InspectRecovery(ctx)
-	if e == nil || e.Interrupt == "" || e.Task != task || e.Attempt != attempt || token != e.Scene || summary == "" || !slices.Contains(e.Actions, decision) {
-		return false, errors.New("stale or unavailable recovery action; inspect runs recover again")
+	if ledgerErr != nil && s.Unresolved() == nil {
+		r.failRecovery("", "dispatch_integrity", ledgerErr.Error())
 	}
-	if (decision == "continue") != (feedback != "") || resume && (decision != "continue" || !e.Session || !r.CanContinue(ctx, s.Requests[task])) {
-		return false, errors.New("continue requires remaining work in --feedback and an available session if requested")
-	}
-	a := s.Unresolved()
-	rec := RecoveryRecord{RecoveryEvidence: *e, Decision: decision, Summary: summary, At: time.Now().UTC()}
-	if decision == "abort" {
-		a.Resolution = decision
-		rec.Applied = true
-		s.Recoveries = append(s.Recoveries, rec)
-		s.Status, s.Interrupt = workflow.StatusAborted, nil
-		return false, r.Save()
-	}
-	if err := r.ValidateImports(ctx); err != nil {
-		return false, err
-	}
-	if decision == "continue" {
-		if !resume {
-			delete(s.Sessions, task)
+	for i := range s.Attempts {
+		a := &s.Attempts[i]
+		if a.Revision != s.Revision {
+			continue
 		}
-		hint := fmt.Sprintf("Attempt %d interrupted (%s, receipt %s). Inspect the existing workspace first. Changed paths: %q. Do not repeat completed or external operations. Host assessment: %s. Remaining work: %s", a.ID, a.Error, e.Receipt, e.Changed, summary, feedback)
-		s.Pending[task] = TaskRequest{Mode: workflow.ExecutionModeBuild, Feedback: hint, Recovery: a.ID, Scene: e.Digest, Resume: resume}
-	} else {
-		i := s.treeFor(a)
-		if i < 0 {
-			return false, errors.New("no managed recovery checkout")
+		switch a.Disposition {
+		case "failed":
+			r.failRecovery(a.Task, a.Error, "previous recovery failed")
+			continue
+		case "canceled":
+			s.Status, s.Interrupt = workflow.StatusCanceled, nil
+			continue
+		case "exhausted":
+			s.Status, s.Interrupt = workflow.StatusMaxStepsExceeded, nil
+			continue
+		case "published", "paused", "challenge", "not_started", "superseded", "retry":
+			continue
 		}
-		tree := s.Trees[i]
-		sha, err := workspace.PrepareRecovery(ctx, tree.Spec, a.Base, e.Digest)
-		if err != nil {
-			return false, err
-		}
-		if decision == "accept" {
-			paths, err := workspace.ChangedPaths(ctx, tree.Spec, a.Base, sha)
-			if err != nil {
-				return false, err
+		if err := r.settleAttempt(ctx, a, guard, ledgerErr); err != nil {
+			if r.saveErr != nil {
+				return r.saveErr
 			}
-			if err = checkEdits(r.DAG.Tasks[task], s.Requests[task], paths); err != nil {
-				return false, err
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			if _, err = workspace.ArtifactVersions(ctx, tree.Spec, sha, r.DAG.Tasks[task].Outputs); err != nil {
-				return false, err
+			if a.Error == "" {
+				a.Error = "unconfirmed_execution"
 			}
-		}
-		id := fmt.Sprintf("cp-%03d", len(tree.Refs)+1)
-		ref, err := workspace.CheckpointRefName(tree.Spec.RunID, id)
-		if err != nil {
-			return false, err
-		}
-		rec.Pin = &workspace.CheckpointRef{ID: id, Ref: ref, CommitSHA: sha}
-		s.InFlight = fmt.Sprintf("resolve %d", attempt)
-		s.Status, s.Interrupt = workflow.StatusRunning, nil
-	}
-	s.Recoveries = append(s.Recoveries, rec)
-	if rec.Pin != nil {
-		if err := r.Save(); err != nil {
-			return false, err
+			rec := r.recoveryRecord(a)
+			rec.Summary = err.Error()
+			a.Disposition = "failed"
+			a.Finished = finishTime(a.Finished)
+			r.failRecovery(a.Task, a.Error, err.Error())
 		}
 	}
-	if err := r.finishResolution(ctx); err != nil {
-		return false, err
-	}
-	return s.Interrupt.Kind == "recovered" && s.pendingRollback() == nil, nil
-}
-
-// A later decision for a sibling cannot authorize the restart of a rolled
-// back task. Only live requests matter: old recoveries survive publication.
-func (s *PlanState) pendingRollback() *TaskAttempt {
-	for _, t := range s.Plan.Tasks {
-		n := s.Pending[t.ID].Recovery
-		if n > 0 && n <= len(s.Attempts) {
-			a := &s.Attempts[n-1]
-			if a.Revision == s.Revision && a.Task == t.ID && a.Resolution == "rollback" {
-				return a
-			}
+	if s.Error != nil && s.Status != workflow.StatusMaxStepsExceeded && s.Status != workflow.StatusCanceled {
+		s.Status = workflow.StatusFailed
+		if s.Interrupt != nil {
+			s.Waiting = append([]PlanPause{*s.Interrupt}, s.Waiting...)
 		}
-	}
-	return nil
-}
-
-func (r *Run) finishResolution(ctx context.Context) error {
-	s := &r.Record
-	if len(s.Recoveries) == 0 {
-		return errors.New("missing recovery intent")
-	}
-	rec := &s.Recoveries[len(s.Recoveries)-1]
-	a := s.Unresolved()
-	if rec.Applied || a == nil || a.ID != rec.Attempt || a.Task != rec.Task || rec.Graph != s.Revision || rec.Base != a.Base {
-		return errors.New("stale recovery intent")
-	}
-	id := a.Task
-	if rec.Pin != nil {
-		i := s.treeFor(a)
-		if i < 0 || s.InFlight != fmt.Sprintf("resolve %d", a.ID) {
-			return errors.New("invalid recovery binding")
-		}
-		tree := &s.Trees[i]
-		// A second process may be finishing this authorization. The
-		// original receipt and launch reservation must still exist.
-		req := s.Requests[id]
-		req.Workspace = tree.Spec.WorktreePath
-		_, receipt, err := r.Tasks.InspectAttempt(req, a.ID, a.Step, a.Session)
-		if err != nil || receipt != rec.ReceiptDigest || r.Tasks.CheckTaskResources(req) != nil {
-			return errors.New("recovery inputs or receipt changed; preserve worktree")
-		}
-		if s.Budget != nil {
-			guard, err := dispatchbudget.New(*s.Budget)
-			if err != nil || s.CheckReservations(guard) != nil {
-				return errors.New("recovery reservation cannot be verified")
-			}
-		}
-		if err := workspace.ApplyRecovery(ctx, tree.Spec, a.Base, rec.Digest, tree.Refs, *rec.Pin, rec.Decision == "rollback"); err != nil {
-			r.Pause("uncertain_effects", a.Task, "resolution stopped; inspect the preserved scene before aborting: "+err.Error(), a.Base)
-			return r.Save()
-		}
-		tree.Refs = append(tree.Refs, *rec.Pin)
-		delete(s.Sessions, id)
-		if rec.Decision == "rollback" {
-			s.Pending[id] = TaskRequest{Mode: workflow.ExecutionModeBuild, Recovery: a.ID, Feedback: "Site preserved separately. Restart from the confirmed checkpoint. Check external effects before proceeding. " + rec.Summary}
-		} else {
-			tree.Head = rec.Pin.CommitSHA
-			tree.Active = append(tree.Active, rec.Pin.ID)
-			outputs, err := workspace.ArtifactVersions(ctx, tree.Spec, tree.Head, r.DAG.Tasks[id].Outputs)
-			if err != nil {
-				return err
-			}
-			s.Results[id] = TaskResult{Source: i, Key: a.Binding, Commit: tree.Head, Artifacts: outputs, Recovery: a.ID}
-			delete(s.Pending, id)
-		}
-	}
-	delete(s.Continued, id)
-	r.RevokePendingRetention(id, "host_recovery")
-	delete(s.Origins, id)
-	for _, dep := range rec.Downstream {
-		t := r.DAG.Tasks[dep]
-		// Keep eligible inputs for normal key comparison and candidate revalidation.
-		// A reviewer must always see the recovered candidate under a new interrupt.
-		if t.Role == "reviewer" || t.Role == "verifier" || s.Results[dep].PendingRevalidation {
-			r.RevokePendingRetention(dep, "upstream_recovery")
-			delete(s.Results, dep)
-			delete(s.CheckCoverage, dep)
-		}
-		s.Invalidated = append(s.Invalidated, dep)
-		if n := s.Nodes[dep]; n != nil {
-			n.State = "waiting"
-			n.Wait = "upstream_recovery"
-		}
-	}
-	s.Delivery = nil
-	s.InFlight = ""
-	s.Error = nil
-	rec.Applied = true
-	a.Resolution = rec.Decision
-	s.Events = append(s.Events, fmt.Sprintf("recovery %s %s attempt %d", rec.Decision, id, a.ID))
-	if next := s.Unresolved(); next != nil {
-		r.Pause("uncertain_effects", next.Task, "inspect the next unresolved attempt", next.Base)
-	} else if pending := s.pendingRollback(); pending != nil {
-		r.Pause("recovered", pending.Task, "rollback saved; check external effects and authorize pending work with --resume-build", pending.Base)
-	} else {
-		r.Pause("recovered", id, "host decision saved; check external effects before --resume-build", a.Base)
+		s.Interrupt = nil
 	}
 	return r.Save()
 }
 
-func (r *Run) RecordAbort(ctx context.Context, reason string) {
-	if e := r.InspectRecovery(ctx); e != nil {
-		r.Record.Unresolved().Resolution = "abort"
-		r.Record.Recoveries = append(r.Record.Recoveries, RecoveryRecord{RecoveryEvidence: *e, Decision: "abort", Summary: reason, At: time.Now().UTC(), Applied: true})
+func finishTime(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now().UTC()
 	}
+	return t
 }
 
-func (r *Run) CheckRecoveryInputs(ctx context.Context) error {
-	for id, req := range r.Record.Pending {
-		if req.Recovery > 0 {
-			if err := r.checkRecoveryInput(ctx, id, req); err != nil {
+func (r *Run) failRecovery(id, code, message string) {
+	s := &r.Record
+	r.invalidateAfterFailure(id)
+	if n := s.Nodes[id]; n != nil {
+		n.State, n.Wait, n.Finished = "failed", "", finishTime(n.Finished)
+	}
+	if s.Error == nil {
+		s.Error = &workflow.ErrorInfo{Code: code, Node: id, Message: message}
+	}
+	s.Events = append(s.Events, fmt.Sprintf("failed %s: %s", id, message))
+}
+
+func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudget.Guard, ledgerErr error) error {
+	var err error
+	s := &r.Record
+	task := r.DAG.Tasks[a.Task]
+	req := s.Requests[a.Task]
+	idx := s.treeFor(a)
+	if idx >= 0 {
+		req.Workspace = s.Trees[idx].Spec.WorktreePath
+	}
+	if !task.Dispatch() || a.Binding == "" || a.Step == "" || a.ID < 1 || a.ID > len(s.Attempts) || &s.Attempts[a.ID-1] != a || req.TaskID != a.Task || req.ExecutorSelection.Builder != a.Executor || a.Version != 0 || a.Publication != "" {
+		return errors.New("inconsistent attempt identity")
+	}
+	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
+		return err
+	}
+	if ledgerErr != nil {
+		return ledgerErr
+	}
+	if a.Disposition == "allocating" || a.Disposition == "intent" && g != nil && a.Charge == "" {
+		if a.Charge != "" || a.Prepared != nil || !a.Finished.IsZero() {
+			return errors.New("contradictory pre-dispatch evidence")
+		}
+		if g != nil {
+			if err = g.UnboundStep(a.Step); err != nil {
+				return err
+			}
+		}
+		if err = r.Tasks.CheckAllocation(req, a.ID, a.Step, a.Session); err != nil {
+			return err
+		}
+		if a.Disposition == "intent" {
+			if _, _, err = r.Tasks.InspectAttempt(req, a.ID, a.Step, a.Session); err != nil {
+				return err
+			}
+			// The original repair request is still pending. Its allocation must
+			// not charge the same round again before a worker has even started.
+			used := s.Used[a.Task]
+			switch a.Mode {
+			case "review_repair":
+				used.Review--
+			case "verify_repair":
+				used.Verify--
+			}
+			s.Used[a.Task] = used
+		}
+		a.Blocked, a.Disposition, a.Finished = true, "not_started", time.Now().UTC()
+		return nil
+	}
+	if a.Disposition != "intent" && a.Disposition != "halt" {
+		return errors.New("unknown attempt disposition")
+	}
+	if a.Error == "" {
+		a.Error = "unpublished_attempt"
+	}
+	rec := r.recoveryRecord(a)
+	if s.InFlight != "" {
+		return errors.New("unconfirmed operation " + s.InFlight)
+	}
+	if err = r.Tasks.CheckTaskResources(req); err != nil {
+		return err
+	}
+	receipt, digest, err := r.Tasks.InspectAttempt(req, a.ID, a.Step, a.Session)
+	if err != nil {
+		return err
+	}
+	if rec.ReceiptDigest != "" && (rec.ReceiptDigest != digest || rec.Base != a.Base || rec.Task != a.Task || rec.Graph != s.Revision || rec.Applied) {
+		return errors.New("recovery intent or receipt changed")
+	}
+	rec.Receipt, rec.ReceiptDigest = receipt, digest
+	if task.Plain() {
+		rec.Workspace = task.Workspace
+		if rec.Workspace == "" {
+			rec.Workspace = "private"
+		}
+		a.Resolution = "unavailable"
+		return errors.New("no managed baseline; external effects unconfirmed")
+	}
+	if idx < 0 || s.Trees[idx].Head != a.Base || a.GitGuard == "" {
+		return errors.New("missing exclusive attempt baseline")
+	}
+	tree := &s.Trees[idx]
+	root, rootErr := filepath.EvalSymlinks(r.Dir)
+	if rootErr != nil || tree.Spec.RunDir != filepath.Join(root, "trees", a.Tree) || slices.ContainsFunc(s.Trees, func(other TaskTree) bool {
+		return other.Spec.RunID != a.Tree && other.Spec.WorktreePath == tree.Spec.WorktreePath
+	}) {
+		return errors.New("ambiguous worktree ownership")
+	}
+	rec.Stage = "baseline"
+	if rec.Pin == nil {
+		if a.Prepared == nil {
+			if err = workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
+				return err
+			}
+			current, e := workspace.CaptureAttemptState(ctx, tree.Spec, a.Base)
+			if e != nil || current.Evidence() != a.GitGuard {
+				return errors.New("Git identity, history or protected refs changed since launch")
+			}
+			scene, edits, e := workspace.InspectEdits(ctx, tree.Spec, a.Base)
+			if e != nil {
+				return e
+			}
+			if len(edits) > 0 {
+				rec.Stage = "preserve"
+				a.Prepared, err = workspace.PrepareRecovery(ctx, tree.Spec, a.Base, fmt.Sprintf("cp-%03d", len(tree.Refs)+1), scene)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if a.Prepared != nil {
+			rec.Stage, rec.Decision = "restore", "rollback"
+			rec.Pin, rec.Digest = &a.Prepared.Pin, a.Prepared.Digest
+			if err = r.Save(); err != nil {
 				return err
 			}
 		}
 	}
+	if rec.Pin != nil {
+		rec.Stage = "restore"
+		if a.Prepared == nil || *rec.Pin != a.Prepared.Pin || rec.Digest != a.Prepared.Digest {
+			return errors.New("inconsistent checkpoint intent")
+		}
+		if err = workspace.ApplyRecovery(ctx, tree.Spec, a.Base, a.GitGuard, tree.Refs, *a.Prepared); err != nil {
+			return err
+		}
+		tree.Refs = append(tree.Refs, *rec.Pin)
+		a.Prepared = nil
+		a.Resolution = "restored"
+	} else {
+		if err = workspace.VerifyExclusiveState(ctx, tree.Spec, a.Base, true); err != nil {
+			return err
+		}
+		a.Resolution = "verified"
+	}
+	rec.Applied, rec.Stage = true, a.Resolution
+	a.Finished = finishTime(a.Finished)
+	delete(s.Sessions, a.Task)
+	delete(s.Continued, a.Task)
+	r.invalidateAfterFailure(a.Task)
+	if !a.ReplaySafe || (a.Fault != workflow.FaultProtocol && a.Fault != workflow.FaultEnvTransient) || receipt != "failure" {
+		return fmt.Errorf("%s; baseline %s, external effects unconfirmed", a.Error, a.Resolution)
+	}
+	if a.Session == workflow.SessionActionContinue && (task.RequireResume || slices.ContainsFunc(task.Imports, func(ref workflow.InputRef) bool { return ref.Session == "require" })) {
+		return errors.New("required session cannot be continued after recovery")
+	}
+	if !s.Deadline.IsZero() && !time.Now().Before(s.Deadline) {
+		return context.DeadlineExceeded
+	}
+	used, limit := s.Used[a.Task], s.Plan.Budgets.PerTask
+	if a.Fault == workflow.FaultProtocol {
+		used.Protocol++
+	} else {
+		used.Env++
+	}
+	if used.Env > limit.Env || used.Protocol > limit.Protocol || s.slotsUsed() >= s.Plan.Budgets.Run.MaxAttempts || s.Status == workflow.StatusMaxStepsExceeded {
+		a.Disposition = "exhausted"
+		r.exhausted(a.Task + " exhausted retries: " + a.Error)
+		return nil
+	}
+	if g != nil {
+		snap, e := g.Snapshot()
+		if e != nil {
+			return e
+		}
+		per := snap.EffectivePerExec[a.Executor]
+		if snap.EffectiveMaxTurns > 0 && snap.TotalConsumed >= snap.EffectiveMaxTurns || per > 0 && snap.ConsumedByExecutor[a.Executor] >= per {
+			a.Disposition = "exhausted"
+			r.exhausted("dispatch budget exhausted before retry")
+			s.Error = &workflow.ErrorInfo{Code: "request_budget_exhausted", Node: a.Task, Message: "dispatch budget exhausted before retry"}
+			return nil
+		}
+	}
+	request := s.Pending[a.Task]
+	if request.Mode == "" {
+		request.Mode = workflow.ExecutionModeBuild
+	}
+	request.RetryOf, request.Retry = a.ID, "Previous attempt failed: "+a.Error
+	s.Pending[a.Task], s.Used[a.Task] = request, used
+	a.Disposition = "retry"
 	return nil
 }
-func (r *Run) checkRecoveryInput(ctx context.Context, id string, req TaskRequest) error {
+
+func (r *Run) recoveryRecord(a *TaskAttempt) *RecoveryRecord {
 	s := &r.Record
-	if req.Recovery < 1 || req.Recovery > len(s.Attempts) {
-		return errors.New("no recovery source")
+	for i := range s.Recoveries {
+		if s.Recoveries[i].Attempt == a.ID {
+			return &s.Recoveries[i]
+		}
 	}
-	a := &s.Attempts[req.Recovery-1]
-	if a.Task != id || a.Revision != s.Revision || a.Resolution != "continue" && a.Resolution != "rollback" {
-		return errors.New("invalid continuation")
+	rec := RecoveryRecord{At: time.Now().UTC(), Decision: "verify", Stage: "evidence", External: "unknown"}
+	if a.ReplaySafe {
+		rec.External = "replay_safe"
 	}
-	digest, paths, err := r.inspectWorkspace(ctx, a)
-	if err != nil {
-		return err
+	rec.Graph, rec.Attempt, rec.Task, rec.Base = s.Revision, a.ID, a.Task, a.Base
+	rec.Error, rec.Workspace = a.Error, "worktree"
+	s.Recoveries = append(s.Recoveries, rec)
+	return &s.Recoveries[len(s.Recoveries)-1]
+}
+
+func (r *Run) invalidateAfterFailure(id string) {
+	s := &r.Record
+	s.Delivery = nil
+	for _, task := range s.Plan.Tasks {
+		dep := task.ID
+		if dep != id && !r.DAG.Ancestors[dep][id] {
+			continue
+		}
+		if !slices.Contains(s.Invalidated, dep) {
+			s.Invalidated = append(s.Invalidated, dep)
+		}
+		if dep == id {
+			continue
+		}
+		if task.Role == "reviewer" || task.Role == "verifier" || s.Results[dep].PendingRevalidation {
+			r.RevokePendingRetention(dep, "upstream_recovery")
+			delete(s.Results, dep)
+			delete(s.CheckCoverage, dep)
+		}
+		if n := s.Nodes[dep]; n != nil {
+			n.State, n.Wait = "waiting", "upstream_recovery"
+		}
 	}
-	if req.Scene != "" && req.Scene != digest || req.Scene == "" && len(paths) > 0 {
-		return errors.New("workspace changed after recovery decision")
-	}
-	return nil
 }

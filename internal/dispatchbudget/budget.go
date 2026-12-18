@@ -741,3 +741,16 @@ func (g *guardedExecutor) Execute(ctx context.Context, req executor.ExecuteReque
 func (g *Guard) Config() Config {
 	return Config{LedgerPath: g.ledgerPath, MaxTurns: g.maxTurns, PerExecutorMax: maps.Clone(g.perExecutorMax), Scope: g.scope, IncludeSimulated: g.includeSimulated}
 }
+
+// UnboundStep verifies the pre-dispatch window. A crash between writing the
+// ledger and binding its ID to the Run leaves ambiguous, consumed evidence.
+func (g *Guard) UnboundStep(step string) error {
+	return g.withLockedState(false, func(state *LedgerState) error {
+		for _, entry := range state.Entries {
+			if entry.Scope == g.scope && entry.StepID == step && entry.Consumed {
+				return errors.New("unbound dispatch reservation")
+			}
+		}
+		return nil
+	})
+}

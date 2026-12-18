@@ -56,14 +56,20 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		}
 	}
 	if cmd == "runs recover" {
-		if s.Status != workflow.StatusRunning && !(s.Status == workflow.StatusFailed && s.Unresolved() != nil && flagValue[bool](f, "to-pause")) {
-			return false, errors.New("not an abandoned run or unresolved failure")
+		if !s.CanRecover() {
+			return false, errors.New("run has no abandoned work")
 		}
 		if flagValue[bool](f, "abort") && flagValue[bool](f, "to-pause") {
 			return false, errors.New("choose one recovery action")
 		}
-		for _, req := range s.AllRequests() {
-			if err := r.clearTaskAuth(r.Tasks, req); err != nil {
+		for _, a := range s.Attempts {
+			if a.Revision != s.Revision || a.Disposition != "intent" || a.EnvID == "" {
+				continue
+			}
+			if seq, ok := workflow.ParseSessionEnvID(a.EnvID); !ok || seq > a.ID {
+				return false, errors.New("invalid abandoned session binding")
+			}
+			if err := r.clearTaskAuth(r.Tasks, s.Requests[a.Task], a.EnvID); err != nil {
 				return false, err
 			}
 		}
@@ -75,6 +81,8 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		if flagValue[bool](f, "abort") {
 			s.Status = workflow.StatusAborted
 			s.CrashAborted = true
+			s.Interrupt = nil
+			s.Waiting = nil
 			return false, r.Save()
 		}
 		if !flagValue[bool](f, "to-pause") {
@@ -95,36 +103,6 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	if flagWasSet(f, "plan-json") || flagWasSet(f, "review-json") || flagWasSet(f, "review-file") {
 		return false, executorVersionError{"invalid_arguments", "use --plan-file with a full graph or --decision and --summary"}
 	}
-	if pause.Kind == "uncertain_effects" && !flagValue[bool](f, "abort") {
-		if err := onlyFlags(f, "run-id", "state-dir", "plugins-dir", "graph", "target", "attempt", "scene", "interrupt-id", "decision", "summary", "feedback", "continue-session", "timeout"); err != nil {
-			return false, err
-		}
-		if flagValue[int](f, "graph") != s.Revision || !flagWasSet(f, "graph") {
-			return false, errors.New("recovery requires current --graph, --target, --attempt and --scene from runs recover")
-		}
-		decision, target := flagValue[string](f, "decision"), flagValue[string](f, "target")
-		if decision != "abort" {
-			a := s.Unresolved()
-			if a == nil || a.Task != target {
-				return false, errors.New("inspect unresolved operation before aborting")
-			}
-			req := s.Requests[target]
-			if err := r.Tasks.CheckTaskResources(req); err != nil {
-				return false, err
-			}
-			if err := r.verifyBuilderVersion(ctx, req); err != nil {
-				return false, err
-			}
-			if err := r.verifyBuilderEnvironment(ctx, req); err != nil {
-				return false, err
-			}
-		}
-		proceed, err := r.Resolve(ctx, decision, target, flagValue[string](f, "scene"), strings.TrimSpace(flagValue[string](f, "summary")), strings.TrimSpace(flagValue[string](f, "feedback")), flagValue[int](f, "attempt"), flagValue[bool](f, "continue-session"))
-		if err == nil && proceed {
-			s.Interrupt = nil
-		}
-		return proceed, err
-	}
 	if err := onlyFlags(f, "graph", "run-id", "state-dir", "plugins-dir", "interrupt-id", "decision", "target", "challenge-file", "summary", "feedback", "rollback-to", "plan-file", "verify-spec", "config", "instances-dir", "resources-dir", "abort", "reason", "timeout", "resume-build", "max-live-turns", "executor-max-turns", "budget-ledger"); err != nil {
 		return false, err
 	}
@@ -135,11 +113,17 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		if err := onlyFlags(f, "run-id", "state-dir", "plugins-dir", "interrupt-id", "reason", "abort"); err != nil {
 			return false, err
 		}
-		r.RecordAbort(ctx, flagValue[string](f, "reason"))
+		s.Waiting = nil
 		s.Status = workflow.StatusAborted
 		s.Interrupt = nil
 		s.Events = append(s.Events, "abort "+flagValue[string](f, "reason"))
 		return false, r.Save()
+	}
+	if s.Unresolved() != nil || s.InFlight != "" || pause.Kind == "recovery_blocked" {
+		return false, errors.New("unconfirmed operations block resume")
+	}
+	if len(s.Waiting) > 0 && (flagValue[string](f, "decision") == "replan" || flagValue[string](f, "decision") == "stop" || flagWasSet(f, "challenge-file")) {
+		return false, errors.New("resolve independent pauses before changing the graph")
 	}
 	if s.Revision == 0 {
 		if err := onlyFlags(f, "state-dir", "plugins-dir", "instances-dir", "resources-dir", "config", "timeout", "run-id", "interrupt-id", "plan-file", "max-live-turns", "executor-max-turns", "budget-ledger"); err != nil {
@@ -248,9 +232,6 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		}
 	}
 	if flagValue[bool](f, "resume-build") {
-		if err := r.CheckRecoveryInputs(ctx); err != nil {
-			return false, err
-		}
 		if pause.Kind == "task_ready" || pause.Kind == "paused_limit" || pause.Kind == "recovered" {
 			for id, req := range s.Requests {
 				if pause.Kind == "recovered" && s.Results[id].Version > 0 && s.Pending[id].Mode == "" {
@@ -306,7 +287,9 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		}
 	}
 	s.Events = append(s.Events, fmt.Sprintf("%s %s %s %s %s", pause.ID, decision, target, pause.Commit, summary))
-	s.Interrupt = nil
+	if s.NextPause() {
+		return false, r.Save()
+	}
 	return true, nil
 }
 

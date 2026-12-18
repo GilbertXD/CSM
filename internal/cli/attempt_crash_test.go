@@ -39,12 +39,14 @@ func crashBinary(t *testing.T) string {
     point:=os.Getenv("TEST_CRASH")
     if point=="fail-intent" && len(s.Attempts)>0 && s.Attempts[0].Finished.IsZero(){return fmt.Errorf("injected save error")}
     if point=="fail-bind" && len(s.Attempts)>0 && s.Attempts[0].Charge!="" && s.Attempts[0].Finished.IsZero(){return fmt.Errorf("injected binding failure")}
-    if point=="applied" && len(s.Recoveries)>0 && s.Recoveries[0].Applied{
+    if point=="applied" && len(s.Recoveries)>0 && s.Recoveries[0].Applied ||
+       point=="allocated" && len(s.Attempts)>0 && s.Attempts[0].Disposition=="intent" ||
+       point=="body" && len(s.Results)>0 {
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
         time.Sleep(20*time.Second)
     }
-    // Reproduce a pre-fix schema 17 retry with no independent replay evidence.
-    if point=="old-retry" && len(s.Attempts)>0 {s.Attempts[0].ReplaySafe=false}
+    // Corrupt the host retry proof without changing the request.
+    if point=="old-retry" && len(s.Attempts)>0 && s.Attempts[0].Disposition=="retry" {s.Attempts[0].ReplaySafe=false}
     if err:=r.Store.SavePlan(h,s);err!=nil{return err}
     if point=="sync-error" && len(s.Results)>0 {return fmt.Errorf("injected directory sync failure after rename")}
     if point=="before-intent" && len(s.Attempts)==0 && len(s.Nodes)>0 {
@@ -56,7 +58,7 @@ func crashBinary(t *testing.T) string {
     if (point=="old-retry" || point=="safe-retry") && a.Disposition=="retry" ||
        point=="bound" && a.Charge!="" || point=="intent"&&a.Disposition=="intent" || point=="prepared"&&a.Prepared!=nil || point=="failed"&&s.Status==workflow.StatusRunning&&s.Nodes[a.Task].State=="failed" ||
        point=="published"&&s.Status==workflow.StatusRunning&&s.Results[a.Task].Version>0 ||
-       point=="resolving"&&strings.HasPrefix(s.InFlight,"resolve ") {
+       point=="resolving" && len(s.Recoveries)>0 && s.Recoveries[0].Pin!=nil {
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
         time.Sleep(20*time.Second)
     }
@@ -69,6 +71,27 @@ func crashBinary(t *testing.T) string {
             return exitTransient
         case ScenarioProtocolThenPass, ScenarioProtocolAlways:
             return exitProtocol`)
+	replace("internal/workspace/recovery.go", "if base != p.Pin.CommitSHA {", `
+    if os.Getenv("TEST_CRASH")=="pinned" {
+      if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte("hit"),0600);err!=nil{return err}
+      select{}
+    }
+    if base != p.Pin.CommitSHA {`)
+	replace("internal/orchestration/plan_execution.go", "tree.Refs = append(tree.Refs, prepared.Pin)", `
+    if os.Getenv("TEST_CRASH")=="moved" {
+      if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte("hit"),0600);err!=nil{return false,err}
+      time.Sleep(20*time.Second)
+    }
+    tree.Refs = append(tree.Refs, prepared.Pin)`)
+	replace("internal/execruntime/step.go", "observed := result.Observed", `
+    if name:=os.Getenv("TEST_EFFECT_FILE"); name!="" {
+       f,e:=os.OpenFile(name,os.O_CREATE|os.O_APPEND|os.O_WRONLY,0600)
+       if e!=nil{panic(e)}
+       f.WriteString(step.StepID+"\n")
+       f.Close()
+       if result.OK && len(a.Schema)>0 {if err:=os.WriteFile(filepath.Join(a.Workspace,"written"),[]byte("work"),0600);err!=nil{panic(err)}}
+    }
+    observed := result.Observed`)
 	overlay, err := json.Marshal(map[string]any{"Replace": files})
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +117,11 @@ func stopAt(t *testing.T, binary, stage, mark string, args ...string) {
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		if b, err := os.ReadFile(mark); err == nil && len(b) > 0 {
+			if stage == "resolving" {
+				// Another process must reject takeover while this owner holds
+				// the lock, even though its recovery intent is already durable.
+				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
+			}
 			if err := cmd.Process.Kill(); err != nil {
 				t.Fatal(err)
 			}
@@ -149,10 +177,11 @@ func TestP8AttemptCrash(t *testing.T) {
 			if stage == "fail-bind" {
 				t.Setenv("TEST_CRASH", stage)
 				var v planView
-				runProcessDiscovery(t, binary, 2, &v, args...)
+				runProcessDiscovery(t, binary, 1, &v, args...)
+				disk := readPlanState(t, "window")
 				var l dispatchbudget.LedgerState
 				if err := json.Unmarshal(readExecutorFile(t, ledger), &l); err != nil || len(l.Entries) != 1 || l.Entries[0].Consumed || l.Entries[0].FailureKind != "binding_failed" ||
-					len(v.Attempts) != 1 || v.Attempts[0].Charge != l.Entries[0].ID || v.Attempts[0].Disposition != "not_started" || !v.Attempts[0].Blocked || v.Usage.TotalSteps != 0 {
+					len(disk.Attempts) != 1 || disk.Attempts[0].Charge != "" || disk.Attempts[0].Disposition != "intent" || disk.Status != workflow.StatusRunning {
 					t.Fatal("failed launch reservation", err, l, v.Attempts)
 				}
 				assertWorktreeFixtureAbsent(t, edit)
@@ -162,7 +191,7 @@ func TestP8AttemptCrash(t *testing.T) {
 				t.Setenv("TEST_CRASH", stage)
 				var v planView
 				runProcessDiscovery(t, binary, 1, &v, args...)
-				if len(v.Attempts) != 1 || !v.Attempts[0].Blocked || v.Usage.TotalSteps != 0 {
+				if disk := readPlanState(t, "window"); len(disk.Attempts) != 0 || disk.Status != workflow.StatusRunning {
 					t.Fatal(v.Attempts)
 				}
 				checkCharges(t, ledger, 0)
@@ -203,25 +232,32 @@ func TestP8AttemptCrash(t *testing.T) {
 				}
 			}
 			var v planView
-			runProcessDiscovery(t, production, 0, &v, "runs", "recover", "--run-id", "window", "--to-pause")
-			resume := []string{"resume", "--run-id", "window", "--interrupt-id", v.Interrupt.ID, "--resume-build"}
-			if stage == "published" {
+			recoverCode := 1
+			if stage == "published" || stage == "intent" {
+				recoverCode = 0
+			}
+			runProcessDiscovery(t, production, recoverCode, &v, "runs", "recover", "--run-id", "window", "--to-pause")
+			if recoverCode == 0 {
 				if v.Interrupt.Kind != "recovered" {
 					t.Fatal(v.Interrupt)
 				}
-				runProcessDiscovery(t, production, 0, &v, resume...)
-				if v.Results["task"].Version != 1 || len(v.Attempts) != 1 || !v.Nodes["task"].Reused {
+				if stage == "published" {
+					runProcessDiscovery(t, production, 0, &v, "resume", "--run-id", "window", "--interrupt-id", v.Interrupt.ID, "--resume-build")
+					if v.Results["task"].Version != 1 || len(v.Attempts) != 1 || !v.Nodes["task"].Reused {
+						t.Fatal(v.Attempts)
+					}
+				} else if !v.Attempts[0].Blocked || v.Usage.TotalSteps != 0 {
 					t.Fatal(v.Attempts)
 				}
 			} else {
-				if v.Interrupt.Kind != "uncertain_effects" {
-					t.Fatal(v.Interrupt)
+				if v.Status != workflow.StatusFailed || v.Interrupt != nil || v.Error.Node != "task" {
+					t.Fatal(v.Status, v.Error)
 				}
-				runProcessDiscovery(t, production, 1, new(map[string]any), resume...)
+				runProcessDiscovery(t, production, 1, new(map[string]any), "resume", "--run-id", "window", "--interrupt-id", "stale", "--resume-build")
 			}
 			if stage == "bound" {
-				if s.Attempts[0].Charge == "" || !s.Attempts[0].Finished.IsZero() || v.Recovery == nil || v.Recovery.Receipt != "unknown" {
-					t.Fatal("missing bound reservation", s.Attempts, v.Recovery)
+				if s.Attempts[0].Charge == "" || !s.Attempts[0].Finished.IsZero() || len(v.Recoveries) != 1 || v.Recoveries[0].Receipt != "unknown" {
+					t.Fatal("missing bound reservation", s.Attempts, v.Recoveries)
 				}
 				assertWorktreeFixtureAbsent(t, edit)
 			}
@@ -239,81 +275,6 @@ func TestP8AttemptCrash(t *testing.T) {
 				t.Fatal("replayed intent")
 			}
 		})
-	}
-}
-
-// A20. Kill on both sides of the Git operation. Neither recovery of a
-// decision nor a stale response may spend an additional dispatch.
-func TestP8ResolutionCrash(t *testing.T) {
-	binary := crashBinary(t)
-	for _, stage := range []string{"resolving", "applied", "changed"} {
-		for _, choice := range []string{"accept", "rollback"} {
-			t.Run(stage+"/"+choice, func(t *testing.T) {
-				repo := orchestrationRepo(t)
-				ledger := filepath.Join(t.TempDir(), "ledger")
-				var a, b planView
-				runProcessDiscovery(t, binary, 10, &a, "run", "--run-id", "repair", "--task", "edit", "--executor", "fake", "--executor-config", `{"scenario":"dirty_fail_then_pass"}`, "--workspace", repo, "--workspace-mode", "worktree", "--budget-ledger", ledger, "--max-live-turns", "2")
-				args := resolveArgs(t, a, choice)
-				saved := readExecutorFile(t, ledger)
-				var l dispatchbudget.LedgerState
-				if err := json.Unmarshal(saved, &l); err != nil {
-					t.Fatal(err)
-				}
-				l.Entries[0].ID = "disp-0000000000000000"
-				replaced, err := json.Marshal(l)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err = os.WriteFile(ledger, replaced, 0600); err != nil {
-					t.Fatal(err)
-				}
-				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
-				if err = os.WriteFile(ledger, saved, 0600); err != nil {
-					t.Fatal(err)
-				}
-				barrier := stage
-				if barrier == "changed" {
-					barrier = "resolving"
-				}
-				stopAt(t, binary, barrier, filepath.Join(t.TempDir(), "hit"), args...)
-				state := readPlanState(t, a.ID)
-				if state.InFlight != "resolve 1" || state.Status != workflow.StatusRunning || len(state.Recoveries) != 1 || state.Recoveries[0].Applied {
-					t.Fatal("missed intent", state.InFlight)
-				}
-				checkCharges(t, ledger, 1)
-				recoverArgs := []string{"runs", "recover", "--run-id", a.ID, "--to-pause"}
-				if stage == "changed" {
-					file := filepath.Join(a.Trees[0].Spec.WorktreePath, "failed-edit.txt")
-					writeWorktreeFixtureFile(t, file, "later unconfirmed edit")
-					runProcessDiscovery(t, binary, 0, &b, recoverArgs...)
-					runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
-					if b.Interrupt.Kind != "uncertain_effects" || b.Recoveries[0].Applied || string(readExecutorFile(t, file)) != "later unconfirmed edit" || worktreeFixtureGit(t, a.Trees[0].Spec.WorktreePath, "rev-parse", "HEAD") != a.Base {
-						t.Fatal("overwrote newer scene")
-					}
-					checkCharges(t, ledger, 1)
-					return
-				}
-				runProcessDiscovery(t, binary, 0, &b, recoverArgs...)
-				runProcessDiscovery(t, binary, 1, new(map[string]any), recoverArgs...)
-				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
-				pin := b.Recoveries[0].Pin
-				if !b.Recoveries[0].Applied || b.Interrupt.Kind != "recovered" || worktreeFixtureGit(t, repo, "show", pin.Ref+":failed-edit.txt") != "half-finished simulated edit" || len(b.Trees[0].Refs) != 1 {
-					t.Fatal(b.Recoveries)
-				}
-				checkCharges(t, ledger, 1)
-				var end planView
-				runProcessDiscovery(t, binary, 0, &end, "resume", "--run-id", a.ID, "--interrupt-id", b.Interrupt.ID, "--resume-build")
-				if choice == "accept" {
-					if end.Results["task"].Commit != pin.CommitSHA || len(end.Attempts) != 1 {
-						t.Fatal(end.Results)
-					}
-					checkCharges(t, ledger, 1)
-				} else {
-					assertWorktreeFixtureAbsent(t, filepath.Join(a.Trees[0].Spec.WorktreePath, "failed-edit.txt"))
-					checkCharges(t, ledger, 2)
-				}
-			})
-		}
 	}
 }
 
@@ -337,4 +298,120 @@ func TestP9PublicationSyncFailure(t *testing.T) {
 		t.Fatal(v.Attempts)
 	}
 	checkCharges(t, ledger, 1)
+}
+
+// A26/A27. A real verifier and review follow the single Builder. Count the
+// worker's effect in a separate file that neither Git nor the ledger owns.
+func TestP9PublicationWindows(t *testing.T) {
+	binary := crashBinary(t)
+	for _, stage := range []string{"before-intent", "allocated", "intent", "prepared", "pinned", "moved", "body", "published", "missing-body", "missing-pin", "changed", "resolving", "applied", "ledger"} {
+		t.Run(stage, func(t *testing.T) {
+			repo := orchestrationRepo(t)
+			dir := t.TempDir()
+			ledger := filepath.Join(dir, "charges")
+			effects := filepath.Join(dir, "effects")
+			t.Setenv("TEST_EFFECT_FILE", effects)
+			spec := writeResponseFile(t, `[{"id":"check","kind":"custom","argv":["cmp","expected.txt","expected.txt"]}]`)
+			plan := writeResponseFile(t, `{"version":3,"verification":{"checks":[{"id":"check","targets":["api"]}]},"tasks":[{"id":"api","role":"builder","executor":"fake","task":"write a file"},{"id":"verify","role":"verifier","checks":["check"],"depends_on":["api"]},{"id":"review","role":"reviewer","executor":"external","depends_on":["api","verify"],"task":"review"}]}`)
+			point := stage
+			switch stage {
+			case "missing-body", "missing-pin":
+				point = "published"
+			case "changed", "resolving", "applied", "ledger":
+				point = "moved"
+			}
+			stopAt(t, binary, point, filepath.Join(dir, "hit"), "run", "--run-id", "win", "--plan", plan, "--verify-spec", spec, "--workspace", repo, "--budget-ledger", ledger, "--max-live-turns", "2")
+			s := readPlanState(t, "win")
+			if len(s.Checks) != 0 || s.Delivery != nil {
+				t.Fatal("premature handoff")
+			}
+			recoverArgs := []string{"runs", "recover", "--run-id", "win", "--to-pause"}
+			before := point == "before-intent" || point == "allocated" || point == "intent"
+			if before {
+				checkCharges(t, ledger, 0)
+				assertWorktreeFixtureAbsent(t, effects)
+			} else {
+				checkCharges(t, ledger, 1)
+				if point != "published" && (len(s.Versions["api"]) != 0 || s.Attempts[0].Prepared == nil) {
+					t.Fatal("orphan published", s.Attempts)
+				}
+			}
+			var v planView
+			switch stage {
+			case "before-intent", "intent", "allocated", "published":
+				runProcessDiscovery(t, binary, 0, &v, recoverArgs...)
+				if v.Interrupt.Kind != "recovered" {
+					t.Fatal(v.Interrupt)
+				}
+				args := []string{"resume", "--run-id", "win", "--interrupt-id", v.Interrupt.ID, "--resume-build"}
+				runProcessDiscovery(t, binary, 10, &v, args...)
+				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
+				a := v.Attempts[len(v.Attempts)-1]
+				if v.Interrupt.Kind != "review_required" || len(v.Checks) != 1 || len(v.Versions["api"]) != 1 || a.Version != 1 || v.Results["api"].Version != 1 || a.Disposition != "published" || v.Usage.TotalSteps != 1 {
+					t.Fatal(v.Attempts, v.Checks)
+				}
+				if point == "published" && (len(v.Attempts) != 1 || !v.Nodes["api"].Reused || a.Publication != s.Attempts[0].Publication) {
+					t.Fatal("published result changed")
+				}
+				if (point == "allocated" || point == "intent") && (len(v.Attempts) != 2 || !v.Attempts[0].Blocked || a.Step == v.Attempts[0].Step) {
+					t.Fatal("reused allocation")
+				}
+			default:
+				tree := s.Trees[0]
+				file := filepath.Join(tree.Spec.WorktreePath, "written")
+				switch stage {
+				case "missing-body":
+					if err := os.Remove(filepath.Join(os.Getenv("CSM_STATE_DIR"), "win", "results", s.Results["api"].Body.SHA)); err != nil {
+						t.Fatal(err)
+					}
+				case "missing-pin":
+					worktreeFixtureGit(t, repo, "update-ref", "-d", tree.Refs[0].Ref)
+				case "changed", "resolving", "applied", "ledger":
+					second := stage
+					if stage == "changed" || stage == "ledger" {
+						second = "resolving"
+					}
+					stopAt(t, binary, second, filepath.Join(dir, "second"), recoverArgs...)
+					if stage == "changed" {
+						writeWorktreeFixtureFile(t, file, "later")
+					}
+					if stage == "ledger" {
+						data := string(readExecutorFile(t, ledger))
+						if err := os.WriteFile(ledger, []byte(strings.ReplaceAll(data, s.Attempts[0].Charge, "disp-0000000000000000")), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				runProcessDiscovery(t, binary, 1, &v, recoverArgs...)
+				if v.Status != "failed" || v.Error == nil || v.Error.Node != "api" || v.Delivery != nil || len(v.Checks) != 0 || len(v.Attempts) != 1 || v.Nodes["api"].State != "failed" {
+					t.Fatal(v.Status, v.Error, v.Recoveries)
+				}
+				if point == "published" {
+					if v.Error.Code != "publication_integrity" || len(v.Versions["api"]) != 1 {
+						t.Fatal(v.Error)
+					}
+				} else if stage == "changed" || stage == "ledger" {
+					if v.Recoveries[0].Applied || worktreeFixtureGit(t, tree.Spec.WorktreePath, "rev-parse", "HEAD") != s.Attempts[0].Prepared.Pin.CommitSHA {
+						t.Fatal("overwrote newer scene")
+					}
+					if stage == "changed" && string(readExecutorFile(t, file)) != "later" {
+						t.Fatal("lost later edit")
+					}
+				} else {
+					if len(v.Recoveries) != 1 || !v.Recoveries[0].Applied || v.Recoveries[0].Pin == nil || worktreeFixtureGit(t, repo, "show", v.Recoveries[0].Pin.Ref+":written") != "work" || len(v.Versions["api"]) != 0 || worktreeFixtureGit(t, tree.Spec.WorktreePath, "rev-parse", "HEAD") != s.Attempts[0].Base {
+						t.Fatal(v.Recoveries, v.Error)
+					}
+					assertWorktreeFixtureAbsent(t, file)
+				}
+				runProcessDiscovery(t, binary, 1, new(map[string]any), recoverArgs...)
+			}
+			checkCharges(t, ledger, 1)
+			if lines := strings.Fields(string(readExecutorFile(t, effects))); len(lines) != 1 || lines[0] != v.Attempts[len(v.Attempts)-1].Step {
+				t.Fatal("duplicate worker effects", lines)
+			}
+			if worktreeFixtureGit(t, repo, "rev-parse", "HEAD") != s.Base {
+				t.Fatal("original repo changed")
+			}
+		})
+	}
 }

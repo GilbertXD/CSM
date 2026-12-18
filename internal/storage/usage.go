@@ -236,3 +236,24 @@ func (s *Store) InspectAttempt(req workflow.RunRequest, seq int, step string, ac
 	}
 	return tag, digest(append(raw, data...)), nil
 }
+
+// CheckAllocation covers a process death on either side of ReserveTaskStep.
+// An existing directory must agree with the reserved step and have no receipt.
+func (s *Store) CheckAllocation(req workflow.RunRequest, seq int, step string, action workflow.SessionAction) error {
+	dir, err := s.existingRunPath(req.RunID)
+	if err != nil {
+		return err
+	}
+	paths := StepPaths(dir, req.ExecutorSelection, seq, "")
+	if step != paths.StepID {
+		return errors.New("allocation step mismatch")
+	}
+	if _, err = os.Lstat(paths.StepArtifactDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	tag, _, err := s.InspectAttempt(req, seq, step, action)
+	if err != nil || tag != "unknown" {
+		return errors.New("inconsistent unfinished step allocation")
+	}
+	return nil
+}

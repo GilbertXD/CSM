@@ -642,7 +642,7 @@ func TestCandidateRetentionCrashRecoveryAndDeliveryProtection(t *testing.T) {
 		}
 	})
 
-	// 2. Crash AFTER creating candidate commit BEFORE saving state -> blocks with uncertain_effects.
+	// 2. Crash AFTER creating candidate commit BEFORE saving state -> blocks with recovery_blocked.
 	t.Run("crash_after_commit_before_save", func(t *testing.T) {
 		ff := newForumFixture(t, true, nil, 0)
 		r1 := ff.startForum(10, "crash-post-commit")
@@ -658,17 +658,17 @@ func TestCandidateRetentionCrashRecoveryAndDeliveryProtection(t *testing.T) {
 			s.Trees[candIdx].Active = nil
 			s.InFlight = "retain backend 1"
 		})
-		rec := ff.call(0, "runs", "recover", "--run-id", r1.ID, "--to-pause")
-		if rec.Interrupt == nil || rec.Interrupt.Kind != "uncertain_effects" {
-			t.Fatalf("expected uncertain_effects on unsaved commit, got %+v", rec.Interrupt)
+		rec := ff.call(1, "runs", "recover", "--run-id", r1.ID, "--to-pause")
+		if rec.Interrupt == nil || rec.Interrupt.Kind != "recovery_blocked" {
+			t.Fatalf("expected recovery_blocked on unsaved commit, got %+v", rec.Interrupt)
 		}
 		ff.call(1, "resume", "--run-id", r1.ID, "--interrupt-id", rec.Interrupt.ID, "--resume-build")
 		if len(ff.probe.calls) != 4 {
-			t.Fatalf("must not dispatch after uncertain_effects: calls=%d", len(ff.probe.calls))
+			t.Fatalf("must not dispatch after recovery_blocked: calls=%d", len(ff.probe.calls))
 		}
 	})
 
-	// 3. Crash DURING verification -> blocks with uncertain_effects.
+	// 3. Crash DURING verification -> blocks with recovery_blocked.
 	t.Run("crash_during_verify", func(t *testing.T) {
 		ff := newForumFixture(t, true, nil, 0)
 		r1 := ff.startForum(10, "crash-verify")
@@ -679,9 +679,9 @@ func TestCandidateRetentionCrashRecoveryAndDeliveryProtection(t *testing.T) {
 			s.Interrupt = nil
 			s.InFlight = "verify verify forum-flow"
 		})
-		rec := ff.call(0, "runs", "recover", "--run-id", r1.ID, "--to-pause")
-		if rec.Interrupt == nil || rec.Interrupt.Kind != "uncertain_effects" {
-			t.Fatalf("expected uncertain_effects during verify, got %+v", rec.Interrupt)
+		rec := ff.call(1, "runs", "recover", "--run-id", r1.ID, "--to-pause")
+		if rec.Interrupt == nil || rec.Interrupt.Kind != "recovery_blocked" {
+			t.Fatalf("expected recovery_blocked during verify, got %+v", rec.Interrupt)
 		}
 		ff.call(1, "resume", "--run-id", r1.ID, "--interrupt-id", rec.Interrupt.ID, "--resume-build")
 	})

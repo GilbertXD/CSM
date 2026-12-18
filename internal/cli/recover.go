@@ -6,7 +6,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
-func (app application) clearTaskAuth(store *storage.Store, run workflow.RunRequest) error {
+func (app application) clearTaskAuth(store *storage.Store, run workflow.RunRequest, envID string) error {
 	record, ok := app.pluginRecords[run.ExecutorSelection.Builder]
 	if !ok || record.ManifestSHA256 != run.BuilderPlugin.ManifestSHA256 {
 		return nil
@@ -19,5 +19,5 @@ func (app application) clearTaskAuth(store *storage.Store, run workflow.RunReque
 	if err != nil {
 		return err
 	}
-	return pluginhost.ClearAbandonedAuth(dir, scope, pluginhost.SessionAuthFiles(record.Manifest))
+	return pluginhost.ClearAbandonedAuth(dir, scope, envID, pluginhost.SessionAuthFiles(record.Manifest))
 }

@@ -30,6 +30,8 @@ type PlanPause struct {
 	Commit string `json:"commit,omitempty"`
 }
 type TaskAttempt struct {
+	EnvID       string                        `json:"session_env_id,omitempty"`
+	Fault       workflow.FaultCategory        `json:"fault_category,omitempty"`
 	Version     int                           `json:"result_version,omitempty"`
 	Publication string                        `json:"publication_sha256,omitempty"`
 	Prepared    *workspace.PreparedCheckpoint `json:"prepared_checkpoint,omitempty"`
@@ -98,9 +100,7 @@ type TaskResult struct {
 	Candidates          []string                         `json:"candidates,omitempty"`
 }
 type TaskRequest struct {
-	Recovery int                    `json:"recovery_attempt,omitempty"`
-	Scene    string                 `json:"workspace_digest,omitempty"`
-	Resume   bool                   `json:"continue_session,omitempty"`
+	RetryOf  int                    `json:"retry_of,omitempty"`
 	Mode     workflow.ExecutionMode `json:"mode"`
 	Feedback string                 `json:"feedback"`
 	Retry    string                 `json:"retry,omitempty"`
@@ -128,7 +128,6 @@ type TaskStatus struct {
 	RetentionID int       `json:"retention_id,omitempty"`
 }
 type PlanView struct {
-	Recovery     *RecoveryEvidence   `json:"recovery,omitempty"` // live CLI projection only
 	Recoveries   []RecoveryRecord    `json:"recoveries,omitempty"`
 	CrashAborted bool                `json:"crash_aborted,omitempty"`
 	Error        *workflow.ErrorInfo `json:"error,omitempty"`
@@ -191,6 +190,7 @@ type TaskBinding struct {
 	CLI             string                 `json:"cli_version"`
 }
 type PlanState struct {
+	Waiting     []PlanPause            `json:"waiting_interrupts,omitempty"`
 	Archives    []Archive              `json:"archives,omitempty"`
 	Budget      *dispatchbudget.Config `json:"budget,omitempty"`
 	BudgetFloor int                    `json:"budget_floor,omitempty"`
@@ -220,6 +220,7 @@ type Run struct {
 	Record       PlanState
 	mu           sync.Mutex
 	saveErr      error
+	settling     bool
 	Prepare      func(context.Context, workflow.RunRequest, string, int, string) (*roleadapter.BuilderExecutorAdapter, error)
 	CanContinue  func(context.Context, workflow.RunRequest) bool
 }
@@ -303,7 +304,7 @@ func (r *Run) save() error {
 		s.Versions = map[string][]TaskResult{}
 	}
 	for id, res := range s.Results {
-		if res.Version != 0 || res.Key == "" || res.PendingRevalidation {
+		if res.Version != 0 || res.Key == "" || res.PendingRevalidation || s.Status == workflow.StatusFailed {
 			continue
 		}
 		res = s.publish(id, res)
@@ -319,8 +320,36 @@ func (r *Run) save() error {
 }
 
 func (r *Run) Pause(kind, task, reason, commit string) {
-	r.Record.Status = workflow.StatusInterrupted
-	r.Record.Interrupt = &PlanPause{NewID(), kind, task, reason, commit}
+	s := &r.Record
+	pause := PlanPause{NewID(), kind, task, reason, commit}
+	if s.Status == workflow.StatusMaxStepsExceeded {
+		return
+	}
+	if current := s.Interrupt; current != nil && current.Task != task && task != "" && current.Task != "" && (current.Kind == "plan_challenge" || current.Kind == "challenge_evidence_required" || current.Kind == "paused_limit" || current.Kind == "session_required") {
+		s.Waiting = append(s.Waiting, pause)
+		return
+	}
+	s.showPause(pause)
+}
+
+func (s *PlanState) showPause(p PlanPause) {
+	s.Status = workflow.StatusInterrupted
+	if p.Kind == "paused_limit" {
+		s.Status = workflow.StatusPausedLimit
+	}
+	s.Interrupt = &p
+}
+
+// Consume exactly the displayed interrupt. Queued conditions are durable
+// but never authorize dispatch until each has its own matching response.
+func (s *PlanState) NextPause() bool {
+	s.Interrupt = nil
+	if len(s.Waiting) == 0 {
+		return false
+	}
+	s.showPause(s.Waiting[0])
+	s.Waiting = s.Waiting[1:]
+	return true
 }
 
 func (r *Run) BranchID(task string, generation int) string {
@@ -419,7 +448,7 @@ func (s *PlanState) publish(id string, res TaskResult) TaskResult {
 func (s *PlanState) round(id, mode string) (int, string) {
 	for i := len(s.Attempts) - 1; i >= 0; i-- {
 		a := s.Attempts[i]
-		if a.Task != id || a.Revision != s.Revision {
+		if a.Task != id || a.Revision != s.Revision || a.Blocked {
 			continue
 		}
 		if mode == "retry" || mode == "build" {

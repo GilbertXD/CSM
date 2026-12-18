@@ -150,9 +150,6 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 		}
 	}
 	if t.Plain() {
-		if request.Recovery > 0 && (request.Recovery > len(s.Attempts) || s.Attempts[request.Recovery-1].Binding != key) {
-			return false, errors.New("changed recovery inputs")
-		}
 		if request.Mode == "" {
 			request.Mode = workflow.ExecutionModeBuild
 		}
@@ -252,13 +249,13 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 		}
 	}
 	idx := old.Source
-	if request.Recovery > 0 {
-		if request.Recovery > len(s.Attempts) {
+	if request.RetryOf > 0 {
+		if request.RetryOf > len(s.Attempts) {
 			return false, errors.New("invalid recovery source")
 		}
-		a := &s.Attempts[request.Recovery-1]
+		a := &s.Attempts[request.RetryOf-1]
 		idx = s.treeFor(a)
-		if idx < 0 || s.Trees[idx].Base != base || a.Binding != key || a.Task != t.ID {
+		if idx < 0 || s.Trees[idx].Base != base || s.Trees[idx].Head != a.Base || a.Binding != key || a.Task != t.ID || a.Disposition != "retry" || !a.ReplaySafe || a.Revision != s.Revision {
 			return false, errors.New("changed recovery inputs")
 		}
 	} else if resume, ok := s.Continued[t.ID]; ok && !exists {
@@ -340,11 +337,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	var inVersions map[string]string
 	var err error
 	if idx >= 0 {
-		if request.Scene != "" {
-			before, err = workspace.CaptureContinuedState(ctx, tree.Spec, tree.Head)
-		} else {
-			before, err = workspace.CaptureGitState(ctx, tree.Spec, tree.Head)
-		}
+		before, err = workspace.CaptureGitState(ctx, tree.Spec, tree.Head)
 		if err != nil {
 			return false, err
 		}
@@ -356,15 +349,12 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			return false, err
 		}
 	}
-	if len(s.Attempts) >= s.Plan.Budgets.Run.MaxAttempts {
+	if s.slotsUsed() >= s.Plan.Budgets.Run.MaxAttempts {
 		r.exhausted("run max_attempts reached before " + t.ID)
 		return false, nil
 	}
 	used, limit := s.Used[t.ID], s.Plan.Budgets.PerTask
 	mode := string(request.Mode)
-	if request.Recovery > 0 {
-		mode = "recovery"
-	}
 	if request.Retry != "" {
 		mode = "retry"
 	} else {
@@ -384,7 +374,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	session := s.Sessions[t.ID]
 	continuation := mode == "verify_repair" && s.Bindings[t.ID].Resume && session.SessionID != "" && s.Consecutive[t.ID] <= s.Plan.Repair.ResumeRounds
 	_, cross := s.Continued[t.ID]
-	cross = cross || request.Resume
+
 	continuation = continuation || cross
 	dir, err := r.Tasks.RunDir(req.RunID)
 	if err != nil {
@@ -468,13 +458,8 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		if node != nil && s.Nodes[t.ID] != node {
 			return workflow.StepAllocation{}, errors.New("retired before launch")
 		}
-		if s.Status != workflow.StatusRunning || len(s.Attempts) >= s.Plan.Budgets.Run.MaxAttempts {
+		if r.settling || s.Interrupt != nil || len(s.Waiting) > 0 || s.Status != workflow.StatusRunning || s.slotsUsed() >= s.Plan.Budgets.Run.MaxAttempts {
 			return workflow.StepAllocation{}, errNoSlot
-		}
-		if request.Recovery > 0 {
-			if err := r.checkRecoveryInput(ctx, t.ID, request); err != nil {
-				return workflow.StepAllocation{}, err
-			}
 		}
 		seq = len(s.Attempts) + 1
 		allocation := storage.StepPaths(dir, req.ExecutorSelection, seq, env)
@@ -499,6 +484,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			return allocation, err
 		}
 		s.Used[t.ID] = used
+		a.EnvID = allocation.SessionEnvID
 		a.Disposition = "intent"
 		if repairingCandidateID > 0 {
 			if rec := r.findRetention(repairingCandidateID); rec != nil {
@@ -560,9 +546,6 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	var body executor.AgentOutput
 	var prompt strings.Builder
 	prompt.WriteString(t.Task)
-	if request.Recovery > 0 {
-		prompt.WriteString("\n" + request.Feedback)
-	}
 	imported, _, err := r.Imported(ctx, t)
 	if err != nil {
 		return false, err
@@ -607,7 +590,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		return false, r.saveErr
 	}
 	if seq == 0 {
-		if errors.Is(buildErr, errNoSlot) && s.Status != workflow.StatusRunning {
+		if errors.Is(buildErr, errNoSlot) && (r.settling || s.Status != workflow.StatusRunning) {
 			return false, nil
 		}
 		if errors.Is(buildErr, errNoSlot) {
@@ -622,6 +605,14 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	// are saved together. Any early return, including a Git failure, is
 	// non-replayable. A process death before the save leaves an open intent.
 	a.Finished, a.Disposition = time.Now().UTC(), "halt"
+	defer func() {
+		if a.Disposition == "halt" {
+			r.settling = true
+		}
+	}()
+	if buildErr != nil {
+		a.Error = execruntime.ErrorCode(buildErr, "execution_error")
+	}
 	var fault *execruntime.Failure
 	if errors.As(buildErr, &fault) && fault.FailureDiagnostics() != nil {
 		if usage := fault.FailureDiagnostics().Usage; usage.Known || usage.Detail != nil {
@@ -635,7 +626,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		a.Error = "superseded"
 		confirmed := buildErr == nil && output.Observed != nil || fault != nil && fault.ReplaySafe()
 		if !confirmed || idx < 0 || before.VerifyUnchanged(ctx, tree.Spec, tree.Head) != nil || workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true) != nil {
-			r.Pause("uncertain_effects", t.ID, "superseded attempt has unconfirmed effects", tree.Head)
+			r.settling = true
 		} else {
 			a.Disposition = "superseded"
 		}
@@ -663,56 +654,25 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error()}
 			return false, nil
 		}
-		if idx >= 0 {
-			if err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
-				r.Pause("uncertain_effects", t.ID, "failed attempt changed workspace, inspect before proceeding", tree.Head)
-				return false, nil
-			}
+		if launchCtx.Err() != nil {
+			a.Disposition = "canceled"
+			return false, launchCtx.Err()
 		}
 		if fault != nil {
-			category := fault.FaultCategory()
-			switch category {
-			case workflow.FaultPausedLimit:
+			a.Fault = fault.FaultCategory()
+			a.ReplaySafe = fault.ReplaySafe()
+			if a.Fault == workflow.FaultPausedLimit && (idx < 0 || workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true) == nil) {
 				a.Disposition = "paused"
+				request.RetryOf = 0
 				request.Retry = "Provider limit cleared by host. Check prior work before proceeding."
 				s.Pending[t.ID] = request
 				r.Pause("paused_limit", t.ID, "provider limit; resume when available", tree.Head)
-				s.Status = workflow.StatusPausedLimit
 				return false, r.Save()
-			case workflow.FaultEnvTransient, workflow.FaultProtocol:
-				if idx < 0 && category == workflow.FaultEnvTransient {
-					// Direct and scratch failures retain their failed Run and
-					// can be inspected with runs recover --to-pause.
-					return false, buildErr
-				}
-				if !fault.ReplaySafe() {
-					r.Pause("uncertain_effects", t.ID, "execution has no reliable result; check external effects before continuing", tree.Head)
-					return false, nil
-				}
-				if idx < 0 {
-					return false, buildErr
-				}
-				a.ReplaySafe = true
-				if category == workflow.FaultProtocol {
-					used.Protocol++
-				} else {
-					used.Env++
-				}
-			default:
-				return false, buildErr
 			}
-			if used.Env > limit.Env || used.Protocol > limit.Protocol {
-				a.Disposition = "exhausted"
-				r.exhausted(t.ID + " exhausted retries: " + a.Error)
-				return false, nil
-			}
-			s.Used[t.ID] = used
-			a.Disposition = "retry"
-			request.Retry = "Previous attempt failed: " + a.Error + ". Inspect the checkpoint first. Do not replay completed operations."
-			s.Pending[t.ID] = request
-			return true, r.Save()
 		}
-		return false, buildErr
+		// Wait for every issued receipt before inspecting or restoring files.
+		r.settling = true
+		return false, r.Save()
 	}
 	if output.Observed == nil {
 		return false, errors.New("missing execution receipt")
@@ -781,7 +741,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		body.Text = output.Summary
 	}
-	res := TaskResult{Source: idx, Key: key, Commit: tree.Head, Artifacts: a.Outputs, Recovery: request.Recovery}
+	res := TaskResult{Source: idx, Key: key, Commit: tree.Head, Artifacts: a.Outputs}
 	if body.Text != "" || len(body.Structured) > 0 {
 		ref, err := r.Store.SaveResult(s.ID, s.Revision, t.ID, len(s.Versions[t.ID])+1, body)
 		if err != nil {
@@ -821,6 +781,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	a.Publication = a.publicationDigest(s.ID, res)
 	a.Disposition = "published"
 	s.Results[t.ID] = res
+	s.Invalidated = slices.DeleteFunc(s.Invalidated, func(id string) bool { return id == t.ID })
 	delete(s.Pending, t.ID)
 	return false, r.Save()
 }
