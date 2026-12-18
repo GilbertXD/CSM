@@ -75,3 +75,5 @@ python3 "$driver" publish "$name" "$cli" --work "$work"
 `published` includes a destination readiness and binding check. Create requested instances only now. An interrupted invocation can reuse a completed binding. Keep failed attempts private for diagnosis. Never force an upgrade, replay an uncertain billable attempt, or use an unverified override for onboarding.
 
 Report the outcome, target and version, authentication source type, active capabilities, accepted risks, verification scope and cost, source and evidence paths, and any precise blocker. Distinguish a local fixture from a real provider. Avoid repeating the research log.
+
+For a graph interrupted during use of an executor, keep the original plugin available and inspect `csm runs recover --run-id "$id"`. The task host must reconcile `uncertain_effects` using the recorded attempt and scene. Never rerun onboarding, consume another verification turn or infer graph completion from a native session to resolve an interrupted task.

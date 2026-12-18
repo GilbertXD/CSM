@@ -28,7 +28,7 @@ csm status --run-id survey --graph 1 --result compare --result-version 1
 csm resume --run-id survey --graph 2 --interrupt-id "$second_pause" --decision finish
 ```
 
-`kind: "git"` 为 Builder 指定已确认的提交基线。跨图默认新会话。仅在明确要求时在引用中加 `session: "require"` 或允许回退的 `"prefer"`。续接要求紧邻前图、相容的执行器与策略、独占私有环境。会话不能代替输入。失效结果仍可按版本查阅。等待同图响应时可用 `--graph N --decision stop` 明确停止，收到新中断后才能换图。运行中使用 `csm cancel --run-id survey --graph 1 --target a --attempt 1` 请求取消指定尝试。
+`kind: "git"` 为 Builder 指定已确认的提交基线。受保护的历史提交可由多个节点同时读取。只有一个节点可以显式续接其执行环境。后图的 `--rollback-to base` 回到导入的提交，前图检查点继续供审计。切图前检查 Run 内所有未清理的工作树，包括前图创建的树。如发现额外修改，使用 `runs recover` 查看 `blocking_details`，核对并另行保存变更，经授权恢复要求的干净状态后可重提原中断。跨图默认新会话。仅在明确要求时在引用中加 `session: "require"` 或允许回退的 `"prefer"`。续接要求紧邻前图、相容的执行器与策略、独占私有环境。会话不能代替输入。失效结果仍可按版本查阅。等待同图响应时可用 `--graph N --decision stop` 明确停止，收到新中断后才能换图。运行中使用 `csm cancel --run-id survey --graph 1 --target a --attempt 1` 请求取消指定尝试。
 
 用 `--plan external --task "需求"` 代替旧 Planner 参数，以 `resume --plan-file` 提交完整图。单节点冻结配置使用 `--start-paused` 和 `resume --resume-build`。Schema 12–16 可经 list、inspect 和 status 查询，写入使用原二进制与原状态根。新版本不迁移旧暂停。
 
@@ -107,7 +107,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 | `merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
 | 计划质疑 | 在评审暂停时指定 `--target api --challenge-file challenge.json`。文件包含 `task_id`、`plan_revision`、`claim`、`evidence` 字符串数组、`proposal` 和 `impact` 任务数组。接受使用 replan，驳回使用 `--decision reject --summary ...`。缺证或重复质疑先补充证据 |
 | `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商 |
-| 进程异常退出 | 使用 `runs recover --run-id ...` 检查。无活动锁时可用 `--to-pause`。仅 `recovered` 允许以 `--resume-build` 继续。出现 `uncertain_effects` 时检查现场并中止，不允许自动重放 |
+| 进程异常退出 | 使用 `runs recover --run-id ...` 检查。无活动锁时可用 `--to-pause`。仅 `recovered` 允许以 `--resume-build` 继续。出现 `uncertain_effects` 时由宿主核对证据，选择[接受、继续、回滚或终止](runtime.md#异常现场处置)，禁止自动重放 |
 | 终止 | 暂停期间用独立的 `resume --abort`。运行中断且无法继续时使用 `runs recover --abort`。核对现场后再执行 `runs cleanup` |
 
 任务的 `depends_on` 要求所有上游成功。检查的 `depends_on` 用来传播影响范围，并确定同一阶段内的顺序。检查命令必须能独立运行。以样本的第二轮验证为例，如果只有 `server/` 变化且上一轮全部通过，先跑 `api-tests` 和 `integration-tests`。两者通过后，在同一提交补跑 `client-tests`，原因为 `complete_coverage`。若优先检查失败，暂缓的检查记作 `omitted_by_scope`，此时 `passed` 为 null。全局路径变化、无法归类的改动等情况会触发全量检查，见[验证优先级与交付检查](../internal/orchestration/plan_verify.go)。

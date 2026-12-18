@@ -39,6 +39,7 @@ Review the selected model, permissions, warnings and budgets before removing `--
 - Use `--builder-instance` in place of `--builder-executor` to select a saved preset. Configure defaults with `csm config init` and inspect their sources with `csm config show`.
 - For a task graph, preview with `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`. See the [Plan v2 example](skills/csm/SKILL.md#engineering-graphs) for task bindings, trusted checks and budgets.
 - On exit 10, inspect `csm status --run-id "$id"`. Respond with the current interrupt ID. See [review and recovery](docs/orchestration.md#返工与恢复).
+- For `uncertain_effects`, inspect `csm runs recover --run-id "$id"`. Reconcile external effects before authorizing a scene-bound decision. See the [offline recovery example](docs/runtime.md#异常现场处置).
 - Keep the same state root across commands (`--state-dir`, `CSM_STATE_DIR` or the default `~/.csm/runs`). Use `csm runs list` to find runs, `csm runs verification --run-id "$id"` for reports and `csm status --run-id "$id" --rates rates.json` for cost estimates. Check usage coverage before quoting totals.
 - Limit dispatches with `--max-live-turns`, `--executor-max-turns` and a shared `--budget-ledger`. A dispatch may include multiple provider requests. See [budget and cost accounting](skills/csm/SKILL.md#task-skills-and-managed-resources).
 

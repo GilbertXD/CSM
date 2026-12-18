@@ -223,3 +223,21 @@ test("static graphs isolate repeated IDs, private bodies and blocked dispatches"
   assert.equal(current.plan.attempts[0].tokens,null);
   assert.ok(!JSON.stringify(current).includes("secret"));
 });
+
+test("recovery shows only structured decisions, inherited tree and unknown attempts",()=>{
+  const secret="PRIVATE_HOST_CONTEXT";
+  const {plan}=detail({run_id:"incident",graph_version:"csm-static-v1",status:"interrupted",revision:2,
+    plan:{tasks:[{id:"api",role:"builder"}]},interrupt:{task_id:"api",kind:"uncertain_effects",interrupt_id:secret},
+    attempts:[{plan_revision:2,task_id:"api",attempt_id:4,step_id:"step-004-fake",feedback:secret,reservation_id:secret}],
+    worktrees:[{graph_id:1,task_id:"prior",bound_graph:2,bound_task:"api",spec:{Branch:"csm/tree",WorktreePath:secret}}],
+    recovery:{scene_sha256:secret,changed_paths:[secret]},
+    recoveries:[{graph_id:2,task_id:"api",attempt_id:3,decision:"rollback",applied:true,summary:secret,
+      scene_sha256:secret,preserved:{CommitSHA:"a".repeat(40),Ref:secret}},
+      {graph_id:1,task_id:"api",decision:"abort",attempt_id:1},
+      {graph_id:2,task_id:"api",decision:secret,attempt_id:4}]});
+  assert.equal(plan.recoveryWait,true);
+  assert.equal(plan.attempts[0].uncertain,true);
+  assert.equal(plan.tasks[0].branch,"csm/tree");
+  assert.deepEqual(plan.tasks[0].resolutions,[{task:"api",seq:3,decision:"rollback",applied:true,preserved:"a".repeat(40)}]);
+  assert.ok(!JSON.stringify(plan).includes(secret));
+});

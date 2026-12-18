@@ -24,6 +24,23 @@ Use `--delivery engineering` with a committed repository at the start if final d
 
 Declare previous outputs inside the receiving task with `"imports":[{"graph_id":1,"node_id":"a","version":1,"kind":"result"}]`. Use kind `git` for a confirmed Git base. Start a fresh session by default. Only request `"session":"require"` when explicitly directed and compatible, or use `"session":"prefer"` when a new session is an acceptable fallback. A session cannot establish artifact identity.
 
+## Resolve an interrupted execution
+
+1. Run `csm runs recover --run-id "$id"` to inspect locks, current worktrees and the recovery record. Wait for the owner and outstanding processes to stop. For an abandoned Run or an unresolved failure with `can_recover_to_pause`, use `csm runs recover --run-id "$id" --to-pause`, then inspect again. A query returning zero only confirms that the query succeeded.
+2. At `uncertain_effects`, stop automatic execution. Check the actual files, protected commit, last result version, receipt, changed paths, downstream tasks and remaining limits. Verify database, API, messages, billing and other external effects independently. If facts or authority are insufficient, preserve the scene and ask the user. Never retry just to test whether a write took effect.
+3. Use the current `recovery` object from `runs recover`. Bind the variables below to its `graph_id`, `task_id`, `attempt_id`, `interrupt_id` and `scene_sha256`. Choose exactly one of its `actions`. Supply your own assessment in `--summary`. A changed scene, old interrupt or another pending attempt requires a fresh inspection and a fresh decision.
+
+```sh
+csm resume --run-id "$id" --graph "$graph" --target "$node" --attempt "$attempt" --interrupt-id "$pause" --scene "$scene" --decision continue --summary "$assessment" --feedback "$remaining_work"
+```
+
+- Continue preserves edits and starts another budgeted attempt. Explain the remaining work and external effects to avoid. Use a new session by default. Add `--continue-session` only for an explicitly authorized, compatible session when `session_available` is true.
+- For the other three decisions, replace `continue` and omit `--feedback`. Use `accept` only for useful, in-scope Git edits. It preserves provenance and runs the remaining graph, including required verification and independent review. It may trigger downstream dispatches.
+- Use `rollback` only with authority to restore a managed checkpoint. Verify the preserved snapshot and external effects, then inspect the new pause. A rollback alone never undoes API calls or database writes. Direct and scratch workspaces do not offer Git acceptance or rollback.
+- Use `abort` to preserve evidence and terminate. An uncertain system operation without a recoverable attempt may require `csm resume --run-id "$id" --interrupt-id "$pause" --abort`. Do not clean evidence without authorization.
+
+At `recovered`, reconcile remaining work before `--resume-build`. If a decision itself was interrupted, use the same inspection and pause flow. Never resubmit the consumed interrupt. If a graph switch reports a dirty inherited checkout, preserve the changes, inspect `blocking_details` and restore the expected state only with authority. A rejected switch leaves its interrupt usable.
+
 ## Engineering graphs
 
 Use `csm run --task "$task" --builder-instance dev --workspace "$PWD" --verify-cmd "go test ./..."` for a single Builder with trusted checks and external review. A plan can name multiple Builders. For pinned selections add `--start-paused` to the single task and use `csm resume --run-id "$id" --interrupt-id "$pause" --resume-build` when ready.
@@ -59,7 +76,7 @@ The same check ID must appear in the trusted command file, `verification.checks`
 }
 ```
 
-At exit 10 read the current interrupt with `csm status --run-id "$id"`. Inspect `csm runs diff --run-id "$id"` and `csm runs verification --run-id "$id"` before reviewing. Use `csm resume --run-id "$id" --interrupt-id "$pause" --decision revise --target api --summary "API contract mismatch" --feedback "Restore the required field"` for a targeted revision. Use a fresh interrupt ID for approval. Check full coverage, the final commit and verified commit, report hashes, per-task attempts and executor usage completeness. Stop on uncertain effects. Keep the same state and plugin roots throughout.
+At exit 10 read the current interrupt with `csm status --run-id "$id"`. Inspect `csm runs diff --run-id "$id"` and `csm runs verification --run-id "$id"` before reviewing. Use `csm resume --run-id "$id" --interrupt-id "$pause" --decision revise --target api --summary "API contract mismatch" --feedback "Restore the required field"` for a targeted revision. Use a fresh interrupt ID for approval. Check full coverage, the final commit and verified commit, report hashes, per-task attempts and executor usage completeness. Use the recovery procedure above for uncertain effects. Keep the same state and plugin roots throughout.
 
 ### Task skills and managed resources
 
@@ -116,7 +133,7 @@ csm runs verification --run-id "$id"
 csm resume --run-id "$id" --interrupt-id "$pause" --decision revise --target api --summary "Incorrect output" --feedback "Fix the missing field"
 ```
 
-Read the new interrupt and reports. Approve only the reviewed commit with `csm resume --run-id "$id" --interrupt-id "$pause" --decision approve --summary "Checks and scope reviewed"`. Verify `delivery.final_commit` equals `delivery.verified_commit`. Never merge into the source branch implicitly. For a usage limit, resume only after availability returns. For an abandoned Run inspect `csm runs recover --run-id "$id"` before requesting `--to-pause`. Stop at uncertain effects. Only clean terminal workspaces with authorization via `csm runs cleanup --run-id "$id"`.
+Read the new interrupt and reports. Approve only the reviewed commit with `csm resume --run-id "$id" --interrupt-id "$pause" --decision approve --summary "Checks and scope reviewed"`. Verify `delivery.final_commit` equals `delivery.verified_commit`. Never merge into the source branch implicitly. For a usage limit, resume only after availability returns. For an abandoned Run inspect `csm runs recover --run-id "$id"` before requesting `--to-pause`. Handle uncertain effects with a scene-bound host decision. Only clean terminal workspaces with authorization via `csm runs cleanup --run-id "$id"`.
 
 The version fields `task_plan_storage_schema_version` equal to 14, `task_plan_v2_storage_schema_version` equal to 15 and the candidate schema 16 identify historical readers. Schemas 12–16 are read only. Continue old work with the matching original CLI and state root.
 

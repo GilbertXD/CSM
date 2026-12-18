@@ -20,6 +20,62 @@ Plan 1、2 和 3 都按真实依赖边运行。前驱发布结果后，Eino 立�
 
 多任务 Builder 成功交回后，Core 在建立检查点前将未跟踪且未被 Git 忽略的 `__pycache__/*.pyc` 普通文件移到该工作树旁的私有 `python-cache-*` 目录，并记录数量。已跟踪文件、逐文件声明的产物照常检查。此处理不修改历史检查点。
 
+## 异常现场处置
+
+宿主先运行 `csm runs recover --run-id "$id"` 只读检查。核对残留进程、工作树、受保护引用和中断。对已失去运行者的 Run 或带未决执行的失败 Run，确认 `can_recover_to_pause` 后执行 `csm runs recover --run-id "$id" --to-pause`，再读取一次。已有 `uncertain_effects` 中断时直接检查，不重复请求暂停。查询成功退出 0 只表示完成了检查。进入现场中断前不会提供可提交的决定。终止后通过 `status` 的 `recoveries` 读取审计记录。
+
+- `recovered` 支持 `resume --interrupt-id "$pause" --run-id "$id" --resume-build`。先确认剩余额度和待执行工作。已确认结果可复用。
+- `uncertain_effects` 禁止直接续跑。读取 `recovery` 中的图号、节点、尝试、最后提交和版本、变更路径、下游、`runtime_receipt`、`task_used`、`dispatch_budget`、`actions` 和 `limitations`。再检查文件、外部服务及真实账单。没有受管 Git 基线的目录只提供当前内容摘要，不能据此推断历史差异。状态中的 `attempts` 还记录步骤 ID、执行错误、用量及处置。步骤回执成功不能单独证明交付完成。
+- 只有宿主可以结合目标、现场和外部证据选择操作。没有足够授权时向用户确认。外部 API、数据库写入、已发送消息和计费可能已生效。不能通过再次调用探测是否执行过。CSM 不调用模型判断事故。
+- 一次只处理返回的当前尝试。每个决定都要带同一条现场证据中的图、节点、尝试、中断和 `scene_sha256`，以及宿主自己的 `--summary`。如现场或账本发生变化，重新检查并重新判断。处理多个并发遗留尝试时，每次接受新的中断。
+- 如果只剩无法核实的系统操作、引用损坏或完整性校验失败，可能没有可处置的 Attempt。先保全现场。使用原有 `resume --abort` 可以紧急终止暂停中的 Run。仍处于 running 且无活动进程的 Run 使用 `runs recover --abort`。两者都不还原或删除文件。
+
+| 决定 | 效果和限制 |
+|---|---|
+| `accept` | 对具备可信 Git 基线的修改创建有来源的候选。检查实际差异、产物范围、执行权限及绑定。失败回执原样保留。继续按图执行，工程交付仍须验证和新批准。后继可能消耗预算 |
+| `continue` | 额外传 `--feedback` 说明剩余工作。现场保留，启动计费的新尝试。执行器先检查修改和外部结果，避免重复。默认新 Session。仅当宿主明确授权且 `session_available` 为真才可加 `--continue-session`，实际启动还需满足当前兼容性检查 |
+| `rollback` | 将受管现场保存到 `recoveries[].preserved.Ref`，再恢复该尝试的安全基线。清除续接选择。不会自动重新派发。核对 Git 和外部事实后使用新中断决定是否继续。可用 `git show "$ref"` 只读检查保留提交 |
+| `abort` | 保留尝试、现场和决定，终止 Run，退出 2。清理工作树需单独授权 |
+
+只使用 `actions` 当前列出的决定。授权时仍会重新检查。direct 和普通私有目录不能 Accept 或 Rollback。暂存冲突、被忽略的额外文件、嵌套仓库或无法完整保存的内容可能需要人工处理。Git 操作期间再次中断时，先运行只读检查，确认锁释放后再请求 `--to-pause`。已保存的决定只能核对或完成原操作。现场再次变化时禁止覆盖，保留证据后处理。
+
+### 离线演练
+
+在仓库根目录执行，示例仅使用临时状态和 Fake。工作树里写出的半成品是已知测试内容。真实运行必须逐项检查后再选择决定。下面只执行一次 Accept 并停在独立评审。
+
+```sh
+umask 077
+lab=$(mktemp -d)
+export CSM_CONFIG="$lab/config.json" CSM_STATE_DIR="$lab/runs"
+export CSM_PLUGINS_DIR="$lab/plugins" CSM_RESOURCES_DIR="$lab/resources"
+printf '{}\n' >"$CSM_CONFIG"
+go build -o "$lab/csm" ./cmd/csm
+export PATH="$lab:$PATH"
+git init -qb main "$lab/repo"
+printf 'half-finished simulated edit\n' >"$lab/repo/expected.txt"
+git -C "$lab/repo" add expected.txt
+git -C "$lab/repo" -c user.name=Fixture -c user.email=test@example.invalid commit -qm seed
+id=incident
+csm run --run-id "$id" --executor fake --task "Write failed-edit.txt" \
+  --workspace-mode worktree --workspace "$lab/repo" --max-live-turns 2 \
+  --executor-config '{"scenario":"dirty_fail_then_pass"}' \
+  --verify-cmd 'cmp expected.txt failed-edit.txt' >"$lab/start.json" || test $? -eq 10
+csm runs recover --run-id "$id" >"$lab/site.json"
+cat "$lab/site.json"
+site_field() {
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["recovery"][sys.argv[2]])' "$lab/site.json" "$1"
+}
+csm resume --run-id "$id" --graph "$(site_field graph_id)" \
+  --target "$(site_field task_id)" --attempt "$(site_field attempt_id)" \
+  --interrupt-id "$(site_field interrupt_id)" --scene "$(site_field scene_sha256)" \
+  --decision accept --summary "Reviewed the offline edit and checked external effects" \
+  >"$lab/review.json" || test $? -eq 10
+csm runs verification --run-id "$id"
+csm status --run-id "$id"
+```
+
+检查 `review_required`、一次实际派发、一次通过的 cmp 和被恢复的提交。换用 Continue 时，把上面的决定改为 `--decision continue`，并增加 `--feedback "Inspect existing writes and finish the missing checks"`。其他决定分别使用 `--decision rollback` 或 `--decision abort`，不要复用已消费的现场响应。
+
 ## 执行环境和协作契约
 
 任务图的 Builder 使用独立 Worktree。真实插件的普通任务需要工作区外写入限制。当前已验证的实施路径是 macOS Host Sandbox。它保护原项目、其他任务和 Git 共享元数据，允许当前任务目录、私有会话与步骤目录、私有短路径运行目录和 /dev/null。网络默认开启，审批沿用已验收的非交互预设。允许读取和联网意味着不保证数据保密。未满足[宿主写入限制检查](../internal/cli/plugins.go)的真实执行器需要用户明确授权本 Run 的 `--allow-weak-isolation NAME`，计划不能自行授予或覆盖全局限制。单任务 direct 模式把指定目录作为工作区，请勿把需保护的原仓库作为 direct 的可写目录。
@@ -80,6 +136,8 @@ Instance 的 `instances create` 和 `instances update` 支持 `--permissions`，
 `csm executors audit NAME` 的 `permission_support` 描述默认运行环境。使用 `--dry-run` 核对具体任务选择。`effective_permissions` 在单任务预检顶层、多任务的 `bindings.<id>.resolution` 和单任务状态的 `builder_policy` 下。每项分别记录允许值、来源、范围、能力、保障等级和依据。`Enforced` 只涵盖列出的宿主机制，`Configuration` 表示仅有适配器配置，`Unsupported` 表示缺少可信限制。声明支持和隐藏工具均不能证明隔离。执行提示逐次从策略快照、真实工作树、组装资源、交接和验收分工生成。受限操作应报告所需权限和未完成检查，不得反复尝试绕过。
 
 ## 只读 Monitor 和计量
+
+出现待核对现场时，Monitor 提示宿主运行 `csm runs recover`。节点详情展示未确认尝试、处置决定、执行进度和保留提交。它不接收处置命令，也不展示现场令牌、决定说明或变更路径。请用支持该处置格式的 CLI 完成已有 P8 记录，勿降级续跑。
 
 按 [README](../README.md#optional-csm-monitor) 构建并使用匹配的 CLI。任务图从 `depends_on` 连边，时间轴使用派发和系统节点实际记录。点击节点可核对授权范围、资源名、返工和提交证据。旧 Run 没有调度或权限记录时保留未知。面板只调用列表和状态查询，不输出任务正文、指令正文、凭据、会话、MCP 参数、完整日志或本机仓库路径。
 

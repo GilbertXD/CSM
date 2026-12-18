@@ -265,3 +265,20 @@ TestP8ResolutionCrash 再增加两个断点对照。保存 Accept 或 Rollback �
 ### 处置入口与终态查询
 
 使用独立二进制对已终止的 Run 再做只读查询时，发现仍返回四项不可提交的操作。修正后仅在当前 uncertain_effects 中断提供决定。未转暂停的事故可读证据，actions 为空。终止后从 status 读取处置记录，原失败事实不变。TestP8DirectRecovery 和 TestP8Resolution 新增两端断言。最终 Go 代码的 `go test -count=1 -v ./internal/cli -run '^TestP8'` 11 项通过。独立进程重做 A17 仍只有一次派发，Abort 后查询不再有待处置现场。
+
+### 宿主操作、Monitor 和打包
+
+CLI 帮助列出 --attempt、--scene、--continue-session 及四种决定。更新三个 Skills、README、架构说明、编排说明和[运行手册](runtime.md#异常现场处置)。f026725 的临时 CLI 执行手册演练，现场有四项操作，Accept 后只有 1 次失败尝试，保留原错误。候选 83a5d526651641310dc4cc9f16b21fa81634307c 通过独立 cmp，停在 review_required，没有 delivery。
+
+另用六个独立 Git 仓库、单独记账、原生 CLI 和 Fake 复验。每次处置后再提交相同授权均被拒。源分支 HEAD 均未推进。
+
+| 现场 | 独立观察 |
+|---|---|
+| Accept | 1 条派发，cmp 通过，独立批准后交付 SHA 与验证 SHA 相同。git show 可读原文件 |
+| Continue | 2 条派发，2 次尝试，1 次检查，批准后交付 |
+| Rollback | 1 条派发，停在新中断，工作树回到原 HEAD，保留引用可读回失败修改 |
+| Abort | 1 条派发，0 次检查，现场内容保留 |
+| 两个进程同时 Accept | 1 个 lock_conflict，另一个验证后等待批准，共 1 条派发 |
+| 现场被暂存 | 只开放 Abort，旧 Accept 和新 Rollback 均拒绝，内容不变 |
+
+Monitor 对以上六组真实记录与 CLI 逐项比对等待状态、尝试数、决定、保留提交和最终交付。投影未出现中断 ID、现场摘要、处置说明、预留 ID、变更文件名或工作树绝对路径。用临时副本执行 CLI version、help --json、空实例查询和 Monitor npm ci、build、test，13/13 通过。另以临时 HOME 和模拟的 codex 管理命令运行打包脚本 --monitor，3 份 Skills 目录与源一致，2 份 dist 文件逐字节相同，3 次模拟管理命令，Monitor 重测 13/13。Python 打包测试 5/5。未调用系统安装或实际插件管理。

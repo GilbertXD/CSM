@@ -28,10 +28,16 @@ export function planDetail(doc) {
   const prices = new Map((doc.cost_report?.attempts ?? []).map(a => [a.dispatch_id,a]));
   const usage = new Map((summary?.attempts ?? []).map(a => [a.dispatch_id,a]));
   const current = doc.graph_version === "csm-static-v1";
+  const resolutions = (doc.recoveries ?? []).filter(r=>current && r.graph_id===doc.revision &&
+    ["accept","continue","rollback","abort"].includes(r.decision)).map(r=>({
+      task:id(r.task_id), seq:number(r.attempt_id), decision:r.decision, applied:r.applied===true,
+      preserved:hash(r.preserved?.CommitSHA)
+    }));
   const attempts = (doc.attempts ?? []).filter(a=>!a.not_dispatched && (!current || a.plan_revision===doc.revision)).map(a => {
     const dispatch = doc.run_id+":attempt-"+a.attempt_id;
     const u = usage.get(dispatch), price=prices.get(dispatch);
     return {
+      uncertain:current && !!a.step_id && !a.disposition,
       task:id(a.task_id), round:number(a.round), reason:id(a.round_reason), seq:number(a.attempt_id), mode:id(a.mode), revision:number(a.plan_revision),
       start:time(a.started_at), end:time(a.finished_at), commit:hash(a.commit), error:id(a.error),
       executor:id(a.executor), instance:id(a.instance), model:ref(u?.model || a.model), effort:id(a.effort),
@@ -71,7 +77,7 @@ export function planDetail(doc) {
     const key=id(t.id), role=id(t.role || t.kind || "executor");
     const b=doc.bindings?.[key], r=b?.resolution, res=doc.task_resources?.[key];
     const node=doc.nodes?.[key], result=doc.results?.[key];
-    const tree=doc.worktrees?.[result?.source] ?? doc.worktrees?.findLast(w=>w.task_id===key && (!current || w.graph_id===doc.revision));
+    const tree=doc.worktrees?.[result?.source] ?? doc.worktrees?.findLast(w=>(w.bound_task ?? w.task_id)===key && (!current || (w.bound_graph ?? w.graph_id)===doc.revision));
     const latest=attempts.findLast(a=>a.task===key);
     const paused=doc.interrupt?.task_id===key;
     const pendingReval=result?.pending_revalidation===true;
@@ -88,7 +94,7 @@ export function planDetail(doc) {
       ? hash(latestRet?.disposition==="confirmed" ? latestRet.verifiedCommit : "")
       : (role==="verifier" || role==="reviewer" ? hash(result?.commit) : "");
     return {
-      key, role, deps:ids(t.depends_on), state, paused, wait:id(paused ? doc.interrupt.kind : node?.wait_reason),
+      key, role, resolutions:resolutions.filter(r=>r.task===key), deps:ids(t.depends_on), state, paused, wait:id(paused ? doc.interrupt.kind : node?.wait_reason),
       disposition, pendingRevalidation:pendingReval, revalidateWith:ids(t.revalidate_with),
       retentions:taskRetentions, verifiedCommit,
       declaredInputs:Array.isArray(t.inputs) ? t.inputs.length : 0, declaredOutputs:Array.isArray(t.outputs) ? t.outputs.length : 0,
@@ -134,7 +140,7 @@ export function planDetail(doc) {
     confirmed:retentions.filter(r=>r.disposition==="confirmed").length,
     failed:retentions.filter(r=>r.disposition==="failed_revalidation" || r.reason.startsWith("verify_failed_")).length
   };
-  return {tasks, attempts, operations, retentions, stats, revision:number(doc.revision), parallel:number(doc.plan.max_parallel),
+  return {tasks, attempts, operations, retentions, stats, recoveryWait:doc.interrupt?.kind==="uncertain_effects", revision:number(doc.revision), parallel:number(doc.plan.max_parallel),
     reworks:number(doc.rework_count) ?? attempts.filter(a=>["verify_repair","review_repair"].includes(a.mode)).length,
     turns:metric(totals?.model_turns),
     // Legacy CLI totals combined incompatible units. Never relabel them as requests.

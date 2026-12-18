@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
-const names = {completed:"完成",running:"执行中",verifying:"验证中",ready:"就绪",waiting:"等待",
+const names = {uncertain_effects:"待核对执行现场", recovered:"等待确认继续", recovery:"现场续做",
+  accept:"接受现场候选",continue:"保留现场继续",rollback:"回滚工作树",abort:"终止",completed:"完成",running:"执行中",verifying:"验证中",ready:"就绪",waiting:"等待",
   pending_revalidation:"保留待复验",direct_reuse:"直接复用",baseline_migrated:"基线迁移",
   candidate_retained:"保留待复验",confirmed:"复验通过",failed_revalidation:"复验失败",
   repaired:"定向修复",repairing:"定向修复中",rebuilt:"重新构建",rebuild:"重新构建",
@@ -145,8 +146,11 @@ function inspect(p,key) {
       a.requests==null?null:(title(a.scope)||"计数口径未知")+" "+a.requests,
       a.estimate ? "估算 "+a.currency+" "+a.estimate : null,
       a.reported ? "供应商报告 "+a.reportedCurrency+" "+a.reported : null,
-      a.inputs==null?null:"输入版本 "+a.inputs,a.outputs==null?null:"产物版本 "+a.outputs,...a.reports,short(a.commit),a.error];
+      a.uncertain?"执行结果未确认":null,a.inputs==null?null:"输入版本 "+a.inputs,a.outputs==null?null:"产物版本 "+a.outputs,...a.reports,short(a.commit),a.error];
     line("尝试 #"+a.seq+(a.round?" · 第 "+a.round+" 轮 "+a.reason:""),info.filter(Boolean).join(" · "));
+  }
+  for (const r of t.resolutions) {
+    line("现场处置 #"+r.seq,[title(r.decision),r.applied?"已记录":"尚未完成",r.preserved?"保留 "+short(r.preserved):""].filter(Boolean).join(" · "));
   }
   line("工作树",t.branch+(t.cleaned?" · 已清理":""));
   line("检查点",t.checkpoints.join(" → "));
@@ -191,8 +195,9 @@ export function renderPlan(data) {
   $("revision").replaceChildren(picker," · 并发上限 "+(p.parallel??"—"));
   const cost=Object.entries(data.cost??{}).filter(([,c])=>c.estimated_total!=null || c.priced_attempts>0 && c.known_subtotal!=null)
     .map(([unit,c])=>unit+" "+(c.estimated_total ?? (c.known_subtotal+"+"))).join(" / ");
-  $("usage").textContent=["本图 "+p.attempts.length+" 次派发","Run 模型回合 "+metric(data.plan.turns),"供应商请求 "+metric(data.plan.requests),
+  $("usage").textContent=["本图 "+p.attempts.length+(p.attempts.some(a=>a.uncertain)?" 次尝试（含未确认）":" 次派发"),"Run 模型回合 "+metric(data.plan.turns),"供应商请求 "+metric(data.plan.requests),
     data.plan.withRetries?"含重试请求 "+metric(data.plan.withRetries):"","估算费用 "+(cost||"未计价")].filter(Boolean).join("  ·  ");
+  if (p.recoveryWait) $("usage").append(el("small","请由宿主用 csm runs recover 核对现场和外部影响。暂停自动重试。"));
   if (p.stats) {
     const s=p.stats;
     $("usage").append(el("small",`重试 ${s.retries} · 返工 ${s.repairs} · 重规划派发 ${s.replanDispatches} · Builder 直接复用 ${s.directReuse} · 候选复验通过 ${s.confirmed} / 失败 ${s.failed}`));

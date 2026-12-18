@@ -9,6 +9,8 @@ See [the diagnosis playbook](references/diagnosis-playbook.md) for symptom-to-ev
 
 Use the installed CSM CLI and CEPP v2. Never edit CSM Core or read credential plaintext/secret environment values into model context.
 
+For an interrupted Run, read `csm runs recover --run-id "$id"` before diagnosing plugin issues. Preserve the current binding, worktrees, receipt, budget ledger and private session. Hand `uncertain_effects` to the host handling the task. A plugin upgrade or another diagnostic execution cannot resolve an unknown external effect.
+
 ## Stage 1 — Read-only diagnosis (default)
 
 Run `csm config validate` and `csm version`. Inspect the installed plugin with `csm plugins inspect <name>` and `csm plugins verify <name>`. Run read-only `csm executors audit <name>` to check three-layer contract, capability, and completeness status (`basic_usable`, `completeness_audit.ok`, `unimplemented`, `unknown`, `failed`) without launching the plugin. Use `csm executors inspect <name>` (or `csm instances inspect <inst>`) and local readiness with `csm executors check <name> --workspace "$tmp"`. For a connectivity failure, check the explicit `proxy` object in `~/.csm/config.json`. If a run is affected, use `csm runs inspect --run-id <id>`. Compare target CLI `--version` and `--help` in a disposable isolated directory. Keep diagnosis read-only and use local probes with auth refresh disabled.
