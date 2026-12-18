@@ -642,7 +642,11 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	}
 	var pinnedRefs []workflow.ResourceRef
 	var mcpTransports []string
-	if len(t.ResourceRefs) > 0 || input.MCPFile != "" {
+	// Preserve the pre-migration admission inputs. A standalone shorthand
+	// --run-mcp-file uses the general managed_mcp check. Plan files and
+	// registered resource selections also supplied transport subtypes.
+	shorthand := f.Lookup("executor") != nil && !flagWasSet(f, "plan")
+	if len(t.ResourceRefs) > 0 || input.MCPFile != "" && !shorthand {
 		resStore, storeErr := openResourceStore(f)
 		if storeErr != nil {
 			return storeErr
@@ -717,7 +721,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if t.RequireNetworkIsolation {
 		opts.Set("require-network-isolation", "true")
 	}
-	if !flagWasSet(f, "plan") && f.Lookup("executor") != nil {
+	if shorthand {
 		opts = f
 		req.BuilderEnvironment.AllowUnverified = flagValue[bool](f, "allow-unverified-env")
 		if err = req.BuilderEnvironment.Validate(workflow.RoleModeExecutor); err != nil {
@@ -769,7 +773,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	resolved := new(orchestration.Resolution)
 	*resolved = app.resolved.Resolution
 	for k, v := range app.resolved.Effective {
-		if v.Source == "flag" && (flagWasSet(f, "plan") || f.Lookup("executor") == nil) {
+		if v.Source == "flag" && !shorthand {
 			v.Source = "task"
 			app.resolved.Effective[k] = v
 		}

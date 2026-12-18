@@ -79,3 +79,9 @@ P6 提交 40c6d3d。完成入口替换及对照后，移除固定 Eino 图、专
 新增故障检查覆盖图间锁和脏目录、外仓提交、缺失会话、过期代次、损坏正文、执行业务前的账本替换和回退、适配器 panic。封存后按图读取当时的工作树描述和本图计量。旧版本可定址，失效标志保持到节点重新确认。临时运行目录逐级核对权限与目录类型。任何未确认的尝试或在途副作用都不能直接切图。生产快照写入对已有记录再次检查版本与摘要。
 
 开发时根模块 go vet 首轮发现 5 处跨包未命名字段，改为按字段赋值。曾对非 Git Instance 提前检查工作区，导致策略冲突来源被遮蔽，恢复先解析实例的顺序后 TestCLIInstanceSecurityAndRemoval 和 TestPolicySelection 原断言通过。TestRecoveredNodePanic、TestPreflightPanicDoesNotAllocateOrExposeLaunch 通过，异常值不进入 Run。首次从临时路径使用 npm 的 --prefix 报缺少 monitor，macOS 下同一副本用物理路径 pwd -P 成功。Monitor 新加重试及返工计数后，原完整对象断言缺少两项，增加精确的 0 和 1 断言后 12 项全过。没有修改依赖锁的数据来规避错误。
+
+### 准入等价复核
+
+在 e5a4772 之后单独复核原第 496 行。将原 Skills 断言放入独立子测试，错误期望、资源、认证和受控插件均保持，父测试仍失败。这样原先被 Fatal 阻断的装配、暂停、恢复和实例检查也能执行。隔离导出 da6c628 并仅作同样的子测试分组，对照发现旧简写单独提供 --run-mcp-file 时校验 managed_mcp，显式图和含资源引用的选择还校验传输子类型。合流后一度对简写多传 stdio，导致原本通过的临时 MCP 装配被拒绝。已恢复这处输入差异。显式 Plan 3 另有缺少 stdio 证据必拒绝的断言。未修改能力目录、准入判定、G5 证据派生、测试插件能力或原 Skills 断言。两种入口的历史差别与 Skills 差异都应留给单独的准入评审。
+
+`TestExecutorEnvironmentVerificationCLI` 在相同条件下依旧只因 Skills 子项失败，其他装配和续接检查跑完。复跑 `TestTaskPlanManagedPreview`、`TestCLIInstanceSecurityAndRemoval`、`TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock` 和显式图 stdio 子测试通过。

@@ -478,9 +478,13 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	}
 	writeWorktreeFixtureFile(t, filepath.Join(skills, "run-skill", "SKILL.md"), "---\nname: run-skill\ndescription: Run layer skill\n---\nRun-layer skill\n")
 	mcp := writeResponseFile(t, `{"schema_version":1,"servers":{"run-fixture":{"transport":"stdio","command":"run-fixture"}}}`)
-	run = newProcessRun(t, binary)
-	blocked, exit := start(run, append(slices.Clone(runFlags), "--run-skills-dir", skills)...)
-	assertRejectedRun(t, blocked, exit, "capability_admission_denied")
+	// Keep the independent post-audit checks reachable even when the G5
+	// expectation fails. A failure here still fails the entire CLI test.
+	t.Run("skills admission after environment verification", func(t *testing.T) {
+		run := newProcessRun(t, binary)
+		blocked, exit := start(run, append(slices.Clone(runFlags), "--run-skills-dir", skills)...)
+		assertRejectedRun(t, blocked, exit, "capability_admission_denied")
+	})
 	run = newProcessRun(t, binary)
 	bindFixtureAudit(t, plugins, name)
 	paused, code := start(run, append(slices.Clone(runFlags), "--start-paused", "--require-live-verified",
@@ -515,6 +519,14 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	if !checked.LiveAuthVerified || checked.Verification == nil || checked.VerificationStatus.Status != "valid" {
 		t.Fatalf("explicit instance live check did not report Host evidence: %+v", checked)
 	}
+	t.Run("explicit graph still checks MCP transport evidence", func(t *testing.T) {
+		plan := writeResponseFile(t, fmt.Sprintf(`{"version":3,"tasks":[{"id":"fixture","instance":"verified","task":"inspect","mcp_file":%q}]}`, mcp))
+		var denied struct{ Error *workflow.ErrorInfo }
+		runProcessDiscovery(t, binary, 1, &denied, "run", "--dry-run", "--plan", plan, "--instances-dir", instances, "--allow-weak-isolation", name)
+		if denied.Error == nil || denied.Error.Code != "capability_admission_denied" || !strings.Contains(denied.Error.Message, "stdio") {
+			t.Fatalf("missing plan transport gate: %+v", denied.Error)
+		}
+	})
 	run = newProcessRun(t, binary)
 	result, code = start(run, "--builder-instance", "verified", "--instances-dir", instances, "--workspace", t.TempDir(),
 		"--workspace-mode", "direct", "--auth-mode", "none")
