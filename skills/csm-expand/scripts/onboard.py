@@ -273,7 +273,7 @@ def main():
     version = csm("version")
     if (version["plugin_protocol_version"], version["skill_protocol_version"],
         version["storage_schema_version"], version["graph_version"]) != (
-            "cepp/v2", "m01.6", 17, "csm-static-v1"):
+            "cepp/v2", "m01.6", 18, "csm-static-v1"):
         stop("incompatible_csm")
     config_path = Path(os.getenv("CSM_CONFIG") or version["default_config_path"])
     target = shutil.which(args.cli)

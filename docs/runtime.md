@@ -16,66 +16,63 @@ Plan 1、2 和 3 都按真实依赖边运行。前驱发布结果后，Eino 立�
 
 `inputs` 可列出实际依赖的上游文件或目录。未列出时，上游提交整体参与失效判断。上游返工导致输入变化时，下游默认在新基线上重新派发；此时尝试模式也可能为 `replan`，计划修订号不一定变化。Monitor 从 `replans` 读取接受的重规划次数，另按尝试模式统计由重规划或依赖失效触发的派发。
 
-在 Plan 2 或 3 的 Builder 上显式声明 `inputs`、`outputs`、`depends_on` 与 `revalidate_with`（引用同一候选来源上经零个或多个系统 Join 可达的可信检查 ID，并把契约与验收脚本列入 `verification.global_paths`）后，若上游变更全部落在显式输入内且原产物来自同 Run、同计划修订、同有效绑定的已验证链，Core 会将原任务差异 `old.Base..old.Head` 重放到新上游基线生成待复验候选（新 Run 统一使用 Schema 17，历史 Schema 16 只读），随原 DAG 进入 Join 与 Verifier 完整复验后才进入 `review_required`。全局路径变更、未映射改动、绑定或修订变化会回退到重新构建；引用损坏、工作树污染或产物漂移直接阻断；复验失败按唯一目标与预算定向修复，责任不明暂停交回 Planner。`status` 的 `retentions` 与只读 Monitor 区分产物提交与集成验证提交，待复验候选不会显示为已完成或已验证。
+在 Plan 2 或 3 的 Builder 上显式声明 `inputs`、`outputs`、`depends_on` 与 `revalidate_with`（引用同一候选来源上经零个或多个系统 Join 可达的可信检查 ID，并把契约与验收脚本列入 `verification.global_paths`）后，若上游变更全部落在显式输入内且原产物来自同 Run、同计划修订、同有效绑定的已验证链，Core 会将原任务差异 `old.Base..old.Head` 重放到新上游基线生成待复验候选（新 Run 统一使用 Schema 18，历史 Schema 12–17 只读），随原 DAG 进入 Join 与 Verifier 完整复验后才进入 `review_required`。全局路径变更、未映射改动、绑定或修订变化会回退到重新构建；引用损坏、工作树污染或产物漂移直接阻断；复验失败按唯一目标与预算定向修复，责任不明暂停交回 Planner。`status` 的 `retentions` 与只读 Monitor 区分产物提交与集成验证提交，待复验候选不会显示为已完成或已验证。
 
 多任务 Builder 成功交回后，Core 在建立检查点前将未跟踪且未被 Git 忽略的 `__pycache__/*.pyc` 普通文件移到该工作树旁的私有 `python-cache-*` 目录，并记录数量。已跟踪文件、逐文件声明的产物照常检查。此处理不修改历史检查点。
 
-## 异常现场处置
+## 异常恢复
 
-宿主先运行 `csm runs recover --run-id "$id"` 只读检查。核对残留进程、工作树、受保护引用和中断。对已失去运行者的 Run 或带未决执行的失败 Run，确认 `can_recover_to_pause` 后执行 `csm runs recover --run-id "$id" --to-pause`，再读取一次。已有 `uncertain_effects` 中断时直接检查，不重复请求暂停。查询成功退出 0 只表示完成了检查。进入现场中断前不会提供可提交的决定。终止后通过 `status` 的 `recoveries` 读取审计记录。
+进程退出后，调用方重新启动 CLI。使用原状态根和原插件库。先只读检查，退出 0 表示查询成功。
 
-- `recovered` 支持 `resume --interrupt-id "$pause" --run-id "$id" --resume-build`。先确认剩余额度和待执行工作。已确认结果可复用。
-- `uncertain_effects` 禁止直接续跑。读取 `recovery` 中的图号、节点、尝试、最后提交和版本、变更路径、下游、`runtime_receipt`、`task_used`、`dispatch_budget`、`actions` 和 `limitations`。再检查文件、外部服务及真实账单。没有受管 Git 基线的目录只提供当前内容摘要，不能据此推断历史差异。状态中的 `attempts` 还记录步骤 ID、执行错误、用量及处置。步骤回执成功不能单独证明交付完成。
-- 如果执行后没有业务输出、输出不可解析或适配器报告协议故障，即使 Git 干净也要核对外部操作。错误类型和 `retryable` 只说明故障类别。只有宿主运行层可确认操作未启动或无外部影响，且受管树及预算检查通过时，才会安排自动重试。该尝试的 `replay_safe` 随 `disposition` 记录。旧版待重试请求缺少依据时由宿主重新判断。
-- 只有宿主可以结合目标、现场和外部证据选择操作。没有足够授权时向用户确认。外部 API、数据库写入、已发送消息和计费可能已生效。不能通过再次调用探测是否执行过。CSM 不调用模型判断事故。
-- 一次只处理返回的当前尝试。每个决定都要带同一条现场证据中的图、节点、尝试、中断和 `scene_sha256`，以及宿主自己的 `--summary`。如现场或账本发生变化，重新检查并重新判断。处理多个并发遗留尝试时，每次接受新的中断。只要有任务回滚后仍待启动，处理完最后一项就会停在 `recovered`。无论决定顺序如何，其他任务的 Accept 或 Continue 都不能授权回滚任务重启。核对全部待执行工作后，使用当前中断显式 `--resume-build`。
-- 如果只剩无法核实的系统操作、引用损坏或完整性校验失败，可能没有可处置的 Attempt。先保全现场。使用原有 `resume --abort` 可以紧急终止暂停中的 Run。仍处于 running 且无活动进程的 Run 使用 `runs recover --abort`。两者都不还原或删除文件。
+```sh
+csm runs recover --run-id "$id"
+```
 
-| 决定 | 效果和限制 |
-|---|---|
-| `accept` | 对具备可信 Git 基线的修改创建有来源的候选。检查实际差异、产物范围、执行权限及绑定。失败回执原样保留。继续按图执行，工程交付仍须验证和新批准。后继可能消耗预算 |
-| `continue` | 额外传 `--feedback` 说明剩余工作。现场保留，启动计费的新尝试。执行器先检查修改和外部结果，避免重复。默认新 Session。仅当宿主明确授权且 `session_available` 为真才可加 `--continue-session`，实际启动还需满足当前兼容性检查 |
-| `rollback` | 将受管现场保存到 `recoveries[].preserved.Ref`，再恢复该尝试的安全基线。清除续接选择。不会自动重新派发。核对 Git 和外部事实后使用新中断决定是否继续。可用 `git show "$ref"` 只读检查保留提交 |
-| `abort` | 保留尝试、现场和决定，终止 Run，退出 2。清理工作树需单独授权 |
+当 `can_recover_to_pause` 为真时，可以调用下面的命令。程序获取 Run 锁并复查进程租约，核验本图发布记录，必要时保全受管工作树并恢复本次尝试的启动基线。此命令不会派发 Executor。恢复期间再次退出时，可从只读检查重新开始。
 
-只使用 `actions` 当前列出的决定。授权时仍会重新检查。direct 和普通私有目录不能 Accept 或 Rollback。暂存冲突、被忽略的额外文件、嵌套仓库或无法完整保存的内容可能需要人工处理。Git 操作期间再次中断时，先运行只读检查，确认锁释放后再请求 `--to-pause`。已保存的决定只能核对或完成原操作。现场再次变化时禁止覆盖，保留证据后处理。
+```sh
+csm runs recover --run-id "$id" --to-pause
+```
+
+| 结果 | 下一步 |
+| --- | --- |
+| `recovered` | 读取当前中断 ID，在原授权范围内运行 `csm resume --run-id "$id" --interrupt-id "$pause" --resume-build`。已完整发布的版本直接复用 |
+| 额度暂停、质疑或评审 | 按[返工与恢复](orchestration.md#返工与恢复)处理当前一项。每次读取新中断。不要用前一项的授权推断下一项 |
+| `failed` 或预算、截止时间等终态 | 停止派发。查看 `error.node`、尝试错误和恢复记录。重复恢复无法重启失败节点 |
+| `recovery_blocked` | 在途验证、合并或迁移缺少可信完成证据，或工作树完整性无法核实。保留证据。可对当前中断使用通用 `resume --abort` 终止 |
+| 活动锁、残留进程、存储校验失败 | 不接管。等待运行者结束。存储损坏时保留原件，使用可信备份排查 |
+
+### 如何读恢复记录
+
+- 每个 `attempts[]` 按图号、节点、Attempt 和输入绑定关联到具体结果版本。只有 `disposition=published` 且正文、提交和受保护引用完整的结果才能用作该次发布。孤立快照、结束时间和用量都不能证明成功。正文或引用损坏会导致完整性失败。
+- `recoveries[].stage` 为 `verified` 表示现场已在基线，为 `restored` 表示程序已复核还原后的基线。基线取该次 Attempt 的 `base`，包括返工前最近确认的提交和跨图导入的提交。`preserved` 只供审计，不参与验证或交付。若 `applied` 为假，结合阶段和失败原因定位尚未完成的操作。
+- 只恢复归属明确、可独占且能完整保存的受管工作树。发现未知 HEAD、暂存冲突、现场再次变化或不支持的文件时，程序停止并保留证据。direct 和普通私有目录不自动还原。工作树外的 API、消息、数据库、计费与私有 Session 均不受 Git 回滚保护。主动关闭继承锁的脱离进程可能无法被探测。
+- `external_effects=unknown` 表示外部影响未确认。即使本地已恢复，也不能凭干净目录、故障类别、插件重试提示或剩余额度重放。只有宿主运行层确认可安全重试、故障类别可重试、现场可核验且额度与截止时间允许时，才在同一轮追加尝试。回滚后使用新 Session。强制续接无法满足时失败。账本保留历史消耗，未知用量保持未知。
+- Schema 18 删除人工接受半成品、带半成品续做、手工异常回滚和现场专用终止入口。通用 `--abort`、运行中的 `cancel --attempt` 和评审返工的 `--rollback-to` 继续有效。Schema 12–17 仅供查询。旧任务请使用匹配的旧 CLI、插件和原状态副本，不修改版本号或摘要。
 
 ### 离线演练
 
-在仓库根目录执行，示例仅使用临时状态和 Fake。工作树里写出的半成品是已知测试内容。真实运行必须逐项检查后再选择决定。下面只执行一次 Accept 并停在独立评审。
+在已构建的 CLI 所在环境运行。Fake 在受管树写入文件后丢失有效回执。预期退出 1，执行一次，基线还原，外部影响未确认。
 
 ```sh
-umask 077
-lab=$(mktemp -d)
-export CSM_CONFIG="$lab/config.json" CSM_STATE_DIR="$lab/runs"
-export CSM_PLUGINS_DIR="$lab/plugins" CSM_RESOURCES_DIR="$lab/resources"
-printf '{}\n' >"$CSM_CONFIG"
-go build -o "$lab/csm" ./cmd/csm
-export PATH="$lab:$PATH"
-git init -qb main "$lab/repo"
-printf 'half-finished simulated edit\n' >"$lab/repo/expected.txt"
-git -C "$lab/repo" add expected.txt
-git -C "$lab/repo" -c user.name=Fixture -c user.email=test@example.invalid commit -qm seed
-id=incident
-csm run --run-id "$id" --executor fake --task "Write failed-edit.txt" \
-  --workspace-mode worktree --workspace "$lab/repo" --max-live-turns 2 \
-  --executor-config '{"scenario":"dirty_fail_then_pass"}' \
-  --verify-cmd 'cmp expected.txt failed-edit.txt' >"$lab/start.json" || test $? -eq 10
-csm runs recover --run-id "$id" >"$lab/site.json"
-cat "$lab/site.json"
-site_field() {
-  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["recovery"][sys.argv[2]])' "$lab/site.json" "$1"
-}
-csm resume --run-id "$id" --graph "$(site_field graph_id)" \
-  --target "$(site_field task_id)" --attempt "$(site_field attempt_id)" \
-  --interrupt-id "$(site_field interrupt_id)" --scene "$(site_field scene_sha256)" \
-  --decision accept --summary "Reviewed the offline edit and checked external effects" \
-  >"$lab/review.json" || test $? -eq 10
-csm runs verification --run-id "$id"
-csm status --run-id "$id"
+(
+  set -eu
+  umask 077
+  lab="$(mktemp -d)"
+  export CSM_STATE_DIR="$lab/runs" CSM_CONFIG="$lab/config.json"
+  export CSM_PLUGINS_DIR="$lab/plugins" CSM_RESOURCES_DIR="$lab/resources"
+  printf '{}\n' > "$CSM_CONFIG"
+  git init -q -b main "$lab/repo"
+  git -C "$lab/repo" -c user.name=Offline -c user.email=test@local commit -qm base --allow-empty
+  code=0
+  csm run --run-id example --workspace "$lab/repo" --workspace-mode worktree \
+    --executor fake --executor-config '{"scenario":"dirty_fail_then_pass"}' \
+    --max-live-turns 2 --task "Exercise recovery" > "$lab/result.json" || code=$?
+  test "$code" = 1
+  csm runs recover --run-id example
+  csm status --run-id example
+)
 ```
-
-检查 `review_required`、一次实际派发、一次通过的 cmp 和被恢复的提交。换用 Continue 时，把上面的决定改为 `--decision continue`，并增加 `--feedback "Inspect existing writes and finish the missing checks"`。其他决定分别使用 `--decision rollback` 或 `--decision abort`，不要复用已消费的现场响应。
 
 ## 执行环境和协作契约
 
@@ -138,7 +135,7 @@ Instance 的 `instances create` 和 `instances update` 支持 `--permissions`，
 
 ## 只读 Monitor 和计量
 
-出现待核对现场时，Monitor 提示宿主运行 `csm runs recover`。节点详情展示未确认尝试、处置决定、执行进度和保留提交。它不接收处置命令，也不展示现场令牌、决定说明或变更路径。请用支持该处置格式的 CLI 完成已有 P8 记录，勿降级续跑。
+Monitor 分开展示失败节点、基线核验或恢复结果、未确认的外部影响和当前业务暂停。保全提交只显示摘要。旧决定只作历史审计，不显示现场令牌、说明或变更路径。已有 P8 暂停任务仍需对应版本的 CLI。
 
 按 [README](../README.md#optional-csm-monitor) 构建并使用匹配的 CLI。任务图从 `depends_on` 连边，时间轴使用派发和系统节点实际记录。点击节点可核对授权范围、资源名、返工和提交证据。旧 Run 没有调度或权限记录时保留未知。面板只调用列表和状态查询，不输出任务正文、指令正文、凭据、会话、MCP 参数、完整日志或本机仓库路径。
 

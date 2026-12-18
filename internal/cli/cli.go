@@ -115,6 +115,12 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		if err := probe.Parse(remaining); err != nil || probe.NArg() != 0 {
 			return commandError(stdout, stderr, "invalid_arguments", fmt.Sprintf("invalid arguments: %v", err))
 		}
+		if command == "resume" {
+			switch flagValue[string](probe, "decision") {
+			case "accept", "continue", "rollback", "abort":
+				return commandError(stdout, stderr, "invalid_arguments", "manual recovery decisions have been removed. Use runs recover --to-pause for an abandoned run or --abort to terminate a pause")
+			}
+		}
 		store, err := openStore(probe)
 		if err != nil {
 			return commandError(stdout, stderr, "state_dir", err.Error())

@@ -2,7 +2,7 @@
 
 ## Versioned task graphs
 
-All new Runs use graph `csm-static-v1` and storage schema 17. The CLI translates shorthand into Plan 3. Plan 1 and 2 still require trusted commands, Git and review. An external Planner supplies a complete graph at an interrupt. A new graph may start only after an explicit boundary. The old graph, contract and evidence remain addressable.
+All new Runs use graph `csm-static-v1` and storage schema 18. The CLI translates shorthand into Plan 3. Plan 1 and 2 still require trusted commands, Git and review. An external Planner supplies a complete graph at an interrupt. A new graph may start only after an explicit boundary. The old graph, contract and evidence remain addressable.
 
 ## Boundaries
 
@@ -36,7 +36,7 @@ All new Runs use graph `csm-static-v1` and storage schema 17. The CLI translates
 
 `CommandSpec` defines the command tree, aliases, usage, exit codes, and examples. Its `FlagSpec` entries build the real Go `FlagSet` for each command. Text help and deterministic `help --json` read those same flag registrations for names, types, defaults, and descriptions. JSON help also publishes required flags and dotted `config_schema` keys derived from executor registrations. Help exits before dispatch, so asking for help on a workflow command requires no workspace, config, or run state.
 
-Skill protocol `m01.6` targets schema 17. Version fields for schemas 14–16 describe historical formats. The CLI can read 12–16 and refuses mutation. Retain the matching binaries, plugins and state roots for old work.
+Skill protocol `m01.6` targets schema 18. Version fields for schemas 14–16 describe historical formats. The CLI can read 12–17 and refuses mutation. Retain the matching binaries, plugins and state roots for old work.
 
 The CLI selects the configuration file from `--config`, then `CSM_CONFIG`, then `~/.csm/config.json`. Use `csm config show` to check sources and `csm config validate` to check the selected settings.
 
@@ -61,7 +61,7 @@ The minimum uses SemVer 2.0.0 precedence, including numeric ordering within prer
 
 `executors check` and `instances check` report local readiness by default. They probe the target version after confirming binary availability, report a structured `cli_version` diagnostic, and require `verified`. Default checks make zero real model requests and report `live_auth_verified: false`. `csm run` requires a verified CLI by default. A new run can explicitly authorize an `unknown` version with `--allow-unverified-cli`, and stores that authorization with the exact version, path, and digest. `incompatible` and `probe_failed` always reject the run.
 
-A plugin-backed node pins the manifest, plugin entry, target CLI path, normalized version and binary SHA-256. The runtime checks them again before dispatch. Public bindings include the selected versions and a digest. The private request retains the full identities. Schema versions 1 through 11 can appear in `runs list` with `compatible: false`. Resume, recovery and cleanup require schema 17.
+A plugin-backed node pins the manifest, plugin entry, target CLI path, normalized version and binary SHA-256. The runtime checks them again before dispatch. Public bindings include the selected versions and a digest. The private request retains the full identities. Schema versions 1 through 11 can appear in `runs list` with `compatible: false`. Resume, recovery writes and cleanup require schema 18.
 
 ## Executor instances
 
@@ -131,15 +131,21 @@ Run owns deadlines, dispatch accounting, permissions and delivery requirements. 
 
 ## Interrupts, checkpoints, and resume
 
-A prepared node starts without a dispatch. The step allocator writes its private intent and persists the numbered Attempt before execution. An enabled dispatch guard binds the locked reservation ID to that step before launch. A durable intent without a settled disposition is potentially effectful. The scheduler records the result or failure, retry authorization, pending changes and usage together under the Run lock. A finish timestamp or independent runtime receipt alone cannot authorize a repeat. The atomic header includes a digest of the state. The committed Run controls recovery. Eino is compiled afresh from that record. A framework checkpoint alone cannot establish the state of a Git ref, external process or dispatch ledger. Recovery rechecks process locks, reports, input snapshots and worktrees. An unconfirmed side effect blocks automatic replay. A stale interrupt cannot authorize new work.
+The allocator reserves an Attempt number in the Run before creating a private step directory. It records the step, input binding, session environment, worktree and launch base before dispatch. An enabled dispatch guard binds its reservation to that step. An abandoned allocation with no launch evidence never reuses its number. An ambiguous launch consumes its existing reservation.
 
-Fault classification selects a retry budget. A separate host observation must establish that replay is safe. The plugin host tracks whether process launch succeeded. CEPP replies cannot grant replay permission. A missing or malformed business output after execution may hide a completed external operation, even with a clean checkout. The Run persists the replay evidence for an authorized automatic retry. A pending retry written without that evidence requires host inspection.
+The scheduler validates the receipt and output contract, prepares required Git objects and body snapshots, then publishes the exact version, binding digest, session, usage and consumption of the request together in `run.json`. A finish time, runtime receipt, Git HEAD or unreferenced snapshot cannot establish publication. After a write error the process stops dispatching, reads the durable state under lock and prevents later callbacks from saving the in-memory copy. Recovery validates the matching version and required artifacts. Corruption fails the node. Eino rebuilds the graph from the committed Run and verified publications.
+
+Only one interrupt is displayed. Independent pauses survive in the Run until each receives a matching response. The scheduler waits for outstanding workers before settling abandoned attempts. A paused sibling can neither authorize replay nor erase a failure.
+
+Fault classification selects a retry budget. A separate host observation must establish that replay is safe. The plugin host tracks whether process launch succeeded. CEPP replies cannot grant replay permission. A missing or malformed business output after execution may hide a completed external operation, even with a clean checkout. The Run persists the replay evidence for an authorized automatic retry. A pending retry without that evidence fails. Restoring local files cannot establish replay safety.
 
 A new graph selects inputs by graph ID, node ID, version and kind. Results live in private digest-addressed snapshots. A Git import must resolve to a protected commit in the same repository. Advancing an active worktree does not invalidate that commit. An explicit continuation additionally requires a compatible binding and exclusive private environment from the immediately preceding graph. See the [host guide](orchestration.md) for syntax.
 
 ### Managed worktrees and code checkpoints
 
-At `uncertain_effects`, the host examines `runs recover` and explicitly authorizes a resolution against the Run, graph, node, attempt, interrupt and scene digest. An accepted candidate has recovery provenance and no fabricated successful receipt. Continuing preserves the authorized edits and consumes a normal attempt. For Git acceptance and rollback, a private index prepares a snapshot and the Run records its SHA before publishing the pin or moving the checkout. Recovery reconciles that decision under the existing Run lock. External effects require separate confirmation. Any outstanding rollback request in the active graph holds the entire traversal at a recovered interrupt until the host explicitly resumes. A later decision about another task cannot grant that authorization. See the [host procedure](runtime.md#异常现场处置).
+CSM prepares an object in a disposable Git index and persists its exact SHA before moving any managed ref. When publication is missing, recovery checks the attempt's worktree lease, identities, protected refs, checkout, index and reflogs. It preserves recoverable edits under an audit ref before restoring the launch base. A clean baseline only needs verification. A second crash can leave the original edits, the pinned object or the restored base. Conflicting evidence blocks changes. Direct and private directories have no automatic Git rollback.
+
+The runtime and `runs recover --to-pause` share this procedure. The command never dispatches. A safe retry consumes the existing protocol or environment budget, keeps the round and starts a new session. A required continuation that cannot be honored fails. Unconfirmed system operations without an Attempt remain blocked. See the [recovery procedure](runtime.md#异常恢复).
 
 A historical input binds the archived repository and source, version, eligibility, immutable SHA, protected checkpoint ref and required evidence. A later checkout may move beyond the imported SHA. The Run validates every live tree before switching graphs. A session continuation binds a new logical owner and rollback base while retaining the creator and every prior pin.
 

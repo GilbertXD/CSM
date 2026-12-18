@@ -11,6 +11,21 @@ SPEC.loader.exec_module(onboard)
 
 
 class TestOnboardBudgetGuard(unittest.TestCase):
+    def test_static_run_writer_version_before_discovery(self):
+        version = dict(plugin_protocol_version="cepp/v2", skill_protocol_version="m01.6",
+                       graph_version="csm-static-v1", default_config_path="unused")
+        for schema, reason in ((17, "incompatible_csm"), (18, "cli_not_found")):
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as work:
+                argv = ["onboard.py", "discover", "example", "example-cli", "--work", work]
+                with (patch("sys.argv", argv),
+                      patch.object(onboard, "csm", return_value=dict(version, storage_schema_version=schema)) as cli,
+                      patch.object(onboard.shutil, "which", return_value=None),
+                      patch.object(onboard, "stop", side_effect=SystemExit(1)) as stop,
+                      self.assertRaises(SystemExit)):
+                    onboard.main()
+                cli.assert_called_once_with("version")
+                stop.assert_called_once_with(reason)
+
     def test_shared_dispatch_ledger_and_tighter_env_limit_are_preserved(self):
         with patch.dict("os.environ", {"CSM_BUDGET_LEDGER": "/private/shared.json"}, clear=True):
             self.assertEqual(onboard.dispatch_budget_args(Path("work"), 5, 1), [])

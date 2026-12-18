@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -348,6 +349,21 @@ func TestP9UnownedHead(t *testing.T) {
 	if v.Status != "failed" || len(v.Recoveries) != 1 || v.Recoveries[0].Applied || worktreeFixtureGit(t, path, "show", "HEAD:foreign") != "other" || worktreeFixtureGit(t, path, "rev-parse", "HEAD^") != v.Base || len(f.probe.calls) != 1 {
 		t.Fatal(v.Error, v.Recoveries)
 	}
+}
+
+func TestP9RetiredDecisions(t *testing.T) {
+	f := newPlanFixture(t)
+	f.probe.write = nil
+	v := f.call(10, "run", "--plan", "testdata/ordinary.json", "--hold", "--max-live-turns", "3")
+	root := os.Getenv("CSM_STATE_DIR")
+	before := treeSnapshot(t, root)
+	for _, arg := range []string{"--scene=old", "--attempt=1", "--continue-session", "--decision=abort", "--decision=accept", "--decision=continue", "--decision=rollback"} {
+		f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, arg, "--summary", "retired")
+		if !maps.Equal(before, treeSnapshot(t, root)) || len(f.probe.calls) != 1 {
+			t.Fatal("retired action changed run", arg)
+		}
+	}
+	f.call(2, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--abort")
 }
 
 func TestP9DeadlineDuringRetry(t *testing.T) {

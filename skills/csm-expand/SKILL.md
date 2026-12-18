@@ -19,7 +19,7 @@ work=$(mktemp -d)
 python3 "$driver" discover "$name" "$cli" --work "$work"
 ```
 
-The driver checks CSM compatibility (cepp/v2, m01.6, schema 17, csm-static-v1), resolves the binary, produces the full default capability matrix, and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for hard task constraints; `--require` adds mandatory blockers without shrinking the full capability investigation. For an installed plugin, `discover` always runs `csm executors audit <name>` read-only. Even when legacy G1–G8 verification passed, missing capabilities or a pending audit returns `needs_audit` rather than complete `reuse`.
+The driver checks CSM compatibility (cepp/v2, m01.6, schema 18, csm-static-v1), resolves the binary, produces the full default capability matrix, and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for hard task constraints; `--require` adds mandatory blockers without shrinking the full capability investigation. For an installed plugin, `discover` always runs `csm executors audit <name>` read-only. Even when legacy G1–G8 verification passed, missing capabilities or a pending audit returns `needs_audit` rather than complete `reuse`.
 
 | Result | Next action |
 | --- | --- |
@@ -76,4 +76,4 @@ python3 "$driver" publish "$name" "$cli" --work "$work"
 
 Report the outcome, target and version, authentication source type, active capabilities, accepted risks, verification scope and cost, source and evidence paths, and any precise blocker. Distinguish a local fixture from a real provider. Avoid repeating the research log.
 
-For a graph interrupted during use of an executor, keep the original plugin available and inspect `csm runs recover --run-id "$id"`. The task host must reconcile `uncertain_effects` using the recorded attempt and scene. Never rerun onboarding, consume another verification turn or infer graph completion from a native session to resolve an interrupted task.
+For a graph interrupted during use of an executor, keep the original plugin available and inspect `csm runs recover --run-id "$id"`. For abandoned work, the task host can request `--to-pause` to verify publications and recover eligible worktrees without dispatch. Stop on failure, including unconfirmed external effects. Never rerun onboarding, consume another verification turn or infer graph completion from a native session to resolve an interrupted task.

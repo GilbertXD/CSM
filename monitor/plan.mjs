@@ -29,15 +29,17 @@ export function planDetail(doc) {
   const usage = new Map((summary?.attempts ?? []).map(a => [a.dispatch_id,a]));
   const current = doc.graph_version === "csm-static-v1";
   const resolutions = (doc.recoveries ?? []).filter(r=>current && r.graph_id===doc.revision &&
-    ["accept","continue","rollback","abort"].includes(r.decision)).map(r=>({
+    ["verify","accept","continue","rollback","abort"].includes(r.decision)).map(r=>({
       task:id(r.task_id), seq:number(r.attempt_id), decision:r.decision, applied:r.applied===true,
-      preserved:hash(r.preserved?.CommitSHA)
+      preserved:hash(r.preserved?.CommitSHA),
+      stage:["evidence","baseline","preserve","restore","restored","verified"].includes(r.stage) ? r.stage : "",
+      external:["unknown","replay_safe"].includes(r.external_effects) ? r.external_effects : ""
     }));
   const attempts = (doc.attempts ?? []).filter(a=>!a.not_dispatched && (!current || a.plan_revision===doc.revision)).map(a => {
     const dispatch = doc.run_id+":attempt-"+a.attempt_id;
     const u = usage.get(dispatch), price=prices.get(dispatch);
     return {
-      uncertain:current && !!a.step_id && !a.disposition,
+      uncertain:current && !!a.step_id && (!a.disposition || ["allocating","intent","halt"].includes(a.disposition)),
       task:id(a.task_id), round:number(a.round), reason:id(a.round_reason), seq:number(a.attempt_id), mode:id(a.mode), revision:number(a.plan_revision),
       start:time(a.started_at), end:time(a.finished_at), commit:hash(a.commit), error:id(a.error),
       executor:id(a.executor), instance:id(a.instance), model:ref(u?.model || a.model), effort:id(a.effort),
@@ -86,7 +88,7 @@ export function planDetail(doc) {
     const disposition=id(node?.disposition) || (pendingReval ? "pending_revalidation" : latestRet?.disposition || "");
     // Older plan schemas have no scheduler snapshot. Keep unrecorded waits unknown.
     // Never project a pending_revalidation candidate as completed or verified.
-    const state=paused ? "waiting" : pendingReval ? "pending_revalidation" :
+    const state=node?.state==="failed" ? "failed" : paused ? "waiting" : pendingReval ? "pending_revalidation" :
       id(node?.state) || (doc.invalidated?.includes(key) ? "invalidated" :
       latest?.error ? "failed" : result?.commit ? "completed" :
       latest && !latest.end && doc.status==="running" ? "running" : "unknown");
@@ -140,7 +142,7 @@ export function planDetail(doc) {
     confirmed:retentions.filter(r=>r.disposition==="confirmed").length,
     failed:retentions.filter(r=>r.disposition==="failed_revalidation" || r.reason.startsWith("verify_failed_")).length
   };
-  return {tasks, attempts, operations, retentions, stats, recoveryWait:doc.interrupt?.kind==="uncertain_effects", revision:number(doc.revision), parallel:number(doc.plan.max_parallel),
+  return {tasks, attempts, operations, retentions, stats, pause:id(doc.interrupt?.kind), externalUnknown:resolutions.some(r=>r.external==="unknown"), revision:number(doc.revision), parallel:number(doc.plan.max_parallel),
     reworks:number(doc.rework_count) ?? attempts.filter(a=>["verify_repair","review_repair"].includes(a.mode)).length,
     turns:metric(totals?.model_turns),
     // Legacy CLI totals combined incompatible units. Never relabel them as requests.

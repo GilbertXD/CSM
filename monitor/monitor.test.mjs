@@ -235,9 +235,33 @@ test("recovery shows only structured decisions, inherited tree and unknown attem
       scene_sha256:secret,preserved:{CommitSHA:"a".repeat(40),Ref:secret}},
       {graph_id:1,task_id:"api",decision:"abort",attempt_id:1},
       {graph_id:2,task_id:"api",decision:secret,attempt_id:4}]});
-  assert.equal(plan.recoveryWait,true);
+  assert.equal(plan.pause,"uncertain_effects");
   assert.equal(plan.attempts[0].uncertain,true);
   assert.equal(plan.tasks[0].branch,"csm/tree");
-  assert.deepEqual(plan.tasks[0].resolutions,[{task:"api",seq:3,decision:"rollback",applied:true,preserved:"a".repeat(40)}]);
+  assert.deepEqual(plan.tasks[0].resolutions,[{task:"api",seq:3,decision:"rollback",applied:true,preserved:"a".repeat(40),stage:"",external:""}]);
   assert.ok(!JSON.stringify(plan).includes(secret));
+});
+
+test("schema 18 distinguishes baseline restoration, failure and pending business decisions",()=>{
+  const secret="PRIVATE_CHECKOUT";
+  const doc={run_id:"auto",graph_version:"csm-static-v1",storage_schema_version:18,status:"failed",revision:1,
+    plan:{tasks:[{id:"api",role:"builder"}]},nodes:{api:{state:"failed"}},
+    attempts:[{plan_revision:1,task_id:"api",step_id:"step-001-fake",attempt_id:1,disposition:"failed",session_env_id:secret}],
+    recoveries:[{graph_id:1,task_id:"api",attempt_id:1,decision:"rollback",stage:"restored",applied:true,
+      external_effects:"unknown",summary:secret,preserved:{CommitSHA:"b".repeat(40),Ref:secret}}]};
+  const {plan}=detail(doc);
+  assert.equal(plan.tasks[0].state,"failed");
+  assert.equal(plan.externalUnknown,true);
+  assert.equal(plan.tasks[0].resolutions[0].stage,"restored");
+  assert.ok(!JSON.stringify(plan).includes(secret));
+  doc.recoveries[0]={...doc.recoveries[0],decision:"verify",stage:"verified",external_effects:"replay_safe"};
+  doc.nodes.api.state="waiting";
+  for (const kind of ["recovered","recovery_blocked","paused_limit","plan_challenge"]) {
+    const {plan}=detail({...doc,status:"interrupted",interrupt:{kind,task_id:"api",interrupt_id:secret}});
+    assert.equal(plan.pause,kind);
+    assert.equal(plan.externalUnknown,false);
+    assert.equal(plan.tasks[0].resolutions[0].stage,"verified");
+    assert.equal(plan.tasks[0].wait,kind);
+    assert.ok(!JSON.stringify(plan).includes(secret));
+  }
 });

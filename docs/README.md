@@ -11,13 +11,13 @@
 | 3 | [运行时调度与权限](runtime.md) | 依赖何时就绪，哪些产物能复用，如何核对写入边界、验收输入和用量 |
 | 4 | [CEPP v2](cepp-v2.md) 与 [Go SDK](../sdk/go/README.md) | 外部执行器如何与 Host 通信，如何声明隔离、认证与资源能力 |
 
-新 Run 统一写入 Schema 17。Plan 1 和 2 保持工程验收语义。Plan 3 支持普通节点及工程图。Schema 12–16 仅供查询，继续旧任务需要原版本。
+新 Run 统一写入 Schema 18。Plan 1 和 2 保持工程验收语义。Plan 3 支持普通节点及工程图。Schema 12–17 仅供查询，继续旧任务需要原版本。
 
 宿主操作可直接查阅 [csm](../skills/csm/SKILL.md)、[csm-expand](../skills/csm-expand/SKILL.md) 与 [csm-maintain](../skills/csm-maintain/SKILL.md)，分别用于运行任务、接入执行器和诊断兼容性。查看任务图和历史记录见[只读 Monitor](../README.md#optional-csm-monitor)。
 
 ## 编排重构
 
-参见[开发计划](orchestration-refactor-plan.md)和[实施与验收记录](orchestration-refactor-report.md)。
+P0–P8 的设计见[原开发计划](orchestration-refactor-plan.md)。[P9 收尾计划](orchestration-closeout-plan.md)已实施，验收数据、已知限制和回退方法见[实施与验收记录](orchestration-refactor-report.md#p9-程序恢复与发布边界)。进程异常退出时请按[异常恢复](runtime.md#异常恢复)操作。
 
 ## 历史归档
 

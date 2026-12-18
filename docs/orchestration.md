@@ -86,7 +86,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 
 - 以[样本计划](../internal/cli/testdata/orchestration/plan.json)和[命令文件](../internal/cli/testdata/orchestration/checks.json)为起点。先用 `instances list` 和 `executors list --brief` 选择现有配置。真实验收在独立实例库使用已通过环境验证的真实插件。可用 `--require-live-verified` 要求已有的在线验证绑定。预检不会启动模型或创建工作树。
 - 样本使用 `"version": 1`。要使用资源引用 `resource_refs` 或候选复验 `revalidate_with`，请填写 `"version": 2`，并核对[复验条件](runtime.md#文件归属与返工)。运行结果的 `revision` 由 CSM 从 1 开始分配，提交或修订计划时都不要填写此字段。未知字段会导致预检失败。
-- 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 3 次、评审返工 1 次、环境及协议重试各 1 次。按实际授权设置预算。重试额度只规定次数上限。已经派发却缺少可靠回执时，干净的 Git 工作树无法证明外部操作可以重复。按[异常现场处置](runtime.md#异常现场处置)核对后再决定。使用 `--timeout` 设置含暂停时间的总截止时间。
+- 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 3 次、评审返工 1 次、环境及协议重试各 1 次。按实际授权设置预算。重试额度只规定次数上限。已经派发却缺少可靠回执时，干净的 Git 工作树无法证明外部操作可以重复。没有宿主重放安全依据时节点失败，详见[异常恢复](runtime.md#异常恢复)。使用 `--timeout` 设置含暂停时间的总截止时间。
 - Builder 仅支持 `workspace: "worktree"`，省略时使用该默认值。每个 Builder 选择 `instance` 或 `executor` 其中之一。使用已有提交的 Git 仓库，状态根放在仓库外。输入输出为相对路径，目录以斜杠结尾。声明输出时，提交中越界的改动会阻断交付。多个来源先经过 `kind: "join"`。Join 按依赖声明顺序汇合。
 - 任务可使用 `model`、`effort`、`instructions`、`rules_dir`、`skills_dir`、`mcp_file`。使用 `skills` 数组从任务技能目录或宿主 `--run-skills-dir` 中选择名称。单独传任务 `skills_dir` 会加载该目录内全部技能。资源路径按启动命令的工作目录解析。只接受可信的宿主计划和资源。硬性要求可用 `require_native_sandbox`、`require_network_isolation` 和 `require_resume` 声明。
 - Verifier 使用 `checks` 引用宿主 `--verify-spec` 内的命令。检查依赖须在同一 Verifier 中。每个检查的 `targets` 只能指向上游 Builder。评审节点选择 `executor: "external"`，需依赖同版本的验证结果。整个图最终收敛到一位外部 Reviewer。
@@ -100,6 +100,8 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 
 ## 返工与恢复
 
+每次响应只消费当前中断。并发节点各自提出的质疑、额度限制等会逐一出现。处理后如再次退出 10，先读新的 `interrupt_id` 和 `kind`。解决当前图的独立暂停后才能切图。节点失败时读取 `error.node`、`attempts` 和 `recoveries`，已恢复基线的记录也可能带有未确认的外部影响。
+
 | 状态或操作 | 宿主处理 |
 |---|---|
 | `review_required` | 核对当前提交和报告。通过时指定 `--decision approve --summary ...`。返工使用 `--decision revise --target api --summary ... --feedback ...`，需要局部回滚时附加 `--rollback-to base` 或任务有效链上的 `cp-001` |
@@ -107,7 +109,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 | `merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
 | 计划质疑 | 在评审暂停时指定 `--target api --challenge-file challenge.json`。文件包含 `task_id`、`plan_revision`、`claim`、`evidence` 字符串数组、`proposal` 和 `impact` 任务数组。接受使用 replan，驳回使用 `--decision reject --summary ...`。缺证或重复质疑先补充证据 |
 | `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商 |
-| 进程异常退出 | 使用 `runs recover --run-id ...` 检查。无活动锁时可用 `--to-pause`。仅 `recovered` 允许以 `--resume-build` 继续。出现 `uncertain_effects` 时由宿主核对证据，选择[接受、继续、回滚或终止](runtime.md#异常现场处置)，禁止自动重放 |
+| 进程异常退出 | 先用 `runs recover --run-id ...` 只读检查。可接管时加 `--to-pause`，由程序[核验发布并恢复基线](runtime.md#异常恢复)。出现 `recovered` 后用当前中断 ID 和 `--resume-build` 继续。若返回业务暂停，仅按该项要求处理 |
 | 终止 | 暂停期间用独立的 `resume --abort`。运行中断且无法继续时使用 `runs recover --abort`。核对现场后再执行 `runs cleanup` |
 
 任务的 `depends_on` 要求所有上游成功。检查的 `depends_on` 用来传播影响范围，并确定同一阶段内的顺序。检查命令必须能独立运行。以样本的第二轮验证为例，如果只有 `server/` 变化且上一轮全部通过，先跑 `api-tests` 和 `integration-tests`。两者通过后，在同一提交补跑 `client-tests`，原因为 `complete_coverage`。若优先检查失败，暂缓的检查记作 `omitted_by_scope`，此时 `passed` 为 null。全局路径变化、无法归类的改动等情况会触发全量检查，见[验证优先级与交付检查](../internal/orchestration/plan_verify.go)。

@@ -39,7 +39,7 @@ Review the selected model, permissions, warnings and budgets before removing `--
 - Use `--builder-instance` in place of `--builder-executor` to select a saved preset. Configure defaults with `csm config init` and inspect their sources with `csm config show`.
 - For a task graph, preview with `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`. See the [Plan v2 example](skills/csm/SKILL.md#engineering-graphs) for task bindings, trusted checks and budgets.
 - On exit 10, inspect `csm status --run-id "$id"`. Respond with the current interrupt ID. See [review and recovery](docs/orchestration.md#返工与恢复).
-- For `uncertain_effects`, inspect `csm runs recover --run-id "$id"`. Reconcile external effects before authorizing a scene-bound decision. See the [offline recovery example](docs/runtime.md#异常现场处置).
+- After a crash, inspect `csm runs recover --run-id "$id"`. For abandoned work, add `--to-pause` to verify publications and restore eligible managed worktrees without dispatch. Resume a `recovered` interrupt with `--resume-build`. Stop on failure even if Git was restored. See [recovery and external effects](docs/runtime.md#异常恢复).
 - Keep the same state root across commands (`--state-dir`, `CSM_STATE_DIR` or the default `~/.csm/runs`). Use `csm runs list` to find runs, `csm runs verification --run-id "$id"` for reports and `csm status --run-id "$id" --rates rates.json` for cost estimates. Check usage coverage before quoting totals.
 - Limit dispatches with `--max-live-turns`, `--executor-max-turns` and a shared `--budget-ledger`. A dispatch may include multiple provider requests. See [budget and cost accounting](skills/csm/SKILL.md#task-skills-and-managed-resources).
 
@@ -58,8 +58,8 @@ Check `csm version` against the installed skills. The skill protocol is `m01.6`,
 
 | Run format | Graph | Storage schema |
 | --- | --- | --- |
-| Static graphs | `csm-static-v1` | 17 for all new runs, including engineering Plan 1 and 2 inputs |
-| Historical | `csm-m01.4-v1` and `csm-task-plan-v1` | 12–13 and 14–16, read only |
+| Static graphs | `csm-static-v1` | 18 for all new runs, including engineering Plan 1 and 2 inputs |
+| Historical | `csm-m01.4-v1`, `csm-task-plan-v1`, `csm-static-v1` | 12–13, 14–16, 17, read only |
 
 For an existing pause, use the matching CLI, plugins and state root. Keep the original run intact. Start a new run for new work. Replace fixed planner flags with `--plan external` and a full graph file. Use `--start-paused` to freeze a single selection. Replace mock scripts with Fake Executor scenarios. Use `--verify-cmd` or `--verify-spec` for engineering delivery. The former single Builder flags remain available for selecting a configured executor.
 

@@ -118,7 +118,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	}
 	ctx, cancel := executionContext(ctx, timeout)
 	defer cancel()
-	aborting := cmd == "resume" && (flagValue[bool](f, "abort") || flagValue[string](f, "decision") == "abort")
+	aborting := cmd == "resume" && flagValue[bool](f, "abort")
 	if cmd == "run" {
 		if err = r.initialize(ctx, id, f, timeout); err != nil {
 			if ctx.Err() != nil {
@@ -147,8 +147,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 		}
 	} else {
-		readOnly := cmd == "cancel" || cmd == "status" || cmd == "runs verification" || cmd == "runs diff" || cmd == "runs checkpoints"
-		if !readOnly && !(cmd == "runs recover" && !flagValue[bool](f, "abort") && !flagValue[bool](f, "to-pause")) {
+		inspectRecovery := cmd == "runs recover" && !flagValue[bool](f, "abort") && !flagValue[bool](f, "to-pause")
+		readOnly := inspectRecovery || cmd == "cancel" || cmd == "status" || cmd == "runs verification" || cmd == "runs diff" || cmd == "runs checkpoints"
+		if !readOnly {
 			h, err := store.ReadPlan(id)
 			if err != nil {
 				return fail(err)
@@ -177,7 +178,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 		}
-		if cmd == "runs recover" && !flagValue[bool](f, "abort") && !flagValue[bool](f, "to-pause") {
+		if inspectRecovery {
 			active, e := store.PlanActive(id)
 			if e != nil {
 				return fail(e)
@@ -191,10 +192,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				assessment.ResidualProcessSteps = append(assessment.ResidualProcessSteps, steps...)
 			}
 			assessment.ResidualProcessActive = len(assessment.ResidualProcessSteps) > 0
-			assessment.CanAbort = !active && !assessment.ResidualProcessActive && s.Status == workflow.StatusRunning
-			assessment.CanRecoverToPause = !active && !assessment.ResidualProcessActive && s.CanRecover()
+			assessment.CanAbort = s.Schema == storage.StaticSchema && !active && !assessment.ResidualProcessActive && s.Status == workflow.StatusRunning
+			assessment.CanRecoverToPause = s.Schema == storage.StaticSchema && !active && !assessment.ResidualProcessActive && s.CanRecover()
 			assessment.ProcessDetectionScope = "Run lock and inherited task leases"
-			assessment.ProcessDetectionLimitation = "Detached external processes and external effects require host inspection."
+			assessment.ProcessDetectionLimitation = "Locks cannot detect detached writers that closed their leases or prove external effects."
 			if !active && !assessment.ResidualProcessActive && s.Schema == storage.StaticSchema && s.Revision > 0 {
 				r.DAG, err = s.Plan.Compile(s.Config.Commands)
 				if err != nil {
@@ -215,11 +216,11 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 						assessment.BlockingDetails[tree.Spec.RunID] = err.Error()
 					} else if _, paths, err := workspace.InspectEdits(ctx, tree.Spec, tree.Head); err != nil || len(paths) > 0 {
 						assessment.WorktreeClean = false
-						detail := fmt.Sprintf("%q", paths)
+						detail := fmt.Sprintf("%d unconfirmed paths", len(paths))
 						if err != nil {
 							detail = err.Error()
 						}
-						assessment.BlockingDetails[tree.Spec.RunID] = fmt.Sprintf("inspect and preserve edits at expected HEAD %s before restoring or aborting: %s", tree.Head, detail)
+						assessment.BlockingDetails[tree.Spec.RunID] = fmt.Sprintf("expected HEAD %s: %s", tree.Head, detail)
 					}
 				}
 				assessment.CheckpointIntact = assessment.CheckpointRefsIntact && assessment.WorktreeOwnershipIntact

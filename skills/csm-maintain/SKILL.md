@@ -9,7 +9,7 @@ See [the diagnosis playbook](references/diagnosis-playbook.md) for symptom-to-ev
 
 Use the installed CSM CLI and CEPP v2. Never edit CSM Core or read credential plaintext/secret environment values into model context.
 
-For an interrupted Run, read `csm runs recover --run-id "$id"` before diagnosing plugin issues. Preserve the current binding, worktrees, receipt, budget ledger and private session. Hand `uncertain_effects` to the host handling the task. A plugin upgrade or another diagnostic execution cannot resolve an unknown external effect.
+For an interrupted Run, read `csm runs recover --run-id "$id"` before diagnosing plugin issues. Preserve the current binding, worktrees, receipt, budget ledger and private session. Only the task host should request `--to-pause` for abandoned work. Distinguish verified or restored baselines from unconfirmed external effects. A failed node stays failed. A plugin upgrade or another diagnostic execution cannot resolve an unknown external effect.
 
 ## Stage 1 — Read-only diagnosis (default)
 
@@ -21,7 +21,7 @@ Locate source read-only in this order: user-specified path; `~/.csm/plugin-src/<
 
 For diagnosis alone, report the findings and stop. Proceed with repairs already authorized by the user.
 
-For m01.6 and storage 17, compare `policy_status` with `verification_status`. Use the same config and auth selection. A stale or invalid description needs a local `csm executors inspect <name> --refresh-policy` after diagnosis. This writes only policy evidence. Then use `csm run --dry-run --task "Check default settings" --builder-executor <name> --workspace "$repo"`. A model or effort change alone needs no paid re-verification. Maintain schema 12 pauses with their exact adapter and CLI until finished. Inventory custom state roots before upgrading.
+For m01.6 and storage 18, compare `policy_status` with `verification_status`. Use the same config and auth selection. A stale or invalid description needs a local `csm executors inspect <name> --refresh-policy` after diagnosis. This writes only policy evidence. Then use `csm run --dry-run --task "Check default settings" --builder-executor <name> --workspace "$repo"`. A model or effort change alone needs no paid re-verification. Maintain schema 12 pauses with their exact adapter and CLI until finished. Inventory custom state roots before upgrading.
 
 ## Stage 2 — Authorized repair and offline regression
 

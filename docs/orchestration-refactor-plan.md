@@ -1,6 +1,8 @@
 # CSM 编排核心重构开发计划
 
-2026-12-18 · 前置整理已完成 · 待从 P0 开始
+2026-12-18 · P0–P8 原开发计划
+
+> 2026-12-19 更新。P0–P8 已实施，见[验收记录](orchestration-refactor-report.md)。[P9 收尾计划](orchestration-closeout-plan.md)已实施，见[恢复与发布验收](orchestration-refactor-report.md#p9-程序恢复与发布边界)。下文保留当期设计和验收口径，P8 的异常处置流程已由 P9 替换。
 
 方案依据 `e642227` 编写。工程整理提交 `b8e9e5485477a89222e471880ba2428cb31419fb` 是重构前的行为对照基线，仅调整文档和忽略规则。开发时核对 `/Users/hiya/CSM` 的实际 HEAD、后续差异与工作区，记录起点并保留用户改动。文末附新会话开发提示词。
 
@@ -27,13 +29,13 @@
 |---|---|
 | [CLI 分流](../internal/cli/cli.go)、[命令定义](../internal/cli/commands.go) | `run` 和 `--plan` 分属两条路径。保留命令发现、参数来源、JSON 与退出码契约，业务逻辑下移 |
 | [任务图编译](../internal/workflow/taskplan.go)、[角色契约](../internal/workflow/roles.go) | 当前强制工程图、Git 来源、可信检查和最终外部 Reviewer。将工程约束放入工程交付规则，保留四个角色的职责 |
-| [Eino 图](../internal/orchestration/taskplan.go)、[调度](../internal/cli/plan_scheduler.go) | Eino 按依赖边触发，当前只传完成信号。保留就绪调度、名额控制、失效代次和无关分支并行 |
+| [Eino 图](../internal/orchestration/taskplan.go)、[调度](../internal/orchestration/plan_scheduler.go) | Eino 按依赖边触发，当前只传完成信号。保留就绪调度、名额控制、失效代次和无关分支并行 |
 | [Run 数据](../internal/cli/plan.go)、[恢复和重规划](../internal/cli/plan_resume.go) | 已有 Revision、History、Results、Attempts、Sessions、Trees。现有重规划会替换当前计划，部分结果会被删除。先补齐历史输出和身份，再复用修订机制 |
-| [节点执行](../internal/cli/plan_execution.go)、[Builder 适配](../internal/roleadapter/builder.go) | 已有执行预检、私有步骤目录、会话、故障分类和工作树。Builder 已解析文字报告，普通文本尚未成为下游可消费的图结果 |
-| [候选保留](../internal/cli/plan_retention.go)、[验证与交付](../internal/cli/plan_verify.go) | 保留直接复用、差异重放、候选复验、提交绑定。现有候选来源受修订号约束，跨图不能直接解除这项检查 |
+| [节点执行](../internal/orchestration/plan_execution.go)、[Builder 适配](../internal/roleadapter/builder.go) | 已有执行预检、私有步骤目录、会话、故障分类和工作树。Builder 已解析文字报告，普通文本尚未成为下游可消费的图结果 |
+| [候选保留](../internal/orchestration/plan_retention.go)、[验证与交付](../internal/orchestration/plan_verify.go) | 保留直接复用、差异重放、候选复验、提交绑定。现有候选来源受修订号约束，跨图不能直接解除这项检查 |
 | [任务存储](../internal/storage/taskplan.go)、[运行列表](../internal/storage/list.go)、[Monitor](../monitor/plan.mjs) | 当前主要按任务 ID 索引单个计划。多图需隔离同名节点，旧记录缺少的事实保持未知 |
 
-以上链接用于定位基线代码。拆分后在开发报告中登记新位置。相关背景见[多执行器编排](archive/plans/orchestration-plan.md)、[运行时调度与权限](runtime.md)、[候选复验](archive/plans/rework-scheduling-plan.md)和 [CEPP v2](cepp-v2.md)。旧计划中的固定流程、动态替换与发布步骤仅供追溯。
+表中描述以重构前的代码为准。调度、节点执行、候选保留和验证的链接已指向拆分后的文件，原文件位于基线的 `internal/cli` 下。相关背景见[多执行器编排](archive/plans/orchestration-plan.md)、[运行时调度与权限](runtime.md)、[候选复验](archive/plans/rework-scheduling-plan.md)和 [CEPP v2](cepp-v2.md)。旧计划中的固定流程、动态替换与发布步骤仅供追溯。
 
 ### 1.2 前置整理与已知问题
 
