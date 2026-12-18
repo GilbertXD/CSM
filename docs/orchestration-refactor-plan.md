@@ -1,8 +1,8 @@
 # CSM 编排核心重构开发计划
 
-2026-12-18 · 精简方案已选定 · 待实施
+2026-12-18 · 前置整理已完成 · 待从 P0 开始
 
-编写基线为 `/Users/hiya/CSM` 的 `main`，提交 `e6422275ea64c70146ff70d72ffe99f6d005ee0a`。以开发时实际工作区为准，先检查后续提交与未提交文件。下文区分现有实现与目标行为，复用已有测试并补齐新增场景。文末附新会话开发提示词。
+方案依据 `e642227` 编写。工程整理提交 `b8e9e5485477a89222e471880ba2428cb31419fb` 是重构前的行为对照基线，仅调整文档和忽略规则。开发时核对 `/Users/hiya/CSM` 的实际 HEAD、后续差异与工作区，记录起点并保留用户改动。文末附新会话开发提示词。
 
 **开发顺序**　P0 固定基线 → P1 提取运行能力 → P2 隔离新旧状态 → P3 打通普通图 → P4 迁移工程图 → P5 串行多图 → P6 切换宿主接口 → P7 删除旧引擎。各阶段范围与验收见第 3 节，端到端场景见第 4 节，验证与回退见第 5 节。
 
@@ -34,6 +34,20 @@
 | [任务存储](../internal/storage/taskplan.go)、[运行列表](../internal/storage/list.go)、[Monitor](../monitor/plan.mjs) | 当前主要按任务 ID 索引单个计划。多图需隔离同名节点，旧记录缺少的事实保持未知 |
 
 以上链接用于定位基线代码。拆分后在开发报告中登记新位置。相关背景见[多执行器编排](archive/plans/orchestration-plan.md)、[运行时调度与权限](runtime.md)、[候选复验](archive/plans/rework-scheduling-plan.md)和 [CEPP v2](cepp-v2.md)。旧计划中的固定流程、动态替换与发布步骤仅供追溯。
+
+### 1.2 前置整理与已知问题
+
+**Executor 能力准入策略留到重构后单独评审。** 本次沿用现有校验。迁移调用点时，对照同一执行器、证据绑定和资源请求的准入结果，保留派发前检查。重构后再核对 G5 实际验证的 Skills 能力、审计目录要求和测试预期。
+
+在 `b8e9e54` 上使用本地测试插件复跑了以下三项。记录仅供对照，P0 仍需独立验收。
+
+| 用例 | 观察结果及处理 |
+|---|---|
+| `TestExecutorEnvironmentVerificationCLI` | 在 `internal/cli/cli_test.go:496`，测试插件通过 live 验收并保存 G5 证据后，带 `--run-skills-dir` 的请求预期返回 `capability_admission_denied`，实际退出码为 0。`e642227` 已可复现。仅此差异留待后续评审 |
+| `TestDeriveLiveGateAuditCapabilities` | 通过。保留对已验证能力与未验证能力的区分 |
+| `TestHandshakeTimeoutTerminatesGroup` | 整理期间首次未观察到辅助进程启动标记，后续复跑通过。原因未定。若再失败，记录具体断言并检查进程回收 |
+
+P0–P7 如实记录测试退出状态。上述准入差异按原条件复现时不阻塞编排重构，仍计为失败。保留测试覆盖，不跳过用例或放宽断言。新增失败、准入结果变化或进程泄漏须单独排查。
 
 ## 2. 统一模型与执行边界
 
@@ -266,9 +280,10 @@ Run 初始固定交付要求，后续图不能降级绕过。已接受的工程�
 
 使用仓库声明的 Go 1.27.2 或兼容版本、Git、Python 3、Node 20+ 与 npm。以下命令用于**后续开发会话**。以仓库根目录为起点。使用临时状态根、插件库、实例、资源、配置和 Git 样本，禁止把真实工作区当作破坏性测试夹具。手工运行实例相关命令时传入 `--instances-dir "$scratch/instances"`。测试二进制和构建输出放在临时目录。Monitor 测试依赖构建产物和 PATH 中的本次 CLI，使用临时副本执行 `npm ci` 以免改动现有依赖目录。
 
-P0 与重构期间的重点检查可从以下命令起步。测试迁移后更新过滤条件，用详细输出确认确实选中用例。
+P0 与重构期间可逐条执行以下检查，分别记录退出状态。首条命令如复现第 1.2 节的已知差异，继续执行其余检查。测试迁移后更新过滤条件，用详细输出确认确实选中用例。
 
 ```sh
+go test -count=1 -v ./internal/cli ./internal/executor/pluginhost -run '^(TestExecutorEnvironmentVerificationCLI|TestDeriveLiveGateAuditCapabilities|TestHandshakeTimeoutTerminatesGroup)$'
 go test -count=1 -v ./internal/cli -run 'Test(PlanSingleBuilderBaseline|TaskPlan|CandidateRetention|PlanReadyHandoff|PlanRepairDoesNotDrainIndependentBranch|DispatchBudget|ReviewExternalScriptDrift)'
 go test -count=1 ./internal/workflow ./internal/storage ./internal/workspace ./internal/verifier
 go test -count=1 ./internal/executor/... ./internal/permission ./internal/instance ./internal/resources ./internal/dispatchbudget
@@ -333,6 +348,8 @@ CSM_TEST5_REPO=/Users/hiya/csm-test5 go test -tags=test5 -count=1 -v ./internal/
 请在 /Users/hiya/CSM 实施 docs/orchestration-refactor-plan.md 中已确认的精简重构方案。先完整阅读该文档，核对当前 HEAD、工作区和已有开发报告，保留用户改动。直接从 P0 或首个未通过的阶段开始开发，按 P0–P7 逐项实现并验收，完成一个阶段后继续，不要只输出另一份计划。
 
 目标是让宿主通过统一静态图控制一个或多个 Executor。Run 内串行多图，Node 身份稳定，Round 仅记编号和原因，Attempt 和结果按历史追加。复用现有执行器、隔离、权限、预算、Git 与验收机制。Eino 负责图执行，CSM 保管副作用与交付事实。先验证替代能力，再移除固定工作流，旧 Run 保留只读查询。
+
+以 b8e9e54 为行为对照，按第 1.2 节记录已知差异。能力准入策略留到重构后单独评审。本次保留现有准入检查和测试覆盖，原有 Skills 断言冲突不阻塞推进，新增回归须排查。
 
 使用临时状态目录、测试仓库和受控执行器，执行计划第 4、5 节的验收并维护 docs/orchestration-refactor-report.md。不要改动实际安装、个人配置和历史 Run，不要调用付费模型、发布或推送。遇到局部阻塞，先处理能独立完成的部分。最终报告实际改动、测试证据、兼容边界、未测项和剩余风险。
 ```

@@ -17,7 +17,7 @@
 
 ## 待实施
 
-[编排核心重构开发计划](orchestration-refactor-plan.md) 以 `e642227` 为编写基线。当前仍保留两条执行路径。统一静态图、普通文本任务、Run 内串行多图和旧 Run 只读化均为重构目标。文中的验收项留待开发阶段核验。
+[编排核心重构开发计划](orchestration-refactor-plan.md) 已完成前置整理，以 `b8e9e54` 为行为对照，下一步从 P0 开始。当前仍保留两条执行路径。统一静态图、普通文本任务、Run 内串行多图和旧 Run 只读化均为重构目标。开发前请查看[已知问题](orchestration-refactor-plan.md#12-前置整理与已知问题)和[新会话开发提示词](orchestration-refactor-plan.md#6-新会话开发提示词)。
 
 ## 历史归档
 
