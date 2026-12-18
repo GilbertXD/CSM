@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
+	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
 // Unresolved returns the first attempt requiring an explicit host decision.
@@ -19,6 +20,10 @@ func (s *PlanState) Unresolved() *TaskAttempt {
 			return a
 		}
 		switch a.Disposition {
+		case "exhausted":
+			if s.Status == workflow.StatusMaxStepsExceeded {
+				continue
+			}
 		case "published", "retry", "paused", "challenge", "superseded", "not_started":
 			continue
 		case "":

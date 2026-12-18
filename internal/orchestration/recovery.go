@@ -278,6 +278,20 @@ func (r *Run) finishResolution(ctx context.Context) error {
 			return errors.New("invalid recovery binding")
 		}
 		tree := &s.Trees[i]
+		// A second process may be finishing this authorization. The
+		// original receipt and launch reservation must still exist.
+		req := s.Requests[id]
+		req.Workspace = tree.Spec.WorktreePath
+		_, receipt, err := r.Tasks.InspectAttempt(req, a.ID, a.Step, a.Session)
+		if err != nil || receipt != rec.ReceiptDigest || r.Tasks.CheckTaskResources(req) != nil {
+			return errors.New("recovery inputs or receipt changed; preserve worktree")
+		}
+		if s.Budget != nil {
+			guard, err := dispatchbudget.New(*s.Budget)
+			if err != nil || s.CheckReservations(guard) != nil {
+				return errors.New("recovery reservation cannot be verified")
+			}
+		}
 		if err := workspace.ApplyRecovery(ctx, tree.Spec, a.Base, rec.Digest, tree.Refs, *rec.Pin, rec.Decision == "rollback"); err != nil {
 			r.Pause("uncertain_effects", a.Task, "resolution stopped; inspect the preserved scene before aborting: "+err.Error(), a.Base)
 			return r.Save()

@@ -676,6 +676,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 				return false, buildErr
 			}
 			if used.Env > limit.Env || used.Protocol > limit.Protocol {
+				a.Disposition = "exhausted"
 				r.exhausted(t.ID + " exhausted retries: " + a.Error)
 				return false, nil
 			}

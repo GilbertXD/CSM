@@ -162,7 +162,20 @@ func TestP8AttemptCrash(t *testing.T) {
 				if !s.Attempts[0].Finished.IsZero() {
 					t.Fatal("missed open intent")
 				}
-				time.Sleep(1500 * time.Millisecond) // inherited process lock must have drained
+				var leases struct {
+					Active bool `json:"residual_process_active"`
+				}
+				deadline := time.Now().Add(8 * time.Second)
+				for {
+					runProcessDiscovery(t, production, 0, &leases, "runs", "recover", "--run-id", "window")
+					if !leases.Active {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("process lease did not drain")
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
 			}
 			var v planView
 			runProcessDiscovery(t, production, 0, &v, "runs", "recover", "--run-id", "window", "--to-pause")
@@ -202,7 +215,7 @@ func TestP8AttemptCrash(t *testing.T) {
 // decision nor a stale response may spend an additional dispatch.
 func TestP8ResolutionCrash(t *testing.T) {
 	binary := crashBinary(t)
-	for _, stage := range []string{"resolving", "applied"} {
+	for _, stage := range []string{"resolving", "applied", "changed"} {
 		for _, choice := range []string{"accept", "rollback"} {
 			t.Run(stage+"/"+choice, func(t *testing.T) {
 				repo := orchestrationRepo(t)
@@ -227,13 +240,28 @@ func TestP8ResolutionCrash(t *testing.T) {
 				if err = os.WriteFile(ledger, saved, 0600); err != nil {
 					t.Fatal(err)
 				}
-				stopAt(t, binary, stage, filepath.Join(t.TempDir(), "hit"), args...)
+				barrier := stage
+				if barrier == "changed" {
+					barrier = "resolving"
+				}
+				stopAt(t, binary, barrier, filepath.Join(t.TempDir(), "hit"), args...)
 				state := readPlanState(t, a.ID)
 				if state.InFlight != "resolve 1" || state.Status != workflow.StatusRunning || len(state.Recoveries) != 1 || state.Recoveries[0].Applied {
 					t.Fatal("missed intent", state.InFlight)
 				}
 				checkCharges(t, ledger, 1)
 				recoverArgs := []string{"runs", "recover", "--run-id", a.ID, "--to-pause"}
+				if stage == "changed" {
+					file := filepath.Join(a.Trees[0].Spec.WorktreePath, "failed-edit.txt")
+					writeWorktreeFixtureFile(t, file, "later unconfirmed edit")
+					runProcessDiscovery(t, binary, 0, &b, recoverArgs...)
+					runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
+					if b.Interrupt.Kind != "uncertain_effects" || b.Recoveries[0].Applied || string(readExecutorFile(t, file)) != "later unconfirmed edit" || worktreeFixtureGit(t, a.Trees[0].Spec.WorktreePath, "rev-parse", "HEAD") != a.Base {
+						t.Fatal("overwrote newer scene")
+					}
+					checkCharges(t, ledger, 1)
+					return
+				}
 				runProcessDiscovery(t, binary, 0, &b, recoverArgs...)
 				runProcessDiscovery(t, binary, 1, new(map[string]any), recoverArgs...)
 				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)

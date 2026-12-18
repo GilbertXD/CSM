@@ -255,3 +255,9 @@ Accept 和 Rollback 通过一次性索引创建 Git 快照。在 Run 里先持�
 | A25 | TestP8DirectRecovery 保留外部动作记录，拒绝直接接受、回滚、盲续跑和旧现场令牌。重新检查并显式 Continue 后才从一次增至两次，执行器收到避免外部重放的提示 |
 
 `go test -count=1 -v ./internal/cli -run '^TestP8'` 的 11 个顶层测试全部通过。A18 对照测试曾因新增预检对已确认结果也要求同一实验二进制被拒。改成纯复用不要求再次启动检查，任何需要派发的路径仍要过版本、策略和环境检查。跨进程复跑通过。
+
+### 预算停止与处置重入复核
+
+中间一次完整竞态回归在 TestCrossProcessP7cBuilderFaults/protocol_error 发现明确耗尽协议预算后，新的并行回执收尾仍把退出 2 覆盖为 uncertain_effects 退出 10。现将 exhausted 和已停止的 Run 同步持久化，保留预算耗尽优先级。原断言未改。`go test -race -count=1 -v ./internal/cli -run 'Test(CrossProcessP7cBuilderFaults|TaskPlanRetryBudgets|DispatchBudgetBlocksRetryBeforeSecondExecution|TaskPlanLastSlot|TaskPlanPauseAndRetry)'` 全部通过。
+
+TestP8ResolutionCrash 再增加两个断点对照。保存 Accept 或 Rollback 意图后终止进程，随后改写原文件。两项均回到 uncertain_effects，新文字、原 HEAD 和单条账本均未变。再次执行 Git 操作前会复核回执、资源和预算预留。A16 改成独立 CLI 轮询残留进程租约，撤掉固定等待。A14–A18、A20 的进程组测试共 11 个子项通过。

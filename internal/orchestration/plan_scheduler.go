@@ -55,6 +55,9 @@ func (r *Run) Advance(ctx context.Context) error {
 			return context.Canceled
 		}
 	}
+	if s.Status == workflow.StatusMaxStepsExceeded {
+		return nil
+	}
 	if a := s.Unresolved(); a != nil {
 		// Late receipts may have installed another pause. Settle every
 		// unresolved attempt in allocation order before scheduling more work.
