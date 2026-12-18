@@ -150,6 +150,9 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 		}
 	}
 	if t.Plain() {
+		if request.Recovery > 0 && (request.Recovery > len(s.Attempts) || s.Attempts[request.Recovery-1].Binding != key) {
+			return false, errors.New("changed recovery inputs")
+		}
 		if request.Mode == "" {
 			request.Mode = workflow.ExecutionModeBuild
 		}
@@ -249,7 +252,16 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 		}
 	}
 	idx := old.Source
-	if resume, ok := s.Continued[t.ID]; ok && !exists {
+	if request.Recovery > 0 {
+		if request.Recovery > len(s.Attempts) {
+			return false, errors.New("invalid recovery source")
+		}
+		a := &s.Attempts[request.Recovery-1]
+		idx = s.treeFor(a)
+		if idx < 0 || s.Trees[idx].Base != base || a.Binding != key || a.Task != t.ID {
+			return false, errors.New("changed recovery inputs")
+		}
+	} else if resume, ok := s.Continued[t.ID]; ok && !exists {
 		idx = resume
 	} else if !exists || s.Trees[idx].Base != base || (!pending && old.PendingRevalidation) {
 		var err error
@@ -312,6 +324,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	var tree TaskTree
 	req := s.Requests[t.ID]
 	if idx >= 0 {
+		s.Trees[idx].BoundGraph, s.Trees[idx].BoundTask = s.Revision, t.ID
 		tree = s.Trees[idx]
 		req.Workspace = tree.Spec.WorktreePath
 	} else if t.Workspace != "direct" {
@@ -327,7 +340,11 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	var inVersions map[string]string
 	var err error
 	if idx >= 0 {
-		before, err = workspace.CaptureGitState(ctx, tree.Spec, tree.Head)
+		if request.Scene != "" {
+			before, err = workspace.CaptureContinuedState(ctx, tree.Spec, tree.Head)
+		} else {
+			before, err = workspace.CaptureGitState(ctx, tree.Spec, tree.Head)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -345,6 +362,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	}
 	used, limit := s.Used[t.ID], s.Plan.Budgets.PerTask
 	mode := string(request.Mode)
+	if request.Recovery > 0 {
+		mode = "recovery"
+	}
 	if request.Retry != "" {
 		mode = "retry"
 	} else {
@@ -364,6 +384,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	session := s.Sessions[t.ID]
 	continuation := mode == "verify_repair" && s.Bindings[t.ID].Resume && session.SessionID != "" && s.Consecutive[t.ID] <= s.Plan.Repair.ResumeRounds
 	_, cross := s.Continued[t.ID]
+	cross = cross || request.Resume
 	continuation = continuation || cross
 	dir, err := r.Tasks.RunDir(req.RunID)
 	if err != nil {
@@ -447,6 +468,11 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		if s.Status != workflow.StatusRunning || len(s.Attempts) >= s.Plan.Budgets.Run.MaxAttempts {
 			return workflow.StepAllocation{}, errNoSlot
 		}
+		if request.Recovery > 0 {
+			if err := r.checkRecoveryInput(ctx, t.ID, request); err != nil {
+				return workflow.StepAllocation{}, err
+			}
+		}
 		seq = len(s.Attempts) + 1
 		allocation, err := r.Tasks.ReserveTaskStep(req, seq, m, action, env)
 		if err != nil {
@@ -455,7 +481,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		s.Used[t.ID] = used
 		round, reason := s.round(t.ID, mode)
-		s.Attempts = append(s.Attempts, TaskAttempt{Step: allocation.StepID, Tree: tree.Spec.RunID, Round: round, Reason: reason, Retry: request.Retry,
+		s.Attempts = append(s.Attempts, TaskAttempt{GitGuard: before.Evidence(), Step: allocation.StepID, Tree: tree.Spec.RunID, Round: round, Reason: reason, Retry: request.Retry,
 			Model: s.Bindings[t.ID].Resolution.Effective["model"].Value, Effort: s.Bindings[t.ID].Resolution.Effective["effort"].Value, Instance: t.Instance,
 			ID: seq, Task: t.ID, Executor: req.ExecutorSelection.Builder, Revision: s.Revision,
 			Mode: mode, Session: action, Base: tree.Head, Binding: key, Feedback: request.Feedback,
@@ -521,6 +547,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	var body executor.AgentOutput
 	var prompt strings.Builder
 	prompt.WriteString(t.Task)
+	if request.Recovery > 0 {
+		prompt.WriteString("\n" + request.Feedback)
+	}
 	imported, _, err := r.Imported(ctx, t)
 	if err != nil {
 		return false, err
@@ -727,7 +756,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			node.RetentionID = repairingCandidateID
 		}
 	}
-	res := TaskResult{Source: idx, Key: key, Commit: tree.Head, Artifacts: a.Outputs}
+	res := TaskResult{Source: idx, Key: key, Commit: tree.Head, Artifacts: a.Outputs, Recovery: request.Recovery}
 	if body.Text != "" || len(body.Structured) > 0 {
 		ref, err := r.Store.SaveResult(s.ID, s.Revision, t.ID, len(s.Versions[t.ID])+1, body)
 		if err != nil {

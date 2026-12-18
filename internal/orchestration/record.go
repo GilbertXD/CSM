@@ -30,6 +30,7 @@ type PlanPause struct {
 	Commit string `json:"commit,omitempty"`
 }
 type TaskAttempt struct {
+	GitGuard    string `json:"git_guard_sha256,omitempty"`
 	Step        string `json:"step_id,omitempty"`
 	Charge      string `json:"reservation_id,omitempty"`
 	Tree        string `json:"worktree_id,omitempty"`
@@ -77,9 +78,10 @@ type TaskTree struct {
 	Cleaned    bool                      `json:"cleaned,omitempty"`
 }
 type TaskResult struct {
-	Verdict string             `json:"verdict,omitempty"`
-	Version int                `json:"version,omitempty"`
-	Body    *storage.ResultRef `json:"body,omitempty"`
+	Recovery int                `json:"recovered_from,omitempty"`
+	Verdict  string             `json:"verdict,omitempty"`
+	Version  int                `json:"version,omitempty"`
+	Body     *storage.ResultRef `json:"body,omitempty"`
 
 	Source              int                              `json:"source"`
 	Commit              string                           `json:"commit"`
@@ -92,6 +94,9 @@ type TaskResult struct {
 	Candidates          []string                         `json:"candidates,omitempty"`
 }
 type TaskRequest struct {
+	Recovery int                    `json:"recovery_attempt,omitempty"`
+	Scene    string                 `json:"workspace_digest,omitempty"`
+	Resume   bool                   `json:"continue_session,omitempty"`
 	Mode     workflow.ExecutionMode `json:"mode"`
 	Feedback string                 `json:"feedback"`
 	Retry    string                 `json:"retry,omitempty"`
@@ -119,6 +124,8 @@ type TaskStatus struct {
 	RetentionID int       `json:"retention_id,omitempty"`
 }
 type PlanView struct {
+	Recovery     *RecoveryEvidence   `json:"recovery,omitempty"` // live CLI projection only
+	Recoveries   []RecoveryRecord    `json:"recoveries,omitempty"`
 	CrashAborted bool                `json:"crash_aborted,omitempty"`
 	Error        *workflow.ErrorInfo `json:"error,omitempty"`
 	GraphStatus  string              `json:"graph_status,omitempty"`

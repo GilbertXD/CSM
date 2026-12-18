@@ -56,8 +56,8 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		}
 	}
 	if cmd == "runs recover" {
-		if s.Status != workflow.StatusRunning {
-			return false, errors.New("not an abandoned run")
+		if s.Status != workflow.StatusRunning && !(s.Status == workflow.StatusFailed && s.Unresolved() != nil && flagValue[bool](f, "to-pause")) {
+			return false, errors.New("not an abandoned run or unresolved failure")
 		}
 		if flagValue[bool](f, "abort") && flagValue[bool](f, "to-pause") {
 			return false, errors.New("choose one recovery action")
@@ -95,6 +95,36 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	if flagWasSet(f, "plan-json") || flagWasSet(f, "review-json") || flagWasSet(f, "review-file") {
 		return false, executorVersionError{"invalid_arguments", "use --plan-file with a full graph or --decision and --summary"}
 	}
+	if pause.Kind == "uncertain_effects" && !flagValue[bool](f, "abort") {
+		if err := onlyFlags(f, "run-id", "state-dir", "plugins-dir", "graph", "target", "attempt", "scene", "interrupt-id", "decision", "summary", "feedback", "continue-session", "timeout"); err != nil {
+			return false, err
+		}
+		if flagValue[int](f, "graph") != s.Revision || !flagWasSet(f, "graph") {
+			return false, errors.New("recovery requires current --graph, --target, --attempt and --scene from runs recover")
+		}
+		decision, target := flagValue[string](f, "decision"), flagValue[string](f, "target")
+		if decision != "abort" {
+			a := s.Unresolved()
+			if a == nil || a.Task != target {
+				return false, errors.New("inspect unresolved operation before aborting")
+			}
+			req := s.Requests[target]
+			if err := r.Tasks.CheckTaskResources(req); err != nil {
+				return false, err
+			}
+			if err := r.verifyBuilderVersion(ctx, req); err != nil {
+				return false, err
+			}
+			if err := r.verifyBuilderEnvironment(ctx, req); err != nil {
+				return false, err
+			}
+		}
+		proceed, err := r.Resolve(ctx, decision, target, flagValue[string](f, "scene"), strings.TrimSpace(flagValue[string](f, "summary")), strings.TrimSpace(flagValue[string](f, "feedback")), flagValue[int](f, "attempt"), flagValue[bool](f, "continue-session"))
+		if err == nil && proceed {
+			s.Interrupt = nil
+		}
+		return proceed, err
+	}
 	if err := onlyFlags(f, "graph", "run-id", "state-dir", "plugins-dir", "interrupt-id", "decision", "target", "challenge-file", "summary", "feedback", "rollback-to", "plan-file", "verify-spec", "config", "instances-dir", "resources-dir", "abort", "reason", "timeout", "resume-build", "max-live-turns", "executor-max-turns", "budget-ledger"); err != nil {
 		return false, err
 	}
@@ -105,6 +135,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		if err := onlyFlags(f, "run-id", "state-dir", "plugins-dir", "interrupt-id", "reason", "abort"); err != nil {
 			return false, err
 		}
+		r.RecordAbort(ctx, flagValue[string](f, "reason"))
 		s.Status = workflow.StatusAborted
 		s.Interrupt = nil
 		s.Events = append(s.Events, "abort "+flagValue[string](f, "reason"))
@@ -130,9 +161,6 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	rollback := flagValue[string](f, "rollback-to")
 	if pause.Kind == "paused_limit" && decision != "stop" && !flagValue[bool](f, "resume-build") {
 		return false, errors.New("a provider limit requires --resume-build or --abort")
-	}
-	if pause.Kind == "uncertain_effects" {
-		return false, errors.New("unconfirmed side effects block replay; inspect and abort")
 	}
 	if decision == "stop" || decision == "finish" || decision == "next" {
 		if !flagWasSet(f, "graph") || flagWasSet(f, "resume-build") || target != "" || rollback != "" || flagWasSet(f, "challenge-file") {
@@ -220,8 +248,16 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		}
 	}
 	if flagValue[bool](f, "resume-build") {
-		if pause.Kind == "task_ready" || pause.Kind == "paused_limit" {
-			for _, req := range s.Requests {
+		if err := r.CheckRecoveryInputs(ctx); err != nil {
+			return false, err
+		}
+		if pause.Kind == "task_ready" || pause.Kind == "paused_limit" || pause.Kind == "recovered" {
+			for id, req := range s.Requests {
+				if pause.Kind == "recovered" && s.Results[id].Version > 0 && s.Pending[id].Mode == "" {
+					// No launch is required for a confirmed result. Changed
+					// inputs still pass the launch guard if visit rebuilds it.
+					continue
+				}
 				if err := r.Tasks.CheckTaskResources(req); err != nil {
 					return false, executorVersionError{"invalid_run_state", err.Error()}
 				}

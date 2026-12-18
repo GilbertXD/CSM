@@ -529,6 +529,7 @@ func removeWorktree(ctx context.Context, spec WorktreeSpec) error {
 const MaxDirtyPatchBytes = 4 * 1024 * 1024
 
 type DirtyPatchResult struct {
+	TreeSHA                             string
 	Dirty                               bool
 	Patch                               []byte
 	PatchStatus, PatchSHA256            string
@@ -642,6 +643,11 @@ func CaptureDirtyPatch(ctx context.Context, spec WorktreeSpec, expectedHEAD stri
 	if patch.data.Len() == 0 {
 		return result, errors.New("dirty worktree produced an empty patch")
 	}
+	tree, err := runGit(command("write-tree"), "write-tree")
+	if err != nil {
+		return result, err
+	}
+	result.TreeSHA = strings.TrimSpace(string(tree))
 	result.Patch = patch.data.Bytes()
 	result.PatchSHA256 = fmt.Sprintf("%x", sha256.Sum256(result.Patch))
 	result.PatchStatus = "complete"
@@ -1007,6 +1013,10 @@ func digestPaths(ctx context.Context, root string, names [][]byte) ([sha256.Size
 // InspectionDigest records the checkout for subprocess-free inspection of a
 // paused or terminal run. It includes ignored files already in the checkout.
 func InspectionDigest(ctx context.Context, root string) (string, error) {
+	return contentDigest(ctx, root, true)
+}
+
+func contentDigest(ctx context.Context, root string, excludeGit bool) (string, error) {
 	var names [][]byte
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -1019,7 +1029,7 @@ func InspectionDigest(ctx context.Context, root string) (string, error) {
 		if err != nil {
 			return err
 		}
-		if rel == ".git" {
+		if excludeGit && rel == ".git" {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}

@@ -200,3 +200,39 @@ func addStepUsage(total *workflow.ExecutorTokenTotal, usage workflow.TokenUsageB
 	total.ReasoningOutputTokens += usage.ReasoningOutputTokens
 	total.TotalTokens += usage.TotalTokens
 }
+
+// InspectAttempt binds the allocator's intent and optional runtime observation.
+// A successful usage record alone never authorizes publication or replay.
+func (s *Store) InspectAttempt(req workflow.RunRequest, seq int, step string, action workflow.SessionAction) (string, string, error) {
+	dir, err := s.existingRunPath(req.RunID)
+	if err != nil {
+		return "", "", err
+	}
+	paths := StepPaths(dir, req.ExecutorSelection, seq, "")
+	if step != paths.StepID {
+		return "", "", errors.New("step identity mismatch")
+	}
+	for _, p := range []string{filepath.Dir(paths.StepArtifactDir), paths.StepArtifactDir} {
+		if err = checkPrivateDir(p); err != nil {
+			return "", "", err
+		}
+	}
+	intent, err := loadStepIntent(paths.StepArtifactDir, req.RunID)
+	if err != nil || intent.StepID != step || intent.StepSeq != seq || intent.SessionAction != action || intent.Workspace != req.Workspace || intent.Executor != req.ExecutorSelection.Builder {
+		return "", "", errors.New("missing or inconsistent execution intent")
+	}
+	raw, _ := json.Marshal(intent)
+	data, err := readRegularFile(filepath.Join(paths.StepArtifactDir, stepUsageFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return "unknown", digest(raw), nil
+	}
+	var u workflow.StepTokenUsage
+	if err != nil || json.Unmarshal(data, &u) != nil || u.StepID != step || u.Executor != intent.Executor || u.ExecutionMode != intent.ExecutionMode {
+		return "", "", errors.New("invalid runtime receipt")
+	}
+	tag := "failure"
+	if u.OK {
+		tag = "success"
+	}
+	return tag, digest(append(raw, data...)), nil
+}

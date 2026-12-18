@@ -38,6 +38,10 @@ func crashBinary(t *testing.T) string {
 	replace("internal/orchestration/record.go", "return r.Store.SavePlan(h, s)", `
     point:=os.Getenv("TEST_CRASH")
     if point=="fail-intent" && len(s.Attempts)>0 && s.Attempts[0].Finished.IsZero(){return fmt.Errorf("injected save error")}
+    if point=="applied" && len(s.Recoveries)>0 && s.Recoveries[0].Applied{
+        if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
+        time.Sleep(20*time.Second)
+    }
     if err:=r.Store.SavePlan(h,s);err!=nil{return err}
     if len(s.Attempts)==0{return nil}
     a:=s.Attempts[0]
@@ -191,5 +195,65 @@ func TestP8AttemptCrash(t *testing.T) {
 				t.Fatal("replayed intent")
 			}
 		})
+	}
+}
+
+// A20. Kill on both sides of the Git operation. Neither recovery of a
+// decision nor a stale response may spend an additional dispatch.
+func TestP8ResolutionCrash(t *testing.T) {
+	binary := crashBinary(t)
+	for _, stage := range []string{"resolving", "applied"} {
+		for _, choice := range []string{"accept", "rollback"} {
+			t.Run(stage+"/"+choice, func(t *testing.T) {
+				repo := orchestrationRepo(t)
+				ledger := filepath.Join(t.TempDir(), "ledger")
+				var a, b planView
+				runProcessDiscovery(t, binary, 10, &a, "run", "--run-id", "repair", "--task", "edit", "--executor", "fake", "--executor-config", `{"scenario":"dirty_fail_then_pass"}`, "--workspace", repo, "--workspace-mode", "worktree", "--budget-ledger", ledger, "--max-live-turns", "2")
+				args := resolveArgs(t, a, choice)
+				saved := readExecutorFile(t, ledger)
+				var l dispatchbudget.LedgerState
+				if err := json.Unmarshal(saved, &l); err != nil {
+					t.Fatal(err)
+				}
+				l.Entries[0].ID = "disp-0000000000000000"
+				replaced, err := json.Marshal(l)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = os.WriteFile(ledger, replaced, 0600); err != nil {
+					t.Fatal(err)
+				}
+				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
+				if err = os.WriteFile(ledger, saved, 0600); err != nil {
+					t.Fatal(err)
+				}
+				stopAt(t, binary, stage, filepath.Join(t.TempDir(), "hit"), args...)
+				state := readPlanState(t, a.ID)
+				if state.InFlight != "resolve 1" || state.Status != workflow.StatusRunning || len(state.Recoveries) != 1 || state.Recoveries[0].Applied {
+					t.Fatal("missed intent", state.InFlight)
+				}
+				checkCharges(t, ledger, 1)
+				recoverArgs := []string{"runs", "recover", "--run-id", a.ID, "--to-pause"}
+				runProcessDiscovery(t, binary, 0, &b, recoverArgs...)
+				runProcessDiscovery(t, binary, 1, new(map[string]any), recoverArgs...)
+				runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
+				pin := b.Recoveries[0].Pin
+				if !b.Recoveries[0].Applied || b.Interrupt.Kind != "recovered" || worktreeFixtureGit(t, repo, "show", pin.Ref+":failed-edit.txt") != "half-finished simulated edit" || len(b.Trees[0].Refs) != 1 {
+					t.Fatal(b.Recoveries)
+				}
+				checkCharges(t, ledger, 1)
+				var end planView
+				runProcessDiscovery(t, binary, 0, &end, "resume", "--run-id", a.ID, "--interrupt-id", b.Interrupt.ID, "--resume-build")
+				if choice == "accept" {
+					if end.Results["task"].Commit != pin.CommitSHA || len(end.Attempts) != 1 {
+						t.Fatal(end.Results)
+					}
+					checkCharges(t, ledger, 1)
+				} else {
+					assertWorktreeFixtureAbsent(t, filepath.Join(a.Trees[0].Spec.WorktreePath, "failed-edit.txt"))
+					checkCharges(t, ledger, 2)
+				}
+			})
+		}
 	}
 }

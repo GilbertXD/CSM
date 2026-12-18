@@ -91,6 +91,7 @@ func (r *Run) Seal(reason string) error {
 	s.Delivery = nil
 	s.CheckCoverage = nil
 	s.Challenges = nil
+	s.Recoveries = nil
 	s.Sessions = map[string]workflow.SessionRef{}
 	s.Continued = nil
 	s.Origins = nil

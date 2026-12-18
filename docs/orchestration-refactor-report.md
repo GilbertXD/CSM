@@ -238,3 +238,20 @@ P0–P7 开发及 A01–A13 离线验收完成，可提交代码评审。根模�
 原实现先赋 Finished，错误返回后在调度器保存 failed 节点，最后由 CLI 另存 Run 失败。RecoverToPause 只判断 Finished，direct 又没有受管 Git 树可检查，导致失败任务在第二次保存前崩溃时被重新派发。现在在调度锁内写入步骤意图、Attempt、绑定及已用额度。启用硬预算时，在真实启动前把已锁定的账本条目 ID 绑定本次步骤。账本与 Run 分别持久化，崩溃时保守计费。主记录中没有处置结论即视为未知。结束路径先默认禁止重放，只有明确成功发布、干净且允许重试、暂停、质疑、受控淘汰及未派发才记录相应处置。处置与可见结果、待重试请求及计数共用一次原子替换。旧 17 记录缺少结论时保守核对已发布版本。旧版本原有只读边界不变。
 
 `go test -v -count=1 ./internal/cli -run '^TestP8AttemptCrash'` 五个子项通过。测试使用 go build -overlay 仅在临时 CLI 中安插保存屏障和 Fake 写文件后的等待点，正式 CLI 没有故障开关。父进程在屏障处强制结束子进程，再启动未注入的 CLI 执行恢复。A14 注入写入错误，0 条派发和 0 个现场文件。A15 意图后中断，0 条派发且拒绝盲重放。A16 写文件后中断及 A17 节点失败落盘后中断，failed-edit.txt 字节未变，账本均为 1。A18 发布后中断，复用版本 1，账本仍为 1。原 TaskPlanCrashBoundaries、TaskPlanDirtyFailure、TaskPlanRetryBudgets、CrossProcessGraphBudget、TaskPlanPauseAndRetry、DispatchBudget、OrdinaryShorthand、RecoveredNodePanic、TaskPlanLastSlot、CEPPTransportResume 过滤组通过。
+
+### 宿主处置与恢复期间再次崩溃
+
+f2eb403 固定跨图语义，11baf45 固定派发屏障。另做不含故障开关的双二进制对照。父进程在独立 direct 目录运行 dirty_fail_then_pass，给独立账本设置两次上限，轮询 run.json 的 Node failed 和 Run running 条件并对该 CLI 发送 SIGKILL。分别执行 runs recover --to-pause 和 resume --resume-build。两份二进制均在第一次命中。e7316d5 返回 recovered，续跑退出 0，账本 2 条。P8 的 Attempt 处置为 halt，返回 uncertain_effects，续跑退出 1，账本 1 条。两边 failed-edit.txt 均未改变，仅看文件会漏报重复派发。
+
+CSM 在宿主读取 runs recover 时核对执行意图、步骤用量回执、工作树和进程锁，返回最后确认版本、现场变化、下游影响、授权条件和预算。宿主核对任务和外部事实，以中断及现场摘要授权。指令、凭证和原生会话标识不进入现场摘要。两个并行遗留尝试按预留顺序逐一解决。未解决前不启动新遍历。原有 --abort 仍可紧急终止整个 Run，不触发现场操作。
+
+Accept 和 Rollback 通过一次性索引创建 Git 快照。在 Run 里先持久化决定、来源和待保护的提交号，再创建私有引用并核验。只接受单一、完整且可按字节保存的变更。使用 mixed 更新分支与索引，Rollback 再从干净快照执行 keep 回到最后确认提交，不执行 clean。保留快照供人工取回。未确认的原执行回执原样保留。新版本重新走静态图的依赖检查和工程验收。Continue 在授权现场开始新尝试，提示包含原执行、修改及剩余工作，实际启动前再次校验。默认新会话。回滚不会自动派发。Abort 保留现场和记录。没有新增模型判断、调度或恢复服务。
+
+| 新增场景 | 自动化证据和结果 |
+|---|---|
+| A19 | TestP8Resolution 的四项均通过。Accept 共 2 次派发，Continue、Rollback 后显式续跑各 3 次，三条路径均经 3 个真实检查和单独批准。Abort 保持 1 次和原文件。TestP8AcceptScopeAndBudget 拒绝越界，TestP8ContinueBoundSession 验证显式续接和环境一致性 |
+| A20 | TestP8ResolutionCrash 在保存决定后和 Git 操作后分别终止 Accept、Rollback 子进程，四次均可从既有事实恢复。旧中断、重提、现场内容变化及替换同条数账本被拒。保留引用能读回原文件，重建处置时仍为 1 条派发。TestP8ParallelDecisions 验证两个节点同时中断，第二项确认前未验证或派发 |
+| A24 | TestP8RecoveryDownstream 保留旧 db.py 版本，接受新修复。前端提交复用，后端两组分别重做或候选复验。累计派发 5/4。旧审批拒绝，新交付 SHA 与验证 SHA 一致 |
+| A25 | TestP8DirectRecovery 保留外部动作记录，拒绝直接接受、回滚、盲续跑和旧现场令牌。重新检查并显式 Continue 后才从一次增至两次，执行器收到避免外部重放的提示 |
+
+`go test -count=1 -v ./internal/cli -run '^TestP8'` 的 11 个顶层测试全部通过。A18 对照测试曾因新增预检对已确认结果也要求同一实验二进制被拒。改成纯复用不要求再次启动检查，任何需要派发的路径仍要过版本、策略和环境检查。跨进程复跑通过。

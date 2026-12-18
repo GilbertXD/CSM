@@ -637,6 +637,12 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 		r.Pause("uncertain_effects", "", reason, "")
 		return r.Save()
 	}
+	if strings.HasPrefix(s.InFlight, "resolve ") {
+		if err := r.finishResolution(ctx); err != nil {
+			return fmt.Errorf("incomplete host decision, preserve the scene: %w", err)
+		}
+		return nil
+	}
 	if a := s.Unresolved(); a != nil {
 		r.Pause("uncertain_effects", a.Task, "execution cannot be safely replayed; inspect with runs recover", a.Base)
 		return r.Save()
@@ -649,11 +655,21 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 		if err := workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
 			return uncertain(fmt.Sprintf("worktree %s checkpoint refs invalid: %v", tree.Task, err))
 		}
+		pending := s.Pending[tree.BoundTask]
+		if pending.Recovery > 0 && pending.Scene != "" && pending.Recovery <= len(s.Attempts) && s.Attempts[pending.Recovery-1].Tree == tree.Spec.RunID {
+			if err := r.checkRecoveryInput(ctx, tree.BoundTask, pending); err != nil {
+				return uncertain(err.Error())
+			}
+			continue
+		}
 		if err := workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
 			return uncertain(fmt.Sprintf("worktree %s has unconfirmed git changes: %v", tree.Task, err))
 		}
 	}
 	for id, res := range s.Results {
+		if slices.Contains(s.Invalidated, id) {
+			continue
+		}
 		if err := r.Confirm(ctx, res); err != nil {
 			return uncertain(fmt.Sprintf("result %s failed integrity check: %v", id, err))
 		}

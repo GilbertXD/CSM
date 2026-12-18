@@ -55,6 +55,12 @@ func (r *Run) Advance(ctx context.Context) error {
 			return context.Canceled
 		}
 	}
+	if a := s.Unresolved(); a != nil {
+		// Late receipts may have installed another pause. Settle every
+		// unresolved attempt in allocation order before scheduling more work.
+		r.Pause("uncertain_effects", a.Task, "inspect with runs recover before choosing a resolution", a.Base)
+		return r.Save()
+	}
 	if s.Status == workflow.StatusRunning {
 		return r.deliver(ctx)
 	}

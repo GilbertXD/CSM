@@ -118,6 +118,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	}
 	ctx, cancel := executionContext(ctx, timeout)
 	defer cancel()
+	aborting := cmd == "resume" && (flagValue[bool](f, "abort") || flagValue[string](f, "decision") == "abort")
 	if cmd == "run" {
 		if err = r.initialize(ctx, id, f, timeout); err != nil {
 			if ctx.Err() != nil {
@@ -191,7 +192,40 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 			assessment.ResidualProcessActive = len(assessment.ResidualProcessSteps) > 0
 			assessment.CanAbort = !active && !assessment.ResidualProcessActive && s.Status == workflow.StatusRunning
-			return reportJSON(out, stderr, assessment)
+			assessment.CanRecoverToPause = !active && !assessment.ResidualProcessActive && (s.Status == workflow.StatusRunning || s.Status == workflow.StatusFailed && s.Unresolved() != nil)
+			assessment.ProcessDetectionScope = "Run lock and inherited task leases"
+			assessment.ProcessDetectionLimitation = "Detached external processes and external effects require host inspection."
+			var recovery *orchestration.RecoveryEvidence
+			if !active && !assessment.ResidualProcessActive && s.Schema == storage.StaticSchema && s.Revision > 0 {
+				r.DAG, err = s.Plan.Compile(s.Config.Commands)
+				if err != nil {
+					return fail(err)
+				}
+				recovery = r.InspectRecovery(ctx)
+				assessment.BlockingDetails = map[string]string{}
+				assessment.CheckpointRefsIntact, assessment.WorktreeOwnershipIntact, assessment.WorktreeClean = true, true, true
+				for _, tree := range s.Trees {
+					if tree.Cleaned {
+						continue
+					}
+					if err := workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
+						assessment.CheckpointRefsIntact = false
+						assessment.BlockingDetails[tree.Spec.RunID] = err.Error()
+					} else if err := workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, false); err != nil {
+						assessment.WorktreeOwnershipIntact = false
+						assessment.BlockingDetails[tree.Spec.RunID] = err.Error()
+					} else if _, paths, err := workspace.InspectEdits(ctx, tree.Spec, tree.Head); err != nil || len(paths) > 0 {
+						assessment.WorktreeClean = false
+						assessment.BlockingDetails[tree.Spec.RunID] = fmt.Sprintf("inspect and preserve edits at expected HEAD %s before restoring or aborting: %q (%v)", tree.Head, paths, err)
+					}
+				}
+				assessment.CheckpointIntact = assessment.CheckpointRefsIntact && assessment.WorktreeOwnershipIntact
+			}
+			return reportJSON(out, stderr, struct {
+				storage.RecoveryAssessment
+				Recovery  *orchestration.RecoveryEvidence `json:"recovery,omitempty"`
+				Interrupt *orchestration.PlanPause        `json:"interrupt,omitempty"`
+			}{assessment, recovery, s.Interrupt})
 		}
 		if cmd == "cancel" && h.Schema != storage.StaticSchema {
 			return fail(errors.New("read-only historical graph"))
@@ -222,17 +256,17 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		if cmd == "status" && flagWasSet(f, "result") {
 			return r.readResult(f, out, stderr)
 		}
-		if cmd == "resume" && !flagValue[bool](f, "abort") && !flagWasSet(f, "verify-spec") {
+		if cmd == "resume" && !aborting && !flagWasSet(f, "verify-spec") {
 			if err = verifier.CheckInputs(s.Config.Commands); err != nil {
 				return fail(err)
 			}
 		}
-		if cmd == "resume" && !s.Deadline.IsZero() && time.Now().After(s.Deadline) && !flagValue[bool](f, "abort") {
+		if cmd == "resume" && !s.Deadline.IsZero() && time.Now().After(s.Deadline) && !aborting {
 			commandError(out, stderr, "timed_out", "Run deadline expired")
 			return 124
 		}
 	}
-	if cmd == "run" || cmd == "resume" && !flagValue[bool](f, "abort") {
+	if cmd == "run" || cmd == "resume" && !aborting {
 		var guard *dispatchbudget.Guard
 		var budgetErr error
 		if cmd == "resume" && s.Budget != nil {
@@ -390,6 +424,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		}),
 		UsageByExecutor: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor }),
 		UsageSummary:    &unifiedUsage, CostReport: costReport}
+	if cmd != "status" && s.Interrupt != nil && s.Interrupt.Kind == "uncertain_effects" {
+		result.Recovery = r.InspectRecovery(ctx)
+	}
 	if len(s.Plan.Tasks) == 1 {
 		b := s.Bindings[s.Plan.Tasks[0].ID]
 		result.Resolution = b.Resolution
