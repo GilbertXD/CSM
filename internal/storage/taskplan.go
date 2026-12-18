@@ -175,3 +175,11 @@ func PlanUsage(records []*workflow.TokenUsage) workflow.ExecutorTokenTotal {
 	}
 	return total
 }
+
+func (s *Store) CheckTaskResources(req workflow.RunRequest) error {
+	dir, err := s.existingRunPath(req.RunID)
+	if err != nil {
+		return err
+	}
+	return verifyRunResources(dir, RunMetadata{RunID: req.RunID, RoleModes: req.RoleModes, Workspace: req.Workspace, ExecutorSelection: req.ExecutorSelection, BuilderResources: req.BuilderResources})
+}

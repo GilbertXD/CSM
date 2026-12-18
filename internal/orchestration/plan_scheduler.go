@@ -65,8 +65,8 @@ func (q *planScheduler) startGraph() {
 	q.generation++
 	generation := q.generation
 	q.graphs.Go(func() {
-		err := RunTaskGraph(q.ctx, q.Record.Plan, q.DAG, func(ctx context.Context, id string, in Inputs) Publication {
-			return q.run(ctx, id, generation, in)
+		err := RunTaskGraph(context.WithoutCancel(q.ctx), q.Record.Plan, q.DAG, func(ctx context.Context, id string, in Inputs) Publication {
+			return q.run(q.ctx, id, generation, in)
 		}, func(id string) {
 			q.mu.Lock()
 			defer q.mu.Unlock()
@@ -200,9 +200,24 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int, in I
 	err := q.Save()
 	var retry bool
 	for err == nil {
+		before := s.Used[id].Env
 		retry, err = q.visit(ctx, task, n, generation)
 		if !retry || !task.Dispatch() || q.stopped() || s.Nodes[id] != n {
 			break
+		}
+		if err == nil && s.Backoff > 0 && before < s.Used[id].Env {
+			timer := time.NewTimer(s.Backoff)
+			q.mu.Unlock()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				err = ctx.Err()
+			}
+			q.mu.Lock()
+			if q.stopped() || s.Nodes[id] != n {
+				break
+			}
 		}
 	}
 	delete(q.active, id)

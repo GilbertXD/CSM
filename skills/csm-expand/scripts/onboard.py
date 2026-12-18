@@ -273,7 +273,7 @@ def main():
     version = csm("version")
     if (version["plugin_protocol_version"], version["skill_protocol_version"],
         version["storage_schema_version"], version["graph_version"]) != (
-            "cepp/v2", "m01.5", 13, "csm-m01.4-v1"):
+            "cepp/v2", "m01.6", 17, "csm-static-v1"):
         stop("incompatible_csm")
     config_path = Path(os.getenv("CSM_CONFIG") or version["default_config_path"])
     target = shutil.which(args.cli)
@@ -336,7 +336,7 @@ def main():
 
     def preview(flags, filename, pending=False):
         result = csm("run", "--dry-run", "--builder-executor", name, "--task", "Check default policy",
-                     "--workspace-mode", "direct", "--state-dir", str(work / "runs"), *flags, *opts,
+                     "--workspace-mode","direct","--state-dir", str(work / "runs"), *flags, *opts,
                      report=work / filename, offline=True)
         if result.get("mode") != "dry_run":
             stop("invalid_preview")

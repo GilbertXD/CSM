@@ -33,12 +33,11 @@ func TestPlanSingleBuilderBaseline(t *testing.T) {
 	instances := filepath.Join(t.TempDir(), "instances")
 	runProcessDiscovery(t, binary, 0, new(map[string]any), "instances", "create", "--instances-dir", instances, "--executor", "fake", "--name", "baseline")
 	var start, end workflow.RunResult
-	runProcessDiscovery(t, binary, 10, &start, "run", "--planner-mode", "external", "--task", "Check the contract", "--builder-instance", "baseline", "--instances-dir", instances, "--workspace", repo)
-	if start.Interrupt == nil {
-		t.Fatal("missing planner interrupt")
-	}
-	runProcessDiscovery(t, binary, 0, &end, "resume", "--run-id", start.RunID, "--interrupt-id", start.Interrupt.InterruptID, "--plan-json", `{"summary":"Read contract","steps":["Read contract.md"]}`)
-	if !end.Simulated || end.Status != workflow.StatusCompleted {
+	runProcessDiscovery(t, binary, 10, &start, "run", "--start-paused", "--task", "Check the contract", "--builder-instance", "baseline", "--instances-dir", instances, "--workspace", repo)
+	assertPinned(t, start, 10)
+	runProcessDiscovery(t, binary, 0, &end, "resume", "--run-id", start.RunID, "--interrupt-id", start.Interrupt.InterruptID, "--resume-build")
+	s := readPlanState(t, start.RunID)
+	if !s.Bindings["task"].Simulated || s.Bindings["task"].Instance != "baseline" || len(s.Attempts) != 1 || s.Delivery != nil || taskText(t, start.RunID) == "" || end.Status != workflow.StatusCompleted {
 		t.Fatalf("result: %+v", end)
 	}
 	assertWorktreeFixtureAbsent(t, filepath.Join(repo, ".csm"))

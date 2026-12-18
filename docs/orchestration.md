@@ -1,8 +1,36 @@
 # 多执行器任务计划
 
-实验性入口 `csm run --plan` 在一个 Git 仓库内编排 Builder、Join、Verifier 和外部 Reviewer。宿主提供任务计划与可信检查，CSM 按依赖调度并保存每次派发和交付证据。仅用 `--task` 启动的是[固定工作流](architecture.md#graph-and-state)。
+## 普通任务和连续多图
 
-下文说明现行用法。首版设计和验收见[历史计划](archive/plans/orchestration-plan.md)与[当期记录](archive/reports/orchestration-report.md)。
+`csm run --task "整理要点" --executor fake --run-id note` 等价于运行[单节点计划](../internal/cli/testdata/ordinary.json)并替换任务文字。先加 `--dry-run` 可预检。实际执行后用 `csm status --run-id note --result task` 取正文。普通完成只表示任务成功。需要验收时选择下文工程图。旧版 `--builder-executor` 和 `--builder-instance` 可继续选择执行器。指定 Git 工作区和可信 `--verify-cmd` 会生成 Builder、Verifier 和外部 Reviewer。
+
+以下 Plan 3 保存为 first.json。删除第三个节点即可得到两个独立终点。
+
+```json
+{"version":3,"max_parallel":2,"tasks":[
+  {"id":"a","executor":"fake","task":"列出方案 A 的风险"},
+  {"id":"b","executor":"fake","task":"列出方案 B 的风险"},
+  {"id":"compare","executor":"fake","task":"比较结果","depends_on":["a","b"]}
+]}
+```
+
+使用 `csm run --run-id survey --plan first.json --hold`，退出 10 时查看 `interrupt.kind` 和 `interrupt.interrupt_id`。需要工程收尾的 Run 从第一张图起增加 `--delivery engineering --workspace "$repo"`，工程图提交时带可信检查。第二张图可使用同名节点，只有显式列出的输入能进入提示词。
+
+```json
+{"version":3,"tasks":[{"id":"a","task":"复核","executor":"fake","imports":[{"graph_id":1,"node_id":"compare","version":1,"kind":"result"}]}]}
+```
+
+将第二份保存为 next.json。每次响应使用新的中断 ID，保存下列输出后再执行下一条。
+
+```sh
+csm resume --run-id survey --graph 1 --interrupt-id "$first_pause" --decision next --plan-file next.json
+csm status --run-id survey --graph 1 --result compare --result-version 1
+csm resume --run-id survey --graph 2 --interrupt-id "$second_pause" --decision finish
+```
+
+`kind: "git"` 为 Builder 指定已确认的提交基线。跨图默认新会话。仅在明确要求时在引用中加 `session: "require"` 或允许回退的 `"prefer"`。续接要求紧邻前图、相容的执行器与策略、独占私有环境。会话不能代替输入。失效结果仍可按版本查阅。等待同图响应时可用 `--graph N --decision stop` 明确停止，收到新中断后才能换图。运行中使用 `csm cancel --run-id survey --graph 1 --target a --attempt 1` 请求取消指定尝试。
+
+用 `--plan external --task "需求"` 代替旧 Planner 参数，以 `resume --plan-file` 提交完整图。单节点冻结配置使用 `--start-paused` 和 `resume --resume-build`。Schema 12–16 可经 list、inspect 和 status 查询，写入使用原二进制与原状态根。新版本不迁移旧暂停。
 
 ## 从空库进行本地演练
 

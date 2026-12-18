@@ -12,7 +12,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/instance"
-	"github.com/GilbertXD/CSM/internal/orchestration"
+
 	"github.com/GilbertXD/CSM/internal/resources"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
@@ -158,12 +158,12 @@ func unknownCommand(stdout, stderr io.Writer, path []string) int {
 
 func commandError(stdout, stderr io.Writer, code, message string) int {
 	writeJSON(stdout, stderr, map[string]any{
-		"ok": false, "error": map[string]string{"code": code, "message": message},
+		"ok": false, "status": "failed", "error": map[string]string{"code": code, "message": message},
 	})
 	return 1
 }
 
-const skillProtocolVersion = "m01.5"
+const skillProtocolVersion = "m01.6"
 
 func (app application) versionInfo() any {
 	version, commit, goVersion := "(devel)", "unknown", runtime.Version()
@@ -223,7 +223,7 @@ func (app application) versionInfo() any {
 		Executors              []string `json:"executors"`
 	}{
 		Name: "CSM", Version: version, Commit: commit, GoVersion: goVersion,
-		StorageSchemaVersion: storage.StorageSchemaVersion, GraphVersion: orchestration.GraphVersion,
+		StorageSchemaVersion: storage.StaticSchema, GraphVersion: storage.StaticGraph,
 		TaskPlanSchema: storage.PlanSchema, TaskPlanSchemaV2: storage.PlanSchemaV2, TaskPlanSchemaReval: storage.PlanSchemaRevalidate, TaskPlanGraph: storage.PlanGraph,
 		SkillProtocolVersion: skillProtocolVersion, ResourcesSchemaVersion: resources.SchemaVersion,
 		DefaultStateDir: stateDir, DefaultConfigPath: configPath,

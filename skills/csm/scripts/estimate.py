@@ -115,7 +115,7 @@ def estimate(status, prices):
         return status["cost_report"]
     if "rules" in prices and "usage_summary" in status:
         return _estimate_rate_card(status, prices)
-    if status.get("graph_version") != "csm-task-plan-v1":
+    if status.get("graph_version") not in ("csm-task-plan-v1", "csm-static-v1"):
         raise ValueError("expected task plan status or unified usage_summary")
     currency = prices["currency"]
     if not isinstance(currency, str) or not currency.strip():
@@ -127,6 +127,8 @@ def estimate(status, prices):
     subtotal = Decimal(0)
     details = []
     for attempt in status["attempts"] or []:
+        if attempt.get("not_dispatched"):
+            continue
         aid = attempt.get("attempt_id")
         task = attempt["task_id"]
         executor = attempt.get("executor")

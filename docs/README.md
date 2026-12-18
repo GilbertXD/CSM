@@ -1,23 +1,23 @@
 # CSM 文档导航
 
-首次使用从[项目 README](../README.md#quick-start)开始。先跑通离线示例，再根据任务选择固定工作流或实验性任务图。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
+首次使用从[项目 README](../README.md#quick-start)开始。先跑通离线示例，再根据任务选择普通节点或工程图。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
 
 ## 当前实现
 
 | 阅读顺序 | 文档 | 解决的问题 |
 | --- | --- | --- |
-| 1 | [架构与存储](architecture.md) | 两条执行路径如何分工，Run、检查点、执行器绑定与验证报告保存在哪里 |
-| 2 | [多执行器任务计划](orchestration.md) | 如何用 Fake 完成一次 Git 演练，编写 Plan v1/v2，处理返工、暂停与评审 |
+| 1 | [架构与存储](architecture.md) | 静态图如何运行，Run、检查点、执行器绑定与验证报告保存在哪里 |
+| 2 | [多执行器任务计划](orchestration.md) | 如何用 Fake 完成一次 Git 演练，编写 Plan v1–v3，处理返工、暂停与评审 |
 | 3 | [运行时调度与权限](runtime.md) | 依赖何时就绪，哪些产物能复用，如何核对写入边界、验收输入和用量 |
 | 4 | [CEPP v2](cepp-v2.md) 与 [Go SDK](../sdk/go/README.md) | 外部执行器如何与 Host 通信，如何声明隔离、认证与资源能力 |
 
-固定工作流使用 `run --task`，新 Run 写入 Schema 13，仍支持读取 Schema 12。任务图使用 `run --plan`，Plan v1 对应 14，Plan v2 通常对应 15。启用或保留候选复验记录时使用 16。计划文件版本、Run 存储版本和插件协议版本各自独立。
+新 Run 统一写入 Schema 17。Plan 1 和 2 保持工程验收语义。Plan 3 支持普通节点及工程图。Schema 12–16 仅供查询，继续旧任务需要原版本。
 
 宿主操作可直接查阅 [csm](../skills/csm/SKILL.md)、[csm-expand](../skills/csm-expand/SKILL.md) 与 [csm-maintain](../skills/csm-maintain/SKILL.md)，分别用于运行任务、接入执行器和诊断兼容性。查看任务图和历史记录见[只读 Monitor](../README.md#optional-csm-monitor)。
 
-## 待实施
+## 编排重构
 
-[编排核心重构开发计划](orchestration-refactor-plan.md) 已完成前置整理，以 `b8e9e54` 为行为对照，下一步从 P0 开始。当前仍保留两条执行路径。统一静态图、普通文本任务、Run 内串行多图和旧 Run 只读化均为重构目标。开发前请查看[已知问题](orchestration-refactor-plan.md#12-前置整理与已知问题)和[新会话开发提示词](orchestration-refactor-plan.md#6-新会话开发提示词)。
+参见[开发计划](orchestration-refactor-plan.md)和[实施与验收记录](orchestration-refactor-report.md)。
 
 ## 历史归档
 

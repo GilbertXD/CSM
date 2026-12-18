@@ -15,6 +15,9 @@ class TestEstimate(unittest.TestCase):
         status = dict(graph_version="csm-task-plan-v1", run_id="demo",
                       attempts=[attempt, dict(attempt, attempt_id=2, mode="review_repair")])
         self.assertEqual(estimate(status, rates)["estimated_total"], "0.00038")
+        status.update(graph_version="csm-static-v1")
+        status["attempts"].append(dict(attempt, attempt_id=3, not_dispatched=True))
+        self.assertEqual(estimate(status, rates)["estimated_total"], "0.00038")
         for change, reason in [({"usage": None}, "unknown_usage"),
                                ({"executor": "other"}, "missing_rate"),
                                ({"usage": dict(usage, cached_input_tokens=200)}, "inconsistent_usage")]:

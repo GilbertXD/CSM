@@ -1,7 +1,7 @@
 // Project only public state from Core. No prompt, argv, raw event, session,
 // config, credential selector, repository path or verification output.
 const id = v => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(v) ? v : "";
-const ref = v => typeof v === "string" && /^[a-zA-Z0-9_.:/@+-]{1,160}$/.test(v) ? v : "";
+const ref = v => typeof v === "string" && !v.startsWith("/") && !v.includes("..") && !v.includes("://") && /^[a-zA-Z0-9_.:/@+-]{1,160}$/.test(v) ? v : "";
 const ids = a => (a ?? []).map(id).filter(Boolean);
 const hash = v => typeof v === "string" && /^[a-f0-9]{40,64}$/.test(v) ? v : "";
 const time = v => typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null;
@@ -27,11 +27,12 @@ export function planDetail(doc) {
   const summary = doc.usage_summary;
   const prices = new Map((doc.cost_report?.attempts ?? []).map(a => [a.dispatch_id,a]));
   const usage = new Map((summary?.attempts ?? []).map(a => [a.dispatch_id,a]));
-  const attempts = (doc.attempts ?? []).map(a => {
+  const current = doc.graph_version === "csm-static-v1";
+  const attempts = (doc.attempts ?? []).filter(a=>!a.not_dispatched && (!current || a.plan_revision===doc.revision)).map(a => {
     const dispatch = doc.run_id+":attempt-"+a.attempt_id;
     const u = usage.get(dispatch), price=prices.get(dispatch);
     return {
-      task:id(a.task_id), seq:number(a.attempt_id), mode:id(a.mode), revision:number(a.plan_revision),
+      task:id(a.task_id), round:number(a.round), reason:id(a.round_reason), seq:number(a.attempt_id), mode:id(a.mode), revision:number(a.plan_revision),
       start:time(a.started_at), end:time(a.finished_at), commit:hash(a.commit), error:id(a.error),
       executor:id(a.executor), instance:id(a.instance), model:ref(u?.model || a.model), effort:id(a.effort),
       tokens:u?.known ? number(u.total_tokens) : null, requests:number(u?.provider_requests),
@@ -43,11 +44,6 @@ export function planDetail(doc) {
       reports:ids(a.upstream_reports?.map(r => r.verify_id))
     };
   });
-  const reused = new Set();
-  for (const e of doc.events ?? []) {
-    const match = /^reuse (?:outputs )?([A-Za-z0-9_-]+) (?:on )?[a-f0-9]{40,64}$/.exec(e);
-    if (match) reused.add(match[1]);
-  }
   const retentions = (doc.retentions ?? []).map(r => ({
     id: number(r.retention_id),
     task: id(r.task_id),
@@ -72,10 +68,10 @@ export function planDetail(doc) {
     end: time(r.updated_at)
   }));
   const tasks = doc.plan.tasks.map(t => {
-    const key=id(t.id), role=id(t.role || t.kind);
+    const key=id(t.id), role=id(t.role || t.kind || "executor");
     const b=doc.bindings?.[key], r=b?.resolution, res=doc.task_resources?.[key];
     const node=doc.nodes?.[key], result=doc.results?.[key];
-    const tree=doc.worktrees?.[result?.source] ?? doc.worktrees?.findLast(w=>w.task_id===key);
+    const tree=doc.worktrees?.[result?.source] ?? doc.worktrees?.findLast(w=>w.task_id===key && (!current || w.graph_id===doc.revision));
     const latest=attempts.findLast(a=>a.task===key);
     const paused=doc.interrupt?.task_id===key;
     const pendingReval=result?.pending_revalidation===true;
@@ -97,14 +93,14 @@ export function planDetail(doc) {
       retentions:taskRetentions, verifiedCommit,
       declaredInputs:Array.isArray(t.inputs) ? t.inputs.length : 0, declaredOutputs:Array.isArray(t.outputs) ? t.outputs.length : 0,
       blocked:ids(node?.blocked_by), ready:time(node?.ready_at), start:time(node?.started_at),
-      reused:node ? !!node.reused : reused.has(key), commit:hash(result?.commit),
+      reused:node?.reused===true, version:number(result?.version), commit:hash(result?.commit),
       executor:id(b?.executor || t.executor), simulated:b?.simulated===true, instance:id(b?.instance),
       model:ref(r?.effective?.model?.value || latest?.model), effort:id(r?.effective?.effort?.value),
       permissions:permissions(r?.effective_permissions), skills:ids(res?.skills), mcp:ids(res?.mcp_servers),
       rules:(res?.rules ?? []).map(ref).filter(Boolean), instructions:res?.instructions===true,
       resources:(res?.pinned_resources ?? []).map(x=>({name:ref(x.id),version:number(x.version)})),
       branch:ref(tree?.spec?.Branch), cleaned:tree?.cleaned===true, checkpoints:ids(tree?.active_chain),
-      checks:(doc.checks ?? []).filter(c=>c.task_id===key).map(c=>({
+      checks:(doc.checks ?? []).filter(c=>c.task_id===key && (!current || c.graph_id===doc.revision)).map(c=>({
         name:id(c.id), reason:id(c.reason), passed:typeof c.passed==="boolean"?c.passed:null,
         report:id(c.report?.verify_id), digest:hash(c.report?.report_sha256), commit:hash(c.commit)
       }))
@@ -114,7 +110,7 @@ export function planDetail(doc) {
   for (const pass of [...(doc.schedule_history ?? []),doc.nodes ?? {}]) {
     for (const t of tasks) {
       const n=pass[t.key];
-      if (!n?.started_at || t.role==="builder" || n.reused) continue;
+      if (!n?.started_at || ["builder","executor"].includes(t.role) || n.reused) continue;
       operations.push({task:t.key,mode:t.role,start:time(n.started_at),end:time(n.finished_at)});
     }
   }
@@ -128,6 +124,8 @@ export function planDetail(doc) {
   // pass and system nodes from the Builder reuse count.
   const builders=tasks.filter(t=>t.role==="builder");
   const stats={
+    retries:attempts.filter(a=>a.mode==="retry").length,
+    repairs:attempts.filter(a=>a.mode==="verify_repair"||a.mode==="review_repair").length,
     replanDispatches:attempts.filter(a=>a.mode==="replan").length,
     directReuse:[...(doc.schedule_history ?? []),doc.nodes ?? {}].reduce((n,pass)=>{
       if (!Object.values(pass).some(t=>t?.started_at && !t.reused)) return n;

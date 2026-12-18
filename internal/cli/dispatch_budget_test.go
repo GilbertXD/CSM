@@ -67,7 +67,7 @@ func TestDispatchBudgetBlocksRetryBeforeSecondExecution(t *testing.T) {
 		"--workspace-mode", "worktree",
 		"--builder-mode", "executor",
 		"--builder-executor", "fake",
-		"--executor-config", `{"scenario":"protocol_error_always"}`,
+		"--executor-config", `{"scenario":"protocol_error"}`,
 		"--allow-unverified-env",
 		"--max-protocol-retries", "3",
 		"--retry-backoff", "1ms",
@@ -101,9 +101,7 @@ func TestDispatchBudgetBlocksVerifyReworkBeforeSecondExecution(t *testing.T) {
 	tmp := t.TempDir()
 	stateDir := filepath.Join(tmp, "runs")
 	ws := filepath.Join(tmp, "ws")
-	if err := os.MkdirAll(ws, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	initGitWorkspaceForBudgetTest(t, ws)
 	ledger := filepath.Join(tmp, "rework-budget.json")
 
 	// First build succeeds, verifier fails (triggering verify rework), and rework MUST be blocked by --max-live-turns 1.
@@ -112,11 +110,11 @@ func TestDispatchBudgetBlocksVerifyReworkBeforeSecondExecution(t *testing.T) {
 		"--run-id", "budget-rework-run",
 		"--state-dir", stateDir,
 		"--workspace", ws,
-		"--workspace-mode", "direct",
+		"--workspace-mode", "worktree",
 		"--builder-mode", "executor",
 		"--builder-executor", "fake",
 		"--allow-unverified-env",
-		"--mock-scenario", "verify_rework",
+		"--verify-cmd", "false",
 		"--max-verify-reworks", "3",
 		"--max-live-turns", "1",
 		"--budget-ledger", ledger,
@@ -147,9 +145,7 @@ func TestDispatchBudgetBlocksReviewReworkBeforeSecondExecution(t *testing.T) {
 	tmp := t.TempDir()
 	stateDir := filepath.Join(tmp, "runs")
 	ws := filepath.Join(tmp, "ws")
-	if err := os.MkdirAll(ws, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	initGitWorkspaceForBudgetTest(t, ws)
 	ledger := filepath.Join(tmp, "review-rework-budget.json")
 
 	res, code := runCLIForBudgetTest(t,
@@ -157,16 +153,21 @@ func TestDispatchBudgetBlocksReviewReworkBeforeSecondExecution(t *testing.T) {
 		"--run-id", "budget-review-rework-run",
 		"--state-dir", stateDir,
 		"--workspace", ws,
-		"--workspace-mode", "direct",
+		"--workspace-mode", "worktree",
 		"--builder-mode", "executor",
 		"--builder-executor", "fake",
 		"--allow-unverified-env",
-		"--mock-scenario", "review_revise",
+		"--verify-cmd", "true",
 		"--max-review-reworks", "3",
 		"--max-live-turns", "1",
 		"--budget-ledger", ledger,
 		"--task", "trigger review rework against budget cap",
 	)
+	if code != 10 {
+		t.Fatalf("review expected: %v", res)
+	}
+	pause := res["interrupt"].(map[string]any)
+	res, code = runCLIForBudgetTest(t, "resume", "--run-id", "budget-review-rework-run", "--state-dir", stateDir, "--interrupt-id", pause["interrupt_id"].(string), "--decision", "revise", "--target", "task", "--summary", "revise", "--feedback", "address issue")
 	if code == 0 {
 		t.Fatalf("expected non-zero exit when budget blocks review rework, got %v", res)
 	}

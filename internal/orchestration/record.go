@@ -110,10 +110,11 @@ type TaskStatus struct {
 	RetentionID int       `json:"retention_id,omitempty"`
 }
 type PlanView struct {
-	Error       *workflow.ErrorInfo `json:"error,omitempty"`
-	GraphStatus string              `json:"graph_status,omitempty"`
-	Replans     int                 `json:"replans,omitempty"`
-	Hold        bool                `json:"hold,omitempty"`
+	CrashAborted bool                `json:"crash_aborted,omitempty"`
+	Error        *workflow.ErrorInfo `json:"error,omitempty"`
+	GraphStatus  string              `json:"graph_status,omitempty"`
+	Replans      int                 `json:"replans,omitempty"`
+	Hold         bool                `json:"hold,omitempty"`
 
 	Versions     map[string][]TaskResult `json:"versions,omitempty"`
 	DeliveryMode string                  `json:"delivery_mode,omitempty"`
@@ -191,6 +192,7 @@ type PlanState struct {
 	FailedRetentions map[string]bool          `json:"failed_retentions,omitempty"`
 	Started          time.Time
 	Deadline         time.Time
+	Backoff          time.Duration
 	InFlight         string
 }
 type Run struct {
@@ -272,9 +274,11 @@ func (r *Run) BranchID(task string, generation int) string {
 }
 
 func (s *PlanState) UsageRecords() []*workflow.TokenUsage {
-	records := make([]*workflow.TokenUsage, len(s.Attempts))
-	for i, a := range s.Attempts {
-		records[i] = a.Usage
+	records := make([]*workflow.TokenUsage, 0, len(s.Attempts))
+	for _, a := range s.Attempts {
+		if !a.Blocked {
+			records = append(records, a.Usage)
+		}
 	}
 	return records
 }

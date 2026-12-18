@@ -59,3 +59,13 @@ P4 长矩阵除 TestT05AndT06 对新记录仍断言 15 外均通过。改为精�
 --hold 等待 graph_complete，resume 以图号和一次性 interrupt_id 接收 next / finish / stop。停止后不可直接交付。归档冻结图与绑定，Git 树、检查和 Attempt 保留 Run 内编号。下一图重新绑定，每图任务额度单独计，Run 上限、代理、全局授权、交付条件、账本和截止时间固定。正常 next 不扣重规划次数。replan 归档前图，仅保留原规则允许的同契约复用与命令缓存，不能传递审批或旧 Session。
 
 TestSerialGraphInputsAndSessions 三图累计 2+2+1 次。重名 api、显式选择单份正文、错版本、强制续接相容/模型不相容、Git 父提交、原仓库 HEAD、旧响应及重复收尾均已检查。TestCrossProcessGraphBudget 启动独立二进制，切账本拒绝，原 1/1 上限保持。TestNoEngineeringDowngrade 两张纯分析图均无法完成工程 Run。TaskPlanChallengeAndCommandRevision、TaskPlanExternalPlanner、ReviewExternalScriptDrift 通过。保守限制为只允许续接紧邻前图的私有工作区，已失效版本只读。共享账本阻断的预留保留 not_dispatched。
+
+## P6 · 宿主切换
+
+所有 run 和 resume 进入 planCommand。单任务绑定、工作树、可信检查、外部计划、版本化查询、中止、取消与串行图操作见 README 和 orchestration.md。csm version 使用 m01.6 / 17 / csm-static-v1，三个 Skill、onboard、estimate、Monitor 和本地打包元数据 0.4.0-dev.0 同步，CEPP 仍为 v2。Monitor 从结构化节点读取复用，按图选择尝试、轮次、检查、版本，排除未派发预留。用量未知保留空值。拒绝命令时保留策略冲突来源。普通完成不返回工程验收。
+
+恢复前核对绑定、资源和凭证，明确回退旧 CLI 的提示。退出 0 表示命令成功，查询时仍要看 Run 状态。1 为拒绝或失败，2 为中止或派发预算耗尽，10 等待，124 超时，130 取消。统一图用 max_steps_exceeded 表示执行上限，区分原因看 error、events 与 used。单任务保留原 4/3 返工额度，显式计划默认 3/1。旧 Mock 脚本和单步 Planner JSON 改为明确报错。
+
+CLI 短矩阵先出现策略来源、预演错误响应、旧断言字段及直接目录多余 Git 探测等问题，逐项修复。TestDispatchBudgetBlocksRetryBeforeSecondExecution 改用不写文件的 protocol_error，原 protocol_error_always 会写入半成品，单列为禁止自动重放。评审和验证额度用真实 Git + 本地命令。TestCrossProcessP2/P3/P4、TestCLIRunsInspectMultiStep、TestCrossProcessP5InstanceSnapshotAndIsolation、TestCEPPProductionWorkflow、TestCEPPTransportResume、TestSDKExternalConsumerLocalReplace、TestResumeRefusalPreservesCheckpoint、TestSkillDriverStagesAndReusesWithoutReplay 通过。P6 综合过滤 20 通过、1 项旧 Planner 参数失败，迁移为 --start-paused 后 TestPlanSingleBuilderBaseline 及另外 8 项通过。TestLegacyReadOnlyMatrix 对 12–16 各查两次、拒绝 5 类写操作，含损坏样本，文件集合及内容不变。TestCrossProcessP7aWorktrees 修正夹具快照时点后通过，P7b 真实失败报告和篡改、P7c 脏工作树与新会话重试均通过。Monitor 临时目录 npm ci、build、test 共 12 项通过。首次从仓库以 --prefix 指向外部副本时 npm 误报缺少 monitor，自副本目录执行成功。未改动用户安装。
+
+对应前五阶段提交依次为 77b1ea4、9a0efa6、e9488a3、98eb8c7、a586054，P5 为 5e375f4。

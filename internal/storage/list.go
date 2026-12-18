@@ -2,6 +2,7 @@ package storage
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -98,7 +99,19 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 		return item, true
 	}
 	if validPlan(run.StorageSchemaVersion, run.GraphVersion) {
-		_, err := s.ReadPlan(runID)
+		h, err := s.ReadPlan(runID)
+		if err == nil {
+			if len(h.Selections) == 1 {
+				item.BuilderExecutor = h.Selections[0].Builder
+				item.BuilderInstance = h.Selections[0].BuilderInstance
+			}
+			var v struct {
+				Interrupt *struct{ Kind workflow.InterruptKind }
+			}
+			if err = json.Unmarshal(h.State, &v); err == nil && v.Interrupt != nil {
+				item.PendingInterruptKind = v.Interrupt.Kind
+			}
+		}
 		if err != nil {
 			item.Error = err.Error()
 		} else {

@@ -43,41 +43,43 @@ func listRuns(flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int 
 }
 
 type statusResult struct {
-	FailedAttempts    []workflow.FailedAttemptRecord  `json:"failed_attempts,omitempty"`
-	CrashAborted      bool                            `json:"crash_aborted,omitempty"`
-	VerifierConfig    workflow.VerifierConfig         `json:"verifier_config,omitzero"`
-	LastVerification  *workflow.VerificationReportRef `json:"last_verification,omitempty"`
-	RunID             string                          `json:"run_id"`
-	Status            workflow.Status                 `json:"status"`
-	ActiveLock        bool                            `json:"active_lock"`
-	RoleModes         workflow.RoleModes              `json:"role_modes"`
-	ResumeCount       int                             `json:"resume_count"`
-	Interrupt         *workflow.PendingInterrupt      `json:"interrupt"`
-	State             workflow.State                  `json:"state"`
-	Trace             *workflow.ExecutionTrace        `json:"trace"`
-	TokenUsage        *workflow.RunTokenUsageSummary  `json:"token_usage,omitempty"`
-	UsageSummary      *usage.Summary                  `json:"usage_summary,omitempty"`
-	CostReport        *usage.CostReport               `json:"cost_report,omitempty"`
-	Error             *workflow.ErrorInfo             `json:"error"`
-	ExecutorSelection workflow.ExecutorSelection      `json:"executor_selection,omitzero"`
-	Workspace         string                          `json:"workspace,omitempty"`
-	WorkspaceSpec     workflow.WorkspaceSnapshot      `json:"workspace_spec,omitzero"`
-	CodeCheckpoint    *workflow.CodeCheckpoint        `json:"code_checkpoint,omitempty"`
-	Delivery          *workflow.DeliverySummary       `json:"delivery,omitempty"`
-	WorktreeCleanedAt time.Time                       `json:"worktree_cleaned_at,omitzero"`
-	BuilderTransport  *transportStatus                `json:"builder_transport,omitempty"`
-	BuilderPolicy     *workflow.BuilderPolicy         `json:"builder_policy,omitempty"`
-	BuilderConfig     json.RawMessage                 `json:"builder_config,omitempty"`
-	BuilderCLIVersion workflow.CLIVersionSnapshot     `json:"builder_cli_version,omitzero"`
-	BuilderPlugin     workflow.PluginSnapshot         `json:"builder_plugin,omitzero"`
-	BuilderAuth       workflow.AuthSelector           `json:"builder_auth,omitzero"`
-	BuilderResources  workflow.ResourceSnapshot       `json:"builder_resources,omitzero"`
-	NextStepSeq       int                             `json:"next_step_seq,omitempty"`
-	LastStepID        string                          `json:"last_step_id,omitempty"`
-	BuilderSession    *workflow.SessionRef            `json:"builder_session,omitempty"`
-	ExecutorMode      string                          `json:"executor_mode,omitempty"`
-	Simulated         bool                            `json:"simulated,omitempty"`
-	Disclaimer        string                          `json:"disclaimer,omitempty"`
+	StorageSchemaVersion int                             `json:"storage_schema_version"`
+	GraphVersion         string                          `json:"graph_version"`
+	FailedAttempts       []workflow.FailedAttemptRecord  `json:"failed_attempts,omitempty"`
+	CrashAborted         bool                            `json:"crash_aborted,omitempty"`
+	VerifierConfig       workflow.VerifierConfig         `json:"verifier_config,omitzero"`
+	LastVerification     *workflow.VerificationReportRef `json:"last_verification,omitempty"`
+	RunID                string                          `json:"run_id"`
+	Status               workflow.Status                 `json:"status"`
+	ActiveLock           bool                            `json:"active_lock"`
+	RoleModes            workflow.RoleModes              `json:"role_modes"`
+	ResumeCount          int                             `json:"resume_count"`
+	Interrupt            *workflow.PendingInterrupt      `json:"interrupt"`
+	State                workflow.State                  `json:"state"`
+	Trace                *workflow.ExecutionTrace        `json:"trace"`
+	TokenUsage           *workflow.RunTokenUsageSummary  `json:"token_usage,omitempty"`
+	UsageSummary         *usage.Summary                  `json:"usage_summary,omitempty"`
+	CostReport           *usage.CostReport               `json:"cost_report,omitempty"`
+	Error                *workflow.ErrorInfo             `json:"error"`
+	ExecutorSelection    workflow.ExecutorSelection      `json:"executor_selection,omitzero"`
+	Workspace            string                          `json:"workspace,omitempty"`
+	WorkspaceSpec        workflow.WorkspaceSnapshot      `json:"workspace_spec,omitzero"`
+	CodeCheckpoint       *workflow.CodeCheckpoint        `json:"code_checkpoint,omitempty"`
+	Delivery             *workflow.DeliverySummary       `json:"delivery,omitempty"`
+	WorktreeCleanedAt    time.Time                       `json:"worktree_cleaned_at,omitzero"`
+	BuilderTransport     *transportStatus                `json:"builder_transport,omitempty"`
+	BuilderPolicy        *workflow.BuilderPolicy         `json:"builder_policy,omitempty"`
+	BuilderConfig        json.RawMessage                 `json:"builder_config,omitempty"`
+	BuilderCLIVersion    workflow.CLIVersionSnapshot     `json:"builder_cli_version,omitzero"`
+	BuilderPlugin        workflow.PluginSnapshot         `json:"builder_plugin,omitzero"`
+	BuilderAuth          workflow.AuthSelector           `json:"builder_auth,omitzero"`
+	BuilderResources     workflow.ResourceSnapshot       `json:"builder_resources,omitzero"`
+	NextStepSeq          int                             `json:"next_step_seq,omitempty"`
+	LastStepID           string                          `json:"last_step_id,omitempty"`
+	BuilderSession       *workflow.SessionRef            `json:"builder_session,omitempty"`
+	ExecutorMode         string                          `json:"executor_mode,omitempty"`
+	Simulated            bool                            `json:"simulated,omitempty"`
+	Disclaimer           string                          `json:"disclaimer,omitempty"`
 }
 
 func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) statusResult {
@@ -120,7 +122,7 @@ func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) sta
 	}
 	result := statusResult{
 		FailedAttempts: meta.FailedAttempts, CrashAborted: meta.CrashAborted,
-		RunID: meta.RunID, Status: meta.Status, ActiveLock: snapshot.ActiveLock, RoleModes: meta.RoleModes,
+		StorageSchemaVersion: meta.StorageSchemaVersion, GraphVersion: meta.GraphVersion, RunID: meta.RunID, Status: meta.Status, ActiveLock: snapshot.ActiveLock, RoleModes: meta.RoleModes,
 		ResumeCount: meta.ResumeCount, Interrupt: meta.PendingInterrupt, State: meta.StateSnapshot,
 		Trace: &snapshot.Trace, TokenUsage: &legacyUsage, UsageSummary: &unifiedUsage, CostReport: costReport, Error: meta.Error,
 		WorkspaceSpec: meta.WorkspaceSpec, CodeCheckpoint: checkpoint, Delivery: meta.Delivery,

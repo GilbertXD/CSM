@@ -19,7 +19,7 @@ work=$(mktemp -d)
 python3 "$driver" discover "$name" "$cli" --work "$work"
 ```
 
-The driver checks CSM compatibility (cepp/v2, m01.5, schema 13, csm-m01.4-v1), resolves the binary, produces the full default capability matrix, and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for hard task constraints; `--require` adds mandatory blockers without shrinking the full capability investigation. For an installed plugin, `discover` always runs `csm executors audit <name>` read-only. Even when legacy G1–G8 verification passed, missing capabilities or a pending audit returns `needs_audit` rather than complete `reuse`.
+The driver checks CSM compatibility (cepp/v2, m01.6, schema 17, csm-static-v1), resolves the binary, produces the full default capability matrix, and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for hard task constraints; `--require` adds mandatory blockers without shrinking the full capability investigation. For an installed plugin, `discover` always runs `csm executors audit <name>` read-only. Even when legacy G1–G8 verification passed, missing capabilities or a pending audit returns `needs_audit` rather than complete `reuse`.
 
 | Result | Next action |
 | --- | --- |

@@ -1,6 +1,6 @@
 {
   "name": "csm",
-  "version": "0.3.4",
+  "version": "0.4.0-dev.0",
   "description": "Run CSM workflows, onboard new CLI executors and diagnose installed plugins.",
   "skills": "./skills/",
   "interface": {

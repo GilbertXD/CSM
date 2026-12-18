@@ -590,12 +590,11 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 				a.Usage = &usage
 			}
 		}
-		if idx < 0 {
-			return false, buildErr
-		}
-		if err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
-			r.Pause("uncertain_effects", t.ID, "failed attempt changed workspace, inspect before proceeding", tree.Head)
-			return false, nil
+		if idx >= 0 {
+			if err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
+				r.Pause("uncertain_effects", t.ID, "failed attempt changed workspace, inspect before proceeding", tree.Head)
+				return false, nil
+			}
 		}
 		var fault interface{ FaultCategory() workflow.FaultCategory }
 		if errors.As(buildErr, &fault) {
@@ -607,8 +606,14 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 				s.Status = workflow.StatusPausedLimit
 				return false, r.Save()
 			case workflow.FaultEnvTransient:
+				if idx < 0 {
+					return false, buildErr
+				}
 				used.Env++
 			case workflow.FaultProtocol:
+				if idx < 0 {
+					return false, buildErr
+				}
 				used.Protocol++
 			default:
 				return false, buildErr

@@ -19,7 +19,7 @@ Locate source read-only in this order: user-specified path; `~/.csm/plugin-src/<
 
 For diagnosis alone, report the findings and stop. Proceed with repairs already authorized by the user.
 
-For m01.5 and storage 13, compare `policy_status` with `verification_status`. Use the same config and auth selection. A stale or invalid description needs a local `csm executors inspect <name> --refresh-policy` after diagnosis. This writes only policy evidence. Then use `csm run --dry-run --task "Check default settings" --builder-executor <name> --workspace "$repo"`. A model or effort change alone needs no paid re-verification. Maintain schema 12 pauses with their exact adapter and CLI until finished. Inventory custom state roots before upgrading.
+For m01.6 and storage 17, compare `policy_status` with `verification_status`. Use the same config and auth selection. A stale or invalid description needs a local `csm executors inspect <name> --refresh-policy` after diagnosis. This writes only policy evidence. Then use `csm run --dry-run --task "Check default settings" --builder-executor <name> --workspace "$repo"`. A model or effort change alone needs no paid re-verification. Maintain schema 12 pauses with their exact adapter and CLI until finished. Inventory custom state roots before upgrading.
 
 ## Stage 2 — Authorized repair and offline regression
 

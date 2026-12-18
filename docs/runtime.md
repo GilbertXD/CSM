@@ -1,6 +1,6 @@
 # 运行时调度与权限
 
-本文的调度、节点和候选复验规则适用于[任务计划](orchestration.md)。固定工作流的重试、恢复和交付规则见[架构说明](architecture.md#builder-faults-and-crash-recovery)。
+本文适用于[统一静态图](orchestration.md)。普通节点默认在私有目录执行，工程节点使用受控工作树。旧 Run 只读。
 
 ## 调度和交接
 
@@ -24,11 +24,11 @@ Plan v1、v2 都按真实依赖边运行。前驱发布检查点和交接结果�
 
 `csm executors list --brief` 的 supported 给出当前选择下的静态能力摘要。Core 对显式要求的续接和托管资源进行逐项准入，按需查询详细验收。旧版 Permission 入口保留为兼容层。无显式 proxy 块时，采用启动环境中通过无凭证格式校验的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY 及小写形式。旧 Run 保留固定的传输配置。不要复制整份个人配置。
 
-Role v1 固定 Planner、Builder、Verifier、Reviewer 的职责。计划固定文本和版本，Builder 首次、修复和续接都收到职责、任务和运行事实。任务只需要描述具体工作，可选字符串 `interfaces`、`self_check`、`completion` 补充交接与结束条件。未提供 workspace 的 Builder 使用 worktree。资源由 Adapter 装配，执行器自主选用。
+普通节点只接收任务和声明的输入。工程模式中 Role v1 固定 Planner、Builder、Verifier、Reviewer 的职责。计划固定文本和版本，Builder 首次、修复和续接都收到职责、任务和运行事实。任务只需要描述具体工作，可选字符串 `interfaces`、`self_check`、`completion` 补充交接与结束条件。未提供 workspace 的 Builder 使用 worktree。资源由 Adapter 装配，执行器自主选用。
 
 ## Run 级验收
 
-固定工作流的命令验证和任务图都使用 [Run 级输入快照](../internal/verifier/inputs.go)。Core 将绝对路径脚本（py、js、mjs、cjs、ts、rb、pl、sh、bash、php、lua、ps1）和 `input_args` 指定的绝对文件参数（按 `argv` 从 0 开始计数）固定到 Run 下的 acceptance 目录，按 SHA-256 区分内容。每个输入为不超过 32 MiB 的普通文件，不允许符号链接。例子如下。
+工程验证使用 [Run 级输入快照](../internal/verifier/inputs.go)。Core 将绝对路径脚本（py、js、mjs、cjs、ts、rb、pl、sh、bash、php、lua、ps1）和 `input_args` 指定的绝对文件参数（按 `argv` 从 0 开始计数）固定到 Run 下的 acceptance 目录，按 SHA-256 区分内容。每个输入为不超过 32 MiB 的普通文件，不允许符号链接。例子如下。
 
 ```json
 {"id":"flow","kind":"custom","argv":["python3","-B","/path/check.py","/path/case.json"],"input_args":[3]}

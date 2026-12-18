@@ -74,7 +74,7 @@ export function detail(doc) {
     workflow_coverage: workflowCoverage,
     cost,
     reworks: plan?.reworks ?? count(doc.state?.quotas?.rework_count),
-    replans: plan ? Math.max(0,plan.revision-1) : count(doc.state?.quotas?.replan_count),
+    replans: plan ? (doc.graph_version==="csm-static-v1" ? count(doc.replans) : Math.max(0,plan.revision-1)) : count(doc.state?.quotas?.replan_count),
     resumes: plan && doc.resume_count==null ? null : count(doc.resume_count)
   };
 }
@@ -90,5 +90,16 @@ export async function snapshot(id, read = cli) {
   const doc = await read("status", "--run-id", selected, ...(rates ? ["--rates", rates] : []));
   if (doc.run_id !== selected) throw Error("Mismatched run ID");
   if (!runs.some(r => r.id === selected)) runs.unshift({id: selected, status: label(doc.status)});
-  return {runs, current: detail(doc)};
+  const current=detail(doc);
+  if (doc.graph_version==="csm-static-v1" && current.plan) {
+    current.history=[];
+    for (const {graph_id:g} of doc.graphs ?? []) {
+      if (!Number.isSafeInteger(g) || g<1 || g>=doc.revision) continue;
+      const prior=await read("status","--run-id",selected,"--graph",String(g),...(rates?["--rates",rates]:[]));
+      if (prior.run_id!==selected || prior.revision!==g) throw Error("Mismatched graph");
+      const plan=planDetail(prior);
+      if (plan) current.history.push(plan);
+    }
+  }
+  return {runs,current};
 }

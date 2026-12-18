@@ -82,7 +82,21 @@ func onlyFlags(flags *flag.FlagSet, names ...string) error {
 
 func (app application) planCommand(ctx context.Context, cmd string, f *flag.FlagSet, store *storage.Store, out, stderr io.Writer) int {
 	fail := func(err error) int {
-		return commandError(out, stderr, executorErrorCode(err, "task_plan"), err.Error())
+		fallback := "task_plan"
+		if cmd == "run" && !flagWasSet(f, "plan") {
+			fallback = "invalid_request"
+		}
+		if cmd == "resume" {
+			fallback = "invalid_resume"
+		}
+
+		code := executorErrorCode(err, fallback)
+		mode := "task_plan"
+		if flagValue[bool](f, "dry-run") {
+			mode = "dry_run"
+		}
+		writeJSON(out, stderr, map[string]any{"ok": false, "status": "failed", "mode": mode, "blocker": app.resolved.Blocker, "error": workflow.ErrorInfo{Code: code, Message: err.Error()}})
+		return 1
 	}
 	id := flagValue[string](f, "run-id")
 	if id == "" && cmd == "run" && !flagWasSet(f, "run-id") {
@@ -103,12 +117,20 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	dry := flagValue[bool](f, "dry-run")
 	timeout := flagValue[time.Duration](f, "timeout")
 	if timeout < 0 {
-		return fail(errors.New("timeout must be non-negative"))
+		return fail(executorVersionError{"invalid_arguments", "timeout must be non-negative"})
 	}
 	ctx, cancel := executionContext(ctx, timeout)
 	defer cancel()
 	if cmd == "run" {
 		if err = r.initialize(ctx, id, f, timeout); err != nil {
+			if ctx.Err() != nil {
+				status, exit := workflow.StatusCanceled, 130
+				if ctx.Err() == context.DeadlineExceeded {
+					status, exit = workflow.StatusTimedOut, 124
+				}
+				writeJSON(out, stderr, map[string]any{"ok": false, "status": status, "error": workflow.ErrorInfo{Code: string(status), Message: ctx.Err().Error()}})
+				return exit
+			}
 			return fail(err)
 		}
 		if !dry {
@@ -128,7 +150,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		}
 	} else {
 		readOnly := cmd == "cancel" || cmd == "status" || cmd == "runs verification" || cmd == "runs diff" || cmd == "runs checkpoints"
-		if !readOnly {
+		if !readOnly && !(cmd == "runs recover" && !flagValue[bool](f, "abort") && !flagValue[bool](f, "to-pause")) {
 			h, err := store.ReadPlan(id)
 			if err != nil {
 				return fail(err)
@@ -156,6 +178,26 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			if err = s.SelectGraph(flagValue[int](f, "graph")); err != nil {
 				return fail(err)
 			}
+		}
+		if cmd == "runs recover" && !flagValue[bool](f, "abort") && !flagValue[bool](f, "to-pause") {
+			active, e := store.PlanActive(id)
+			if e != nil {
+				return fail(e)
+			}
+			assessment := storage.RecoveryAssessment{Status: s.Status, RunID: id}
+			for _, req := range s.AllRequests() {
+				steps, e := r.Tasks.ProbeResidualProcesses(req.RunID)
+				if e != nil {
+					return fail(e)
+				}
+				assessment.ResidualProcessSteps = append(assessment.ResidualProcessSteps, steps...)
+			}
+			assessment.ResidualProcessActive = len(assessment.ResidualProcessSteps) > 0
+			assessment.CanAbort = !active && !assessment.ResidualProcessActive && s.Status == workflow.StatusRunning
+			return reportJSON(out, stderr, assessment)
+		}
+		if cmd == "cancel" && h.Schema != storage.StaticSchema {
+			return fail(errors.New("read-only historical graph"))
 		}
 		if cmd == "cancel" {
 			if err = r.Cancel(flagValue[int](f, "graph"), flagValue[string](f, "target"), flagValue[int](f, "attempt")); err != nil {
@@ -242,6 +284,13 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			return fail(err)
 		}
 	}
+	if execute && cmd == "run" && flagValue[bool](f, "start-paused") {
+		r.Pause("task_ready", "", "bindings pinned; use --resume-build", s.Base)
+		if err = r.Save(); err != nil {
+			return fail(err)
+		}
+		execute = false
+	}
 	if execute {
 		if !s.Deadline.IsZero() {
 			var stop context.CancelFunc
@@ -260,6 +309,16 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 			if errors.Is(err, context.Canceled) {
 				s.Status = workflow.StatusCanceled
+			}
+			s.Error = &workflow.ErrorInfo{Code: executorErrorCode(err, "task_failed"), Message: err.Error()}
+			if s.Status == workflow.StatusTimedOut || s.Status == workflow.StatusCanceled {
+				s.Error.Code = string(s.Status)
+			}
+			for id, n := range s.Nodes {
+				if n.State == "failed" || n.State == "canceled" {
+					s.Error.Node = id
+					break
+				}
 			}
 			s.Events = append(s.Events, err.Error())
 		}
@@ -288,6 +347,8 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		mode = "dry_run"
 	}
 	result := struct {
+		*orchestration.Resolution
+		Executor string `json:"executor,omitempty"`
 		planView
 		Graphs          []orchestration.GraphSummary           `json:"graphs,omitempty"`
 		Mode            string                                 `json:"mode"`
@@ -299,9 +360,19 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		UsageSummary    *usage.Summary                         `json:"usage_summary,omitempty"`
 		CostReport      *usage.CostReport                      `json:"cost_report,omitempty"`
 	}{Graphs: s.Graphs(), planView: s.PlanView, Mode: mode, OK: dry || s.Status == workflow.StatusCompleted, Plan: s.Plan,
-		Resources: s.ResourceSummary(), UsageByTask: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Task }),
+		Resources: s.ResourceSummary(), UsageByTask: groupUsage(s.Attempts, func(a taskAttempt) string {
+			if s.Revision > 1 {
+				return fmt.Sprintf("%d/%s", a.Revision, a.Task)
+			}
+			return a.Task
+		}),
 		UsageByExecutor: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor }),
 		UsageSummary:    &unifiedUsage, CostReport: costReport}
+	if len(s.Plan.Tasks) == 1 {
+		b := s.Bindings[s.Plan.Tasks[0].ID]
+		result.Resolution = b.Resolution
+		result.Executor = b.Executor
+	}
 	// System instructions are private launch data, not review context.
 	result.Plan.Tasks = slices.Clone(result.Plan.Tasks)
 	for i := range result.Plan.Tasks {
@@ -339,7 +410,19 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	external := flagValue[string](f, "plan") == "external"
 	allowed := []string{"hold", "delivery", "allow-weak-isolation", "plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
 	if !flagWasSet(f, "plan") {
-		allowed = append(allowed, "executor", "task", "task-id", "workspace-mode")
+		allowed = append(allowed, "executor", "task", "task-id", "workspace-mode", "allow-unverified-env", "allow-unverified-cli", "start-paused", "run-instructions", "run-instructions-file", "run-rules-dir", "run-mcp-file", "resource-ref", "max-steps", "max-replans", "max-env-retries", "max-protocol-retries", "max-rework", "max-verify-reworks", "max-review-reworks", "verify-cmd", "verifier-mode", "reviewer-mode", "verify-repair-session-action", "retry-backoff")
+		for _, o := range slices.Concat(builderFlags, authFlags()) {
+			allowed = append(allowed, o.Name)
+		}
+		if flagWasSet(f, "planner-mode") {
+			return errors.New("use --plan external for a host plan or --start-paused for a pinned task")
+		}
+		if flagWasSet(f, "mock-scenario") || flagWasSet(f, "mock-config") {
+			return errors.New("use --executor fake --executor-config instead of mock workflow scripts")
+		}
+		if flagValue[time.Duration](f, "retry-backoff") < 0 || flagValue[time.Duration](f, "builder-idle-timeout") < 0 {
+			return errors.New("negative timeout or backoff")
+		}
 	}
 	if external {
 		allowed = append(allowed, "task", "resources-dir")
@@ -353,9 +436,7 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	if err != nil {
 		return err
 	}
-	if external && len(cfg.Commands) == 0 {
-		return errors.New("a trusted --verify-spec is required")
-	}
+
 	if _, err = os.Lstat(r.Dir); !os.IsNotExist(err) {
 		return fmt.Errorf("run directory already exists or inaccessible: %s", r.Dir)
 	}
@@ -365,9 +446,15 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 			return err
 		}
 		if err = isolation.ValidateNonOverlappingDirs(path, r.Dir); err != nil {
-			return err
+			return executorVersionError{"env_error", "path_overlap: " + err.Error()}
 		}
-		repo, err = workspace.InspectRepo(ctx, path)
+		if !flagWasSet(f, "plan") && flagValue[string](f, "workspace-mode") == "direct" {
+			if info, e := os.Stat(path); e != nil || !info.IsDir() {
+				return errors.New("invalid workspace")
+			}
+		} else {
+			repo, err = workspace.InspectRepo(ctx, path)
+		}
 		if err != nil {
 			return err
 		}
@@ -380,7 +467,7 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 			repo.RepoRoot = path
 		}
 	}
-	if external && !repo.IsGitRepo {
+	if external && len(cfg.Commands) > 0 && !repo.IsGitRepo {
 		return errors.New("engineering delivery needs a Git workspace")
 	}
 	s := &r.Record
@@ -501,7 +588,7 @@ func (r *planRun) pin(ctx context.Context, f *flag.FlagSet) error {
 
 func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.FlagSet, globals runtimeConfig, publish bool) error {
 	app := r.application
-	app.resolved = &resolution{Resolution: orchestration.Resolution{WorkspaceMode: workflow.WorkspaceModeWorktree}}
+	*app.resolved = resolution{Resolution: orchestration.Resolution{WorkspaceMode: workflow.WorkspaceModeWorktree}}
 	s := &r.Record
 	var base *instance.Instance
 	var def instance.Definition
@@ -611,14 +698,24 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if t.RequireNetworkIsolation {
 		opts.Set("require-network-isolation", "true")
 	}
-	if !flagWasSet(f, "plan") && flagWasSet(f, "executor") {
+	if !flagWasSet(f, "plan") && f.Lookup("executor") != nil {
 		opts = f
+		req.BuilderEnvironment.AllowUnverified = flagValue[bool](f, "allow-unverified-env")
+		if err = req.BuilderEnvironment.Validate(workflow.RoleModeExecutor); err != nil {
+			return executorVersionError{"invalid_request", err.Error()}
+		}
+		if expected := flagValue[string](f, "builder-executor"); expected != "" && expected != name {
+			return executorVersionError{"invalid_arguments", "instance executor mismatch"}
+		}
 	}
 	if err = app.configureBuilder(ctx, &req, globals, def, opts, base, input, t.Permissions); err != nil {
 		return err
 	}
 	if t.Plain() && t.Workspace != "direct" {
 		req.Workspace = filepath.Join(r.Dir, "scratch", req.RunID)
+	}
+	if err = checkWrites(reg, req); err != nil {
+		return err
 	}
 	if err = app.checkTaskAuditAdmission(ctx, t.ID, reg, req.BuilderConfig, req.BuilderAuth, t.RequireResume, input, base, mcpTransports); err != nil {
 		return err
@@ -650,15 +747,17 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if err = validateLayout(reg, req, dir, 1, "env-001"); err != nil {
 		return err
 	}
+	resolved := new(orchestration.Resolution)
+	*resolved = app.resolved.Resolution
 	for k, v := range app.resolved.Effective {
-		if v.Source == "flag" {
+		if v.Source == "flag" && (flagWasSet(f, "plan") || f.Lookup("executor") == nil) {
 			v.Source = "task"
 			app.resolved.Effective[k] = v
 		}
 	}
 	s.Bindings[t.ID] = taskBinding{
 		Executor: name, Instance: t.Instance, Simulated: reg.Simulated, Resume: reg.Capabilities.SessionResume,
-		Resources: req.BuilderResources.AssemblyDigest, Resolution: &app.resolved.Resolution, Skills: t.Skills,
+		Resources: req.BuilderResources.AssemblyDigest, Resolution: resolved, Skills: t.Skills,
 		PinnedResources: pinnedRefs,
 		CLI:             req.BuilderCLIVersion.Normalized, Preset: fingerprint(def), Plugin: req.BuilderPlugin.PluginVersion,
 		Digest: fingerprint([]any{req.BuilderConfig, req.BuilderAuth, req.BuilderCLIVersion, req.BuilderPlugin, req.BuilderPolicy, s.Proxy}),
@@ -669,6 +768,9 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 func groupUsage(attempts []taskAttempt, key func(taskAttempt) string) map[string]workflow.ExecutorTokenTotal {
 	groups := make(map[string][]*workflow.TokenUsage)
 	for _, attempt := range attempts {
+		if attempt.Blocked {
+			continue
+		}
 		name := key(attempt)
 		if name == "" {
 			name = "unknown"

@@ -2,14 +2,11 @@
 
 CSM (Cursed Spirit Manipulation) is a Go CLI for coordinating coding agents. It uses Eino to run workflows and records execution attempts, Git checkpoints, verification reports and review decisions on disk. A host such as Codex or Antigravity can supply plans and review the resulting commits across CLI invocations.
 
-| Entry point | Use it for | Execution and delivery |
-| --- | --- | --- |
-| `csm run --task …` | One Builder in the fixed Planner → Builder → Verifier → Reviewer workflow | All roles default to mock mode. Select an executor, trusted commands and external review as needed. |
-| `csm run --plan …` (experimental) | A Git-backed task graph with one or more Builders | Schedule by dependency, join worktrees, verify the integrated commit and pause for external review. Use Plan v2 for resource references or candidate revalidation. |
+A Run executes one static graph at a time. An ordinary task can return text or structured data without Git or external review. An engineering delivery needs a verified Git commit and host approval. The [host guide](docs/orchestration.md) covers parallel work, handoff and recovery.
 
 ## Quick start
 
-From the checkout, use Go 1.27.2 and the dependencies in [go.mod](go.mod). The following example builds a temporary CLI, simulates one verification repair and reads the saved result. It needs no executor plugin or model account.
+From the checkout, use Go 1.27.2 and the dependencies in [go.mod](go.mod). The following example builds a temporary CLI, runs one ordinary task and reads the saved result. It needs no executor plugin or model account.
 
 ```sh
 (
@@ -20,12 +17,12 @@ From the checkout, use Go 1.27.2 and the dependencies in [go.mod](go.mod). The f
   printf '%s\n' '{}' > "$CSM_CONFIG"
   go build -o "$scratch/csm" ./cmd/csm
   "$scratch/csm" version
-  "$scratch/csm" run --run-id quickstart --task "Simulate a health check" --mock-scenario verify_rework
-  "$scratch/csm" status --run-id quickstart
+  "$scratch/csm" run --run-id quickstart --task "Simulate a health check" --executor fake
+  "$scratch/csm" status --run-id quickstart --result task
 )
 ```
 
-Expect `status: "completed"` with simulated results. The sole built-in executor, `fake`, also lets you exercise a Builder subprocess. Follow the [offline task plan walkthrough](docs/orchestration.md) to try two Fake Builders, a Git join, command verification and targeted rework.
+The first response identifies the completed graph and its result version. The second retrieves the result. The built-in Fake Executor runs a subprocess without calling a model. For an offline engineering example see [the Git walkthrough](docs/orchestration.md#从空库进行本地演练).
 
 ## Run with an installed executor
 
@@ -40,14 +37,14 @@ csm run --dry-run --builder-executor "$name" --workspace "$PWD" --task "$task" \
 Review the selected model, permissions, warnings and budgets before removing `--dry-run`. Real plugins can incur charges. Worktree mode starts from committed HEAD and leaves uncommitted source edits behind. Worktrees share Git data. Check the [write and network boundaries](docs/runtime.md#执行环境和协作契约) before using an executor. Only use `--allow-weak-isolation NAME` with explicit authorization for that executor and Run.
 
 - Use `--builder-instance` in place of `--builder-executor` to select a saved preset. Configure defaults with `csm config init` and inspect their sources with `csm config show`.
-- For a task graph, preview with `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`. See the [Plan v2 example](skills/csm/SKILL.md#experimental-multi-executor-plans) for task bindings, trusted checks and budgets.
-- On exit 10, inspect `csm status --run-id "$id"`. Use the current interrupt ID to respond in the [fixed workflow](skills/csm/SKILL.md#respond-to-a-pause) or [task graph](docs/orchestration.md#返工与恢复). Review the diff and verification evidence independently. For verified worktree delivery, check that `delivery.final_commit` matches `delivery.verified_commit`.
+- For a task graph, preview with `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`. See the [Plan v2 example](skills/csm/SKILL.md#engineering-graphs) for task bindings, trusted checks and budgets.
+- On exit 10, inspect `csm status --run-id "$id"`. Respond with the current interrupt ID. See [review and recovery](docs/orchestration.md#返工与恢复).
 - Keep the same state root across commands (`--state-dir`, `CSM_STATE_DIR` or the default `~/.csm/runs`). Use `csm runs list` to find runs, `csm runs verification --run-id "$id"` for reports and `csm status --run-id "$id" --rates rates.json` for cost estimates. Check usage coverage before quoting totals.
 - Limit dispatches with `--max-live-turns`, `--executor-max-turns` and a shared `--budget-ledger`. A dispatch may include multiple provider requests. See [budget and cost accounting](skills/csm/SKILL.md#task-skills-and-managed-resources).
 
 ## Documentation and compatibility
 
-Start with the [documentation index](docs/README.md) for current guides, the **pending** orchestration refactor and historical evidence. Use `csm help --json` or `csm help --json run` for the command tree, flags, defaults and exit codes.
+Start with the [documentation index](docs/README.md) for current guides, the [refactor report](docs/orchestration-refactor-report.md) and historical evidence. Use `csm help --json` or `csm help --json run` for the command tree, flags, defaults and exit codes.
 
 | Guide | What it covers |
 | --- | --- |
@@ -56,12 +53,14 @@ Start with the [documentation index](docs/README.md) for current guides, the **p
 | [Connect an executor](skills/csm-expand/SKILL.md) and [diagnose an installation](skills/csm-maintain/SKILL.md) | Stage an adapter, check readiness and review verification evidence. Live verification requires authorization. |
 | [CEPP v2](docs/cepp-v2.md) and [Go SDK](sdk/go/README.md) | Implementing a standalone executor plugin |
 
-Check `csm version` against the installed skills. The skill protocol is `m01.5`, the executor protocol is `cepp/v2` and the Instance schema is `3`.
+Check `csm version` against the installed skills. The skill protocol is `m01.6`, the executor protocol is `cepp/v2` and the Instance schema is `3`.
 
 | Run format | Graph | Storage schema |
 | --- | --- | --- |
-| Fixed workflow | `csm-m01.4-v1` | `13` for new runs, `12` supported with [transport constraints](docs/architecture.md#transport-across-processes) |
-| Task plan | `csm-task-plan-v1` | `14` for Plan v1, `15` for Plan v2, `16` when [candidate revalidation](docs/runtime.md#文件归属与返工) is configured or recorded |
+| Static graphs | `csm-static-v1` | 17 for all new runs, including engineering Plan 1 and 2 inputs |
+| Historical | `csm-m01.4-v1` and `csm-task-plan-v1` | 12–13 and 14–16, read only |
+
+For an existing pause, use the matching CLI, plugins and state root. Keep the original run intact. Start a new run for new work. Replace fixed planner flags with `--plan external` and a full graph file. Use `--start-paused` to freeze a single selection. Replace mock scripts with Fake Executor scenarios. Use `--verify-cmd` or `--verify-spec` for engineering delivery. The former single Builder flags remain available for selecting a configured executor.
 
 ## Install or update
 
@@ -107,7 +106,7 @@ csm help --json
 csm executors inspect fake
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.5"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `resources`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.6"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `resources`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ### Codex desktop and CLI
 
@@ -131,7 +130,7 @@ history and the original marketplace directory in place.
 
 ## Optional CSM Monitor
 
-The read-only MCP App filters the 30 most recently updated runs for readable, compatible entries. For task plans, select a DAG node or timeline bar to inspect waits, attempts, resource bindings, permissions, usage and delivery evidence. Set `CSM_MONITOR_RATES` on the server to a trusted rate card path to include Core cost estimates. Fixed workflows retain role and trace replay. It polls every five seconds
+The read-only MCP App filters the 30 most recently updated runs for readable, compatible entries. For task plans, select a DAG node or timeline bar to inspect waits, attempts, resource bindings, permissions, usage and delivery evidence. Set `CSM_MONITOR_RATES` on the server to a trusted rate card path to include Core cost estimates. Historical workflows retain trace replay. The graph selector separates repeated node IDs across graphs. It polls every five seconds
 while visible and stops polling during replay. A running workflow can have only
 a previous committed trace. The panel never infers uncommitted steps.
 
@@ -168,7 +167,7 @@ a custom mcp_config.json.
 
 ## Output and exit codes
 
-Structured commands write a single JSON response to stdout. Workflow diagnostics go to stderr with `[CSM]` for real executors and `[MOCK]` for simulated work. The transitive Sonic dependency may emit a startup warning about its Go 1.27 JSON fallback.
+Structured commands write a single JSON response to stdout. Read the JSON even when the command exits nonzero. A successful status query can describe a failed Run.
 
 | Exit | Meaning |
 | --- | --- |
@@ -176,7 +175,7 @@ Structured commands write a single JSON response to stdout. Workflow diagnostics
 | 1 | Invalid input, failed readiness check, or workflow or command error |
 | 2 | Run aborted or exhausted a workflow, retry, or step budget |
 | 10 | Waiting for an external response or Builder usage-limit resume |
-| 124 | Timed out, including `idle_timeout` |
+| 124 | Run deadline reached |
 | 130 | Canceled |
 
 ## Test

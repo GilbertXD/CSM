@@ -64,7 +64,7 @@ var (
 	pluginsDirFlag           = flagSpec("plugins-dir", "", false, "plugin directory (overrides CSM_PLUGINS_DIR and ~/.csm/plugins)")
 	executorConfigFlag       = flagSpec("executor-config", "", false, "executor configuration override as a JSON object or file")
 	stateDirFlag             = flagSpec("state-dir", "", false, "run state directory (overrides CSM_STATE_DIR and ~/.csm/runs)")
-	workspaceFlag            = flagSpec("workspace", "", false, "existing workspace directory (required when starting a workflow in executor mode)")
+	workspaceFlag            = flagSpec("workspace", "", false, "existing repository for Git tasks or explicit direct directory")
 	timeoutFlag              = flagSpec("timeout", time.Duration(0), false, "command timeout (zero disables the overall deadline)")
 	runIDFlag                = flagSpec("run-id", "", true, "existing run identifier")
 	builderSessionActionFlag = sessionActionFlag("builder-")
@@ -88,7 +88,7 @@ var (
 	permissionsFlag = flagSpec("permissions", "", false, "permission profile JSON object or file")
 	builderFlags    = slices.Concat([]FlagSpec{
 		flagSpec("builder-permissions", "", false, "Builder task permissions JSON object or file"),
-		flagSpec("builder-mode", string(workflow.RoleModeMock), false, "Builder mode (mock or executor)"),
+		flagSpec("builder-mode", "executor", false, "compatibility flag, only executor is supported"),
 		flagSpec("builder-executor", "", false, "registered Builder executor type"),
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
 		workspaceFlag, instancesDirFlag, configFlag, executorConfigFlag, pluginsDirFlag,
@@ -140,21 +140,21 @@ func runFlags() []FlagSpec {
 	return slices.Concat([]FlagSpec{
 		flagSpec("allow-weak-isolation", "", false, "explicitly accept unconfined writes for one named executor in this run only"),
 		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
-		flagSpec("hold", false, false, "pause between graphs for next or finish"), flagSpec("delivery", "", false, "fixed run delivery requirement: ordinary or engineering"), flagSpec("executor", "", false, "run one ordinary task with this Executor"),
-		flagSpec("plan", "", false, "task DAG JSON file, or external to pause for a plan (requires --workspace and --verify-spec)"),
+		flagSpec("start-paused", false, false, "pin a single task and wait for --resume-build"), flagSpec("hold", false, false, "pause between graphs for next or finish"), flagSpec("delivery", "", false, "fixed run delivery requirement: ordinary or engineering"), flagSpec("executor", "", false, "run one ordinary task with this Executor"),
+		flagSpec("plan", "", false, "Plan 1/2/3 JSON file or external for a host plan"),
 		flagSpec("task", "", false, "task requirement when --plan is absent"),
-		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
+		flagSpec("task-id", "", false, "node identifier (default task)"),
 		flagSpec("run-id", "", false, "new run identifier (generated if omitted)"),
 		stateDirFlag,
-		flagSpec("verifier-mode", "mock", false, "verifier mode (mock or command)"),
+		flagSpec("verifier-mode", "command", false, "command verification requires trusted checks"),
 		flagSpec("verify-spec", "", false, "command JSON object, array, or file. Each command requires id, kind (test, lint, build, custom) and argv (string array)"),
 		flagSpec("verify-cmd", []string{}, false, "one complete trusted command string per flag, e.g. 'go test ./...'. Use --verify-spec for complex arguments"),
 		flagSpec("verify-timeout", 2*time.Minute, false, "default timeout per verification command"),
-		flagSpec("verify-repair-session-action", "new", false, "verification repair Builder session action (new or continue)"),
-		flagSpec("planner-mode", string(workflow.RoleModeMock), false, "Planner mode (mock or external)"),
-		flagSpec("reviewer-mode", string(workflow.RoleModeMock), false, "Reviewer mode (mock or external)"),
+		flagSpec("verify-repair-session-action", "new", false, "explicit new or required continuation for verification repair"),
+		flagSpec("planner-mode", "", false, "removed, use --plan external or --start-paused"),
+		flagSpec("reviewer-mode", "external", false, "engineering delivery uses external review"),
 	}, builderFlags, authFlags(), []FlagSpec{
-		flagSpec("workspace-mode", "", false, "workspace mode (direct or worktree). Real executors default to worktree and require Git. Mock and simulated executors default to direct"),
+		flagSpec("workspace-mode", "", false, "direct for one explicit directory, worktree for Git writes, ordinary tasks default to isolated scratch"),
 		flagSpec("allow-unverified-cli", false, false, "authorize the resolved unknown Builder CLI version for this run"),
 		flagSpec("allow-unverified-env", false, false, "authorize this run without passing bound executor environment verification"),
 		flagSpec("require-live-verified", false, false, "require a passing bound live authentication verification"),
@@ -169,7 +169,7 @@ func runFlags() []FlagSpec {
 		flagSpec("max-verify-reworks", limits.MaxVerifyReworks, false, "verification rework limit"),
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),
 		flagSpec("max-replans", limits.MaxReplans, false, "replan limit"),
-		flagSpec("max-steps", limits.MaxSteps, false, "workflow step limit including failed Builder attempts"),
+		flagSpec("max-steps", limits.MaxSteps, false, "total dispatch limit for shorthand"),
 		flagSpec("max-env-retries", 0, false, "transient Builder retries (default 1 in worktree mode, 0 in direct mode)"),
 		flagSpec("max-protocol-retries", 0, false, "Builder protocol retries (default 1 in worktree mode, 0 in direct mode)"),
 		flagSpec("retry-backoff", time.Second, false, "delay before retrying a transient Builder fault"),
@@ -177,14 +177,14 @@ func runFlags() []FlagSpec {
 		executorMaxTurnsFlag,
 		budgetLedgerFlag,
 		timeoutFlag,
-		flagSpec("mock-scenario", "happy_path", false, "named mock scenario"),
-		flagSpec("mock-config", "", false, "mock configuration JSON or file path"),
+		flagSpec("mock-scenario", "happy_path", false, "removed, use --executor fake --executor-config"),
+		flagSpec("mock-config", "", false, "removed, use --executor fake --executor-config"),
 	})
 }
 
 func commandTree() CommandSpec {
 	return CommandSpec{
-		Name: "csm", Summary: "Orchestrate software development with mock or external roles and Builder executors.",
+		Name: "csm", Summary: "Run one executor or a static task graph with optional engineering delivery.",
 		Usage: "csm [command] [options]", ExitCodes: basicExitCodes,
 		Examples: []string{"csm help --json", "csm version", "csm runs list"},
 		Subcommands: []CommandSpec{
@@ -203,7 +203,7 @@ func commandTree() CommandSpec {
 				Examples: []string{"csm help", "csm help --json", "csm help --json executors inspect"},
 			},
 			{
-				Name: "run", Summary: "Start a new workflow run.",
+				Name: "run", Summary: "Start a static graph or a single Executor task.",
 				Usage: "csm run (--task <requirement> | --plan <file>) [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
 				Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
 			},
@@ -211,7 +211,7 @@ func commandTree() CommandSpec {
 				Name: "cancel", Summary: "Request cancellation of one running attempt.", Usage: "csm cancel --run-id ID --graph N --target NODE --attempt N", Flags: []FlagSpec{stateDirFlag, runIDFlag, flagSpec("graph", 0, true, "active graph number"), flagSpec("target", "", true, "node ID"), flagSpec("attempt", 0, true, "in-flight attempt ID")}, ExitCodes: basicExitCodes,
 			},
 			{
-				Name: "resume", Summary: "Resume a paused workflow with a Planner response, Reviewer response, Builder retry, or abort request.",
+				Name: "resume", Summary: "Respond to an interrupt or select the next static graph.",
 				Usage: "csm resume --run-id <id> --interrupt-id <id> [options]", ExitCodes: workflowExitCodes,
 				Flags: []FlagSpec{
 					runIDFlag,
@@ -224,16 +224,16 @@ func commandTree() CommandSpec {
 					pluginsDirFlag,
 					timeoutFlag,
 					builderSessionActionFlag,
-					flagSpec("plan-json", "", false, "inline Planner output JSON"),
-					flagSpec("plan-file", "", false, "Planner output JSON file"),
-					flagSpec("review-json", "", false, "inline Reviewer output JSON"),
-					flagSpec("review-file", "", false, "Reviewer output JSON file"),
-					flagSpec("decision", "", false, "review decision (approve, revise, replan, or reject for a task plan challenge)"),
+					flagSpec("plan-json", "", false, "removed, use --plan external and --plan-file"),
+					flagSpec("plan-file", "", false, "full static graph JSON file"),
+					flagSpec("review-json", "", false, "removed, use --decision and --summary"),
+					flagSpec("review-file", "", false, "removed, use --decision and --summary"),
+					flagSpec("decision", "", false, "approve, revise, reject, replan, stop, next or finish"),
 					flagSpec("summary", "", false, "review summary (with --decision)"),
 					flagSpec("feedback", "", false, "review feedback (with --decision)"),
-					flagSpec("rollback-to", "", false, "reset the managed worktree to base or a code checkpoint ID when replanning"),
-					flagSpec("confirm-transport-from", "", false, "confirm proxy settings from a prior config file for a schema 12 Builder resume"),
-					flagSpec("resume-build", false, false, "retry the Builder after a usage-limit pause"),
+					flagSpec("rollback-to", "", false, "reset the target to base or a checkpoint with revise"),
+					flagSpec("confirm-transport-from", "", false, "removed, use matching legacy CLI"),
+					flagSpec("resume-build", false, false, "continue a pinned task, recovered graph or usage-limit pause"),
 					flagSpec("abort", false, false, "abort the run"),
 					flagSpec("reason", "", false, "abort reason (with --abort)"),
 					maxLiveTurnsFlag,

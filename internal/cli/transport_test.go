@@ -21,8 +21,9 @@ func TestCEPPTransportResume(t *testing.T) {
 	for _, action := range []string{"approve", "abort"} {
 		t.Run(action, func(t *testing.T) {
 			run := newProcessRun(t, binary)
-			first, code := run.run(t, "--builder-executor", installed.Name, "--workspace", t.TempDir(), "--workspace-mode=direct", "--reviewer-mode=external")
-			assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 0)
+			repo, _ := initWorktreeFixtureRepo(t)
+			first, code := run.run(t, "--builder-executor", installed.Name, "--workspace", repo, "--verify-cmd", "true")
+			assertReview(t, first, code, 1, 0)
 			if err := os.Remove(marker); err != nil {
 				t.Fatal(err)
 			}
@@ -39,12 +40,13 @@ func TestCEPPTransportResume(t *testing.T) {
 
 	t.Run("two pauses, revise and replan", func(t *testing.T) {
 		run := newProcessRun(t, binary)
+		repo, _ := initWorktreeFixtureRepo(t)
 		t.Setenv("ALL_PROXY", "http://ambient.invalid")
 		t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"default_model":"baseline","default_effort":"high","proxy":{"https_proxy":"http://127.0.0.1:11223","no_proxy":"localhost"}}`))
-		first := run.pauseAtPlanner(t, "--builder-executor", installed.Name, "--workspace", t.TempDir(), "--workspace-mode=direct", "--reviewer-mode=external", `--executor-config={"scenario":"transport_pause_twice"}`)
+		first := run.pauseBeforeTask(t, "--builder-executor", installed.Name, "--workspace", repo, "--verify-cmd", "true", `--executor-config={"scenario":"transport_pause_twice"}`)
 		t.Setenv("CSM_CONFIG", writeResponseFile(t, `{"default_model":"changed","default_effort":"low","proxy":{"https_proxy":"http://changed.invalid"}}`))
 		prior := first.Interrupt.InterruptID
-		args := []string{"--plan-json", externalPlanJSON}
+		args := []string{"--resume-build"}
 		for turn := 1; turn <= 2; turn++ {
 			paused, code := run.resume(t, prior, args...)
 			if code != 10 || paused.Status != workflow.StatusPausedLimit || paused.Interrupt == nil || paused.Interrupt.InterruptID == prior || paused.ResumeCount != turn {
@@ -58,19 +60,18 @@ func TestCEPPTransportResume(t *testing.T) {
 			args = []string{"--resume-build"}
 		}
 		review, code := run.resume(t, prior, args...)
-		assertProcessPause(t, review, code, workflow.InterruptReviewRequired, 1, 3)
-		if got := review.State.BuilderSession; got == nil || got.EnvID != "env-003" {
+		assertReview(t, review, code, 1, 3)
+		if got := readPlanState(t, run.id).Sessions["task"]; got.EnvID != "env-003" {
 			t.Fatalf("missing fresh session: %+v", got)
 		}
-		revised, code := run.resume(t, review.Interrupt.InterruptID, "--decision=revise", "--summary=revise", "--feedback=follow up")
-		assertProcessPause(t, revised, code, workflow.InterruptReviewRequired, 1, 4)
-		replan, code := run.resume(t, revised.Interrupt.InterruptID, "--decision=replan", "--summary=replan", "--feedback=follow up")
-		assertProcessPause(t, replan, code, workflow.InterruptPlanRequired, 2, 5)
-		final, code := run.resume(t, replan.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
-		assertProcessPause(t, final, code, workflow.InterruptReviewRequired, 2, 6)
-		status, code := run.status(t)
-		if code != 0 || status.NextStepSeq != 6 || status.TokenUsage == nil || len(status.TokenUsage.Steps) != 5 {
-			t.Fatalf("usage/cursors mismatch after repeated pause, revise and replan: %+v", status)
+		revised, code := run.resume(t, review.Interrupt.InterruptID, "--decision=revise", "--target", "task", "--summary=revise", "--feedback=follow up")
+		assertReview(t, revised, code, 1, 4)
+		final, code := run.resume(t, revised.Interrupt.InterruptID, "--decision=replan", "--summary=replan", "--plan-file", updatedPlan(t, readPlanState(t, run.id)))
+		assertReview(t, final, code, 2, 5)
+		var status planView
+		runProcessDiscovery(t, binary, 0, &status, "status", "--run-id", run.id)
+		if len(status.Attempts) != 5 || status.Attempts[4].ID != 5 || status.Usage.KnownSteps+status.Usage.UnknownSteps != 5 || status.Replans != 1 {
+			t.Fatal(status.Attempts)
 		}
 	})
 }
@@ -80,12 +81,12 @@ func TestResumeRefusalPreservesCheckpoint(t *testing.T) {
 	reg := newTestCLIRegistry(t)
 	binary := filepath.Join(t.TempDir(), "stub")
 	writeVersionFixture(t, binary, "stub 1.0.0", 0, successfulStubVersionFixtureBuild)
-	first, code := runWithTestRegistry(t, reg, "run", "--run-id", run.id, "--task", "fixture", "--builder-executor=stub", "--auth-mode=env_var", "--auth-env-var=STUB_API_KEY", stubRunConfigArg(t, binary), "--workspace", t.TempDir(), "--workspace-mode=direct", "--planner-mode=external")
-	assertProcessPause(t, first, code, workflow.InterruptPlanRequired, 1, 0)
+	first, code := runWithTestRegistry(t, reg, "run", "--run-id", run.id, "--task", "fixture", "--builder-executor=stub", "--auth-mode=env_var", "--auth-env-var=STUB_API_KEY", stubRunConfigArg(t, binary), "--workspace", t.TempDir(), "--workspace-mode=direct", "--start-paused")
+	assertPinned(t, first, code)
 	before := run.files(t)
 	reject := func(want string, extra ...string) {
 		t.Helper()
-		args := run.resumeArgs(first.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+		args := run.resumeArgs(first.Interrupt.InterruptID, "--resume-build")
 		failed, code := runWithTestRegistry(t, reg, append(args, extra...)...)
 		assertRejectedRun(t, failed, code, want)
 		run.checkFiles(t, before)
@@ -96,7 +97,7 @@ func TestResumeRefusalPreservesCheckpoint(t *testing.T) {
 	t.Setenv("STUB_API_KEY", "")
 	reject("auth_error")
 	t.Setenv("STUB_API_KEY", "rotated-credential")
-	envDir := filepath.Join(run.stateDir, run.id, "executors", "stub", "sessions", "env-001")
+	envDir := filepath.Join(run.stateDir, run.id, "tasks", "task", "executors", "stub", "sessions", "env-001")
 	if err := os.MkdirAll(envDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +105,6 @@ func TestResumeRefusalPreservesCheckpoint(t *testing.T) {
 	if err := os.Remove(envDir); err != nil {
 		t.Fatal(err)
 	}
-	result, code := runWithTestRegistry(t, reg, run.resumeArgs(first.Interrupt.InterruptID, "--plan-json", externalPlanJSON)...)
+	result, code := runWithTestRegistry(t, reg, run.resumeArgs(first.Interrupt.InterruptID, "--resume-build")...)
 	assertProcessTerminal(t, result, code, 0, workflow.StatusCompleted)
 }

@@ -177,7 +177,8 @@ func (r *Run) BindContinuations(ctx context.Context) error {
 				ok = e == nil && info.Mode() == os.ModeDir|0700
 			}
 			if t.Plain() {
-				ok = ok && res.Source == -1 && t.Workspace != "direct" && a.Plan.Tasks[slices.IndexFunc(a.Plan.Tasks, func(v workflow.PlanTask) bool { return v.ID == ref.Node })].Workspace != "direct"
+				i := slices.IndexFunc(a.Plan.Tasks, func(v workflow.PlanTask) bool { return v.ID == ref.Node })
+				ok = ok && i >= 0 && res.Source == -1 && t.Workspace != "direct" && a.Plan.Tasks[i].Workspace != "direct"
 			} else {
 				ok = ok && ref.Kind == "git" && res.Source >= 0
 			}

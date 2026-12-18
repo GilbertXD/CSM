@@ -118,21 +118,25 @@ func TestSDKExternalConsumerLocalReplace(t *testing.T) {
 	}
 
 	run := newProcessRun(t, csm)
-	first, code := run.run(t, "--builder-executor", installed.Name, "--workspace", t.TempDir(),
-		"--workspace-mode=direct", "--reviewer-mode=external")
-	assertProcessPause(t, first, code, workflow.InterruptReviewRequired, 1, 0)
-	if first.State.BuilderSession == nil || first.State.BuildResult == nil || first.State.BuildResult.Executor != installed.Name {
-		t.Fatalf("missing external builder observations: %+v", first.State)
+	first, code := run.run(t, "--executor", installed.Name, "--hold")
+	if code != 10 || first.Interrupt == nil || first.Interrupt.Kind != "graph_complete" {
+		t.Fatalf("first: %d %+v", code, first.Error)
 	}
-	second, code := run.resume(t, first.Interrupt.InterruptID, "--decision=revise", "--summary=Continue reference work",
-		"--feedback=Run a second turn", "--builder-session-action=continue")
-	assertProcessPause(t, second, code, workflow.InterruptReviewRequired, 1, 1)
-	session := second.State.BuilderSession
-	if session == nil || session.SessionID != first.State.BuilderSession.SessionID ||
-		session.EnvID != first.State.BuilderSession.EnvID || !strings.HasPrefix(second.State.BuildResult.Summary, "Turn 2: ") {
-		t.Fatalf("CLI continuation replaced the reference plugin session: %+v", second.State)
+	initial := readPlanState(t, run.id)
+	session := initial.Sessions["task"]
+	if session.SessionID == "" || initial.Bindings["task"].Executor != installed.Name {
+		t.Fatal("missing reference session")
 	}
-	last, code := run.resume(t, second.Interrupt.InterruptID, "--decision=approve", "--summary=Ready")
+	plan := writeResponseFile(t, `{"version":3,"tasks":[{"id":"task","executor":"`+installed.Name+`","task":"Run a second turn","imports":[{"graph_id":1,"node_id":"task","version":1,"kind":"result","session":"require"}]}]}`)
+	second, code := run.resume(t, first.Interrupt.InterruptID, "--decision=next", "--graph=1", "--plan-file", plan)
+	if code != 10 || second.Interrupt == nil || second.Interrupt.Kind != "graph_complete" {
+		t.Fatalf("second: %d %+v", code, second.Error)
+	}
+	current := readPlanState(t, run.id).Sessions["task"]
+	if current.SessionID != session.SessionID || current.EnvID != session.EnvID || !strings.HasPrefix(taskText(t, run.id), "Turn 2: ") {
+		t.Fatal("reference session was not continued")
+	}
+	last, code := run.resume(t, second.Interrupt.InterruptID, "--decision=finish", "--graph=2")
 	assertProcessTerminal(t, last, code, 0, workflow.StatusCompleted)
 	t.Run("cancel", func(t *testing.T) {
 		run := newProcessRun(t, csm)
@@ -158,7 +162,7 @@ exec /bin/sleep 30
 		active := startAtBuilder(t, csm, "run", "--run-id", run.id, "--task", "Cancel reference work",
 			"--builder-executor", installed.Name, "--workspace", workspace, "--workspace-mode=direct",
 			"--executor-config", string(raw))
-		step := filepath.Join(run.stateDir, run.id, "artifacts", "step-001-"+installed.Name)
+		step := filepath.Join(run.stateDir, run.id, "tasks", "task", "artifacts", "step-001-"+installed.Name)
 		waitForExecutorCondition(t, "reference target to start", func() bool {
 			data, err := os.ReadFile(filepath.Join(step, "stdout.log"))
 			return err == nil && strings.Contains(string(data), "ready")

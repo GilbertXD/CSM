@@ -76,10 +76,10 @@ func TestUsabilityInputs(t *testing.T) {
 	call(0, run...)
 	call(0, append(run, "--builder-model=", "--builder-effort=")...)
 	var p workflow.RunResult
-	if err := json.Unmarshal(call(10, append(run, "--planner-mode", "external", "--builder-instance", "fixture")...), &p); err != nil {
+	if err := json.Unmarshal(call(10, append(run, "--start-paused", "--builder-instance", "fixture")...), &p); err != nil {
 		t.Fatal(err)
 	}
-	call(0, "resume", "--run-id", p.RunID, "--interrupt-id", p.Interrupt.InterruptID, "--plan-json", externalPlanJSON)
+	call(0, "resume", "--run-id", p.RunID, "--interrupt-id", p.Interrupt.InterruptID, "--resume-build")
 	if len(obs.executed) != 3 || len(obs.preflight) != 3 || len(prepared) < 3 {
 		t.Fatal("unexpected call counts")
 	}

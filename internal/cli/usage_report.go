@@ -108,6 +108,9 @@ func buildFixedRunUsageSummary(runID string, legacy workflow.RunTokenUsageSummar
 func buildTaskPlanUsageSummary(runID string, attempts []taskAttempt, bindings map[string]taskBinding) usage.Summary {
 	records := make([]usage.RawRecord, 0, len(attempts))
 	for _, att := range attempts {
+		if att.Blocked {
+			continue
+		}
 		model := att.Model
 		if b, ok := bindings[att.Task]; att.Revision <= 1 && model == "" && ok && b.Resolution != nil {
 			if eff, ok := b.Resolution.Effective["model"]; ok {

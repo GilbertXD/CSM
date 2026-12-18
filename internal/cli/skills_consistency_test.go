@@ -202,7 +202,7 @@ func TestSkillProtocolConstantsMatchREADME(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for key, expected := range map[string]string{"skill_protocol_version": "m01.5", "storage_schema_version": "13", "graph_version": "csm-m01.4-v1", "plugin_protocol_version": "cepp/v2"} {
+	for key, expected := range map[string]string{"skill_protocol_version": "m01.6", "storage_schema_version": "17", "graph_version": "csm-static-v1", "plugin_protocol_version": "cepp/v2"} {
 		if fmt.Sprint(got[key]) != expected {
 			t.Errorf("version %s=%v want %s", key, got[key], expected)
 		}
@@ -215,7 +215,7 @@ func TestSkillProtocolConstantsMatchREADME(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for key, expected := range map[string]string{"skill_protocol_version": "m01.5", "storage_schema_version": "13", "graph_version": "csm-m01.4-v1", "plugin_protocol_version": "cepp/v2"} {
+		for key, expected := range map[string]string{"skill_protocol_version": "m01.6", "storage_schema_version": "17", "graph_version": "csm-static-v1", "plugin_protocol_version": "cepp/v2"} {
 			if key == "plugin_protocol_version" && skill == "csm" {
 				continue
 			}

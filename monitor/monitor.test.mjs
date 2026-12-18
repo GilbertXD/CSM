@@ -99,7 +99,7 @@ test("dynamic DAG retains actual edges, repeated dispatches and sanitized eviden
   }}}},attempts:["db","ui","api","ui"].map((task_id,i)=>({
     attempt_id:i+1,task_id,mode:i===3?"review_repair":"build",feedback:"private",commit,
     started_at:"2026-12-14T05:51:01Z",finished_at:"2026-12-14T05:52:01Z"
-  })),events:["reuse db "+commit,"private"],task_resources:{ui:{skills:["design"],mcp_servers:["docs"],argv:["private"]}},
+  })),nodes:{db:{reused:true}},events:["reuse ui "+commit,"private"],task_resources:{ui:{skills:["design"],mcp_servers:["docs"],argv:["private"]}},
     worktrees:[{spec:{Branch:"csm/tree",RepoRoot:"private"},active_chain:["cp-001"]}],
     checks:[{id:"http",task_id:"test",passed:true,report:{verify_id:"verify-001",output:"private"}}],
     results:{db:{commit,source:0}},delivery:{final_commit:commit,verified_commit:commit,code_verified:true}};
@@ -107,6 +107,7 @@ test("dynamic DAG retains actual edges, repeated dispatches and sanitized eviden
   assert.equal(d.plan.tasks.length,6);
   assert.deepEqual(d.plan.tasks[3].deps,["api","ui"]);
   assert.equal(d.plan.tasks[0].reused,true);
+  assert.equal(d.plan.tasks[1].reused,false);
   assert.equal(d.plan.tasks[0].branch,"csm/tree");
   assert.equal(d.plan.tasks[1].permissions[0].level,"Enforced");
   assert.deepEqual(d.plan.tasks[1].skills,["design"]);
@@ -201,4 +202,24 @@ test("revision dispatches and failed candidates remain distinct from explicit re
     retentions:[{disposition:"confirmed"},{disposition:"repairing",reason:"verify_failed_unique_owner"}]});
   assert.equal(p.reworks,1);
   assert.deepEqual(p.stats,{replanDispatches:1,directReuse:1,confirmed:1,failed:1});
+});
+
+test("static graphs isolate repeated IDs, private bodies and blocked dispatches",async()=>{
+  const read=async (cmd,...args)=>{
+    if(cmd==="runs")return {runs:[]};
+    const revision=args.includes("--graph")?1:2;
+    return {run_id:"sample",graph_version:"csm-static-v1",revision,status:"completed",
+      graphs:[{graph_id:1},{graph_id:2}],plan:{tasks:[{id:"api",task:"secret"}]},
+      results:{api:{version:revision,body:"secret"}},attempts:[
+        {plan_revision:1,attempt_id:1,task_id:"api",round:1},
+        {plan_revision:2,attempt_id:2,task_id:"api",round:2,model:"/private/secret"},
+        {plan_revision:2,attempt_id:3,task_id:"api",not_dispatched:true}]};
+  };
+  const {current}=await snapshot("sample",read);
+  assert.equal(current.replans,0);
+  assert.equal(current.history[0].tasks[0].version,1);
+  assert.equal(current.plan.tasks[0].version,2);
+  assert.deepEqual(current.plan.attempts.map(a=>a.round),[2]);
+  assert.equal(current.plan.attempts[0].tokens,null);
+  assert.ok(!JSON.stringify(current).includes("secret"));
 });

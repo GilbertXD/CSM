@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/GilbertXD/CSM/internal/storage"
 	"io"
 	"os"
 
@@ -65,6 +66,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		}
 		if flagValue[bool](f, "abort") {
 			s.Status = workflow.StatusAborted
+			s.CrashAborted = true
 			return false, r.Save()
 		}
 		if !flagValue[bool](f, "to-pause") {
@@ -74,7 +76,13 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	}
 	pause := s.Interrupt
 	if pause == nil || pause.ID != flagValue[string](f, "interrupt-id") || s.Status != workflow.StatusInterrupted && s.Status != workflow.StatusPausedLimit {
-		return false, errors.New("no matching plan interrupt")
+		return false, executorVersionError{"invalid_resume", "no matching plan interrupt"}
+	}
+	if flagWasSet(f, "confirm-transport-from") {
+		return false, executorVersionError{"invalid_arguments", "use matching legacy CLI for schema 12"}
+	}
+	if flagWasSet(f, "plan-json") || flagWasSet(f, "review-json") || flagWasSet(f, "review-file") {
+		return false, executorVersionError{"invalid_arguments", "use --plan-file with a full graph or --decision and --summary"}
 	}
 	if err := onlyFlags(f, "graph", "run-id", "state-dir", "plugins-dir", "interrupt-id", "decision", "target", "challenge-file", "summary", "feedback", "rollback-to", "plan-file", "verify-spec", "config", "instances-dir", "resources-dir", "abort", "reason", "timeout", "resume-build", "max-live-turns", "executor-max-turns", "budget-ledger"); err != nil {
 		return false, err
@@ -187,8 +195,49 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	if decision != "revise" && (target != "" || rollback != "") {
 		return false, errors.New("target and rollback require revise")
 	}
+	if decision == "revise" || decision == "replan" {
+		for id, req := range s.Requests {
+			if decision == "revise" && id != target {
+				continue
+			}
+			if err := r.verifyBuilderVersion(ctx, req); err != nil {
+				return false, err
+			}
+		}
+	}
 	if flagValue[bool](f, "resume-build") {
-		if (pause.Kind != "recovered" && pause.Kind != "paused_limit") || decision != "" {
+		if pause.Kind == "task_ready" || pause.Kind == "paused_limit" {
+			for _, req := range s.Requests {
+				if err := r.Tasks.CheckTaskResources(req); err != nil {
+					return false, executorVersionError{"invalid_run_state", err.Error()}
+				}
+				if err := r.verifyBuilderVersion(ctx, req); err != nil {
+					return false, err
+				}
+				if err := r.verifyBuilderEnvironment(ctx, req); err != nil {
+					return false, err
+				}
+				if req.WorkspaceMode == workflow.WorkspaceModeDirect && r.DAG.Tasks[req.TaskID].Workspace == "direct" {
+					reg, e := r.selectedRegistration(req.ExecutorSelection.Builder)
+					if e != nil {
+						return false, e
+					}
+					dir, e := r.Tasks.RunDir(req.RunID)
+					if e != nil {
+						return false, e
+					}
+					meta := storage.RunMetadata{NextStepSeq: len(s.Attempts) + 1, NextSessionEnvSeq: len(s.Attempts) + 1}
+					if e = checkResumeBuilder(ctx, reg, req, meta, dir); e != nil {
+						return false, e
+					}
+					path := storage.StepPaths(dir, req.ExecutorSelection, meta.NextStepSeq, fmt.Sprintf("env-%03d", meta.NextSessionEnvSeq))
+					if _, e = os.Lstat(path.SessionDataDir); !os.IsNotExist(e) {
+						return false, executorVersionError{"invalid_run_state", "unexpected session directory"}
+					}
+				}
+			}
+		}
+		if (pause.Kind != "task_ready" && pause.Kind != "recovered" && pause.Kind != "paused_limit") || decision != "" {
 			return false, errors.New("no recovered plan to resume")
 		}
 	} else {

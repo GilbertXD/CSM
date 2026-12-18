@@ -7,9 +7,26 @@ description: Operate CSM workflows through the CLI, act as the external Planner 
 
 Current plugin protocol: `cepp/v2`.
 
-## Experimental multi-executor plans
+## Choose and run
 
-Check `csm version` for `task_plan_graph_version` equal to `csm-task-plan-v1`. Plan v1 uses `task_plan_storage_schema_version` equal to 14. Plan v2 uses `task_plan_v2_storage_schema_version` equal to 15, and Plan v2 with `revalidate_with` uses `task_plan_revalidate_storage_schema_version` equal to 16 so older CLIs cannot mis-deliver unvalidated candidates. Confirm the selected schema in the dry run. The fixed-workflow instructions below apply to the default single Builder. Use `csm instances update dev --description "Go developer"` to edit an existing preset. Edits affect future selections.
+Start with an ordinary task when the requested result is analysis or text. Use `csm run --task "Summarize the supplied facts" --executor fake --run-id demo --dry-run`. Inspect the effective settings and warnings before dispatch. Fake is offline. For an installed executor or `--builder-instance dev`, check readiness and the user's budget first. Only use `--allow-weak-isolation` with explicit authorization for that executor. Use a shared ledger and `--max-live-turns` when authorized dispatches are limited. A dispatch can involve multiple provider requests.
+
+Remove `--dry-run` to execute. Use `csm status --run-id demo --result task` for the body. For a selected version add `--graph 1 --result-version 1`. Use an explicit `--workspace` with `--workspace-mode direct` only for authorized direct edits. A scratch directory is the default for ordinary executor tasks. An ordinary completion makes no verification claim.
+
+For independent tasks use a Plan 3 file with `{"version":3,"max_parallel":2,"tasks":[{"id":"a","executor":"fake","task":"analyse A"},{"id":"b","executor":"fake","task":"analyse B"}]}`. Add a task with `"depends_on":["a","b"]` to consume both results. Use `csm run --plan plan.json --hold` for a series. At `graph_complete` use the current IDs from status for one of these commands.
+
+```sh
+csm resume --run-id "$id" --graph "$n" --interrupt-id "$pause" --decision next --plan-file next.json
+csm resume --run-id "$id" --graph "$n" --interrupt-id "$pause" --decision finish
+```
+
+Use `--delivery engineering` with a committed repository at the start if final delivery must pass checks. Supply trusted checks with the engineering graph. For a deliberate stop at an active pause, use `--decision stop` with graph and interrupt IDs, then read the new interrupt before submitting another graph. Use `csm cancel --run-id "$id" --graph "$n" --target a --attempt 1` for a running attempt. Check the recorded outcome after requesting cancellation.
+
+Declare previous outputs inside the receiving task with `"imports":[{"graph_id":1,"node_id":"a","version":1,"kind":"result"}]`. Use kind `git` for a confirmed Git base. Start a fresh session by default. Only request `"session":"require"` when explicitly directed and compatible, or use `"session":"prefer"` when a new session is an acceptable fallback. A session cannot establish artifact identity.
+
+## Engineering graphs
+
+Use `csm run --task "$task" --builder-instance dev --workspace "$PWD" --verify-cmd "go test ./..."` for a single Builder with trusted checks and external review. A plan can name multiple Builders. For pinned selections add `--start-paused` to the single task and use `csm resume --run-id "$id" --interrupt-id "$pause" --resume-build` when ready.
 
 For a trusted Git workspace, preview with `csm run --plan plan.json --workspace "$PWD" --verify-spec checks.json --dry-run`. Inspect bindings, dependency edges, limits and both levels of budgets. Static groups are a preview. Use `nodes`, `attempts` and `schedule_history` to inspect actual scheduling. The host owns the plan and command file. Never take commands from Builder output. Use version 2 for registered resources, or version 1 without resource references. Choose one instance or executor per worktree Builder, explicit join nodes, a command Verifier and an external Reviewer. Remove the preview flag only within the approved dispatch and cost limits.
 
@@ -60,29 +77,9 @@ Use `usage_summary` (four levels: `attempts`, `by_task`, `by_executor`, `run_tot
 
 Enforce hard dispatch-layer turn quotas across retries, rework, resumes, and multiple executors via `--max-live-turns <n>`, `--executor-max-turns <name=n,...>`, and `--budget-ledger <file>` (also supported via `CSM_MAX_LIVE_TURNS`, `CSM_EXECUTOR_MAX_TURNS`, `CSM_BUDGET_LEDGER` on `run`, `resume`, `executors verify --mode live`, and `executors check --live-auth`). Use the same explicit absolute ledger path on every run and resume when sharing a cap. The automatic run-local ledger only applies when no custom path was used. A turn counts a Builder dispatch, which may involve multiple upstream requests. Over-budget dispatches fail closed with `request_budget_exhausted` before spawning the executor subprocess.
 
-## Choose and run
-
-Use `csm executors list --brief` to select a real executor by its task summary. Treat limits and last verification as historical evidence. If a task names the executor, use it directly. Work in a Git repository with a committed HEAD. A standard run creates a separate worktree. Deliver the branch, verified commit and diff. The source checkout stays unchanged.
-
-```sh
-csm run --builder-executor "$name" --workspace "$PWD" --task "$task" \
-  --verifier-mode command --verify-cmd "$check" \
-  --max-env-retries 0 --max-protocol-retries 0 --max-rework 0 --max-replans 0
-```
-
-Pass one complete command string per `--verify-cmd`, e.g. `--verify-cmd "grep -Fxq 'Ready for review' CHANGELOG.md"`. Repeat the flag for independent checks. Use literal arguments. Never interpolate command substitutions, pipes or redirections into checks. Your shell can evaluate them before launch and freeze an unrelated result into the plan. Run a program that reads the file at verification time, such as `--verify-cmd "awk 'END {exit (NR != 1)}' CHANGELOG.md"` for a line count. For arguments with shell metacharacters use **instead** `--verify-spec '{"id":"content","kind":"custom","argv":["grep","-Fq","A & B","CHANGELOG.md"]}'`. In worktree verification, **HEAD already contains the change**. Capture the original commit or bytes before launch if comparing against the base. Keep plans and temporary files outside the source checkout.
-
-Use `--dry-run` to validate complex arguments before launch. A local argument rejection with no run, steps or dispatch can be corrected. An external Planner pause precedes the first Builder attempt. When an executor is required, never substitute a host edit or commit. If blocked, preserve the evidence and report the blocker.
-
-Use a trusted check appropriate to the task. For a single paid attempt keep the four limits above, even on worktrees. One attempt may involve several provider requests. Never repeat an uncertain dispatch. Use `--planner-mode external` when you are the Planner, and follow the interrupt instructions below. Keep CLI-locked verification commands out of your plan unless adding distinct checks. For exit 10, read the interrupt before acting.
-
-Leave model and effort unspecified unless requested. Use `--builder-model` and `--builder-effort` for exact overrides. Read `effective` and `warnings` on the initial response, including a Planner pause. A fixed model can be supplied by the adapter. Unsupported global effort can be omitted with a warning. Never clear an explicit request to work around a rejection.
-
-For diagnosis, add `--dry-run` to the run or use `csm executors inspect <name>`. Read `blocker`, `deferred_checks`, and `unchecked`. Check an instance with `csm instances check <name>`. Both check commands accept unprefixed policy options. Refresh a stale binding locally with `csm executors inspect <name> --refresh-policy` or `csm instances inspect <name> --refresh-policy` for the matching selection. These commands require no model calls. A local refresh cannot authorize paid execution.
-
 ## Verify the installed CLI
 
-For installation checks, run `csm version`. This skill expects `skill_protocol_version: "m01.5"`, storage schema `13`, and graph `csm-m01.4-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
+For installation checks, run `csm version`. This skill expects `skill_protocol_version: "m01.6"`, storage schema `17`, and graph `csm-static-v1`. Confirm that help includes `instances`, `config init`, and `runs checkpoints`. Check the executor and capabilities needed for the task in the registry-backed discovery output. If the CLI and skill are out of sync, use `command -v csm` to identify the active binary. Install or update the CLI and plugin from the same CSM checkout or release using its README. Recheck the protocol and, for a Git build, compare the reported commit with the checkout used for installation.
 
 - Use `csm help --json` to discover commands and config keys. Use `csm help --json <command> [subcommand]` or `csm <command> [subcommand] --help` to check exact arguments and flags.
 - The simulated `fake` is the sole built-in executor. Use `csm executors inspect fake` for capabilities, sandbox defaults, effective settings, and local prerequisites. Use `csm config show` to see selected paths and configuration sources and `csm config validate` to diagnose a config file.
@@ -107,77 +104,21 @@ Credential-free proxy settings come from the launch environment by default. The 
 
 Existing Instance presets may include `skills/<skill-name>/SKILL.md`. CSM assembles these with task resources into a Run-local snapshot for supported executors. Store auth selectors as environment variable names or local file references. Read the declared MCP server names and runtime support in `instances inspect` before enabling managed MCP. Use `csm instances remove <name>` with the applicable state root when asked to remove an instance. CSM checks for actively locked runs.
 
-## Start or find a run
-
-Use the same state directory across processes. Resolution order is `--state-dir`, `CSM_STATE_DIR`, then `~/.csm/runs`. Use `csm runs list --status interrupted` to find pauses and `csm runs inspect --run-id <id>` to read a run and its saved `builder_cli_version` and `builder_plugin`. `csm status` accepts the same flags. A crashed run can remain `running` with `active_lock: false`. Resume an interrupted run using its current interrupt ID and its pinned run settings. Instance edits or removal leave that snapshot independent. Integrity errors block resume. Run directories for schemas `1` through `11`, including P7c (`csm-p7c-v1`) and M01.1 (`csm-m01-v1`), stay on disk and appear in `runs list` with `compatible: false`. The `status`, `runs inspect`, `resume`, and `runs recover` commands reject those runs. Start a new run for the current protocol.
-
-The workflow has fixed Planner, Builder, Verifier, and Reviewer roles. The current host (Antigravity Desktop or Codex) handles external planning and review. To assign a named Fake instance to the Builder and use the host for both external roles, select the existing workspace and keep the resulting run ID.
-
-```sh
-csm run --task "Implement the requested change" --run-id feature-run \
-  --planner-mode external --builder-instance dev --workspace "$PWD" \
-  --reviewer-mode external
-```
-
-Replace `dev` with the selected instance name. Use only the external role modes the user requests. Omitted roles default to mock. Choose `--builder-executor fake` for simulated subprocess work, or use `csm run --task <requirement>` for a wholly mock workflow.
-
-Fake and a mock Builder default to `direct`. Fake accepts explicit `--workspace-mode worktree` on a repository with a commit, and a mock Builder rejects it.
-
-CSM creates `<run_dir>/worktree` on `csm/<run_id>` from the source repository's committed `HEAD`. Worktree mode requires Git and a committed base. CSM warns on stderr about source edits and records `main_repo_dirty_at_start` and `main_repo_dirty_count`. The new checkout contains the committed files. A Git worktree provides a separate checkout and shares Git data. It provides no OS sandbox, and executors with host access can still read and write source and host files.
-
-An executor run requires a verified CLI by default. If the user explicitly authorizes the detected `unknown` version for this run, pass `csm run --allow-unverified-cli`. CSM pins the authorization to the run's observed version, resolved path, and binary SHA-256. `incompatible` and `probe_failed` always block the run. Use `csm-maintain` to diagnose compatibility.
-
-## Interpret executor output
-
-Executors and instances are role-independent. An adapter can request a response format with `ExecuteRequest.OutputSchema`. The Executor returns text or structured JSON in `AgentOutput`. CSM checks JSON format first, checks the caller's schema second, and applies role-specific rules such as Builder status and summary in the role adapter third. The schema governs output format only. Check sandbox and network enforcement separately, and use independent evidence for unverified Builder claims.
-
-## Select verification commands
-
-Use `--verifier-mode command` when the workflow should verify code with trusted local commands. Supply repeatable `--verify-cmd 'go test ./...'` flags or `--verify-spec checks.json` with a JSON command object or array. Each command has `id`, `kind` (test, lint, build or custom), and `argv` (a string array), with optional `workdir`, `timeout_ms`, `allow_skip`, and `env`. Set `--verify-timeout` for the default per-command timeout. Commands execute directly through argv. Shell entrypoints, shell operators in command shorthand, unsafe Go flags, and credential environment variables are rejected.
-
-An external Planner can add `verification_commands` to the plan. Use distinct IDs and keep the entire CLI-locked set on every replan. Never derive verification commands or evidence from Builder `commands_run`. Direct Go tests receive `-json` and `-count=1` after any leading workspace-contained `-C` or `--C`. The report includes the original and effective argv, test counts, and changed test files. A reported skip or zero overall Go tests triggers repair unless the command explicitly sets `allow_skip: true`. A package with no tests can coexist with packages that run tests. Anti-Skip observes reported behavior and cannot establish test coverage.
-
-Command verification uses private home and temp directories with credential-filtered environment variables. On macOS Git-bound commands can write only to their private home and temporary directories. Other command modes retain observation only. Tests can access host files and the network. Worktree checks observe two boundaries and may miss ignored, temporary, or external files, and descendants that escape the process group. For `verification_worktree_mutated`, preserve the dirty checkout and report. CSM fails the run without cleaning, resetting, or consuming Verify Repair quota.
-
-Command failure, command timeout, disallowed skip, and zero tests can trigger Verification Repair. Verification Repair starts a new Builder session by default. To request continuation, set `--verify-repair-session-action continue` when starting the run. This requires a saved session and Executor resume capability. Review Repair starts a new session unless explicitly overridden on the triggering `resume`.
 
 ## Respond to a pause
 
-1. Read `interrupt` in the latest JSON result or `runs inspect` response. Use `interrupt.interrupt_id` from that pause and keep the run ID separate.
-2. For `plan_required`, read the `planner_input`, including any previous plan and feedback. Produce a plan JSON object with a non-blank `summary`, at least one non-blank entry in `steps`, and any `acceptance_criteria`. Write the plan outside the checkout and submit it with `csm resume --run-id <id> --interrupt-id <id> --plan-file "$plan_path"`.
-3. For `review_required`, read the `reviewer_input` and independent workspace evidence. For a managed worktree, use the saved `code_checkpoint` and `csm runs diff --run-id <id>` to inspect changes. Submit `--review-file review.json` with `decision`, `summary`, and optional `feedback`. You can also pass `--decision`, `--summary`, and `--feedback` to `resume`. Use `approve` to finish, `revise` to rework the current plan, or `replan` to request a new plan.
-4. Follow each new pause with its own interrupt ID. For a rejected response, re-read the pause before retrying. Use a dedicated `resume --abort` invocation with the run and interrupt IDs when asked to abort.
+Use `csm runs list`, `csm runs inspect --run-id "$id"` and `csm status --run-id "$id"`. Check the Run status, graph status, interrupt kind and current IDs. Replace the old single-step planner input with a complete plan. Use the same state and plugin roots across processes. For a review, inspect the current worktree diff, checks and verification reports before deciding.
 
-Submitting a plan or choosing `revise` or `replan` requires the pinned CLI version and binary, including the recorded SHA-256. A version, path, or digest change, an incompatible version, or a failed probe blocks resume before CSM writes run state. A prior opt-in applies only to the exact pinned CLI. Approval and abort skip the executor version probe. Managed worktree approval still requires the expected clean checkout. To discard a paused worktree run, abort it first via `resume --abort`, then run `csm runs cleanup`.
+```sh
+csm runs diff --run-id "$id"
+csm runs checkpoints --run-id "$id"
+csm runs verification --run-id "$id"
+csm resume --run-id "$id" --interrupt-id "$pause" --decision revise --target api --summary "Incorrect output" --feedback "Fix the missing field"
+```
 
-To roll back code when replanning, pass `--rollback-to base` or `--rollback-to cp-001` with a `replan` decision. Use `csm runs checkpoints --run-id <id>` to find active targets. Rollback resets the managed checkout before planning, marks superseded checkpoints `rolled_back`, and preserves plan history, quotas, trace events, step counts, and resume counts.
+Read the new interrupt and reports. Approve only the reviewed commit with `csm resume --run-id "$id" --interrupt-id "$pause" --decision approve --summary "Checks and scope reviewed"`. Verify `delivery.final_commit` equals `delivery.verified_commit`. Never merge into the source branch implicitly. For a usage limit, resume only after availability returns. For an abandoned Run inspect `csm runs recover --run-id "$id"` before requesting `--to-pause`. Stop at uncertain effects. Only clean terminal workspaces with authorization via `csm runs cleanup --run-id "$id"`.
 
-Every executor build starts a fresh session by default. For requested continuation, pass `--builder-session-action=continue` on the resume that triggers the next Builder step. It requires a saved session and an executor with session resume capability. For a failed attempt, inspect `error.diagnostics` for the exit code, redacted stderr, session, and private artifact paths.
-
-## Review and clean up Git delivery
-
-Leave commits, branch changes, resets, and worktree management to CSM during the run. A Builder Git history or checkout change can fail the run with `git_state_violation`. For an integrity error, report the CLI error and preserve the saved run and Git state for diagnosis.
-
-Read `delivery.branch`, `delivery.final_commit`, `delivery.worktree_clean`, and the cumulative `delivery.diff_stat` for a completed worktree run. The Mock Verifier reports `code_verified: false`. For Command Verifier delivery, confirm `code_verified: true`, `git_commit_bound: true`, and `final_commit == verified_commit`. The gate reloads the SHA-256-checked report and checks its plan, command set, checkpoint, and commit. Direct command verification reports `git_commit_bound: false` and an empty `verified_commit`. It has no Git delivery gate.
-
-Use `csm runs verification --run-id <id>` to read integrity-checked command reports. Read `verifier_config` and `last_verification` in `status` or `runs inspect`.
-
-- `csm runs checkpoints --run-id <id>` lists checkpoint and rollback records, including each checkpoint's private GC-protecting `git_ref` (`refs/csm/<run_id>/checkpoints/<cp-ID>`) when recorded.
-- `csm runs diff --run-id <id> --from base --to head` returns the patch and diff statistics. Either endpoint also accepts a checkpoint ID. Historical pinned checkpoints remain readable after rollback, worktree cleanup, and delivery branch deletion.
-- `csm runs cleanup --run-id <id>` removes the managed checkout and preserves the delivery branch and private checkpoint refs. It requires an allowed terminal status, the run lock, released Executor locks, and the recorded Git ownership, HEAD, and refs. Use `--discard-dirty` only after terminal failure, abort, or exhaustion. For `interrupted` and `paused_limit`, run `resume --abort` first.
-- `csm runs recover --run-id <id>` diagnoses an abandoned running run without writes. Add `--to-pause` to restore the prior pause only before any new step or verification allocation and with intact checkpoint, trace, pause metadata, clean worktree, and checkpoint refs. Use `--abort` to stop other abandoned runs and preserve available crash evidence. A held `exec.lock` blocks recovery actions and cleanup until it clears.
-
-Set `--max-env-retries` and `--max-protocol-retries` independently. Worktree mode defaults each to 1. Direct mode defaults each to 0 and requires zero. `--retry-backoff` defaults to `1s`. Idle timeouts and structured upstream transport errors can use the environment budget. CLI protocol errors use the protocol budget. Authentication, version, binary, policy, cancellation, run timeouts, and Git integrity faults stop immediately. Each retry starts a new session and leaves verification, review, and replan budgets independent.
-
-The step directory contains a private `failed.patch` (up to 4 MiB) and `failed-attempt.json` with `patch_sha256` and status `complete`, `truncated`, `empty`, or `capture_failed`. A capture failure prevents automatic rollback. Patch bytes stay out of prompts and Eino checkpoints. Terminal failures preserve dirty worktrees. Git rollback excludes ignored files, external host files, MCP side effects, and `SessionDataDir` state.
-
-On a provider limit, retain the run ID, interrupt ID, state directory and any reported reset time. Do not retry in a loop, upgrade the pinned plugin, re-run live verification or assume a guessed reset time is confirmation. With retry authorization and a trustworthy reset signal, reread status and resume once only if the same interrupt is pending. Otherwise keep it paused. A failed local prerequisite check preserves the interrupt so it can be retried after credentials are available.
-
-A `paused_limit` result has exit 10 and an interrupt ID. Worktree mode captures evidence and rolls back before pausing. Resume with `csm resume --run-id <id> --interrupt-id <id> --resume-build` after the limit clears, or use `--abort`. Usage-limit resume and post-crash Builder re-execution start a new session. Direct mode can pause without Git rollback. Normal verification repair keeps its explicit session policy.
-
-Recovery reports `process_detection_scope: inherited_exec_lock`. A held lock detects a live Executor or descendant retaining the inherited descriptor independently of PID reuse. Detached descendants can close inherited descriptors (including through `FD_CLOEXEC`) and leave the process group with `setsid`. Proving their absence requires OS containment.
-
-Rollback cleans untracked files using the target commit's ignore rules. A hard reset can replace ignored paths that obstruct tracked files, and cleanup removes ignored files inside the checkout. Checkpoints record submodule commit references and exclude submodule contents and external files.
+The version fields `task_plan_storage_schema_version` equal to 14, `task_plan_v2_storage_schema_version` equal to 15 and the candidate schema 16 identify historical readers. Schemas 12–16 are read only. Continue old work with the matching original CLI and state root.
 
 ## Report outcomes and usage
 
@@ -187,10 +128,11 @@ Rollback cleans untracked files using the target commit's ignore rules. A hard r
 | 1 | Rejected command, failed readiness check, or workflow error |
 | 2 | Run aborted or exhausted a workflow, retry, or step budget |
 | 10 | Waiting for the named external role or a Builder usage-limit resume |
-| 124 | Timed out, including `idle_timeout` |
+| 124 | Run deadline reached |
 | 130 | Canceled |
 
-Read `token_usage.last_step` for the latest executor step and `token_usage.run_total` for totals across known steps. Report the `completeness` value and known and unknown step counts. Use `uncached_input_known` before reporting uncached input. Reasoning tokens are included in output tokens. Identify Fake Executor counts as simulated. Report CSM totals as `executor_only` and report external host Planner or Reviewer model usage separately when measured.
+
+Read `usage_summary` for actual dispatches. Exclude `not_dispatched` records. Unknown usage stays unknown. Include review decisions, limitations and delivery evidence in the report.
 
 ## Optional read-only monitor
 
@@ -198,9 +140,3 @@ When the user asks for the CSM side panel or a visual trace, call
 `open_csm_monitor` if available. Pass `run_id` only for a specific run. On a
 text-only host use the tool summary or `csm status`. Playback shows recorded
 events and does not start or resume a workflow.
-
-## Transport across processes
-
-Schema 13 binds a validated, credential-free proxy selection to the private Builder snapshot. An empty object records direct transport. A resumed Builder uses that snapshot even after global defaults change. Status discloses enabled state and consistency only.
-
-Schema 12 has no transport snapshot. For a real Builder, `transport_unknown` leaves the interrupt pending. Add `--confirm-transport-from <original-config.json>` to the same resume command only when the original proxy selection is known. Use a file containing `{}` to explicitly confirm no proxy. Only proxy fields are imported. Migration and the transition to running share one locked metadata publication. Approval and abort require no confirmation or target probe. Keep matching plugins and CLI binaries available for unfinished runs.

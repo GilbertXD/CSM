@@ -143,7 +143,7 @@ function inspect(p,key) {
       a.estimate ? "估算 "+a.currency+" "+a.estimate : null,
       a.reported ? "供应商报告 "+a.reportedCurrency+" "+a.reported : null,
       a.inputs==null?null:"输入版本 "+a.inputs,a.outputs==null?null:"产物版本 "+a.outputs,...a.reports,short(a.commit),a.error];
-    line("尝试 · v"+a.revision,info.filter(Boolean).join(" · "));
+    line("尝试 #"+a.seq+(a.round?" · 第 "+a.round+" 轮 "+a.reason:""),info.filter(Boolean).join(" · "));
   }
   line("工作树",t.branch+(t.cleaned?" · 已清理":""));
   line("检查点",t.checkpoints.join(" → "));
@@ -171,17 +171,28 @@ function inspect(p,key) {
   }
 }
 
-let selected,run,lastPause;
+let selected,run,lastPause,chosen;
 export function renderPlan(data) {
-  const p=data.plan;
-  $("revision").textContent="v"+p.revision+" · 并发上限 "+(p.parallel??"—");
+  if(run!==data.id) chosen=null;
+  const graphs=[...(data.history??[]),data.plan];
+  const p=graphs.find(g=>g.revision===chosen)??data.plan;
+  const picker=el("select");
+  picker.setAttribute("aria-label","选择任务图");
+  for(const g of graphs) {
+    const option=el("option","图 "+g.revision+(g===data.plan?" · 当前":""));
+    option.value=String(g.revision);
+    option.selected=g===p;
+    picker.append(option);
+  }
+  picker.onchange=()=>{chosen=Number(picker.value);selected=null;renderPlan(data);};
+  $("revision").replaceChildren(picker," · 并发上限 "+(p.parallel??"—"));
   const cost=Object.entries(data.cost??{}).filter(([,c])=>c.estimated_total!=null || c.priced_attempts>0 && c.known_subtotal!=null)
     .map(([unit,c])=>unit+" "+(c.estimated_total ?? (c.known_subtotal+"+"))).join(" / ");
-  $("usage").textContent=[p.attempts.length+" 次派发","模型回合 "+metric(p.turns),"供应商请求 "+metric(p.requests),
-    p.withRetries?"含重试请求 "+metric(p.withRetries):"","估算费用 "+(cost||"未计价")].filter(Boolean).join("  ·  ");
+  $("usage").textContent=["本图 "+p.attempts.length+" 次派发","Run 模型回合 "+metric(data.plan.turns),"供应商请求 "+metric(data.plan.requests),
+    data.plan.withRetries?"含重试请求 "+metric(data.plan.withRetries):"","估算费用 "+(cost||"未计价")].filter(Boolean).join("  ·  ");
   if (p.stats) {
     const s=p.stats;
-    $("usage").append(el("small",`重规划派发 ${s.replanDispatches} · Builder 直接复用 ${s.directReuse} · 候选复验通过 ${s.confirmed} / 失败 ${s.failed}`));
+    $("usage").append(el("small",`重试 ${s.retries} · 返工 ${s.repairs} · 重规划派发 ${s.replanDispatches} · Builder 直接复用 ${s.directReuse} · 候选复验通过 ${s.confirmed} / 失败 ${s.failed}`));
   }
   if ([p.turns,p.requests,p.withRetries].some(m=>m?.partial)||data.partial||cost.includes("+")) {
     $("usage").append(el("small","＋ 表示仅统计已知部分，— 表示未报告"));

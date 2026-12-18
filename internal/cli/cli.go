@@ -69,10 +69,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		depth++
 		if cmd == nil {
 			if depth == 1 && !helpRequested(rootCommand.newFlagSet(), args[depth:]) {
-				result := app.cliFailure(workflow.RunRequest{}, "invalid_arguments",
-					fmt.Errorf("unknown command %q", args[0]), stderr)
-				writeJSON(stdout, stderr, result)
-				return 1
+				return commandError(stdout, stderr, "invalid_arguments", fmt.Sprintf("unknown command %q", args[0]))
 			}
 			return unknownCommand(stdout, stderr, args[:depth])
 		}
@@ -112,7 +109,6 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		}
 	}
 
-	var result workflow.RunResult
 	command := strings.Join(args[:depth], " ")
 	if cmd.AliasFor != "" {
 		command = cmd.AliasFor
@@ -120,15 +116,24 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	switch command {
 	case "cancel", "run", "resume", "status", "runs recover", "runs cleanup", "runs checkpoints", "runs verification", "runs diff":
 		probe := cmd.newFlagSet()
-		if probe.Parse(remaining) == nil && probe.NArg() == 0 {
-			store, err := openStore(probe)
-			if err == nil && (command == "run" && (flagWasSet(probe, "plan") || flagWasSet(probe, "executor")) || command != "run" && store.IsPlan(flagValue[string](probe, "run-id"))) {
-				return app.planCommand(ctx, command, probe, store, stdout, stderr)
-			}
-			if command == "resume" && (flagWasSet(probe, "challenge-file") || flagWasSet(probe, "target") || flagWasSet(probe, "verify-spec") || flagWasSet(probe, "instances-dir") || flagWasSet(probe, "config")) {
-				return commandError(stdout, stderr, "invalid_arguments", "task plan flags require a task plan run")
-			}
+		if err := probe.Parse(remaining); err != nil || probe.NArg() != 0 {
+			return commandError(stdout, stderr, "invalid_arguments", fmt.Sprintf("invalid arguments: %v", err))
 		}
+		store, err := openStore(probe)
+		if err != nil {
+			return commandError(stdout, stderr, "state_dir", err.Error())
+		}
+		if command == "run" || store.IsPlan(flagValue[string](probe, "run-id")) {
+			return app.planCommand(ctx, command, probe, store, stdout, stderr)
+		}
+		switch command {
+		case "resume", "runs recover", "runs cleanup", "cancel":
+			return commandError(stdout, stderr, "read_only_run", "historical or incompatible run: use its matching CLI, plugins and state root")
+		}
+		if flagWasSet(probe, "result") || flagWasSet(probe, "graph") || flagWasSet(probe, "result-version") {
+			return commandError(stdout, stderr, "invalid_result", "historical workflow has no versioned result")
+		}
+
 	}
 	switch command {
 	case "status":
@@ -137,25 +142,13 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 			return 1
 		}
 		return 0
-	case "run":
-		result = app.runWorkflow(ctx, flags, remaining, stderr)
-		if flagValue[bool](flags, "dry-run") {
-			if !writeJSON(stdout, stderr, preview{app.resolved.executor, app.resolved, "dry_run", result.OK, result.Error}) || !result.OK {
-				return 1
-			}
-			return 0
-		}
-	case "resume":
-		result = app.resumeWorkflow(ctx, flags, remaining, stderr)
 	case "executors list", "executors inspect", "executors audit", "executors check", "executors verify":
 		return app.runExecutors(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "runs verification":
 		return runVerificationReports(flags, remaining, stdout, stderr)
 	case "runs list":
 		return listRuns(flags, remaining, stdout, stderr)
-	case "runs recover":
-		return app.recoverRun(ctx, flags, remaining, stdout, stderr)
-	case "runs checkpoints", "runs diff", "runs cleanup":
+	case "runs checkpoints", "runs diff":
 		return runWorktreeCommand(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "instances list", "instances create", "instances update", "instances inspect", "instances check", "instances remove":
 		return app.runInstances(ctx, cmd.Name, flags, remaining, stdout, stderr)
@@ -168,33 +161,7 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	default:
 		return unknownCommand(stdout, stderr, args[:depth])
 	}
-	var output any = result
-	if command == "run" && app.resolved.Effective != nil {
-		output = struct {
-			workflow.RunResult
-			Executor string `json:"executor"`
-			*resolution
-		}{result, app.resolved.executor, app.resolved}
-	}
-	if !writeJSON(stdout, stderr, output) {
-		return 1
-	}
-	switch result.Status {
-	case workflow.StatusCompleted:
-		return 0
-	case workflow.StatusInterrupted, workflow.StatusPausedLimit:
-		return 10
-	case workflow.StatusVerifyReworkBudgetExhausted, workflow.StatusReviewReworkBudgetExhausted,
-		workflow.StatusReplanBudgetExhausted, workflow.StatusMaxStepsExceeded, workflow.StatusAborted,
-		workflow.StatusEnvRetryBudgetExhausted, workflow.StatusProtocolRetryBudgetExhausted:
-		return 2
-	case workflow.StatusTimedOut:
-		return 124
-	case workflow.StatusCanceled:
-		return 130
-	default:
-		return 1
-	}
+
 }
 
 func ping(stdout, stderr io.Writer) int {
