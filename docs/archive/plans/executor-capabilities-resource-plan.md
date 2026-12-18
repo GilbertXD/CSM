@@ -1,6 +1,8 @@
 # CSM 执行计划 · Executor 能力完整性与 Resource 管理
 
-2026-12-13 · 实施及验收记录见[发布报告](executor-capabilities-resource-report.md) · 分支 `feature/orchestration` · 基线 `e4b42d5` 加当前工作区的编排改动
+> **已归档**　历史方案，实际能力与验证范围见[当期报告](../reports/executor-capabilities-resource-report.md)。 文中的阶段任务与待办仅供追溯。
+
+2026-12-13 · 实施及验收记录见[发布报告](../reports/executor-capabilities-resource-report.md) · 分支 `feature/orchestration` · 基线 `e4b42d5` 加当前工作区的编排改动
 
 **可行。** 现有宿主已经能校验插件、装配 Instance 和任务资源、固定快照并记录派发。下一阶段集中改接入、验收、资源管理和用量链路。保留 Eino 的任务拓扑、并发、汇合、返工、审批和恢复语义。下文新增命令、字段和版本号均为实施提案。
 
@@ -12,12 +14,12 @@
 
 | 当前实现 | 本阶段决策 |
 |---|---|
-| [csm-expand](../skills/csm-expand/SKILL.md) 以最低契约和显式 `--require` 为主。[接入驱动](../skills/csm-expand/scripts/onboard.py) 可复用现有绑定 | 默认覆盖全部能力。显式要求只增加任务硬条件，不缩小调查范围。复用、升级和首次接入走同一审计 |
-| [验收实现](../internal/executor/acceptance/acceptance.go) 在没有声明装配能力时可通过 G5。[汇总函数](../internal/executor/registry/registry.go) 要求恰好 G1–G8 | 保留旧报告读取与环境准入。新增三层结果，独立计算完整性。禁止用未声明、空测试集或旧版通过记录证明能力已验证 |
-| [CEPP v2](cepp-v2.md) 已传递资源，SDK [解码器](../sdk/go/cepp/codec.go) 拒绝未知字段 | 先复用已有资源传输。新审计元数据由宿主管理。新增用量字段先做协议兼容试验，不直接扩写旧执行帧 |
-| [Instance 装配](../internal/instance/assembly.go) 已有分层合并、摘要和快照。[任务计划](../internal/cli/plan.go) 仍能通过路径直接注入 | 建独立资源库。持久化引用在宿主侧解析，继续使用现有装配器和 [SDK 快照校验](../sdk/go/resources/snapshot.go) |
-| [旧运行用量](../internal/storage/usage.go)、[任务运行用量](../internal/storage/taskplan.go)、[估算脚本](../skills/csm/scripts/estimate.py) 分别统计 | 归一化和费率计算收敛到 CSM 共用逻辑。CLI、Monitor 与脚本读相同结果，禁止重复累加 |
-| [前阶段验收](orchestration-report.md) 已证明真实编排可运行。清理前的日常插件与离线候选版本不同 | 以实际插件包、CLI 和环境绑定为准。候选证据不能转给日常版本，历史运行不追填估计值 |
+| [csm-expand](../../../skills/csm-expand/SKILL.md) 以最低契约和显式 `--require` 为主。[接入驱动](../../../skills/csm-expand/scripts/onboard.py) 可复用现有绑定 | 默认覆盖全部能力。显式要求只增加任务硬条件，不缩小调查范围。复用、升级和首次接入走同一审计 |
+| [验收实现](../../../internal/executor/acceptance/acceptance.go) 在没有声明装配能力时可通过 G5。[汇总函数](../../../internal/executor/registry/registry.go) 要求恰好 G1–G8 | 保留旧报告读取与环境准入。新增三层结果，独立计算完整性。禁止用未声明、空测试集或旧版通过记录证明能力已验证 |
+| [CEPP v2](../../cepp-v2.md) 已传递资源，SDK [解码器](../../../sdk/go/cepp/codec.go) 拒绝未知字段 | 先复用已有资源传输。新审计元数据由宿主管理。新增用量字段先做协议兼容试验，不直接扩写旧执行帧 |
+| [Instance 装配](../../../internal/instance/assembly.go) 已有分层合并、摘要和快照。[任务计划](../../../internal/cli/plan.go) 仍能通过路径直接注入 | 建独立资源库。持久化引用在宿主侧解析，继续使用现有装配器和 [SDK 快照校验](../../../sdk/go/resources/snapshot.go) |
+| [旧运行用量](../../../internal/storage/usage.go)、[任务运行用量](../../../internal/storage/taskplan.go)、[估算脚本](../../../skills/csm/scripts/estimate.py) 分别统计 | 归一化和费率计算收敛到 CSM 共用逻辑。CLI、Monitor 与脚本读相同结果，禁止重复累加 |
+| [前阶段验收](../reports/orchestration-report.md) 已证明真实编排可运行。清理前的日常插件与离线候选版本不同 | 以实际插件包、CLI 和环境绑定为准。候选证据不能转给日常版本，历史运行不追填估计值 |
 
 本阶段不引入新 Agent 角色，不改 Eino 调度语义，不建通用 MCP 托管服务、资源市场或自动清理守护进程。开发与验收使用独立状态根、插件库、Instance 库、资源库和测试仓库。上轮两批真实 Builder 额度已全部使用，本计划不继承付费授权。
 
@@ -90,7 +92,7 @@ A0 后可并行开展 A1 和 A3。A1 完成后 A2 和 A5 可并行推进。A1 �
 - 基础可用要求强制能力、Contract 和现有环境准入全部通过。强制项不可豁免。认证、隔离或契约失败会阻断派发。保留现有更严格的失败拦截。
 - 完整适配要求基础可用、目录无缺项，所有适用能力均已验证，其余仅允许有依据且仍有效的 `UNSUPPORTED`、`RESTRICTED`。完整报告仍须突出列出限制。未获在线预算只能记待验证。
 - 任务准入单独检查实际需要的每项能力及子类型。缺失、证据过期或权限不足时在派发前报错，列出任务、资源、原因和可选执行器，不自动降级或切换。
-- 每项记录包括能力与子类型、原生依据、实现版本、适用范围、宿主观测、插件自报、正反例、限制、证据摘要和时间。复用 [VerificationBinding](../internal/executor/pluginhost/verifications.go)，增加审计目录版本、宿主策略及必要的运行环境指纹。CLI、插件、相关配置或权限变化后只重验失效范围，不改写历史事实。
+- 每项记录包括能力与子类型、原生依据、实现版本、适用范围、宿主观测、插件自报、正反例、限制、证据摘要和时间。复用 [VerificationBinding](../../../internal/executor/pluginhost/verifications.go)，增加审计目录版本、宿主策略及必要的运行环境指纹。CLI、插件、相关配置或权限变化后只重验失效范围，不改写历史事实。
 - 旧 G5 的“未声明装配”保留为旧检查事实，在新报告中不产生任何资源能力通过项。旧 G8 的拒绝测试不能替代原生缺失证据。旧 `summary.ok` 不直接映射为完整适配。建议新增 `executors audit <name>`、`executors list --brief` 摘要和 `inspect` 逐项结果，静态查询不启动插件。
 
 ## 4. Resource 资产与任务绑定
@@ -115,7 +117,7 @@ A0 后可并行开展 A1 和 A3。A1 完成后 A2 和 A5 可并行推进。A1 �
 | `csm resources remove ID [--apply]` | 默认预览影响，显式执行时复核版本和引用后停止新绑定。仍有长期预设依赖时提示先解除或改绑 |
 | `csm resources prune` | 默认仅预览，输出对象、原因、预计释放容量和预览摘要。`--apply` 时核对摘要并重新检查引用 |
 
-更新 [CSM Skill](../skills/csm/SKILL.md) 和安装包。宿主根据任务检索已有资源，缺少时在授权范围内创建或获取、检查、登记，最后只将引用写入计划。不要求用户预建库，也不要求原项目放置 `.csm`。用户可直接指定资源管理操作。
+更新 [CSM Skill](../../../skills/csm/SKILL.md) 和安装包。宿主根据任务检索已有资源，缺少时在授权范围内创建或获取、检查、登记，最后只将引用写入计划。不要求用户预建库，也不要求原项目放置 `.csm`。用户可直接指定资源管理操作。
 
 ### 4.3 装配与生命周期
 

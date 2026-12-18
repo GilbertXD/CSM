@@ -5,6 +5,7 @@
 /bin/
 /dist/
 /csm
+__pycache__/
 
 # Local configuration
 .env
@@ -13,3 +14,4 @@
 # Optional MCP Apps sidebar
 /monitor/node_modules
 /monitor/dist/
+/monitor-snapshot.html

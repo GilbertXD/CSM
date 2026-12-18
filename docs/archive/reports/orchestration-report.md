@@ -1,14 +1,16 @@
 # 多执行器编排验收记录
 
+> **已归档**　历史验收记录。结论、版本及安装状态仅适用于当时的样本，现行用法见[任务计划](../../orchestration.md)。
+
 2026-12-13 · 基线 `e4b42d5` · macOS arm64 · Go 1.27.2 · CEPP v2
 
-**当前结论**　实验入口可用于可信 Git 仓库。P5 异构交接和 P7 独立宿主流程已通过本次场景验收。真实 Pi 与 Hermes 完成了并行写入、串行接手、定向返工和跨进程批准。任务级资源验证覆盖工作树、版本化输入和私有会话目录。插件不支持的托管能力另做拒绝测试。未发布或替换日常安装。复现方式见[操作说明](orchestration.md)，验收条件见[开发计划](orchestration-plan.md)。
+**当前结论**　实验入口可用于可信 Git 仓库。P5 异构交接和 P7 独立宿主流程已通过本次场景验收。真实 Pi 与 Hermes 完成了并行写入、串行接手、定向返工和跨进程批准。任务级资源验证覆盖工作树、版本化输入和私有会话目录。插件不支持的托管能力另做拒绝测试。未发布或替换日常安装。复现方式见[操作说明](../../orchestration.md)，验收条件见[开发计划](../plans/orchestration-plan.md)。
 
 ## 实施范围
 
 | 阶段 | 本次证据与边界 |
 |---|---|
-| P0 | 隔离状态根、实例库、插件库与 Git 样本。旧单 Builder 使用命名实例和外部 Planner，跨进程恢复成功。样本在 [testdata/orchestration](../internal/cli/testdata/orchestration/) |
+| P0 | 隔离状态根、实例库、插件库与 Git 样本。旧单 Builder 使用命名实例和外部 Planner，跨进程恢复成功。样本在 [testdata/orchestration](../../../internal/cli/testdata/orchestration/) |
 | P1 | 复用静态发现、创建、检查、选择和策略解析，增加实例描述与模型策略更新。演练从空库建两个实例。更新不覆盖进行中的快照 |
 | P2 | 版本 1 JSON 分别检查任务和命令依赖。预检拒绝无效引用、环、重复 ID、角色和能力冲突。支持宿主直接提交和外部 Planner 中断 |
 | P3 | 按任务固定配置、资源和会话目录。模拟测试覆盖技能选择和实例复用。真实插件未验证托管技能、MCP 或会话续接 |
@@ -19,7 +21,7 @@
 
 ## 任务资源与用量 · 后续离线验证
 
-以下证据来自 Pi 和 Hermes 的独立 0.2.0 候选适配器。下文 wire、live 和 pair 使用日常的 0.1.0 版本。旧运行未补写用量或重新派发。具体字段见[任务资源与费用说明](orchestration.md#任务级-skill-与-mcp)。
+以下证据来自 Pi 和 Hermes 的独立 0.2.0 候选适配器。下文 wire、live 和 pair 使用日常的 0.1.0 版本。旧运行未补写用量或重新派发。具体字段见[任务资源与费用说明](../../orchestration.md#任务级-skill-与-mcp)。
 
 - 在临时 HOME 和限制网络的本地环境中用模拟服务驱动真实 CLI。Pi 1.1.0 发现明确指定的技能并成功调用本地 stdio MCP 工具。Hermes 1.0.2 通过 skill_view 读到测试技能正文。工作区额外放置的技能未出现在请求中。Hermes 安全模式保持开启，拒绝 MCP。
 - 两个原生样本各接收两次模拟响应。适配器分别读到输入 246、缓存命中 24、输出 16、总计 262。Hermes 从本次私有目录的逐调用记录核对会话、调用序号、总数和缓存计数。缺失或矛盾时保留未知。未验证真实供应商返回、缓存账单及外部角色成本。
@@ -64,7 +66,7 @@
 
 ## 回归矩阵
 
-根模块和 `sdk/go` 分别通过 `go test -count=1 ./...` 与 `go vet ./...`。对编排、实例、存储、工作树、工作流、角色适配与 CLI 相关路径另跑竞态检测。全量回归启动后新增的用例分别补跑。可从 [CLI 用例](../internal/cli/plan_test.go)、[协议预检](../internal/workflow/taskplan_test.go) 和 [实例测试](../internal/instance/store_test.go) 复核。
+根模块和 `sdk/go` 分别通过 `go test -count=1 ./...` 与 `go vet ./...`。对编排、实例、存储、工作树、工作流、角色适配与 CLI 相关路径另跑竞态检测。全量回归启动后新增的用例分别补跑。可从 [CLI 用例](../../../internal/cli/plan_test.go)、[协议预检](../../../internal/workflow/taskplan_test.go) 和 [实例测试](../../../internal/instance/store_test.go) 复核。
 
 | 用例 | 观测结果 |
 |---|---|

@@ -1,6 +1,8 @@
 # CSM Executor 稳定使用阶段开发报告
 
-2026-12-13，上海时间。分支 `codex/executor-usability` 从 `main` 的 `c9ad429` 建立。交付范围以[原计划](executor-usability-plan.md)为准。未合并、未推送，未覆盖日常使用的 CSM、插件或个人 CLI 配置和认证。两份真实适配器仍在仓库外。
+> **已归档**　历史验收记录。分支、配置和测试结论均以记录日期为准，现行行为见[架构说明](../../architecture.md)。
+
+2026-12-13，上海时间。分支 `codex/executor-usability` 从 `main` 的 `c9ad429` 建立。交付范围以[原计划](../plans/executor-usability-plan.md)为准。未合并、未推送，未覆盖日常使用的 CSM、插件或个人 CLI 配置和认证。两份真实适配器仍在仓库外。
 
 ## 结果及适用范围
 

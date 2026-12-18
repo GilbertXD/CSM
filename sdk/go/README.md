@@ -42,7 +42,7 @@ cepp.AuthContract{
 
 Core expands `~/` against the real home and passes the absolute `AuthSource`. Use it even when the adapter is running in a synthetic `VerificationHome`. Use `native_ambient` only when the target can reuse auth through an OS keychain, credential helper, or another mechanism that survives `HOME` and config-home redirection without reading the redirected personal config directory. The selected auth mode applies to both synthetic-home and real-home verification turns.
 
-CSM can pass an explicit top-level `proxy` object from `~/.csm/config.json` through `LaunchEnv` on a run or live executor verification. Those settings are `proxy.http_proxy`, `proxy.https_proxy`, `proxy.all_proxy`, and `proxy.no_proxy`. `isolation.IsProxyEnvName` and `isolation.ValidateSafeProxyEnvValue` identify credential-free proxy entries. CSM tool network restrictions still apply.
+CSM can pass validated, credential-free proxy settings through `LaunchEnv` on a run or live executor verification. An explicit top-level `proxy` object in the selected config overrides the launch environment. Those settings are `proxy.http_proxy`, `proxy.https_proxy`, `proxy.all_proxy`, and `proxy.no_proxy`. `isolation.IsProxyEnvName` and `isolation.ValidateSafeProxyEnvValue` identify credential-free proxy entries. CSM tool network restrictions still apply.
 
 ## Redacting logs and events
 
@@ -92,7 +92,7 @@ G3 reports `special_metadata_fingerprinted` for the real protected tree. The Hos
 
 Declare `EnvironmentContract.SandboxOwner` using `cepp.SandboxNative`, `cepp.SandboxHost` or `cepp.SandboxConfiguration`. Test native startup inside the host's protected environment in readiness. For host delegation, check `ExecuteRunParams.HostSandbox` before accepting any execution, including continuation. Use the target's documented delegation protocol on every turn. Report the fixed `workspace-write` or `read-only` boundary with native and network isolation flags false. Do not silently substitute a less restrictive mode.
 
-CSM currently provides host enforcement on macOS only. It denies default direct networking while allowing explicitly configured loopback proxy ports. Tools can reach those ports too. General networking requires explicit tool network access. Control requests are offline. Test with temporary state and local listeners.
+CSM currently provides host enforcement on macOS only. The Host applies the resolved execution policy. New real plugin tasks normally allow networking. When tool networking is disabled, the delegated sandbox denies direct connections except for configured loopback proxy ports. Tools can reach those ports too. See the [runtime guide](../../docs/runtime.md#执行环境和协作契约). Test with temporary state and local listeners.
 
 ### Credential and request lifetime
 

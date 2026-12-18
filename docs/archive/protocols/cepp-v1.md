@@ -1,5 +1,7 @@
 # CSM Executor Plugin Protocol v1
 
+> **Archived**　Historical protocol. The current Host requires [CEPP v2](../../cepp-v2.md). Keep this specification for interpreting older implementations only.
+
 CEPP v1 lets a CSM Host run an independently built Executor Plugin over stdin and stdout on Unix. A Plugin can be a native binary or an executable script with a shebang. The Plugin translates CEPP methods into operations on its target CLI or agent. The Host owns workflow state and launches the Plugin without arguments.
 
 ## Installation and discovery

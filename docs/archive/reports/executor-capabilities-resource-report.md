@@ -1,5 +1,7 @@
 # Executor Capabilities & Resource Management — Verification Report (A0–A10)
 
+> **Archived**　Historical verification record. Release labels, paths, budgets and results describe the recorded checkpoints only. See the [current guides](../../README.md).
+
 2026-12-14 · `feature/orchestration`
 
 **The current release is documented in [section 7](#7-a10-release-verification).** Sections 1–6 record earlier versions. Their installation paths, feature assessments, turn budgets and limitations describe the respective checkpoints.
@@ -8,7 +10,7 @@
 
 ## 1. Executive Summary
 
-All stages **A0–A8** of [`docs/executor-capabilities-resource-plan.md`](./executor-capabilities-resource-plan.md) plus the **A9 Closure Stage (P0 + P1)** addressing all 5 post-A8 findings have been completed and verified:
+All stages **A0–A8** of [`docs/archive/plans/executor-capabilities-resource-plan.md`](../plans/executor-capabilities-resource-plan.md) plus the **A9 Closure Stage (P0 + P1)** addressing all 5 post-A8 findings have been completed and verified:
 
 1. **Daily `PATH` CLI & Installed Skills Upgraded (Finding #1 / P0)**:
    - Upgraded `/Users/hiya/go/bin/csm` via `go install ./cmd/csm` (`resources_schema_version: 1`, `task_plan_storage_schema_version: 14`, `skill_protocol_version: m01.5`). Bare `csm resources list` and `csm executors audit` now work directly from `PATH`.

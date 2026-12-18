@@ -1,5 +1,7 @@
 # 让宿主稳定使用已接入的 Executor
 
+> **已归档**　历史方案，实施范围及限制见[当期报告](../reports/executor-usability-report.md)。 文中的阶段任务与待办仅供追溯。
+
 2026-12-12 · 开发计划 · 调查基线 `c9ad429` · 待实施
 
 **交付目标**　一个只读过公开 CSM 使用说明的宿主，能从简短列表选择执行器，给出任务和工作区，用默认设置完成一次可验证的 Builder 工作。需要控制模型、思考强度或会话时，它能查看依据、显式指定，提前得到可操作的拒绝原因。外部 Planner 交回计划、复审返工或额度恢复后，执行条件仍然一致。
@@ -32,19 +34,19 @@
 
 插件实现位于仓库外的 `$HOME/.csm/plugin-src/`。Hermes 的 `main.go` 中 `model`、`policy`、`CheckReadiness` 和 `Preflight` 显示，适配器固定使用 `deepseek-flash`，读取选定凭据文件中的 DeepSeek 配置，仅允许新会话。空的 `unsupported_policies` 不能代表任意参数都可用。Codex 的 `handler.go`、`appserver.go` 和 `execute.go` 显示，模型和 effort 分别送给线程和回合，支持继续会话和额度暂停，未声明中断回合恢复。这些是特定版本的适配器事实，禁止写成 CSM 内部的厂商分支。
 
-两者的默认认证方式均为 `auth_file`，本机检查显示本地前提满足。两次成功运行都直接选择了执行器。已有 [ResolveAuth](../internal/executor/registry/registry.go) 能使用插件声明的默认认证文件提示，无需为每次使用创建临时实例。个人配置目录维持只读，标准流程不启用原生凭据回写。
+两者的默认认证方式均为 `auth_file`，本机检查显示本地前提满足。两次成功运行都直接选择了执行器。已有 [ResolveAuth](../../../internal/executor/registry/registry.go) 能使用插件声明的默认认证文件提示，无需为每次使用创建临时实例。个人配置目录维持只读，标准流程不启用原生凭据回写。
 
 ### 1.2 源码定位
 
 | 环节 | 当前实现与缺口 | 改动入口 |
 | --- | --- | --- |
-| 发现 | 插件列表静态验入口并带完整 manifest。inspect 会做本地检查，`supported_flags` 混合了策略选项与 check 的语法，Hermes 的结果含 effort，实际 check 不接受该选项 | [commands.go](../internal/cli/commands.go) 的 `executorPolicyFlags`、[executors.go](../internal/cli/executors.go) 的 `inspectExecutor`、`runExecutors` |
-| 默认值 | `readinessRequest` 不合并全局 model 和 effort。实例检查使用实例自身的策略。run 经 `configureBuilder` 补全全局策略和默认安全要求，再应用显式覆盖等规则。插件 JSON 另有独立合并路径 | [instances.go](../internal/cli/instances.go) 的 `checkInstance`、`configureBuilder`、`applyExecutorPolicyFlags` 和 [config.go](../internal/cli/config.go) |
-| 验证范围 | 离线、真实验收和实际任务使用不同输入。环境凭证绑定 manifest、入口、CLI 身份、有效插件配置和认证选择，未绑定具体 model、effort、工作区或本次资源 | [verifications.go](../internal/executor/pluginhost/verifications.go) 的 `NewVerificationBinding`、[plugins.go](../internal/cli/plugins.go) 的 `verifyBuilderEnvironment`、[acceptance.go](../internal/executor/acceptance/acceptance.go) |
-| 启动 | `run/prepare` 确认配置和认证，未接收完整策略。`readiness/check` 可以传策略与资源，真实插件的 readiness 禁用 fixture preflight。实际 `execute/preflight` 在 Builder 内完成，此时已创建 run | [adapter.go](../internal/executor/pluginhost/adapter.go)、[builder.go](../internal/roleadapter/builder.go) 和 [cli.go](../internal/cli/cli.go) |
-| 隔离 | 资源装配和 worktree 创建依赖 run。分配步骤时才检查会话、配置、制品目录与工作区的关系，部分目录已创建。发起执行时再按插件保护路径校验 | [assembly.go](../internal/instance/assembly.go)、[worktree.go](../internal/cli/worktree.go)、[store.go](../internal/storage/store.go) 的 `AllocateStepForSession`、[policy.go](../internal/executor/policy.go)、[execute.go](../internal/executor/pluginhost/execute.go) |
-| 恢复 | 初次 run 用 `proxyExecutor` 包装 Execute。resume 从快照重建执行器，缺少同等代理注入。Builder 摘要已覆盖策略、认证选择、插件、CLI 和资源，未覆盖这个传输条件 | [cli.go](../internal/cli/cli.go) 的 `resumeWorkflow`、`proxyExecutor.Execute` 和 [store.go](../internal/storage/store.go) 的 `builderSnapshotDigest` |
-| 编排 | Eino 已编译 Planner、Builder、Verifier、Reviewer、Finalize 和既有分支。角色适配层负责 Builder 启动，检查点负责恢复 | [engine.go](../internal/orchestration/engine.go)、[checkpoint.go](../internal/orchestration/checkpoint.go)、[架构说明](architecture.md) |
+| 发现 | 插件列表静态验入口并带完整 manifest。inspect 会做本地检查，`supported_flags` 混合了策略选项与 check 的语法，Hermes 的结果含 effort，实际 check 不接受该选项 | [commands.go](../../../internal/cli/commands.go) 的 `executorPolicyFlags`、[executors.go](../../../internal/cli/executors.go) 的 `inspectExecutor`、`runExecutors` |
+| 默认值 | `readinessRequest` 不合并全局 model 和 effort。实例检查使用实例自身的策略。run 经 `configureBuilder` 补全全局策略和默认安全要求，再应用显式覆盖等规则。插件 JSON 另有独立合并路径 | [instances.go](../../../internal/cli/instances.go) 的 `checkInstance`、`configureBuilder`、`applyExecutorPolicyFlags` 和 [config.go](../../../internal/cli/config.go) |
+| 验证范围 | 离线、真实验收和实际任务使用不同输入。环境凭证绑定 manifest、入口、CLI 身份、有效插件配置和认证选择，未绑定具体 model、effort、工作区或本次资源 | [verifications.go](../../../internal/executor/pluginhost/verifications.go) 的 `NewVerificationBinding`、[plugins.go](../../../internal/cli/plugins.go) 的 `verifyBuilderEnvironment`、[acceptance.go](../../../internal/executor/acceptance/acceptance.go) |
+| 启动 | `run/prepare` 确认配置和认证，未接收完整策略。`readiness/check` 可以传策略与资源，真实插件的 readiness 禁用 fixture preflight。实际 `execute/preflight` 在 Builder 内完成，此时已创建 run | [adapter.go](../../../internal/executor/pluginhost/adapter.go)、[builder.go](../../../internal/roleadapter/builder.go) 和 [cli.go](../../../internal/cli/cli.go) |
+| 隔离 | 资源装配和 worktree 创建依赖 run。分配步骤时才检查会话、配置、制品目录与工作区的关系，部分目录已创建。发起执行时再按插件保护路径校验 | [assembly.go](../../../internal/instance/assembly.go)、[worktree.go](../../../internal/cli/worktree.go)、[store.go](../../../internal/storage/store.go) 的 `AllocateStepForSession`、[policy.go](../../../internal/executor/policy.go)、[execute.go](../../../internal/executor/pluginhost/execute.go) |
+| 恢复 | 初次 run 用 `proxyExecutor` 包装 Execute。resume 从快照重建执行器，缺少同等代理注入。Builder 摘要已覆盖策略、认证选择、插件、CLI 和资源，未覆盖这个传输条件 | [cli.go](../../../internal/cli/cli.go) 的 `resumeWorkflow`、`proxyExecutor.Execute` 和 [store.go](../../../internal/storage/store.go) 的 `builderSnapshotDigest` |
+| 编排 | Eino 已编译 Planner、Builder、Verifier、Reviewer、Finalize 和既有分支。角色适配层负责 Builder 启动，检查点负责恢复 | [engine.go](../../../internal/orchestration/engine.go)、[checkpoint.go](../../../internal/orchestration/checkpoint.go)、[架构说明](../../architecture.md) |
 
 ### 1.3 本轮新做的离线复现
 
@@ -139,7 +141,7 @@ csm run --dry-run --builder-instance dev --workspace "$PWD" --task "修复失败
 
 ### P0　先建立会失败的回归用例
 
-**交付**　在 [CLI 测试](../internal/cli/cli_test.go) 附近增加表驱动测试，通过注入注册项捕获 Check、Prepare、Preflight、Execute 的入参及调用次数。用独立进程的 CEPP 测试插件再覆盖一次真实编解码，避免只验证 Go 对象。
+**交付**　在 [CLI 测试](../../../internal/cli/cli_test.go) 附近增加表驱动测试，通过注入注册项捕获 Check、Prepare、Preflight、Execute 的入参及调用次数。用独立进程的 CEPP 测试插件再覆盖一次真实编解码，避免只验证 Go 对象。
 
 - 构造三个与厂商无关的适配器。A 固定模型、拒绝 effort、仅新会话。B 允许多个模型、每个模型有不同 effort、可额度暂停。C 不实现新协议，透传未知模型。
 - 固定第 1.3 节的输入，分别断言现有差异。每项修复提交将预期切换为目标行为。阻断用例同时检查调用次数、退出码、工作区内容、run 列表、分支、会话和验证记录。
@@ -163,7 +165,7 @@ csm run --dry-run --builder-instance dev --workspace "$PWD" --task "修复失败
 
 **依赖**　P1。
 
-1. 在 [run 调度](../internal/cli/cli.go) 中，先解析绝对工作区、Git 状态、执行模式、状态根目录、候选 run ID、资源输入及策略。把预演判断放在会创建 run 或修改状态的步骤前，包括清理遗留认证、创建工作树、装配写入、启动引擎。预演不占用 run ID，真实运行在 ID 冲突重选后重算路径。
+1. 在 [run 调度](../../../internal/cli/cli.go) 中，先解析绝对工作区、Git 状态、执行模式、状态根目录、候选 run ID、资源输入及策略。把预演判断放在会创建 run 或修改状态的步骤前，包括清理遗留认证、创建工作树、装配写入、启动引擎。预演不占用 run ID，真实运行在 ID 冲突重选后重算路径。
 2. 从 storage 和 workspace 抽出纯路径计算，让预演与实际分配共用。计算最终工作区、实例配置、会话和制品目录，包含命名实例、已有会话和新会话分支。不存在的后缀从最近的真实祖先解析，检查符号链接、路径分量、双向包含、相等、受保护路径和隔离认证目录，禁止只做字符串前缀比较。
 3. direct 模式的 `workspace/project` 与 `workspace/project/runs/…` 冲突。worktree 模式下 run 内的 checkout 和会话目录可能互为兄弟，不能简单封禁整个状态根。默认保留已提交 HEAD 的 Git worktree 规则。无 Git 时给出显式 direct 的选项和影响，不改写模式或自行迁移目录。
 4. 将 `AssembleRun` 的冲突、资源类型和能力检查提取为可复用的只读步骤。无法在真实文件存在前判定的检查列入 `deferred_checks`。完成装配后校验真实摘要、权限和路径，继续使用原有 Builder 的 `VerifyBinaries`、`Preflight`、分配步骤以及 pluginhost 启动检查，防止预演后文件被替换。
@@ -189,7 +191,7 @@ csm run --dry-run --builder-instance dev --workspace "$PWD" --task "修复失败
 
 **依赖**　P1 的统一输入和 P0 的兼容性夹具。可以与 P2、P3 分开开发。对外启用前先通过兼容矩阵。
 
-现有 [Policy 和 Capabilities](../sdk/go/cepp/types.go) 已能传 model、effort、隔离要求和会话等信息，缺失的是适配器可接受的取值、组合及证据范围。`ConfigSchema` 描述插件自身配置，`unsupported_policies` 是字符串列表，均不适合作为可执行的模型选择规则。[编解码器](../sdk/go/cepp/codec.go) 严格拒绝未知成员，[握手](../internal/executor/pluginhost/control.go) 还比较 manifest 和返回元数据。直接往旧结构加字段会影响旧宿主。
+现有 [Policy 和 Capabilities](../../../sdk/go/cepp/types.go) 已能传 model、effort、隔离要求和会话等信息，缺失的是适配器可接受的取值、组合及证据范围。`ConfigSchema` 描述插件自身配置，`unsupported_policies` 是字符串列表，均不适合作为可执行的模型选择规则。[编解码器](../../../sdk/go/cepp/codec.go) 严格拒绝未知成员，[握手](../../../internal/executor/pluginhost/control.go) 还比较 manifest 和返回元数据。直接往旧结构加字段会影响旧宿主。
 
 **建议只新增一个可选的只读方法 `policy/describe`**。保留原 CEPP v2 版本、manifest、握手、`run/prepare` 和 `execute/run` 的线格式。第一版不引入通用约束表达式、额外协商服务或完整模型目录 API。
 
@@ -214,7 +216,7 @@ csm run --dry-run --builder-instance dev --workspace "$PWD" --task "修复失败
 
 实施要点如下。
 
-1. 在 [SDK 服务端](../sdk/go/plugin/serve.go) 参照 `FixtureProvider` 新增可选 `PolicyDescriber` 接口，保持旧 Handler 可编译。更新 [CEPP 规范](cepp-v2.md)、SDK 示例、registry 可选钩子、pluginhost 控制响应校验和一致性测试。
+1. 在 [SDK 服务端](../../../sdk/go/plugin/serve.go) 参照 `FixtureProvider` 新增可选 `PolicyDescriber` 接口，保持旧 Handler 可编译。更新 [CEPP 规范](../../cepp-v2.md)、SDK 示例、registry 可选钩子、pluginhost 控制响应校验和一致性测试。
 2. 保持控制帧 256 KiB 上限和现有超时。校验必需字段、未知字段、枚举重复、空值、模型关联、固定值与默认值矛盾、长度与数量。不得把插件返回文本拼入命令或当宿主指令执行。
 3. 将 `exchangeControl` 的 RPC 错误改为可判别类型。仅当响应 ID、错误结构、帧结束和进程退出均正常，且方法返回标准 `-32601` 时认定未实现。超时、乱码、错误 ID、额外输出、非零退出不得转成“不支持”。旧 SDK 已实测返回正确的 `-32601`，第三方实现仍须测试。
 4. 接入阶段和显式刷新时读取描述。对尚未登记的新旧插件，普通运行保持现有 v2 本地校验路径，能力标为未知，不强迫全部第三方插件理解新 RPC。若已登记支持却无法重新取得可信描述，阻止依赖该描述的自动调整，给出修复原因。新插件仍必须在 readiness、preflight、execute 内独立校验同一要求。
@@ -229,10 +231,10 @@ csm run --dry-run --builder-instance dev --workspace "$PWD" --task "修复失败
 
 **依赖**　P1、P2、P4。发布前合入 P3 的兼容处理。
 
-- **通用接入程序**　沿用 [onboard.py](../skills/csm-expand/scripts/onboard.py) 的 `discover → stage → accept → publish`。发现时只读已装 CLI、版本、现有实例、已有验证和本地配置存在性。按需读本地 help、schema 或适配器源码，存在歧义才由接入宿主研究。配置缺失时指出缺失的选择、变量或登录状态，停止对应接入，禁止自动填密钥、切模型或修改个人配置。
+- **通用接入程序**　沿用 [onboard.py](../../../skills/csm-expand/scripts/onboard.py) 的 `discover → stage → accept → publish`。发现时只读已装 CLI、版本、现有实例、已有验证和本地配置存在性。按需读本地 help、schema 或适配器源码，存在歧义才由接入宿主研究。配置缺失时指出缺失的选择、变量或登录状态，停止对应接入，禁止自动填密钥、切模型或修改个人配置。
 - **stage**　先记录已支持的模型选择方式、effort、会话和工具边界，复用现有 manifest 的简短 summary 写明适用工作，以结构化约束生成主要限制。把描述摘要、策略来源、目标配置和隔离选择纳入离线凭证。scratch store 只复制目标所需配置，不泄露其他插件配置。增加一次默认策略预演，允许明确显示“尚未获得 live 环境验证”，其余阻断必须在付费前处理。
 - **accept / publish**　保留运行前独占占位、崩溃后禁止自动重发的机制。受控验收与任务验收分列。发布前比对选择与描述摘要，发布后针对正式配置再做一次无模型预演。已安装且验证有效的插件走维护或本地刷新路径，接入流程不擅自升级。插件变更影响绑定时单独预算真实验收。
-- **日常使用**　更新 [使用说明](../skills/csm/SKILL.md)、[接入说明](../skills/csm-expand/SKILL.md) 和 [维护说明](../skills/csm-maintain/SKILL.md)。主流程只要求简表选型和标准 run。无法满足显式要求或需要审计时再用 inspect 和预演。提示信息限定为短描述与已知限制，缺少成本或质量证据时不生成排名。
+- **日常使用**　更新 [使用说明](../../../skills/csm/SKILL.md)、[接入说明](../../../skills/csm-expand/SKILL.md) 和 [维护说明](../../../skills/csm-maintain/SKILL.md)。主流程只要求简表选型和标准 run。无法满足显式要求或需要审计时再用 inspect 和预演。提示信息限定为短描述与已知限制，缺少成本或质量证据时不生成排名。
 - **仓库外插件**　Hermes 如实声明固定 DeepSeek 模型和不接受 effort，细分认证、策略、会话与资源错误。Codex 如实声明已实现的模型和 effort 透传，有本地证据时才列举组合。两者都从同一规则生成描述与本地校验，分别打包、测试、版本化。仓库内用参考插件和匿名夹具复现，禁止依赖开发机的私有插件目录。
 
 **完成条件**　新的第三方测试插件只需实现标准接口和接入流程，CSM 核心、宿主日常说明与 Planner 提示都无需增加厂商专用分支。首次接入与后续使用的请求次数能从测试日志中独立核对。
@@ -273,7 +275,7 @@ csm run --dry-run --builder-instance dev --workspace "$PWD" --task "修复失败
 | 4 · P4 | CEPP 可选方法、SDK、参考插件、兼容和缓存测试 | T02、T09 的跨版本与字段约束通过，不改变现有图或 G1–G8 |
 | 5 · P5 + P6 | 简表、接入和维护文档、两份外部插件交付记录、无提示验收报告 | T01–T11 全部通过或明确列出未满足项。真实验收未做时只能标记离线通过 |
 
-**版本联动**　[onboard.py](../skills/csm-expand/scripts/onboard.py) 和 [一致性测试](../internal/cli/skills_consistency_test.go) 当前直接匹配四个版本常量。更改 storage 或公开使用约定时，同批更新 `csm version`、[README](../README.md)、架构文档、接入脚本、安装包和三份使用说明。建议将首个采用新命令集合的使用协议标为 `m01.5`，在发布清单中列明支持的组合。现有图拓扑与检查点类型不变时保留 `csm-m01.4-v1`，实例格式保持 3。若改变图状态类型，必须先补旧检查点恢复测试并重新评估图版本。
+**版本联动**　[onboard.py](../../../skills/csm-expand/scripts/onboard.py) 和 [一致性测试](../../../internal/cli/skills_consistency_test.go) 当前直接匹配四个版本常量。更改 storage 或公开使用约定时，同批更新 `csm version`、[README](../../../README.md)、架构文档、接入脚本、安装包和三份使用说明。建议将首个采用新命令集合的使用协议标为 `m01.5`，在发布清单中列明支持的组合。现有图拓扑与检查点类型不变时保留 `csm-m01.4-v1`，实例格式保持 3。若改变图状态类型，必须先补旧检查点恢复测试并重新评估图版本。
 
 **回退顺序**　先停止发布新适配器，保留已有暂停任务绑定的原插件、CLI 和宿主。描述缓存可废弃并重新就地获取，不能将旧描述套到新二进制上。新格式运行继续交给能读写该版本的宿主，旧版只处理兼容的运行。禁止通过手改摘要、降级状态文件或替换暂停任务插件来回退。升级前盘点各个已使用的状态目录，包含自定义 `--state-dir`，不能只检查当前持锁任务。
 

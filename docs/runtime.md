@@ -1,5 +1,7 @@
 # 运行时调度与权限
 
+本文的调度、节点和候选复验规则适用于[任务计划](orchestration.md)。固定工作流的重试、恢复和交付规则见[架构说明](architecture.md#builder-faults-and-crash-recovery)。
+
 ## 调度和交接
 
 Plan v1、v2 都按真实依赖边运行。前驱发布检查点和交接结果后，Eino 立即触发满足全部依赖的后继。就绪任务按计划声明顺序竞争名额，达到单个 Executor 上限时可跳过该任务。Join 按依赖声明顺序汇合。验证命令校验整个仓库的引用摘要，期间独占 Git 引用，已派发的 Builder 可继续在各自工作树中运行。局部验证失败时，重新计算目标和后继。无关任务保留执行位置，先前已派发的同一任务必须交回执行结果后才可再次启动。
@@ -18,7 +20,7 @@ Plan v1、v2 都按真实依赖边运行。前驱发布检查点和交接结果�
 
 ## 执行环境和协作契约
 
-新计划默认使用独立 Worktree。真实插件的普通任务需要工作区外写入限制。当前已验证的实施路径是 macOS Host Sandbox。它保护原项目、其他任务和 Git 共享元数据，允许当前任务目录、私有会话与步骤目录、私有短路径运行目录和 /dev/null。网络默认开启，审批沿用已验收的非交互预设。允许读取和联网意味着不保证数据保密。仅有配置隔离的执行器需要用户明确授权本 Run 的 `--allow-weak-isolation NAME`，计划不能自行授予或覆盖全局限制。单任务 direct 模式把指定目录作为工作区，请勿把需保护的原仓库作为 direct 的可写目录。
+任务图的 Builder 使用独立 Worktree。真实插件的普通任务需要工作区外写入限制。当前已验证的实施路径是 macOS Host Sandbox。它保护原项目、其他任务和 Git 共享元数据，允许当前任务目录、私有会话与步骤目录、私有短路径运行目录和 /dev/null。网络默认开启，审批沿用已验收的非交互预设。允许读取和联网意味着不保证数据保密。未满足[宿主写入限制检查](../internal/cli/plugins.go)的真实执行器需要用户明确授权本 Run 的 `--allow-weak-isolation NAME`，计划不能自行授予或覆盖全局限制。单任务 direct 模式把指定目录作为工作区，请勿把需保护的原仓库作为 direct 的可写目录。
 
 `csm executors list --brief` 的 supported 给出当前选择下的静态能力摘要。Core 对显式要求的续接和托管资源进行逐项准入，按需查询详细验收。旧版 Permission 入口保留为兼容层。无显式 proxy 块时，采用启动环境中通过无凭证格式校验的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY 及小写形式。旧 Run 保留固定的传输配置。不要复制整份个人配置。
 
@@ -26,13 +28,13 @@ Role v1 固定 Planner、Builder、Verifier、Reviewer 的职责。计划固定�
 
 ## Run 级验收
 
-Core 将绝对路径脚本（py、js、mjs、cjs、ts、rb、pl、sh、bash、php、lua、ps1）和 `input_args` 指定的绝对文件参数固定到 Run 下的 acceptance 目录，按 SHA-256 区分内容。每个输入为不超过 32 MiB 的普通文件，不允许符号链接。例子如下。
+固定工作流的命令验证和任务图都使用 [Run 级输入快照](../internal/verifier/inputs.go)。Core 将绝对路径脚本（py、js、mjs、cjs、ts、rb、pl、sh、bash、php、lua、ps1）和 `input_args` 指定的绝对文件参数（按 `argv` 从 0 开始计数）固定到 Run 下的 acceptance 目录，按 SHA-256 区分内容。每个输入为不超过 32 MiB 的普通文件，不允许符号链接。例子如下。
 
 ```json
 {"id":"flow","kind":"custom","argv":["python3","-B","/path/check.py","/path/case.json"],"input_args":[3]}
 ```
 
-原文件变动不会影响已创建的快照。修订时重新传入 --verify-spec 才会采纳新内容。检查依赖的其他模块、相对路径文件、解释器、服务及环境不会递归归档。依赖相邻文件的脚本应置于 Git 内并用仓库相对路径运行。macOS 的 Git 绑定验证只允许写私有 HOME 和 TMPDIR，验证输出应写标准输出。快照缺失或内容不符会阻止确认。历史记录没有的输入无法追溯补齐。
+原文件变动不会影响已创建的快照。任务图重规划时重新传入 `--verify-spec` 才会采纳新内容。检查依赖的其他模块、相对路径文件、解释器、服务及环境不会递归归档。依赖相邻文件的脚本应置于 Git 内并用仓库相对路径运行。macOS 的 Git 绑定验证只允许写私有 HOME、TMPDIR 和 `/dev/null`，验证输出应写标准输出。direct 模式与其他平台没有这项写入限制。验证命令仍可读取宿主文件和访问网络。快照缺失或内容不符会阻止确认。历史记录没有的输入无法追溯补齐。
 
 Monitor 区分显式返工、计划修订、重规划派发、Builder 直接复用（不计纯批准遍历）以及候选复验通过和失败。重规划派发可能是新工作，不推测业务意图。
 
@@ -79,35 +81,6 @@ Instance 的 `instances create` 和 `instances update` 支持 `--permissions`，
 
 按 [README](../README.md#optional-csm-monitor) 构建并使用匹配的 CLI。任务图从 `depends_on` 连边，时间轴使用派发和系统节点实际记录。点击节点可核对授权范围、资源名、返工和提交证据。旧 Run 没有调度或权限记录时保留未知。面板只调用列表和状态查询，不输出任务正文、指令正文、凭据、会话、MCP 参数、完整日志或本机仓库路径。
 
-`usage_summary` 按尝试、任务、执行器和 Run 汇总。`model_turns`、`provider_requests`、`requests_with_retries` 各自记录已知小计与缺失项。费用使用 `status --rates`，Monitor 服务进程可设置 `CSM_MONITOR_RATES` 指向同一费率文件。没有费率时不估算费用。保留 Run 和 Executor 派发预算及超时，不增加模型请求、Token 或费用硬上限。
+`usage_summary` 按尝试、任务、执行器和 Run 汇总。`model_turns`、`provider_requests`、`requests_with_retries` 各自记录已知小计与缺失项。费用使用 `status --rates`，Monitor 服务进程可设置 `CSM_MONITOR_RATES` 指向同一费率文件。没有费率时不估算费用。用 `--max-live-turns`、`--executor-max-turns` 和 `--budget-ledger` 约束派发次数。一次派发可以包含多次模型请求，派发预算无法保证 Token 或费用上限。
 
-## 空谷回归记录
-
-2026-12-14，原 Run `forum-fullstack-20261214` 有 6 个节点、4 次派发、1 次前端评审返工和 5,775,439 个 Token。Pi 两次报告共 62 个模型回合，Hermes 报告 9 次供应商请求，Codex 未提供对应计数。原始后端派发比数据库执行结束晚约 403 秒。
-
-在隔离 Git 副本上对比基线 `7f0efe6` 和本阶段实现。使用原计划的依赖、输入输出和检查目标，Builder 由测试执行器重放提交文件。数据库、前端、后端和前端修复分别取自 `a6db151`、`f625957`、`ce44d10`、`970e747`。等待时间按原耗时约 1/100 设置为 1.02、5.04、3.21、0.15 秒。Git、工作树、检查点、合并和命令验证均实际执行。
-
-| 同一轮对照 | 数据库执行结束至后端派发 | 到首次评审 | 含返工与批准的总时间 |
-|---|---:|---:|---:|
-| 原批次调度 | 4.89 s | 14.94 s | 21.71 s |
-| 依赖就绪调度 | 0.91 s | 13.04 s | 21.25 s |
-
-两版都通过两轮共 6 项命令验证，最终 Git 文件树与原交付 `25b1971` 一致。新版后端与前端有约 3.09 秒重叠。独立重跑论坛 11 项 Python 测试和前端语法检查。原 Hermes、Codex、Pi Instance 通过本机预检。此次未重新调用付费模型，也未重做浏览器端业务验收。缩时重放受本机负载和 Git 开销影响，不能外推线上耗时或费用。
-
-可复跑仓库内的确定性调度和权限检查。
-
-```sh
-go test ./internal/cli -run 'Test(PlanReadyHandoff|PlanRepairDoesNotDrainIndependentBranch|TaskPermissionsAndContext)$' -count=1
-go test ./internal/permission ./internal/usage ./internal/executor/pluginhost
-npm --prefix monitor run build && npm --prefix monitor test
-```
-
-## 纸间返工回归
-
-2026-12-14，`forum-csm-test4-20261214` 的数据库首轮执行结束后约 0.98 秒派发后端，前端仍在执行。数据库返工后，后端因未声明的产物范围被渲染为空列表而提出计划异议。原 Run 停在第 5 次派发，首轮集成验证绑定 `02d9719`。宿主独立交付了 `991717c`，不能把旧验证记录移到该提交。
-
-用两种计划分别在隔离仓库重放。第一种沿用正文约定，第二种声明三个 Builder 的产物以及后端输入 `db.py`。模拟执行器从历史提交恢复代码和两份字节码，实际运行调度、Git 检查点、复验与交付。两次都复用前端、隔离两份缓存，通过两轮各三项检查和独立并发读取复现，最终文件树均为 `3a4ed5bb982ce8c24a32a79bc26a16fc7a14f2e5`，与宿主交付一致。真实执行器只做预检，未重新调用模型。
-
-```sh
-go test ./internal/cli ./internal/workspace -run 'Test(TaskPlanImplicitScopeAfterRepair|IsolatePythonCachePreservesOutputsAndTrackedChanges)$' -count=1
-```
+当期样本与缩时对照见[历史回归记录](archive/reports/runtime-observations.md)。

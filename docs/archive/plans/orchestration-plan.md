@@ -1,6 +1,8 @@
 # CSM 多执行器编排开发计划
 
-2026-12-13 · 待实施 · 仓库基线 `e4b42d5` · 承接[执行器可用性验收](executor-usability-report.md)
+> **已归档**　历史方案，首版任务图的交付与限制见[当期验收记录](../reports/orchestration-report.md)。 文中的阶段任务与待办仅供追溯。
+
+2026-12-13 · 待实施 · 仓库基线 `e4b42d5` · 承接[执行器可用性验收](../reports/executor-usability-report.md)
 
 **设计原则**　宿主担任 Planner，优先复用用户建设的 Instance。Run 统一管理一次执行的配置、资源和产物，Eino 按计划动态组织交接、并行与返工。保留已有 Executor 接入成果和 CEPP v2 协议，首版不要求改造全部适配器。
 
@@ -12,15 +14,15 @@
 
 | 现有实现 | 下一步 |
 |---|---|
-| [架构与版本](architecture.md)记录 M01.5、存储 13、CEPP v2。日常安装在调查时仍为 `c9ad429`、存储 12 | 分开记录仓库、被测二进制、插件和实例版本。开发验收使用独立状态根及插件库 |
-| [执行图](../internal/orchestration/engine.go)已有固定节点、条件分支、外部中断和检查点 | 保留控制流程。把计划版本内的任务依赖编译为独立子图，Eino 依赖留在 orchestration 包 |
-| [Plan](../internal/workflow/types.go) 的步骤是字符串，[State](../internal/workflow/state.go) 只保存一份 Builder 结果和会话 | 新增版本化任务计划与按任务索引的状态，旧计划仍走原图 |
-| [CEPP](cepp-v2.md) 已有能力声明、模型策略和环境验证。[实例层](../internal/instance) 已有资源校验和快照 | 增补工具、授权与可用性证据。资源装配从运行级细化到任务级 |
-| [宿主沙箱](../internal/executor/pluginhost/readonly.go) 限制写入。私有 HOME 减少个人配置加载，工作区外普通文件仍可能可读，工具可共享模型代理端口 | 单独验证读、写、联网和进程间通信。没有强制手段的权限不能标记为已隔离 |
+| [架构与版本](../../architecture.md)记录 M01.5、存储 13、CEPP v2。日常安装在调查时仍为 `c9ad429`、存储 12 | 分开记录仓库、被测二进制、插件和实例版本。开发验收使用独立状态根及插件库 |
+| [执行图](../../../internal/orchestration/engine.go)已有固定节点、条件分支、外部中断和检查点 | 保留控制流程。把计划版本内的任务依赖编译为独立子图，Eino 依赖留在 orchestration 包 |
+| [Plan](../../../internal/workflow/types.go) 的步骤是字符串，[State](../../../internal/workflow/state.go) 只保存一份 Builder 结果和会话 | 新增版本化任务计划与按任务索引的状态，旧计划仍走原图 |
+| [CEPP](../../cepp-v2.md) 已有能力声明、模型策略和环境验证。[实例层](../../../internal/instance) 已有资源校验和快照 | 增补工具、授权与可用性证据。资源装配从运行级细化到任务级 |
+| [宿主沙箱](../../../internal/executor/pluginhost/readonly.go) 限制写入。私有 HOME 减少个人配置加载，工作区外普通文件仍可能可读，工具可共享模型代理端口 | 单独验证读、写、联网和进程间通信。没有强制手段的权限不能标记为已隔离 |
 
 调查时三个本机插件均委托宿主实施 workspace-write。Codex 已声明托管指令、规则、技能和会话续接。Pi 1.1.0 主动关闭历史会话、技能、扩展与 MCP。Hermes 1.0.2 使用单次 `run_agent` 入口，仅开放终端和文件工具。三个插件均未声明托管 MCP。G1–G8 通过只覆盖所验范围。原生入口存在、插件已接入、当前可用须分别记录。
 
-**返工策略来源**　参考 CodexDev `aa1bf2d` 的 `models.py`、`feedback.py`、`execute_gates.py`、`builder_loop.py`、`checkpoints.py` 和 `verifier.py`。其 `tests/test_orchestrator.py` 中 36、38–46 共 10 个用例已用 Mock Codex 复测通过。这些结果仅证明参考实现的行为。CSM 复用策略和测试场景，沿用自身的[分项预算与路由](../internal/orchestration/routing.go)、[会话选择与提示构造](../internal/roleadapter/builder.go)和[代码检查点](../internal/storage/checkpoints.go)，不引入 Python 运行依赖。
+**返工策略来源**　参考 CodexDev `aa1bf2d` 的 `models.py`、`feedback.py`、`execute_gates.py`、`builder_loop.py`、`checkpoints.py` 和 `verifier.py`。其 `tests/test_orchestrator.py` 中 36、38–46 共 10 个用例已用 Mock Codex 复测通过。这些结果仅证明参考实现的行为。CSM 复用策略和测试场景，沿用自身的[分项预算与路由](../../../internal/orchestration/routing.go)、[会话选择与提示构造](../../../internal/roleadapter/builder.go)和[代码检查点](../../../internal/storage/checkpoints.go)，不引入 Python 运行依赖。
 
 ## 2. 谁保存配置，谁负责执行
 
@@ -36,7 +38,7 @@
 
 ### 2.2 Instance 是可复用的执行预设
 
-沿用 [Instance 定义](../internal/instance/types.go)，记录名称、用途描述、Executor、模型、思考强度、能力与资源配置、策略和认证引用。Instance 独立于 Workflow，不保存任务历史、工作区状态或长期对话，也不绑定某一种角色。
+沿用 [Instance 定义](../../../internal/instance/types.go)，记录名称、用途描述、Executor、模型、思考强度、能力与资源配置、策略和认证引用。Instance 独立于 Workflow，不保存任务历史、工作区状态或长期对话，也不绑定某一种角色。
 
 1. 宿主可发现、查看、创建、修改、检查和选择 Instance。先根据用途、能力和可用性复用已有预设。没有合适实例时可直接选择 Executor 执行一次，或按用户意图保存预设。发现或运行不会自动建库。
 2. 由 Executor 执行的任务选定一个 Instance 或一个 Executor，不能同时指定。模型和思考强度沿用现有优先级，任务显式值优先，其次为实例偏好、全局默认及适配器或原生默认。资源以实例为基础按任务增配，同名不同内容须显式解决。临时配置不能扩大已授予的权限。
@@ -225,13 +227,13 @@
 | 阶段 | 实施内容 | 完成判据 |
 |---|---|---|
 | P0 基线与回归测试 | 固定版本与回归样本，按第 5 节整理 CodexDev 场景，建立独立状态根、插件库、模拟执行器和测试仓库 | 原单 Builder、外部 Planner、旧存储、暂停恢复通过。记录现有权限边界 |
-| P1 能力发现与 Instance 管理 | 复用 Registry、CEPP v2 和 [接入流程](../skills/csm-expand/SKILL.md)，完善实例发现、创建、编辑、检查与选择 | 空库可直接运行。用户建库后宿主能按用途复用并修改预设。静态列表不启动插件，旧插件保持可用 |
+| P1 能力发现与 Instance 管理 | 复用 Registry、CEPP v2 和 [接入流程](../../../skills/csm-expand/SKILL.md)，完善实例发现、创建、编辑、检查与选择 | 空库可直接运行。用户建库后宿主能按用途复用并修改预设。静态列表不启动插件，旧插件保持可用 |
 | P2 动态 Plan 协议与预检 | 固定角色集合，区分系统节点，分别校验任务图与检查图，解析实例、资源增配、责任任务、会话策略及两级预算 | 同角色多节点通过。拒绝未知角色、重复 ID、环、缺失依赖、配置冲突和不支持的必需能力。预检无模型调用和实际 Worktree |
 | P3 Run 生命周期与任务级能力装配 | 登记 Run 资源、任务检查点和会话，固定配置与交接快照，复用已有指令、规则、技能与 MCP 能力，落实基础隔离 | 两个 Run 复用一个实例，只有指定任务获得临时技能。实例摘要不变，暂停后编辑预设不影响恢复。项目无需 `.csm` |
 | P4 Eino 动态串行编排、交接、返工与恢复 | 以并发度 1 实现五种执行模式、精简反馈、计划质疑、局部回滚和两阶段验证 | 第 3.4–3.8 节串行场景通过。跨进程恢复不重复派发有效任务，重复中断响应无副作用，旧图仍可恢复 |
 | P5 真实 Executor 协作验收 | 使用现有插件和用户定义的测试实例完成串行协作。按实际声明选择临时技能或续接场景 | 至少两个不同的真实 Executor 在不共享原生会话的情况下完成交接、验证和定向返工。验证一个已支持的任务级资源，记录未支持能力，不要求全面升级适配器 |
 | P6 并行编排与 Worktree 集成 | 加入并发限制、资源锁、扇出、汇合、集成验证和冲突暂停 | 两个写任务有时间重叠。冲突保留各分支，单支回滚重建不重跑另一支，并发预留不超预算，集成提交与验收证据一致 |
-| P7 完整工作流验收与发布 | 更新 [使用说明](../skills/csm/SKILL.md)、CLI 帮助、架构和迁移文档。独立宿主仅凭公开说明完成全流程 | 从空库建实例到并行、暂停、恢复、返工和交付均有证据。核对实际派发、检查轨迹和最终提交。区分真实和模拟步骤，记录成本、局限和回退路径 |
+| P7 完整工作流验收与发布 | 更新 [使用说明](../../../skills/csm/SKILL.md)、CLI 帮助、架构和迁移文档。独立宿主仅凭公开说明完成全流程 | 从空库建实例到并行、暂停、恢复、返工和交付均有证据。核对实际派发、检查轨迹和最终提交。区分真实和模拟步骤，记录成本、局限和回退路径 |
 
 ### 后续独立开发，不阻塞 P0–P7
 
