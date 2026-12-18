@@ -27,7 +27,7 @@ Declare previous outputs inside the receiving task with `"imports":[{"graph_id":
 ## Resolve an interrupted execution
 
 1. Run `csm runs recover --run-id "$id"` to inspect locks, current worktrees and the recovery record. Wait for the owner and outstanding processes to stop. For an abandoned Run or an unresolved failure with `can_recover_to_pause`, use `csm runs recover --run-id "$id" --to-pause`, then inspect again. A query returning zero only confirms that the query succeeded.
-2. At `uncertain_effects`, stop automatic execution. Check the actual files, protected commit, last result version, receipt, changed paths, downstream tasks and remaining limits. Verify database, API, messages, billing and other external effects independently. If facts or authority are insufficient, preserve the scene and ask the user. Never retry just to test whether a write took effect.
+2. At `uncertain_effects`, stop automatic execution. Check the actual files, protected commit, last result version, receipt, changed paths, downstream tasks and remaining limits. Verify database, API, messages, billing and other external effects independently. If facts or authority are insufficient, preserve the scene and ask the user. A clean checkout, a protocol error or a retry hint cannot rule out a completed external operation. Check external records if output is missing or malformed. Never retry just to test whether a write took effect.
 3. Use the current `recovery` object from `runs recover`. Bind the variables below to its `graph_id`, `task_id`, `attempt_id`, `interrupt_id` and `scene_sha256`. Choose exactly one of its `actions`. Supply your own assessment in `--summary`. A changed scene, old interrupt or another pending attempt requires a fresh inspection and a fresh decision.
 
 ```sh
@@ -39,7 +39,7 @@ csm resume --run-id "$id" --graph "$graph" --target "$node" --attempt "$attempt"
 - Use `rollback` only with authority to restore a managed checkpoint. Verify the preserved snapshot and external effects, then inspect the new pause. A rollback alone never undoes API calls or database writes. Direct and scratch workspaces do not offer Git acceptance or rollback.
 - Use `abort` to preserve evidence and terminate. An uncertain system operation without a recoverable attempt may require `csm resume --run-id "$id" --interrupt-id "$pause" --abort`. Do not clean evidence without authorization.
 
-At `recovered`, reconcile remaining work before `--resume-build`. If a decision itself was interrupted, use the same inspection and pause flow. Never resubmit the consumed interrupt. If a graph switch reports a dirty inherited checkout, preserve the changes, inspect `blocking_details` and restore the expected state only with authority. A rejected switch leaves its interrupt usable.
+At `recovered`, reconcile all pending work before `--resume-build`. If one parallel task was rolled back, the graph waits for this authorization even when another task was accepted or explicitly continued. Use the latest interrupt after resolving every outstanding attempt. If a decision itself was interrupted, use the same inspection and pause flow. Never resubmit the consumed interrupt. If a graph switch reports a dirty inherited checkout, preserve the changes, inspect `blocking_details` and restore the expected state only with authority. A rejected switch leaves its interrupt usable.
 
 ## Engineering graphs
 

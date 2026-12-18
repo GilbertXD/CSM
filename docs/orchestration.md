@@ -86,7 +86,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 
 - 以[样本计划](../internal/cli/testdata/orchestration/plan.json)和[命令文件](../internal/cli/testdata/orchestration/checks.json)为起点。先用 `instances list` 和 `executors list --brief` 选择现有配置。真实验收在独立实例库使用已通过环境验证的真实插件。可用 `--require-live-verified` 要求已有的在线验证绑定。预检不会启动模型或创建工作树。
 - 样本使用 `"version": 1`。要使用资源引用 `resource_refs` 或候选复验 `revalidate_with`，请填写 `"version": 2`，并核对[复验条件](runtime.md#文件归属与返工)。运行结果的 `revision` 由 CSM 从 1 开始分配，提交或修订计划时都不要填写此字段。未知字段会导致预检失败。
-- 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 3 次、评审返工 1 次、环境及协议重试各 1 次。按实际授权设置预算。使用 `--timeout` 设置含暂停时间的总截止时间。
+- 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 3 次、评审返工 1 次、环境及协议重试各 1 次。按实际授权设置预算。重试额度只规定次数上限。已经派发却缺少可靠回执时，干净的 Git 工作树无法证明外部操作可以重复。按[异常现场处置](runtime.md#异常现场处置)核对后再决定。使用 `--timeout` 设置含暂停时间的总截止时间。
 - Builder 仅支持 `workspace: "worktree"`，省略时使用该默认值。每个 Builder 选择 `instance` 或 `executor` 其中之一。使用已有提交的 Git 仓库，状态根放在仓库外。输入输出为相对路径，目录以斜杠结尾。声明输出时，提交中越界的改动会阻断交付。多个来源先经过 `kind: "join"`。Join 按依赖声明顺序汇合。
 - 任务可使用 `model`、`effort`、`instructions`、`rules_dir`、`skills_dir`、`mcp_file`。使用 `skills` 数组从任务技能目录或宿主 `--run-skills-dir` 中选择名称。单独传任务 `skills_dir` 会加载该目录内全部技能。资源路径按启动命令的工作目录解析。只接受可信的宿主计划和资源。硬性要求可用 `require_native_sandbox`、`require_network_isolation` 和 `require_resume` 声明。
 - Verifier 使用 `checks` 引用宿主 `--verify-spec` 内的命令。检查依赖须在同一 Verifier 中。每个检查的 `targets` 只能指向上游 Builder。评审节点选择 `executor: "external"`，需依赖同版本的验证结果。整个图最终收敛到一位外部 Reviewer。

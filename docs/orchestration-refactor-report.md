@@ -367,3 +367,24 @@ TestP8ExternalReceiptGap 的五项均先复现重复派发，再通过修复版�
 第一次联合竞态回归暴露 TestP8MixedResolution 的双回滚断言把并发启动顺序当作声明顺序。实际两个节点都等待授权，派发仍为 2，中断按图中声明顺序指向 api。修正测试，按声明顺序核对首个待重启任务，并从期望集合逐个扣除授权后的实际 Attempt，额外拒绝重复、缺失及错误节点。生产逻辑未改。双回滚场景单独 -race -count=3 通过。原始 overlay 也额外执行 -race -count=3，三轮均通过，覆盖两种实际启动顺序。
 
 另用临时 overlay 做两个独立对照。一个任务回滚后通过当前中断获准重启并发布，另一个任务随后失败并被 Accept。历史回滚决定仍在，原提交复用，累计 3 条派发、3 项检查，进入 review_required。另在 direct 和普通私有目录各模拟一次外部操作后丢失输出，都只开放 Continue 和 Abort，拒绝盲续跑，效果、调用与计费各 1 次。
+
+### 复核后回归记录
+
+2026-12-19，macOS arm64，Go 1.27.2。两项修复提交为 aba9c2f、5a5d93c，新增双回滚测试的顺序断言修正为 6758e36。相对 f204d43，9 个生产 Go 文件新增 86 行、移除 28 行，净增 58 行。6 个测试文件新增 247 行、移除 4 行。没有新增服务、状态机、模型请求、第三方依赖或 CEPP 字段。外部执行后的协议和可重试环境故障可能更早暂停，宿主需要核对真实外部系统的状态。自动重试所需依据只来自宿主可信代码。没有外部恰好一次保证。
+
+以下竞态命令均在临时状态目录中用 GOPROXY=off 和 GORACE=atexit_sleep_ms=0 执行。使用仓外交接文件原路径设置 review，源文件和映射均未改动。两份仓内回归采用不同的测试名，因而可直接复跑独立复核。
+
+```sh
+go test -race -count=1 -timeout=3m -v -overlay="$review/overlay.json" ./internal/cli \
+  -run '^TestReview(MixedResolution|ExternalReceiptGap)$'
+go test -race -count=1 -timeout=10m ./internal/cli \
+  -run '^Test(P8|TaskPlanRetryBudgets|TaskPlanDirtyFailureDoesNotReplay|TaskPlanPauseAndRetry|TaskPlanLastSlot|RoundRetryThenVerification|DispatchBudget|CrossProcessP7cBuilderFaults|CrossProcessGraphBudget|GraphRecoveryIntents|PlanRepairDoesNotDrainIndependentBranch|TaskPlanCrashBoundaries|OrdinaryShorthandAndGraph)'
+go test -race -count=1 -timeout=20m -json ./...
+```
+
+- 修正断言前，联合过滤为 29/30。同期已编译的第一轮根模块为 375/377，失败是上述双回滚新增测试和已知 Skills 差异。
+- 修正后，联合过滤 30/30。P8 共 15 个顶层测试和 36 个子项均通过。额外的真实受控插件故障组 TestExternalGoPlugin、TestPluginExecuteEnforcesSharedDispatchBudgetBeforeStart 通过。
+- 独立 SDK 关闭工作区，竞态测试 67/67。两个模块 go vet、go mod tidy -diff 均通过。CLI 与 Skills 8/8，Monitor 临时副本离线构建与测试 13/13，Python 打包测试 5/5。临时 HOME 中模拟插件管理，核对了 3 份 Skills 目录和 2 份 Monitor 构建文件。没有安装或调用真实插件和模型。
+- 最终根模块竞态复跑从 00:43:07 至 00:51:40，生产代码和测试对应 6758e36。377 个顶层测试中 376 通过，P8 15/15，子项 36/36，TestHandshakeTimeoutTerminatesGroup 通过。没有用例跳过或数据竞争报告。21 个包通过，cmd/csm 无测试文件，internal/cli 仍有一项基线失败，命令退出 1。唯一失败为 [cli_test.go 第 486 行](../internal/cli/cli_test.go#L486) 的 TestExecutorEnvironmentVerificationCLI/skills_admission_after_environment_verification，预期 capability_admission_denied，实际退出 0。原测试、准入逻辑、SDK 及模块依赖未改动。
+
+这两处修复可以进入评审。保留原合并建议，先明确接受既有差异或另行处理准入策略。未合并 main、推送或发布。
