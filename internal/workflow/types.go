@@ -426,6 +426,8 @@ const (
 	FaultNonRetryable FaultCategory = "non_retryable"
 )
 
+// ClassifyBuilderFault identifies the applicable budget or pause. It does
+// not establish whether repeating an execution is safe.
 func ClassifyBuilderFault(code string, retryable bool) FaultCategory {
 	switch code {
 	case "idle_timeout":

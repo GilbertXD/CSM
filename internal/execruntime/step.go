@@ -47,6 +47,7 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 	redactor := executor.NewRedactor(a.Policy.Env)
 	var diagnostics *workflow.FailureDiagnostics
 	var retryable bool
+	replaySafe := true
 	fail := func(code string, err error) (Receipt, error) {
 		var executionErr *executor.ExecutionError
 		if errors.As(err, &executionErr) && string(executionErr.Kind) == code {
@@ -57,7 +58,7 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 			diagnostics.FaultCategory = category
 			diagnostics.Retryable = category == workflow.FaultEnvTransient
 		}
-		return Receipt{}, &Failure{code: code, message: redactor.String(err.Error()), cause: err, diagnostics: diagnostics, category: category}
+		return Receipt{}, &Failure{code: code, message: redactor.String(err.Error()), cause: err, diagnostics: diagnostics, category: category, replaySafe: replaySafe}
 	}
 	// A panic in an in-process adapter must return through the same receipt
 	// path as any other failure. Its value may contain private launch data.
@@ -156,6 +157,9 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 		return fail("env_error", errors.New("step artifact directory must remain a private directory"))
 	}
 
+	// Once control leaves the host, malformed output or even an explicit
+	// retry hint cannot establish that the operation had no side effects.
+	replaySafe = false
 	result, err := a.Executor.Execute(ctx, executor.ExecuteRequest{
 		StepID: step.StepID, Workspace: a.Workspace, Prompt: a.Prompt,
 		Dirs: dirs, Policy: a.Policy, Session: session, Resources: managed, SystemInstruction: instruction,
@@ -183,6 +187,9 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 	}
 	diagnostics.Session = a.observedSession(observed.Session, step.SessionEnvID)
 	if err != nil || !result.OK {
+		if failure, ok := err.(*executor.ExecutionError); ok && !result.OK && result.Outcome != executor.OutcomeCompleted {
+			replaySafe = failure.ReplaySafe
+		}
 		retryable = result.Retryable
 		code := string(result.FailureKind)
 		if code == "" || result.FailureKind == executor.FailureNone {
@@ -323,11 +330,13 @@ type Failure struct {
 	cause       error
 	diagnostics *workflow.FailureDiagnostics
 	category    workflow.FaultCategory
+	replaySafe  bool
 }
 
 func (e *Failure) Error() string                                    { return e.message }
 func (e *Failure) ErrorCode() string                                { return e.code }
 func (e *Failure) FailureDiagnostics() *workflow.FailureDiagnostics { return e.diagnostics }
+func (e *Failure) ReplaySafe() bool                                 { return e.replaySafe }
 func (e *Failure) FaultCategory() workflow.FaultCategory            { return e.category }
 func (e *Failure) Unwrap() error {
 	switch e.code {

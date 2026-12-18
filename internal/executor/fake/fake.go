@@ -168,6 +168,11 @@ func (f *Executor) Execute(ctx context.Context, req executor.ExecuteRequest) (ex
 	redactor := runtimeRedactor(req.Policy.Env)
 	fail := func(err error) (executor.ExecuteResult, error) {
 		typed := redactFailure(err, redactor)
+		// Only the built-in, deliberately malformed test reply is known to
+		// have no external effects. Never trust a custom worker on this basis.
+		if f.config.Scenario == ScenarioProtocolError && f.config.Binary == "" && slices.Equal(f.config.Args, []string{WorkerCommand}) && typed.Kind == executor.FailureProtocolError {
+			typed.ReplaySafe = true
+		}
 		result.Retryable = typed.Retryable
 		result.OK, result.Outcome, result.FailureKind, result.FailureMessage = false, typed.Outcome, typed.Kind, typed.Error()
 		result.Observed.TimedOut = typed.Kind == executor.FailureTimeout

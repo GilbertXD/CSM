@@ -99,6 +99,10 @@ func TestPluginExecuteEnforcesSharedDispatchBudgetBeforeStart(t *testing.T) {
 		t.Fatalf("expected non-retryable FailureRequestBudget with exitCode=-1, got res=%+v err=%v", resB, err)
 	}
 
+	if !ee.ReplaySafe {
+		t.Fatal("lost host observation that the process never started")
+	}
+
 	// Verify counterFile ONLY contains alpha-exec (beta-exec process was NEVER launched!).
 	data, err := os.ReadFile(counterFile)
 	if err != nil {

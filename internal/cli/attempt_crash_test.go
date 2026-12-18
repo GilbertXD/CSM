@@ -43,10 +43,13 @@ func crashBinary(t *testing.T) string {
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
         time.Sleep(20*time.Second)
     }
+    // Reproduce a pre-fix schema 17 retry with no independent replay evidence.
+    if point=="old-retry" && len(s.Attempts)>0 {s.Attempts[0].ReplaySafe=false}
     if err:=r.Store.SavePlan(h,s);err!=nil{return err}
     if len(s.Attempts)==0{return nil}
     a:=s.Attempts[0]
-    if point=="bound" && a.Charge!="" || point=="intent"&&a.Finished.IsZero() || point=="failed"&&s.Status==workflow.StatusRunning&&s.Nodes[a.Task].State=="failed" ||
+    if (point=="old-retry" || point=="safe-retry") && a.Disposition=="retry" ||
+       point=="bound" && a.Charge!="" || point=="intent"&&a.Finished.IsZero() || point=="failed"&&s.Status==workflow.StatusRunning&&s.Nodes[a.Task].State=="failed" ||
        point=="published"&&s.Status==workflow.StatusRunning&&s.Results[a.Task].Version>0 ||
        point=="resolving"&&strings.HasPrefix(s.InFlight,"resolve ") {
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}

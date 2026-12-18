@@ -213,6 +213,10 @@ func testFaults(t *testing.T, reg registry.Registration) {
 		t.Run(scenario, func(t *testing.T) {
 			result, err := buildExecutor(t, reg, scenarioConfig(scenario)).Execute(t.Context(), fixtureRequest(t))
 			requireFailureKind(t, result, err, executor.FailureProtocolError)
+			var failure *executor.ExecutionError
+			if !errors.As(err, &failure) || failure.ReplaySafe {
+				t.Fatal("post-launch protocol failure is not evidence of replay safety")
+			}
 		})
 	}
 	for _, scenario := range []string{"startup_crash", "mid_crash"} {

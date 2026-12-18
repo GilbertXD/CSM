@@ -2,6 +2,7 @@ package orchestration
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/workflow"
@@ -24,7 +25,15 @@ func (s *PlanState) Unresolved() *TaskAttempt {
 			if s.Status == workflow.StatusMaxStepsExceeded {
 				continue
 			}
-		case "published", "retry", "paused", "challenge", "superseded", "not_started":
+		case "retry":
+			// Earlier schema 17 writers authorized retry from the fault
+			// category alone. Only an unspent request can still replay it.
+			if a.ReplaySafe || s.Pending[a.Task].Retry == "" || slices.ContainsFunc(s.Attempts[i+1:], func(later TaskAttempt) bool {
+				return later.Revision == a.Revision && later.Task == a.Task
+			}) {
+				continue
+			}
+		case "published", "paused", "challenge", "superseded", "not_started":
 			continue
 		case "":
 			// Pre-P8 schema 17. Require positive publication evidence, never just

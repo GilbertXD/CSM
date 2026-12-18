@@ -488,13 +488,17 @@ func TestTaskPlanRetryBudgets(t *testing.T) {
 	f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
 		switch n {
 		case 1:
-			return &executor.ExecutionError{Kind: executor.FailureEnvError, Retryable: true, Message: "transient"}
+			return &executor.ExecutionError{Kind: executor.FailureEnvError, Retryable: true, ReplaySafe: true, Message: "transient before worker launch"}
 		case 2:
-			return &executor.ExecutionError{Kind: executor.FailureProtocolError, Message: "bad output"}
+			return &executor.ExecutionError{Kind: executor.FailureProtocolError, ReplaySafe: true, Message: "rejected before worker launch"}
 		}
 		return writeModule(name, n, req)
 	}
 	v := f.start(10, "retry")
+	if len(v.Attempts) != 4 || !v.Attempts[0].ReplaySafe || !v.Attempts[1].ReplaySafe ||
+		v.Attempts[0].Disposition != "retry" || v.Attempts[1].Disposition != "retry" {
+		t.Fatal("lost pre-launch retry evidence", v.Attempts)
+	}
 	if len(f.probe.calls) != 4 || v.Used["api"].Protocol != 1 || v.Used["api"].Env != 1 || v.Used["api"].Verify != 0 {
 		t.Fatalf("attempts %d, used %v", len(f.probe.calls), v.Used)
 	}
@@ -821,7 +825,7 @@ func TestRoundRetryThenVerification(t *testing.T) {
 		if name == "server" {
 			n++
 			if n == 1 {
-				return &executor.ExecutionError{Kind: executor.FailureEnvError, Retryable: true, Message: "transient"}
+				return &executor.ExecutionError{Kind: executor.FailureEnvError, Retryable: true, ReplaySafe: true, Message: "transient before worker launch"}
 			}
 		}
 		if err := writeModule(name, i, req); err != nil {

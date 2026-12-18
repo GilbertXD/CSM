@@ -248,11 +248,14 @@ type ObservedExecution struct {
 }
 
 type ExecutionError struct {
-	Outcome   OutcomeStatus
-	Kind      FailureKind
-	Message   string
-	Cause     error
-	Retryable bool `json:"retryable,omitempty"`
+	// ReplaySafe is host evidence that the operation never started or had
+	// no external effects. Never populate it from a plugin or retry hint.
+	ReplaySafe bool `json:"-"`
+	Outcome    OutcomeStatus
+	Kind       FailureKind
+	Message    string
+	Cause      error
+	Retryable  bool `json:"retryable,omitempty"`
 }
 
 func (e *ExecutionError) Error() string {

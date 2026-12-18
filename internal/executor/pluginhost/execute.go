@@ -46,8 +46,10 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 	redactor := executor.NewRedactorForValues(sessionPaths)
 	hostObserved := true
+	launched := false
 	defer func() {
 		if failure, ok := err.(*executor.ExecutionError); ok {
+			failure.ReplaySafe = !launched
 			failure.Message = redactor.String(failure.Message)
 			result.Outcome, result.FailureKind, result.FailureMessage, result.Retryable =
 				failure.Outcome, failure.Kind, failure.Message, failure.Retryable
@@ -241,7 +243,9 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	var started time.Time
 	err = e.store.start(ctx, e.record, func(string) error {
 		started = time.Now()
-		return cmd.Start()
+		err := cmd.Start()
+		launched = err == nil
+		return err
 	})
 	lock.Close()
 	if err != nil {

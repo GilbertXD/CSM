@@ -349,3 +349,15 @@ A12 双版本对照从 git archive 77b1ea4 离线构建 P0，复制 Schema 12–
 原 Resolve 只看最后一个决定。现从本图仍待处理的请求找到对应的回滚 Attempt，全部事故决定完成后，只要还有这样的请求，返回指向该任务的 recovered 中断并等待显式 --resume-build。处置历史和保留引用不参与后续是否应停的判断。既有中断、运行锁、预算及现场校验仍然生效。
 
 TestP8MixedResolution 永久覆盖 Rollback 和 Accept、Continue 的两种顺序以及双 Rollback。逐项重提旧决定、两次查询和重复转暂停，在新进程中对当前中断授权，之后重提已消费的授权。授权前均为 2 次、2 条计费，0 次验证。授权后含 Accept 的两组均累计 3 次，原提交复用，其他三组累计 4 次。各组按对应次数设置硬上限，执行 3 个检查后待独立审批。与 TestP8Resolution、TestP8ParallelDecisions 一起执行 go test -race -count=1 通过，双 Accept 仍直接进入评审。
+
+### 外部操作与丢失回执
+
+第二个窗口发生在已调用 Execute 之后。运行层把缺失、解析失败等错误归入 protocol_error。调度器见 Git 干净就按协议额度重试。干净的文件树无法回答外部动作是否已生效。
+
+保留 ClassifyBuilderFault 对协议、传输、额度等类别的判定。运行层进入 Execute 前撤销默认重放许可。进入后仅接受宿主 Go 代码掌握的明确依据。内部 ExecutionError.ReplaySafe 不序列化到 CEPP。插件宿主从 cmd.Start 的实际返回值区分启动前后，插件回复和 Retryable 无权设置。内置 Fake 的 protocol_error 场景是限定为内置程序及标准参数的无外部操作对照。自定义 worker 不享受该判断。两个现有重试测试将模拟故障明确标在实际 worker 启动前，原有次数、轮次和额度断言保留，新增处置与重放依据断言。插件、SDK 及权限协议未变。
+
+对受管树仍需核对目录、Git 和剩余额度。发生过执行且缺少重放依据时保存原错误、已知用量以及 halt 处置，进入 uncertain_effects，禁止自动重试。迟到的失败回执也不能凭干净工作树直接丢弃。已确认的安全重试随 Attempt 持久化 replay_safe。旧版仍待执行的 retry 若缺少依据则转现场核对。已被后续尝试消费的重试和已发布历史不会重新打开。
+
+TestP8ExternalReceiptGap 的五项均先复现重复派发，再通过修复版。覆盖缺失输出、JSON 截断、结构不符、适配器报告可重试的协议或传输错误。独立效果计数、调用数、账本都保持 1，原用量 30，重试额度未扣，工作树干净，未伪造结果或交付。只在宿主显式 Continue 后才有新调用。TestP8ReplayEvidenceCrash 在已保存重试请求后结束子进程。模拟旧记录缺少依据时拒绝直接续跑，保留 1 条派发。有依据时允许恢复并受协议额度限制，累计 2 条。真实受控插件进程的启动前预算拒绝和启动后畸形回执组通过，独立进程计数确认被拒的插件没有启动。
+
+原始仓外 overlay 未修改，未把同名测试复制进仓。按交接命令重跑 TestReviewMixedResolution 和 TestReviewExternalReceiptGap，退出 0。四种有回滚的顺序均返回 recovered，双 Accept 返回 review_required，五组均各 2 次调用、2 条计费。缺失输出组退出 10，状态 interrupted，模拟效果、调用、计费均为 1。

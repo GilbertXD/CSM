@@ -606,13 +606,20 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	// are saved together. Any early return, including a Git failure, is
 	// non-replayable. A process death before the save leaves an open intent.
 	a.Finished, a.Disposition = time.Now().UTC(), "halt"
+	var fault *execruntime.Failure
+	if errors.As(buildErr, &fault) && fault.FailureDiagnostics() != nil {
+		if usage := fault.FailureDiagnostics().Usage; usage.Known || usage.Detail != nil {
+			a.Usage = &usage
+		}
+	}
 	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
 		return false, err
 	}
 	if node != nil && s.Nodes[t.ID] != node {
 		a.Error = "superseded"
-		if idx < 0 || before.VerifyUnchanged(ctx, tree.Spec, tree.Head) != nil || workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true) != nil {
-			r.Pause("uncertain_effects", t.ID, "superseded attempt may have changed the workspace", tree.Head)
+		confirmed := buildErr == nil && output.Observed != nil || fault != nil && fault.ReplaySafe()
+		if !confirmed || idx < 0 || before.VerifyUnchanged(ctx, tree.Spec, tree.Head) != nil || workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true) != nil {
+			r.Pause("uncertain_effects", t.ID, "superseded attempt has unconfirmed effects", tree.Head)
 		} else {
 			a.Disposition = "superseded"
 		}
@@ -628,7 +635,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 	}
 	if launchCtx.Err() != nil {
-		buildErr = launchCtx.Err()
+		buildErr, fault = launchCtx.Err(), nil
 	}
 	if buildErr != nil {
 		a.Error = execruntime.ErrorCode(buildErr, "execution_error")
@@ -640,23 +647,15 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error()}
 			return false, nil
 		}
-		var diag interface {
-			FailureDiagnostics() *workflow.FailureDiagnostics
-		}
-		if errors.As(buildErr, &diag) && diag.FailureDiagnostics() != nil {
-			if usage := diag.FailureDiagnostics().Usage; usage.Known || usage.Detail != nil {
-				a.Usage = &usage
-			}
-		}
 		if idx >= 0 {
 			if err = workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true); err != nil {
 				r.Pause("uncertain_effects", t.ID, "failed attempt changed workspace, inspect before proceeding", tree.Head)
 				return false, nil
 			}
 		}
-		var fault interface{ FaultCategory() workflow.FaultCategory }
-		if errors.As(buildErr, &fault) {
-			switch fault.FaultCategory() {
+		if fault != nil {
+			category := fault.FaultCategory()
+			switch category {
 			case workflow.FaultPausedLimit:
 				a.Disposition = "paused"
 				request.Retry = "Provider limit cleared by host. Check prior work before proceeding."
@@ -664,16 +663,25 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 				r.Pause("paused_limit", t.ID, "provider limit; resume when available", tree.Head)
 				s.Status = workflow.StatusPausedLimit
 				return false, r.Save()
-			case workflow.FaultEnvTransient:
+			case workflow.FaultEnvTransient, workflow.FaultProtocol:
+				if idx < 0 && category == workflow.FaultEnvTransient {
+					// Direct and scratch failures retain their failed Run and
+					// can be inspected with runs recover --to-pause.
+					return false, buildErr
+				}
+				if !fault.ReplaySafe() {
+					r.Pause("uncertain_effects", t.ID, "execution has no reliable result; check external effects before continuing", tree.Head)
+					return false, nil
+				}
 				if idx < 0 {
 					return false, buildErr
 				}
-				used.Env++
-			case workflow.FaultProtocol:
-				if idx < 0 {
-					return false, buildErr
+				a.ReplaySafe = true
+				if category == workflow.FaultProtocol {
+					used.Protocol++
+				} else {
+					used.Env++
 				}
-				used.Protocol++
 			default:
 				return false, buildErr
 			}

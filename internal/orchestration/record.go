@@ -35,6 +35,7 @@ type TaskAttempt struct {
 	Charge      string `json:"reservation_id,omitempty"`
 	Tree        string `json:"worktree_id,omitempty"`
 	Disposition string `json:"disposition,omitempty"`
+	ReplaySafe  bool   `json:"replay_safe,omitempty"`
 	Resolution  string `json:"resolution,omitempty"`
 
 	Blocked bool   `json:"not_dispatched,omitempty"`
