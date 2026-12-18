@@ -25,3 +25,9 @@ internal/cli/testdata/legacy 是脱敏离线查询夹具。12 和 13 用 Mock �
 以 docs/orchestration.md 双 Fake 示例实跑，评审退出 10。两次派发，api-tests、client-tests、integration-tests 顺序验证，Fake 无修改，HEAD 和产出均 05204f2，树 6a37eed。另用 planProbe 直接计数有写入的 Execute。TestTaskPlanParallelReviewRollback 并行峰值 2，评审只重做 api，累计 3，回滚后父提交为 base，client 不变，再查 api、integration、client，旧审批拒绝，批准不派发。候选对照 TestCandidateRetentionBaselineVsEnabled 为 5 / 4 次。
 
 独立复跑 TestTaskPlanLastSlot、TestTaskPlanVerifyRepairs、TestTaskPlanCrashBoundaries、TestTaskPlanParallelReviewRollback、TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock 全过。最后名额 1 次，验证修复动作 continue、continue、new，恢复前后均 2 次，未确认回执阻断。另有长矩阵在基线测试进程继续运行。
+
+## P1 · 单次执行
+
+internal/execruntime.Request 接收已绑定的 Executor、策略、资源、提示、会话、分配与回执回调。统一校验、预检、私有路径、意图、取消、故障分类、脱敏和计量。roleadapter 保留 Builder 语义与报告解码。准入和实例选择继续共用原有解析器，预算沿用已包装的 Executor / pluginhost。运行层不导入 CLI、Eino、角色适配器，也不接收 RunRequest。
+
+go test ./internal/roleadapter ./internal/dispatchbudget ./internal/permission、独立 SDK go test ./...、CLI -run 'Test(TaskPlanLastSlot|TaskPlanPreflight|TaskPermissionsAndContext|DispatchBudget|PlanSingleBuilderBaseline|T05AndT06)' 通过。TestRuntimeWithoutRole 核对无模板的受控调用、意图、回执与取消。保留原有会话、版本漂移和故障分类断言。

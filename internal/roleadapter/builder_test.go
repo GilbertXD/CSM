@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GilbertXD/CSM/internal/execruntime"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/executor/teststub"
@@ -40,7 +41,7 @@ func (s stubExecutor) Execute(ctx context.Context, req executor.ExecuteRequest) 
 func TestBuilderRejectsVersionFailureBeforePreflightAndAllocation(t *testing.T) {
 	for _, code := range []string{"executor_version_changed", "executor_version_incompatible", "executor_version_probe_failed"} {
 		t.Run(code, func(t *testing.T) {
-			rejection := &builderError{code: code, message: "fixture version failure"}
+			rejection := execruntime.Reject(code, "fixture version failure")
 			calls := 0
 			adapter := BuilderExecutorAdapter{
 				Executor: stubExecutor{
@@ -257,9 +258,9 @@ func TestBuilderOutputValidationLayers(t *testing.T) {
 				},
 			}
 			out, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
-			var failure *builderError
+			var failure *execruntime.Failure
 			if out != (workflow.BuilderOutput{}) || !errors.As(err, &failure) || failure.ErrorCode() != "protocol_error" ||
-				!strings.Contains(failure.Error(), tc.message) || failure.diagnostics.ExitCode != 0 {
+				!strings.Contains(failure.Error(), tc.message) || failure.FailureDiagnostics().ExitCode != 0 {
 				t.Fatalf("Build = %+v, %v, want a protocol error containing %q", out, err, tc.message)
 			}
 		})
@@ -299,10 +300,10 @@ func TestBuilderStructuredFailureReports(t *testing.T) {
 			}
 			out, err := adapter.Build(t.Context(), workflow.BuilderInput{ExecutionMode: workflow.ExecutionModeBuild})
 			want := "Builder reported " + status + ": Problem: [REDACTED]"
-			var failure *builderError
+			var failure *execruntime.Failure
 			if out != (workflow.BuilderOutput{}) || !errors.As(err, &failure) || failure.ErrorCode() != "execution_error" ||
 				failure.Error() != want || failure.FaultCategory() != workflow.FaultNonRetryable ||
-				failure.diagnostics == nil || failure.diagnostics.ExitCode != 0 || !usageCalled {
+				failure.FailureDiagnostics() == nil || failure.FailureDiagnostics().ExitCode != 0 || !usageCalled {
 				t.Fatalf("Build = %+v, %v, want zero output and non-retryable execution error %q with diagnostics", out, err, want)
 			}
 			report, err := decodeBuilderReport(&output, true, executor.NewRedactor(adapter.Policy.Env))
@@ -639,9 +640,9 @@ func TestBuilderRetryClassificationAndNewSession(t *testing.T) {
 				ExecutionMode: workflow.ExecutionModeVerifyRework, ForceNewSession: true, RetryHint: "Follow the required result format.",
 				Session: workflow.SessionRef{Executor: "stub", SessionID: "old-session", RecoveryKey: "old-turn"},
 			})
-			var failure *builderError
+			var failure *execruntime.Failure
 			if !errors.As(err, &failure) || failure.FaultCategory() != tc.category ||
-				failure.diagnostics == nil || failure.diagnostics.Retryable != (tc.category == workflow.FaultEnvTransient) {
+				failure.FailureDiagnostics() == nil || failure.FailureDiagnostics().Retryable != (tc.category == workflow.FaultEnvTransient) {
 				t.Fatalf("Builder classification = %+v, %v", failure, err)
 			}
 		})
@@ -693,5 +694,29 @@ func TestBuilderExcludesSessionFilesFromExportedArtifacts(t *testing.T) {
 				t.Fatalf("private session artifact leaked into diagnostics: %s, %v", evidence, err)
 			}
 		})
+	}
+}
+
+func TestRuntimeWithoutRole(t *testing.T) {
+	work, _, alloc := newAdapterStore(t)
+	calls := 0
+	step := execruntime.Request{Workspace: work, AllocateStep: alloc, Mode: workflow.ExecutionModeBuild, Prompt: "read", Executor: stubExecutor{execute: func(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+		calls++
+		if req.Prompt != "read" || len(req.OutputSchema) > 0 || req.Session.Action != "new" {
+			t.Fatal("unexpected role or session")
+		}
+		if _, err := os.Stat(filepath.Join(req.Dirs.StepArtifactDir, "intent.json")); err != nil {
+			t.Fatal(err)
+		}
+		return executor.ExecuteResult{OK: true, Outcome: executor.OutcomeCompleted, FailureKind: executor.FailureNone, Output: &executor.AgentOutput{Text: "done"}}, nil
+	}}}
+	receipt, err := step.Execute(t.Context())
+	if err != nil || receipt.Output.Text != "done" || receipt.Observed == nil {
+		t.Fatalf("%+v %v", receipt, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err = step.Execute(ctx); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("%d %v", calls, err)
 	}
 }
