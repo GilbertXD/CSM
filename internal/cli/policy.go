@@ -10,13 +10,6 @@ import (
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
-type preferenceWarning struct {
-	Field     string `json:"field"`
-	Source    string `json:"source"`
-	Requested string `json:"requested"`
-	Reason    string `json:"reason"`
-}
-
 // A binding covers the prepared configuration and credential selector, never
 // the override being evaluated. Only explicit inspection can refresh it.
 func (r *resolution) match(ctx context.Context, reg registry.Registration, pinned registry.RunConfig) error {

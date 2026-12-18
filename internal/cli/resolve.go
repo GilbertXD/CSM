@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"github.com/GilbertXD/CSM/internal/orchestration"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
@@ -13,24 +14,11 @@ import (
 )
 
 // Keep launch state (including credential references) out of public explanations.
-type policyField struct {
-	Value  string `json:"value"`
-	Source string `json:"source"`
-}
 type resolution struct {
-	Permissions   *permission.Snapshot `json:"effective_permissions,omitempty"`
-	instanceName  string
-	identity      *registry.CLIVersionReport
-	PolicyStatus  string              `json:"policy_status,omitempty"`
-	PolicyDigest  string              `json:"policy_digest,omitempty"`
-	Warnings      []preferenceWarning `json:"warnings,omitempty"`
-	executor      string
-	WorkspaceMode workflow.WorkspaceMode `json:"workspace_mode,omitempty"`
-	Deferred      []string               `json:"deferred_checks,omitempty"`
-	Blocker       *problem               `json:"blocker,omitempty"`
-	Effective     map[string]policyField `json:"effective,omitempty"`
-	Policy        instance.Policy        `json:"policy"`
-	Unchecked     []string               `json:"unchecked"`
+	orchestration.Resolution
+	instanceName string
+	identity     *registry.CLIVersionReport
+	executor     string
 }
 
 func (r *resolution) merge(reg registry.Registration, cfg runtimeConfig, base instance.Policy, flags *flag.FlagSet, prefix string) error {

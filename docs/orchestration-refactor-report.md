@@ -45,3 +45,9 @@ P0 第四组 Executor 全包、Permission、Instance、Resources 和 DispatchBud
 Plan 3 无角色节点用隔离目录，明确 direct 限单任务，Builder 用 Worktree。--executor 简写与 --plan 同编译器。Eino v0.9.23 源码 compose/graph.go、graph_compile_options.go、runnable.go、branch.go、checkpoint.go 核对过 AllPredecessor 的 eager DAG、回调注入、条件边和检查点。实际使用 AddLambdaNode / AddEdge / Compile、多个终点、带版本和提交的边值、WithCallbacks。阻断信号沿静态边传播，避免 Branch 跳过必要前驱。重新遍历共享同一份 CSM 记录，未另存不能证明 Git / 进程副作用的 Eino Checkpoint。
 
 TestOrdinaryShorthandAndGraph、TestOrdinaryParallelAndFanIn、TestPlainInvalidGraph、TestCancelOneAttempt 通过。预演 0，简写及显式图各 1，两终点 2，汇总 3。cancel 用图、节点及全局 Attempt 绑定，CLI 发请求，运行者收进程并保存回执。实测独立结果保留，后继未启动，锁验证 Fake 孙进程已回收。TaskPlanLastSlot、PlanReadyHandoff、PlanRepairDoesNotDrainIndependentBranch、TaskPlanVerifyRepairs 和 TaskPlanParallelReviewRollback 通过。
+
+## P4 · 工程图
+
+internal/orchestration.Run 持有调度、发布、验证、复验、评审、回滚、交付和恢复，CLI 提供绑定后的执行适配器及续接审计检查。Attempt 保存 round、round_reason、retry_reason。仅实际返工递增轮次，失败验证报告、裁决、成功结果留版本，纯重用不计派发。Join 和差异重放增加在途意图。沿用检查 DAG 与可信命令证据。
+
+TestRoundRetryThenVerification 直接观察 api 3 次、两轮 [1,1,2]、两个发布，client 1 次。TaskPlanParallelReviewRollback、TaskPlanVerifyRepairs、TaskPlanRetryBudgets、PlanRepairDoesNotDrainIndependentBranch 和 CandidateRetentionBaselineVsEnabled 通过。迁移后的完整工程矩阵另行记录。

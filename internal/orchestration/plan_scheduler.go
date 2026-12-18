@@ -1,4 +1,4 @@
-package cli
+package orchestration
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
 
@@ -16,7 +15,7 @@ import (
 // writes. Builders release it during execution. Verification holds it because
 // its integrity snapshot covers all refs of the shared repository.
 type planScheduler struct {
-	*planRun
+	*Run
 	ctx        context.Context
 	changed    *sync.Cond
 	graphs     sync.WaitGroup
@@ -26,21 +25,21 @@ type planScheduler struct {
 	failure    error
 }
 
-func (r *planRun) advance(ctx context.Context) error {
-	q := &planScheduler{planRun: r, ctx: ctx, changed: sync.NewCond(&r.mu), active: map[string]bool{}, counts: map[string]int{}}
-	s := &r.state
+func (r *Run) Advance(ctx context.Context) error {
+	q := &planScheduler{Run: r, ctx: ctx, changed: sync.NewCond(&r.mu), active: map[string]bool{}, counts: map[string]int{}}
+	s := &r.Record
 	if len(s.Nodes) > 0 {
 		s.Schedule = append(s.Schedule, s.Nodes)
 	}
-	s.Nodes = map[string]*taskStatus{}
+	s.Nodes = map[string]*TaskStatus{}
 	for _, t := range s.Plan.Tasks {
-		s.Nodes[t.ID] = &taskStatus{State: "waiting"}
+		s.Nodes[t.ID] = &TaskStatus{State: "waiting"}
 	}
 	q.refresh()
 	// Wake waiters even when the graph is canceled between callbacks.
 	stop := context.AfterFunc(ctx, func() { r.mu.Lock(); q.changed.Broadcast(); r.mu.Unlock() })
 	defer stop()
-	if err := r.save(); err != nil {
+	if err := r.Save(); err != nil {
 		return err
 	}
 	q.startGraph()
@@ -66,13 +65,13 @@ func (q *planScheduler) startGraph() {
 	q.generation++
 	generation := q.generation
 	q.graphs.Go(func() {
-		err := orchestration.RunTaskGraph(q.ctx, q.state.Plan, q.graph, func(ctx context.Context, id string, in orchestration.Inputs) orchestration.Publication {
+		err := RunTaskGraph(q.ctx, q.Record.Plan, q.DAG, func(ctx context.Context, id string, in Inputs) Publication {
 			return q.run(ctx, id, generation, in)
 		}, func(id string) {
 			q.mu.Lock()
 			defer q.mu.Unlock()
 			if generation == q.generation {
-				q.state.Nodes[id].Observed = true
+				q.Record.Nodes[id].Observed = true
 			}
 		})
 		if err != nil {
@@ -85,36 +84,36 @@ func (q *planScheduler) startGraph() {
 }
 
 func (q *planScheduler) invalidate(verifier string) {
-	s := &q.state
-	prior := map[string]*taskStatus{}
+	s := &q.Record
+	prior := map[string]*TaskStatus{}
 	for target, request := range s.Pending {
-		if request.Mode != workflow.ExecutionModeVerifyRework || !q.graph.Ancestors[verifier][target] {
+		if request.Mode != workflow.ExecutionModeVerifyRework || !q.DAG.Ancestors[verifier][target] {
 			continue
 		}
 		for id, n := range s.Nodes {
-			if prior[id] != nil || (id != target && !q.graph.Ancestors[id][target]) {
+			if prior[id] != nil || (id != target && !q.DAG.Ancestors[id][target]) {
 				continue
 			}
 			if id != target && s.Results[id].PendingRevalidation {
-				q.revokePendingRetention(id, "upstream_verify_failed")
+				q.RevokePendingRetention(id, "upstream_verify_failed")
 				delete(s.Results, id)
 			}
 			prior[id] = n
-			s.Nodes[id] = &taskStatus{State: "waiting"}
+			s.Nodes[id] = &TaskStatus{State: "waiting"}
 		}
 	}
 	s.Schedule = append(s.Schedule, prior)
 }
 
 func (q *planScheduler) stopped() bool {
-	return q.failure != nil || q.ctx.Err() != nil || q.state.Status != workflow.StatusRunning
+	return q.failure != nil || q.ctx.Err() != nil || q.Record.Status != workflow.StatusRunning
 }
 
 // Reserve available slots in declaration order. A saturated executor never
 // consumes a global slot. Publish wait reasons even before Eino delivers the
 // last completion signal.
 func (q *planScheduler) refresh() {
-	s := &q.state
+	s := &q.Record
 	free, reserved := s.Plan.MaxParallel-len(q.active), maps.Clone(q.counts)
 	for _, t := range s.Plan.Tasks {
 		n := s.Nodes[t.ID]
@@ -154,15 +153,15 @@ func (q *planScheduler) refresh() {
 	}
 }
 
-func (q *planScheduler) run(ctx context.Context, id string, generation int, in orchestration.Inputs) (pub orchestration.Publication) {
+func (q *planScheduler) run(ctx context.Context, id string, generation int, in Inputs) (pub Publication) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	s := &q.state
+	s := &q.Record
 	n := s.Nodes[id]
 	defer func() {
 		if generation == q.generation && s.Nodes[id] == n {
 			res := s.Results[id]
-			pub = orchestration.Publication{Version: res.Version, Commit: res.Commit, State: n.State}
+			pub = Publication{Version: res.Version, Commit: res.Commit, State: n.State}
 		}
 	}()
 	for dep, edge := range in {
@@ -182,7 +181,7 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int, in o
 		}
 		q.changed.Wait()
 	}
-	task := q.graph.Tasks[id]
+	task := q.DAG.Tasks[id]
 	name := s.Bindings[id].Executor
 	q.active[id] = true
 	q.counts[name]++
@@ -198,7 +197,7 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int, in o
 			}
 		}
 	}
-	err := q.save()
+	err := q.Save()
 	var retry bool
 	for err == nil {
 		retry, err = q.visit(ctx, task, n, generation)
@@ -236,7 +235,7 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int, in o
 		n.State = "completed"
 	}
 	q.refresh()
-	if err := q.save(); err != nil {
+	if err := q.Save(); err != nil {
 		q.failure = errors.Join(q.failure, err)
 	}
 	q.changed.Broadcast()

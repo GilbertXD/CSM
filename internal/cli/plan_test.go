@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/GilbertXD/CSM/internal/orchestration"
 	"os"
 	"path/filepath"
 	"slices"
@@ -495,7 +496,7 @@ func TestTaskPlanRetryBudgets(t *testing.T) {
 }
 
 func TestTaskPlanThreeModulePriority(t *testing.T) {
-	r := planRun{graph: &workflow.TaskGraph{
+	r := orchestration.Run{DAG: &workflow.TaskGraph{
 		CheckOrder: []string{"core", "billing", "api"},
 		Checks: map[string]workflow.PlanCheck{
 			"core":    {ID: "core", Paths: []string{"core/"}},
@@ -503,8 +504,8 @@ func TestTaskPlanThreeModulePriority(t *testing.T) {
 			"billing": {ID: "billing", Paths: []string{"billing/"}},
 		},
 	}}
-	r.state.Plan.Verification.GlobalPaths = []string{"go.mod"}
-	task := workflow.PlanTask{Checks: r.graph.CheckOrder}
+	r.Record.Plan.Verification.GlobalPaths = []string{"go.mod"}
+	task := workflow.PlanTask{Checks: r.DAG.CheckOrder}
 	prior := map[string]checkRecord{"core": {Passed: new(true)}, "billing": {Passed: new(true)}, "api": {Passed: new(false)}}
 	for _, tc := range []struct {
 		path string
@@ -513,7 +514,7 @@ func TestTaskPlanThreeModulePriority(t *testing.T) {
 		{"api/code.go", []string{"api"}}, {"core/code.go", []string{"core", "api"}},
 		{"go.mod", task.Checks}, {"unknown.go", task.Checks},
 	} {
-		reasons := r.priority(task, prior, []string{tc.path}, "")
+		reasons := r.Priority(task, prior, []string{tc.path}, "")
 		if len(reasons) != len(tc.want) {
 			t.Fatalf("%s: %v", tc.path, reasons)
 		}
@@ -803,4 +804,38 @@ func TestPlanRepairDoesNotDrainIndependentBranch(t *testing.T) {
 	if v.ReworkCount != 1 || len(v.Attempts) != 3 || v.Interrupt.Kind != "review_required" || len(v.Checks) != 5 {
 		t.Fatal("incorrect scoped revalidation")
 	}
+}
+
+func TestRoundRetryThenVerification(t *testing.T) {
+	f := newPlanFixture(t)
+	f.p.MaxParallel = 1
+	f.p.Budgets.PerTask.Env = 1
+	f.p.Verification.Checks[2].Targets = []string{"api"}
+	n := 0
+	f.probe.write = func(name string, i int, req executor.ExecuteRequest) error {
+		if name == "server" {
+			n++
+			if n == 1 {
+				return &executor.ExecutionError{Kind: executor.FailureEnvError, Retryable: true, Message: "transient"}
+			}
+		}
+		if err := writeModule(name, i, req); err != nil {
+			return err
+		}
+		if name == "server" && n == 2 {
+			return os.WriteFile(filepath.Join(req.Workspace, name, "value.txt"), []byte("bad"), 0600)
+		}
+		return nil
+	}
+	v := f.start(10, "rounds")
+	var rounds []int
+	for _, a := range v.Attempts {
+		if a.Task == "api" {
+			rounds = append(rounds, a.Round)
+		}
+	}
+	if !slices.Equal(rounds, []int{1, 1, 2}) || len(v.Versions["api"]) != 2 || v.Versions["verify"][0].Verdict != "failed" || v.ReworkCount != 1 || n != 3 || len(f.probe.calls) != 4 {
+		t.Fatal(rounds, n, v.Versions)
+	}
+	f.call(0, "status", "--run-id", v.ID, "--result", "api", "--result-version", "1")
 }

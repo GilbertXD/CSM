@@ -2,7 +2,8 @@ package cli
 
 import (
 	"context"
-	"crypto/sha256"
+	"github.com/GilbertXD/CSM/internal/orchestration"
+
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -13,13 +14,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
-	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/instance"
-	"github.com/GilbertXD/CSM/internal/permission"
+
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/usage"
@@ -29,224 +29,31 @@ import (
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
-type planPause struct {
-	ID     string `json:"interrupt_id"`
-	Kind   string `json:"kind"`
-	Task   string `json:"task_id"`
-	Reason string `json:"reason"`
-	Commit string `json:"commit,omitempty"`
-}
-type taskAttempt struct {
-	Model           string                           `json:"model,omitempty"`
-	Effort          string                           `json:"effort,omitempty"`
-	Instance        string                           `json:"instance,omitempty"`
-	Boundary        workflow.SecurityBoundary        `json:"boundary,omitzero"`
-	ID              int                              `json:"attempt_id"`
-	Task            string                           `json:"task_id"`
-	Revision        int                              `json:"plan_revision"`
-	Mode            string                           `json:"mode"`
-	Session         workflow.SessionAction           `json:"session_action"`
-	Base            string                           `json:"base"`
-	Binding         string                           `json:"binding_sha256"`
-	Feedback        string                           `json:"feedback,omitempty"`
-	Started         time.Time                        `json:"started_at"`
-	Finished        time.Time                        `json:"finished_at,omitzero"`
-	Commit          string                           `json:"commit,omitempty"`
-	Error           string                           `json:"error,omitempty"`
-	Usage           *workflow.TokenUsage             `json:"usage"`
-	Inputs          map[string]string                `json:"inputs,omitempty"`
-	UpstreamReports []workflow.VerificationReportRef `json:"upstream_reports,omitempty"`
-	Outputs         map[string]string                `json:"outputs,omitempty"`
-	Executor        string                           `json:"executor"`
-}
-type taskTree struct {
-	Task    string                    `json:"task_id"`
-	Spec    workspace.WorktreeSpec    `json:"spec"`
-	Base    string                    `json:"base"`
-	Head    string                    `json:"head"`
-	Refs    []workspace.CheckpointRef `json:"refs"`
-	Active  []string                  `json:"active_chain"`
-	Cleaned bool                      `json:"cleaned,omitempty"`
-}
-type taskResult struct {
-	Version int                `json:"version,omitempty"`
-	Body    *storage.ResultRef `json:"body,omitempty"`
-
-	Source              int                              `json:"source"`
-	Commit              string                           `json:"commit"`
-	Key                 string                           `json:"input_sha256"`
-	Artifacts           map[string]string                `json:"artifacts,omitempty"`
-	Reports             []workflow.VerificationReportRef `json:"reports,omitempty"`
-	Approval            string                           `json:"approval,omitempty"`
-	PendingRevalidation bool                             `json:"pending_revalidation,omitempty"`
-	RetentionID         int                              `json:"retention_id,omitempty"`
-	Candidates          []string                         `json:"candidates,omitempty"`
-}
-type taskRequest struct {
-	Mode     workflow.ExecutionMode `json:"mode"`
-	Feedback string                 `json:"feedback"`
-	Retry    string                 `json:"retry,omitempty"`
-}
-type checkRecord struct {
-	Scope  string                          `json:"scope_sha256,omitempty"`
-	Task   string                          `json:"task_id"`
-	ID     string                          `json:"id"`
-	Commit string                          `json:"commit"`
-	Reason string                          `json:"reason"`
-	Passed *bool                           `json:"passed"`
-	Report *workflow.VerificationReportRef `json:"report,omitempty"`
-}
-type taskStatus struct {
-	Observed    bool      `json:"observed,omitempty"`
-	State       string    `json:"state"`
-	Wait        string    `json:"wait_reason,omitempty"`
-	BlockedBy   []string  `json:"blocked_by,omitempty"`
-	Ready       time.Time `json:"ready_at,omitzero"`
-	Started     time.Time `json:"started_at,omitzero"`
-	Finished    time.Time `json:"finished_at,omitzero"`
-	Reused      bool      `json:"reused,omitempty"`
-	Disposition string    `json:"disposition,omitempty"`
-	RetentionID int       `json:"retention_id,omitempty"`
-}
-type planView struct {
-	Versions     map[string][]taskResult `json:"versions,omitempty"`
-	DeliveryMode string                  `json:"delivery_mode,omitempty"`
-
-	RoleVersion   int                         `json:"role_version,omitempty"`
-	Contracts     map[string]string           `json:"role_contracts,omitempty"`
-	WeakExecutor  string                      `json:"allow_weak_isolation,omitempty"`
-	NodeCount     int                         `json:"node_count"`
-	ReworkCount   int                         `json:"rework_count"`
-	Schedule      []map[string]*taskStatus    `json:"schedule_history,omitempty"`
-	Nodes         map[string]*taskStatus      `json:"nodes,omitempty"`
-	ResumeCount   int                         `json:"resume_count,omitempty"`
-	Challenges    []roleadapter.PlanChallenge `json:"challenges,omitempty"`
-	RequireLive   bool                        `json:"require_live_verified"`
-	Invalidated   []string                    `json:"invalidated,omitempty"`
-	ActiveLock    bool                        `json:"active_lock"`
-	Usage         workflow.ExecutorTokenTotal `json:"executor_usage"`
-	CheckCoverage map[string]coverage         `json:"coverage,omitempty"`
-	Requirement   string                      `json:"requirement,omitempty"`
-	DirtyCount    int                         `json:"main_repo_dirty_count"`
-
-	ID         string                         `json:"run_id"`
-	Graph      string                         `json:"graph_version"`
-	Schema     int                            `json:"storage_schema_version"`
-	Status     workflow.Status                `json:"status"`
-	Base       string                         `json:"base_commit"`
-	Dirty      bool                           `json:"main_repo_dirty_at_start"`
-	Revision   int                            `json:"revision"`
-	Groups     [][]string                     `json:"groups"`
-	Bindings   map[string]taskBinding         `json:"bindings"`
-	Attempts   []taskAttempt                  `json:"attempts"`
-	Used       map[string]workflow.TaskBudget `json:"used"`
-	Results    map[string]taskResult          `json:"results"`
-	Trees      []taskTree                     `json:"worktrees"`
-	Checks     []checkRecord                  `json:"checks"`
-	Retentions []retentionRecord              `json:"retentions,omitempty"`
-	Events     []string                       `json:"events"`
-	Interrupt  *planPause                     `json:"interrupt"`
-	Delivery   *workflow.DeliverySummary      `json:"delivery,omitempty"`
-	Limits     []string                       `json:"limitations"`
-}
-type taskBinding struct {
-	Plugin          string                 `json:"plugin_version,omitempty"`
-	Digest          string                 `json:"config_sha256"`
-	Preset          string                 `json:"preset_sha256"`
-	Executor        string                 `json:"executor"`
-	Instance        string                 `json:"instance,omitempty"`
-	Simulated       bool                   `json:"simulated"`
-	Resolution      *resolution            `json:"resolution"`
-	Resources       string                 `json:"assembly_digest,omitempty"`
-	Skills          []string               `json:"temporary_skills,omitempty"`
-	PinnedResources []workflow.ResourceRef `json:"pinned_resources,omitempty"`
-	Resume          bool                   `json:"session_resume"`
-	CLI             string                 `json:"cli_version"`
-}
-type planState struct {
-	GlobalPermissions permission.Profile `json:"global_permissions,omitempty"`
-	planView
-	Repo             string
-	Plan             workflow.TaskPlan
-	ConfigHistory    []workflow.VerifierConfig `json:"verification_history,omitempty"`
-	History          []workflow.TaskPlan
-	Config           workflow.VerifierConfig
-	Proxy            *executor.ProxyConfig
-	Requests         map[string]workflow.RunRequest
-	Retired          []workflow.RunRequest
-	Sessions         map[string]workflow.SessionRef
-	Pending          map[string]taskRequest
-	Consecutive      map[string]int
-	Origins          map[string]builderOrigin `json:"origins,omitempty"`
-	FailedRetentions map[string]bool          `json:"failed_retentions,omitempty"`
-	Started          time.Time
-	Deadline         time.Time
-	InFlight         string
-}
 type planRun struct {
 	application
-	store, tasks *storage.Store
-	dir          string
-	graph        *workflow.TaskGraph
-	state        planState
-	mu           sync.Mutex
+	*orchestration.Run
 }
 
-func fingerprint(value any) string {
-	data, err := json.Marshal(value)
-	if err != nil {
-		panic(err)
-	}
-	return fmt.Sprintf("%x", sha256.Sum256(data))
-}
+func fingerprint(v any) string { return orchestration.Fingerprint(v) }
 
-func (s *planState) updateCounters() {
-	s.NodeCount = len(s.Plan.Tasks)
-	s.ReworkCount = 0
-	for _, a := range s.Attempts {
-		if a.Mode == "verify_repair" || a.Mode == "review_repair" {
-			s.ReworkCount++
-		}
-	}
-}
-
-func (r *planRun) save() error {
-	r.state.updateCounters()
-	s := &r.state
-	s.Invalidated = nil
-	for _, task := range s.Plan.Tasks {
-		for target := range s.Pending {
-			if task.ID == target || r.graph.Ancestors[task.ID][target] {
-				s.Invalidated = append(s.Invalidated, task.ID)
-				break
-			}
-		}
-	}
-	s.Schema = storage.StaticSchema
-	if s.Versions == nil {
-		s.Versions = map[string][]taskResult{}
-	}
-	for id, res := range s.Results {
-		if res.Version != 0 || res.Key == "" || res.PendingRevalidation {
-			continue
-		}
-		res.Version = len(s.Versions[id]) + 1
-		s.Versions[id] = append(s.Versions[id], res)
-		s.Results[id] = res
-	}
-	h := storage.PlanHeader{RunID: s.ID, Schema: s.Schema, StartedAt: s.Started, Status: s.Status}
-	for _, t := range s.Plan.Tasks {
-		if req, ok := s.Requests[t.ID]; ok {
-			h.Selections = append(h.Selections, req.ExecutorSelection)
-		}
-	}
-	return r.store.SavePlan(h, s)
-}
-
-func (r *planRun) pause(kind, task, reason, commit string) {
-	r.state.Status = workflow.StatusInterrupted
-	r.state.Interrupt = &planPause{newID(), kind, task, reason, commit}
-}
+type planPause = orchestration.PlanPause
+type taskAttempt = orchestration.TaskAttempt
+type taskTree = orchestration.TaskTree
+type taskResult = orchestration.TaskResult
+type taskRequest = orchestration.TaskRequest
+type checkRecord = orchestration.CheckRecord
+type taskStatus = orchestration.TaskStatus
+type planView = orchestration.PlanView
+type taskBinding = orchestration.TaskBinding
+type planState = orchestration.PlanState
+type builderOrigin = orchestration.BuilderOrigin
+type retentionRecord = orchestration.RetentionRecord
+type verifiedProvenance = orchestration.VerifiedProvenance
+type coverage = orchestration.Coverage
+type taskResources = orchestration.TaskResources
+type preferenceWarning = orchestration.PreferenceWarning
+type problem = orchestration.Problem
+type policyField = orchestration.PolicyField
 
 func readTaskPlan(name string) (workflow.TaskPlan, error) {
 	p := workflow.DefaultTaskPlan()
@@ -289,8 +96,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	if err != nil {
 		return fail(err)
 	}
-	r := &planRun{application: app, store: store, tasks: tasks, dir: dir}
-	s := &r.state
+	r := &planRun{application: app, Run: &orchestration.Run{Store: store, Tasks: tasks, Dir: dir}}
+	r.Prepare = r.prepareStep
+	r.CanContinue = r.canContinue
+	s := &r.Record
 	dry := flagValue[bool](f, "dry-run")
 	timeout := flagValue[time.Duration](f, "timeout")
 	if timeout < 0 {
@@ -312,7 +121,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 			if s.Revision == 0 {
-				if err = r.save(); err != nil {
+				if err = r.Save(); err != nil {
 					return fail(err)
 				}
 			} else if err = r.pin(ctx, f); err != nil {
@@ -346,7 +155,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			return fail(errors.New("inconsistent task run header"))
 		}
 		if cmd == "cancel" {
-			if err = r.cancel(flagValue[int](f, "graph"), flagValue[string](f, "target"), flagValue[int](f, "attempt")); err != nil {
+			if err = r.Cancel(flagValue[int](f, "graph"), flagValue[string](f, "target"), flagValue[int](f, "attempt")); err != nil {
 				return fail(err)
 			}
 			return reportJSON(out, stderr, map[string]any{"requested": true})
@@ -355,15 +164,15 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			return fail(errors.New("role contract version mismatch"))
 		}
 		if s.Revision > 0 {
-			r.graph, err = s.Plan.Compile(s.Config.Commands)
+			r.DAG, err = s.Plan.Compile(s.Config.Commands)
 			if err != nil {
 				return fail(err)
 			}
-			if len(s.Config.Commands) > 0 && s.Config.Validate(workflow.RoleModeCommand) != nil || fingerprint(s.Groups) != fingerprint(r.waves()) {
+			if len(s.Config.Commands) > 0 && s.Config.Validate(workflow.RoleModeCommand) != nil || fingerprint(s.Groups) != fingerprint(r.Waves()) {
 				return fail(errors.New("inconsistent plan bindings"))
 			}
 		} else {
-			r.graph = &workflow.TaskGraph{}
+			r.DAG = &workflow.TaskGraph{}
 		}
 		if cmd == "status" && flagWasSet(f, "result") {
 			return r.readResult(f, out, stderr)
@@ -402,10 +211,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			defer stop()
 		}
 		s.Status = workflow.StatusRunning
-		if err = r.save(); err != nil {
+		if err = r.Save(); err != nil {
 			return fail(err)
 		}
-		if err = r.advance(ctx); err != nil {
+		if err = r.Advance(ctx); err != nil {
 			s.Status = workflow.StatusFailed
 			s.Interrupt = nil
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -416,15 +225,15 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 			s.Events = append(s.Events, err.Error())
 		}
-		if saveErr := r.save(); saveErr != nil {
+		if saveErr := r.Save(); saveErr != nil {
 			return fail(saveErr)
 		}
 	}
 	if cmd == "runs verification" || cmd == "runs diff" {
 		return r.evidence(ctx, cmd, f, out, stderr)
 	}
-	s.updateCounters()
-	s.Usage = storage.PlanUsage(s.usageRecords())
+	s.UpdateCounters()
+	s.Usage = storage.PlanUsage(s.UsageRecords())
 	unifiedUsage := buildTaskPlanUsageSummary(s.ID, s.Attempts, s.Bindings)
 	costReport, costErr := loadAndEstimateCost(flagValue[string](f, "rates"), unifiedUsage)
 	if costErr != nil {
@@ -450,8 +259,8 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		UsageByExecutor map[string]workflow.ExecutorTokenTotal `json:"usage_by_executor,omitempty"`
 		UsageSummary    *usage.Summary                         `json:"usage_summary,omitempty"`
 		CostReport      *usage.CostReport                      `json:"cost_report,omitempty"`
-	}{planView: s.planView, Mode: mode, OK: dry || s.Status == workflow.StatusCompleted, Plan: s.Plan,
-		Resources: s.resourceSummary(), UsageByTask: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Task }),
+	}{planView: s.PlanView, Mode: mode, OK: dry || s.Status == workflow.StatusCompleted, Plan: s.Plan,
+		Resources: s.ResourceSummary(), UsageByTask: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Task }),
 		UsageByExecutor: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor }),
 		UsageSummary:    &unifiedUsage, CostReport: costReport}
 	// System instructions are private launch data, not review context.
@@ -508,15 +317,15 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	if external && len(cfg.Commands) == 0 {
 		return errors.New("a trusted --verify-spec is required")
 	}
-	if _, err = os.Lstat(r.dir); !os.IsNotExist(err) {
-		return fmt.Errorf("run directory already exists or inaccessible: %s", r.dir)
+	if _, err = os.Lstat(r.Dir); !os.IsNotExist(err) {
+		return fmt.Errorf("run directory already exists or inaccessible: %s", r.Dir)
 	}
 	var repo workspace.RepoInfo
 	if path := flagValue[string](f, "workspace"); path != "" {
 		if path, err = filepath.Abs(path); err != nil {
 			return err
 		}
-		if err = isolation.ValidateNonOverlappingDirs(path, r.dir); err != nil {
+		if err = isolation.ValidateNonOverlappingDirs(path, r.Dir); err != nil {
 			return err
 		}
 		repo, err = workspace.InspectRepo(ctx, path)
@@ -524,7 +333,7 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 			return err
 		}
 		if repo.IsGitRepo {
-			if err = isolation.ValidateNonOverlappingDirs(repo.RepoRoot, r.dir); err != nil {
+			if err = isolation.ValidateNonOverlappingDirs(repo.RepoRoot, r.Dir); err != nil {
 				return err
 			}
 		}
@@ -535,8 +344,8 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	if external && !repo.IsGitRepo {
 		return errors.New("engineering delivery needs a Git workspace")
 	}
-	s := &r.state
-	s.planView = planView{
+	s := &r.Record
+	s.PlanView = planView{
 		RoleVersion: workflow.RoleVersion, Contracts: workflow.RoleContracts(workflow.RoleVersion),
 		WeakExecutor: flagValue[string](f, "allow-weak-isolation"),
 		ID:           id, Graph: storage.StaticGraph, Schema: storage.StaticSchema, DeliveryMode: "engineering", Status: "ready",
@@ -564,14 +373,14 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 		if strings.TrimSpace(s.Requirement) == "" {
 			return errors.New("--plan external requires --task")
 		}
-		r.pause("plan_required", "", s.Requirement, s.Base)
+		r.Pause("plan_required", "", s.Requirement, s.Base)
 		return nil
 	}
 	return r.selectTasks(ctx, flagValue[string](f, "plan"), f)
 }
 
 func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet) error {
-	s := &r.state
+	s := &r.Record
 	p, err := readTaskPlan(name)
 	if name == "" && !flagWasSet(f, "plan") {
 		p, err = r.shorthand(f)
@@ -579,12 +388,12 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 	if err != nil {
 		return err
 	}
-	r.graph, err = p.Compile(s.Config.Commands)
+	r.DAG, err = p.Compile(s.Config.Commands)
 	if err != nil {
 		return err
 	}
 	s.Plan, s.Revision = p, 1
-	if r.graph.Final == "" {
+	if r.DAG.Final == "" {
 		s.DeliveryMode = "ordinary"
 	}
 	if err = r.validateWorkspaces(); err != nil {
@@ -610,12 +419,12 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 			return fmt.Errorf("unknown executor limit %q", name)
 		}
 	}
-	s.Groups = r.waves()
+	s.Groups = r.Waves()
 	return nil
 }
 
 func (r *planRun) pin(ctx context.Context, f *flag.FlagSet) error {
-	for _, t := range r.state.Plan.Tasks {
+	for _, t := range r.Record.Plan.Tasks {
 		if !t.Dispatch() {
 			continue
 		}
@@ -628,8 +437,8 @@ func (r *planRun) pin(ctx context.Context, f *flag.FlagSet) error {
 
 func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.FlagSet, globals runtimeConfig, publish bool) error {
 	app := r.application
-	app.resolved = &resolution{WorkspaceMode: workflow.WorkspaceModeWorktree}
-	s := &r.state
+	app.resolved = &resolution{Resolution: orchestration.Resolution{WorkspaceMode: workflow.WorkspaceModeWorktree}}
+	s := &r.Record
 	var base *instance.Instance
 	var def instance.Definition
 	name := t.Executor
@@ -680,12 +489,12 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 		if name != req.ExecutorSelection.Builder || fingerprint(def) != s.Bindings[t.ID].Preset {
 			return errors.New("instance changed after preflight")
 		}
-		lock, err := r.tasks.CreateRun(req.RunID)
+		lock, err := r.Tasks.CreateRun(req.RunID)
 		if err != nil {
 			return err
 		}
 		defer lock.Close()
-		if err = app.prepareRunAssembly(r.tasks, &req, base, input); err != nil {
+		if err = app.prepareRunAssembly(r.Tasks, &req, base, input); err != nil {
 			return err
 		}
 		s.Requests[t.ID] = req
@@ -742,7 +551,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 		return err
 	}
 	if t.Plain() && t.Workspace != "direct" {
-		req.Workspace = filepath.Join(r.dir, "scratch", req.RunID)
+		req.Workspace = filepath.Join(r.Dir, "scratch", req.RunID)
 	}
 	if err = app.checkTaskAuditAdmission(ctx, t.ID, reg, req.BuilderConfig, req.BuilderAuth, t.RequireResume, input, base, mcpTransports); err != nil {
 		return err
@@ -753,7 +562,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if err = app.verifyBuilderEnvironment(ctx, req); err != nil {
 		return err
 	}
-	dir, err := r.tasks.CandidateRunDir(req.RunID)
+	dir, err := r.Tasks.CandidateRunDir(req.RunID)
 	if err != nil {
 		return err
 	}
@@ -764,8 +573,8 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 				generation++
 			}
 		}
-		branch := r.branchID(t.ID, generation)
-		planned, err := workspace.PlanWorktree(ctx, s.Repo, filepath.Join(r.dir, "trees", branch), branch, s.Base)
+		branch := r.BranchID(t.ID, generation)
+		planned, err := workspace.PlanWorktree(ctx, s.Repo, filepath.Join(r.Dir, "trees", branch), branch, s.Base)
 		if err != nil {
 			return err
 		}
@@ -782,7 +591,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	}
 	s.Bindings[t.ID] = taskBinding{
 		Executor: name, Instance: t.Instance, Simulated: reg.Simulated, Resume: reg.Capabilities.SessionResume,
-		Resources: req.BuilderResources.AssemblyDigest, Resolution: app.resolved, Skills: t.Skills,
+		Resources: req.BuilderResources.AssemblyDigest, Resolution: &app.resolved.Resolution, Skills: t.Skills,
 		PinnedResources: pinnedRefs,
 		CLI:             req.BuilderCLIVersion.Normalized, Preset: fingerprint(def), Plugin: req.BuilderPlugin.PluginVersion,
 		Digest: fingerprint([]any{req.BuilderConfig, req.BuilderAuth, req.BuilderCLIVersion, req.BuilderPlugin, req.BuilderPolicy, s.Proxy}),
@@ -790,54 +599,6 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	s.Requests[t.ID] = req
 	return nil
 }
-func (r *planRun) branchID(task string, generation int) string {
-	return "plan-" + fingerprint([]string{r.state.ID, task, fmt.Sprint(generation)})[:24]
-}
-
-func (s *planState) usageRecords() []*workflow.TokenUsage {
-	records := make([]*workflow.TokenUsage, len(s.Attempts))
-	for i, a := range s.Attempts {
-		records[i] = a.Usage
-	}
-	return records
-}
-
-type taskResources struct {
-	Rules           []string               `json:"rules,omitempty"`
-	Instructions    bool                   `json:"instructions,omitempty"`
-	Skills          []string               `json:"skills,omitempty"`
-	MCPServers      []string               `json:"mcp_servers,omitempty"`
-	PinnedResources []workflow.ResourceRef `json:"pinned_resources,omitempty"`
-}
-
-// Report only pinned, enabled names. Do not expose MCP argv, credentials or skill files.
-func (s *planState) resourceSummary() map[string]taskResources {
-	summary := make(map[string]taskResources)
-	for id, binding := range s.Bindings {
-		res := s.Requests[id].BuilderResources
-		var item taskResources
-		item.Instructions = res.InstructionsDigest != ""
-		for path := range res.RuleDigests {
-			item.Rules = append(item.Rules, path)
-		}
-		slices.Sort(item.Rules)
-		for path := range res.SkillDigests {
-			if name, ok := strings.CutSuffix(path, "/SKILL.md"); ok && !strings.Contains(name, "/") {
-				item.Skills = append(item.Skills, name)
-			}
-		}
-		slices.Sort(item.Skills)
-		if res.MCPEnabled {
-			item.MCPServers = res.MCPServerNames
-		}
-		item.PinnedResources = binding.PinnedResources
-		if item.Instructions || len(item.Rules)+len(item.Skills)+len(item.MCPServers)+len(item.PinnedResources) > 0 {
-			summary[id] = item
-		}
-	}
-	return summary
-}
-
 func groupUsage(attempts []taskAttempt, key func(taskAttempt) string) map[string]workflow.ExecutorTokenTotal {
 	groups := make(map[string][]*workflow.TokenUsage)
 	for _, attempt := range attempts {
@@ -852,4 +613,33 @@ func groupUsage(attempts []taskAttempt, key func(taskAttempt) string) map[string
 		totals[name] = storage.PlanUsage(records)
 	}
 	return totals
+}
+
+func (r *planRun) canContinue(ctx context.Context, req workflow.RunRequest) bool {
+	reg, err := r.selectedRegistration(req.ExecutorSelection.Builder)
+	if err != nil || !reg.Capabilities.SessionResume {
+		return false
+	}
+	if reg.Plugin == nil || reg.Simulated {
+		return true
+	}
+	report := r.evaluateStaticAudit(ctx, reg, req.BuilderConfig, req.BuilderAuth, nil, "")
+	return report.Completeness.BasicUsable && report.Completeness.AuditStatus == "audited" && slices.Contains(report.Completeness.Verified, "session_resume")
+}
+func (r *planRun) prepareStep(ctx context.Context, req workflow.RunRequest, dir string, next int, env string) (*roleadapter.BuilderExecutorAdapter, error) {
+	ex, err := r.selectedBuilder(req)
+	if err != nil {
+		return nil, err
+	}
+	reg, err := r.selectedRegistration(req.ExecutorSelection.Builder)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateLayout(reg, req, dir, next, env); err != nil {
+		return nil, err
+	}
+	if err = reg.ValidatePolicy(executionPolicy(req.BuilderPolicy), managedResources(req.BuilderResources)); err != nil {
+		return nil, err
+	}
+	return r.executorBuilder(req, withTransport(ex, r.Record.Proxy), r.Tasks, false).(*roleadapter.BuilderExecutorAdapter), nil
 }

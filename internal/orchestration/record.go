@@ -1,0 +1,352 @@
+package orchestration
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/permission"
+	"github.com/GilbertXD/CSM/internal/roleadapter"
+	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/internal/workspace"
+)
+
+type PlanPause struct {
+	ID     string `json:"interrupt_id"`
+	Kind   string `json:"kind"`
+	Task   string `json:"task_id"`
+	Reason string `json:"reason"`
+	Commit string `json:"commit,omitempty"`
+}
+type TaskAttempt struct {
+	Round  int    `json:"round,omitempty"`
+	Reason string `json:"round_reason,omitempty"`
+	Retry  string `json:"retry_reason,omitempty"`
+
+	Model           string                           `json:"model,omitempty"`
+	Effort          string                           `json:"effort,omitempty"`
+	Instance        string                           `json:"instance,omitempty"`
+	Boundary        workflow.SecurityBoundary        `json:"boundary,omitzero"`
+	ID              int                              `json:"attempt_id"`
+	Task            string                           `json:"task_id"`
+	Revision        int                              `json:"plan_revision"`
+	Mode            string                           `json:"mode"`
+	Session         workflow.SessionAction           `json:"session_action"`
+	Base            string                           `json:"base"`
+	Binding         string                           `json:"binding_sha256"`
+	Feedback        string                           `json:"feedback,omitempty"`
+	Started         time.Time                        `json:"started_at"`
+	Finished        time.Time                        `json:"finished_at,omitzero"`
+	Commit          string                           `json:"commit,omitempty"`
+	Error           string                           `json:"error,omitempty"`
+	Usage           *workflow.TokenUsage             `json:"usage"`
+	Inputs          map[string]string                `json:"inputs,omitempty"`
+	UpstreamReports []workflow.VerificationReportRef `json:"upstream_reports,omitempty"`
+	Outputs         map[string]string                `json:"outputs,omitempty"`
+	Executor        string                           `json:"executor"`
+}
+type TaskTree struct {
+	Graph   int                       `json:"graph_id,omitempty"`
+	Task    string                    `json:"task_id"`
+	Spec    workspace.WorktreeSpec    `json:"spec"`
+	Base    string                    `json:"base"`
+	Head    string                    `json:"head"`
+	Refs    []workspace.CheckpointRef `json:"refs"`
+	Active  []string                  `json:"active_chain"`
+	Cleaned bool                      `json:"cleaned,omitempty"`
+}
+type TaskResult struct {
+	Verdict string             `json:"verdict,omitempty"`
+	Version int                `json:"version,omitempty"`
+	Body    *storage.ResultRef `json:"body,omitempty"`
+
+	Source              int                              `json:"source"`
+	Commit              string                           `json:"commit"`
+	Key                 string                           `json:"input_sha256"`
+	Artifacts           map[string]string                `json:"artifacts,omitempty"`
+	Reports             []workflow.VerificationReportRef `json:"reports,omitempty"`
+	Approval            string                           `json:"approval,omitempty"`
+	PendingRevalidation bool                             `json:"pending_revalidation,omitempty"`
+	RetentionID         int                              `json:"retention_id,omitempty"`
+	Candidates          []string                         `json:"candidates,omitempty"`
+}
+type TaskRequest struct {
+	Mode     workflow.ExecutionMode `json:"mode"`
+	Feedback string                 `json:"feedback"`
+	Retry    string                 `json:"retry,omitempty"`
+}
+type CheckRecord struct {
+	Graph  int                             `json:"graph_id,omitempty"`
+	Scope  string                          `json:"scope_sha256,omitempty"`
+	Task   string                          `json:"task_id"`
+	ID     string                          `json:"id"`
+	Commit string                          `json:"commit"`
+	Reason string                          `json:"reason"`
+	Passed *bool                           `json:"passed"`
+	Report *workflow.VerificationReportRef `json:"report,omitempty"`
+}
+type TaskStatus struct {
+	Observed    bool      `json:"observed,omitempty"`
+	State       string    `json:"state"`
+	Wait        string    `json:"wait_reason,omitempty"`
+	BlockedBy   []string  `json:"blocked_by,omitempty"`
+	Ready       time.Time `json:"ready_at,omitzero"`
+	Started     time.Time `json:"started_at,omitzero"`
+	Finished    time.Time `json:"finished_at,omitzero"`
+	Reused      bool      `json:"reused,omitempty"`
+	Disposition string    `json:"disposition,omitempty"`
+	RetentionID int       `json:"retention_id,omitempty"`
+}
+type PlanView struct {
+	Versions     map[string][]TaskResult `json:"versions,omitempty"`
+	DeliveryMode string                  `json:"delivery_mode,omitempty"`
+
+	RoleVersion   int                         `json:"role_version,omitempty"`
+	Contracts     map[string]string           `json:"role_contracts,omitempty"`
+	WeakExecutor  string                      `json:"allow_weak_isolation,omitempty"`
+	NodeCount     int                         `json:"node_count"`
+	ReworkCount   int                         `json:"rework_count"`
+	Schedule      []map[string]*TaskStatus    `json:"schedule_history,omitempty"`
+	Nodes         map[string]*TaskStatus      `json:"nodes,omitempty"`
+	ResumeCount   int                         `json:"resume_count,omitempty"`
+	Challenges    []roleadapter.PlanChallenge `json:"challenges,omitempty"`
+	RequireLive   bool                        `json:"require_live_verified"`
+	Invalidated   []string                    `json:"invalidated,omitempty"`
+	ActiveLock    bool                        `json:"active_lock"`
+	Usage         workflow.ExecutorTokenTotal `json:"executor_usage"`
+	CheckCoverage map[string]Coverage         `json:"coverage,omitempty"`
+	Requirement   string                      `json:"requirement,omitempty"`
+	DirtyCount    int                         `json:"main_repo_dirty_count"`
+
+	ID         string                         `json:"run_id"`
+	Graph      string                         `json:"graph_version"`
+	Schema     int                            `json:"storage_schema_version"`
+	Status     workflow.Status                `json:"status"`
+	Base       string                         `json:"base_commit"`
+	Dirty      bool                           `json:"main_repo_dirty_at_start"`
+	Revision   int                            `json:"revision"`
+	Groups     [][]string                     `json:"groups"`
+	Bindings   map[string]TaskBinding         `json:"bindings"`
+	Attempts   []TaskAttempt                  `json:"attempts"`
+	Used       map[string]workflow.TaskBudget `json:"used"`
+	Results    map[string]TaskResult          `json:"results"`
+	Trees      []TaskTree                     `json:"worktrees"`
+	Checks     []CheckRecord                  `json:"checks"`
+	Retentions []RetentionRecord              `json:"retentions,omitempty"`
+	Events     []string                       `json:"events"`
+	Interrupt  *PlanPause                     `json:"interrupt"`
+	Delivery   *workflow.DeliverySummary      `json:"delivery,omitempty"`
+	Limits     []string                       `json:"limitations"`
+}
+type TaskBinding struct {
+	Plugin          string                 `json:"plugin_version,omitempty"`
+	Digest          string                 `json:"config_sha256"`
+	Preset          string                 `json:"preset_sha256"`
+	Executor        string                 `json:"executor"`
+	Instance        string                 `json:"instance,omitempty"`
+	Simulated       bool                   `json:"simulated"`
+	Resolution      *Resolution            `json:"resolution"`
+	Resources       string                 `json:"assembly_digest,omitempty"`
+	Skills          []string               `json:"temporary_skills,omitempty"`
+	PinnedResources []workflow.ResourceRef `json:"pinned_resources,omitempty"`
+	Resume          bool                   `json:"session_resume"`
+	CLI             string                 `json:"cli_version"`
+}
+type PlanState struct {
+	GlobalPermissions permission.Profile `json:"global_permissions,omitempty"`
+	PlanView
+	Repo             string
+	Plan             workflow.TaskPlan
+	ConfigHistory    []workflow.VerifierConfig `json:"verification_history,omitempty"`
+	History          []workflow.TaskPlan
+	Config           workflow.VerifierConfig
+	Proxy            *executor.ProxyConfig
+	Requests         map[string]workflow.RunRequest
+	Retired          []workflow.RunRequest
+	Sessions         map[string]workflow.SessionRef
+	Pending          map[string]TaskRequest
+	Consecutive      map[string]int
+	Origins          map[string]BuilderOrigin `json:"origins,omitempty"`
+	FailedRetentions map[string]bool          `json:"failed_retentions,omitempty"`
+	Started          time.Time
+	Deadline         time.Time
+	InFlight         string
+}
+type Run struct {
+	Store, Tasks *storage.Store
+	Dir          string
+	DAG          *workflow.TaskGraph
+	Record       PlanState
+	mu           sync.Mutex
+	Prepare      func(context.Context, workflow.RunRequest, string, int, string) (*roleadapter.BuilderExecutorAdapter, error)
+	CanContinue  func(context.Context, workflow.RunRequest) bool
+}
+
+func Fingerprint(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (s *PlanState) UpdateCounters() {
+	s.NodeCount = len(s.Plan.Tasks)
+	s.ReworkCount = 0
+	for _, a := range s.Attempts {
+		if a.Mode == "verify_repair" || a.Mode == "review_repair" {
+			s.ReworkCount++
+		}
+	}
+}
+
+func (r *Run) Save() error {
+	r.Record.UpdateCounters()
+	s := &r.Record
+	s.Invalidated = nil
+	for _, task := range s.Plan.Tasks {
+		for target := range s.Pending {
+			if task.ID == target || r.DAG.Ancestors[task.ID][target] {
+				s.Invalidated = append(s.Invalidated, task.ID)
+				break
+			}
+		}
+	}
+	s.Schema = storage.StaticSchema
+	if s.Versions == nil {
+		s.Versions = map[string][]TaskResult{}
+	}
+	for id, res := range s.Results {
+		if res.Version != 0 || res.Key == "" || res.PendingRevalidation {
+			continue
+		}
+		res = s.publish(id, res)
+		s.Results[id] = res
+	}
+	h := storage.PlanHeader{RunID: s.ID, Schema: s.Schema, StartedAt: s.Started, Status: s.Status}
+	for _, t := range s.Plan.Tasks {
+		if req, ok := s.Requests[t.ID]; ok {
+			h.Selections = append(h.Selections, req.ExecutorSelection)
+		}
+	}
+	return r.Store.SavePlan(h, s)
+}
+
+func (r *Run) Pause(kind, task, reason, commit string) {
+	r.Record.Status = workflow.StatusInterrupted
+	r.Record.Interrupt = &PlanPause{NewID(), kind, task, reason, commit}
+}
+
+func (r *Run) BranchID(task string, generation int) string {
+	return "plan-" + Fingerprint([]string{r.Record.ID, task, fmt.Sprint(generation)})[:24]
+}
+
+func (s *PlanState) UsageRecords() []*workflow.TokenUsage {
+	records := make([]*workflow.TokenUsage, len(s.Attempts))
+	for i, a := range s.Attempts {
+		records[i] = a.Usage
+	}
+	return records
+}
+
+type TaskResources struct {
+	Rules           []string               `json:"rules,omitempty"`
+	Instructions    bool                   `json:"instructions,omitempty"`
+	Skills          []string               `json:"skills,omitempty"`
+	MCPServers      []string               `json:"mcp_servers,omitempty"`
+	PinnedResources []workflow.ResourceRef `json:"pinned_resources,omitempty"`
+}
+
+// Report only pinned, enabled names. Do not expose MCP argv, credentials or skill files.
+func (s *PlanState) ResourceSummary() map[string]TaskResources {
+	summary := make(map[string]TaskResources)
+	for id, binding := range s.Bindings {
+		res := s.Requests[id].BuilderResources
+		var item TaskResources
+		item.Instructions = res.InstructionsDigest != ""
+		for path := range res.RuleDigests {
+			item.Rules = append(item.Rules, path)
+		}
+		slices.Sort(item.Rules)
+		for path := range res.SkillDigests {
+			if name, ok := strings.CutSuffix(path, "/SKILL.md"); ok && !strings.Contains(name, "/") {
+				item.Skills = append(item.Skills, name)
+			}
+		}
+		slices.Sort(item.Skills)
+		if res.MCPEnabled {
+			item.MCPServers = res.MCPServerNames
+		}
+		item.PinnedResources = binding.PinnedResources
+		if item.Instructions || len(item.Rules)+len(item.Skills)+len(item.MCPServers)+len(item.PinnedResources) > 0 {
+			summary[id] = item
+		}
+	}
+	return summary
+}
+
+func NewID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	return hex.EncodeToString(id[:])
+}
+
+type PreferenceWarning struct {
+	Field     string `json:"field"`
+	Source    string `json:"source"`
+	Requested string `json:"requested"`
+	Reason    string `json:"reason"`
+}
+
+type Problem struct {
+	Field  string `json:"field"`
+	Source string `json:"source,omitempty"`
+	Reason string `json:"reason"`
+	Hint   string `json:"hint"`
+}
+
+type PolicyField struct {
+	Value  string `json:"value"`
+	Source string `json:"source"`
+}
+type Resolution struct {
+	Permissions   *permission.Snapshot   `json:"effective_permissions,omitempty"`
+	PolicyStatus  string                 `json:"policy_status,omitempty"`
+	PolicyDigest  string                 `json:"policy_digest,omitempty"`
+	Warnings      []PreferenceWarning    `json:"warnings,omitempty"`
+	WorkspaceMode workflow.WorkspaceMode `json:"workspace_mode,omitempty"`
+	Deferred      []string               `json:"deferred_checks,omitempty"`
+	Blocker       *Problem               `json:"blocker,omitempty"`
+	Effective     map[string]PolicyField `json:"effective,omitempty"`
+	Policy        instance.Policy        `json:"policy"`
+	Unchecked     []string               `json:"unchecked"`
+}
+
+func (s *PlanState) publish(id string, res TaskResult) TaskResult {
+	res.Version = len(s.Versions[id]) + 1
+	s.Versions[id] = append(s.Versions[id], res)
+	return res
+}
+func (s *PlanState) round(id, mode string) (int, string) {
+	for i := len(s.Attempts) - 1; i >= 0; i-- {
+		a := s.Attempts[i]
+		if a.Task != id || a.Revision != s.Revision {
+			continue
+		}
+		if mode == "retry" || mode == "build" {
+			return a.Round, a.Reason
+		}
+		return a.Round + 1, mode
+	}
+	return 1, mode
+}

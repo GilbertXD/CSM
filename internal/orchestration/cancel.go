@@ -1,4 +1,4 @@
-package cli
+package orchestration
 
 import (
 	"context"
@@ -13,17 +13,17 @@ import (
 
 // Only an exact in-flight attempt can be targeted. Its owner reaps children
 // and publishes the receipt. A request never edits run.json.
-func (r *planRun) cancel(graph int, node string, attempt int) error {
-	s := &r.state
+func (r *Run) Cancel(graph int, node string, attempt int) error {
+	s := &r.Record
 	if s.Schema != storage.StaticSchema || graph != s.Revision || s.Status != workflow.StatusRunning || attempt <= 0 || attempt > len(s.Attempts) {
 		return errors.New("no such active attempt")
 	}
 	a := s.Attempts[attempt-1]
-	active, err := r.store.PlanActive(s.ID)
+	active, err := r.Store.PlanActive(s.ID)
 	if err != nil || !active || a.Task != node || a.Revision != graph || !a.Finished.IsZero() {
 		return errors.New("not an active attempt")
 	}
-	file, err := os.OpenFile(filepath.Join(r.dir, fmt.Sprintf("cancel-%d", attempt)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	file, err := os.OpenFile(filepath.Join(r.Dir, fmt.Sprintf("cancel-%d", attempt)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}

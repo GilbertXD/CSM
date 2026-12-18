@@ -13,13 +13,6 @@ import (
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
-type problem struct {
-	Field  string `json:"field"`
-	Source string `json:"source,omitempty"`
-	Reason string `json:"reason"`
-	Hint   string `json:"hint"`
-}
-
 type preview struct {
 	Executor string `json:"executor,omitempty"`
 	*resolution

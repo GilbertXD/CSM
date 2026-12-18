@@ -1,4 +1,4 @@
-package cli
+package orchestration
 
 import (
 	"context"
@@ -17,14 +17,14 @@ import (
 	"github.com/GilbertXD/CSM/internal/workspace"
 )
 
-type verifiedProvenance struct {
+type VerifiedProvenance struct {
 	Revision       int                              `json:"plan_revision"`
 	VerifierTask   string                           `json:"verifier_task"`
 	VerifiedCommit string                           `json:"verified_commit"`
 	Reports        []workflow.VerificationReportRef `json:"reports,omitempty"`
 }
 
-type builderOrigin struct {
+type BuilderOrigin struct {
 	Source        int                 `json:"source"`
 	Base          string              `json:"base"`
 	Commit        string              `json:"commit"`
@@ -32,10 +32,10 @@ type builderOrigin struct {
 	Artifacts     map[string]string   `json:"artifacts,omitempty"`
 	Revision      int                 `json:"plan_revision"`
 	StaticKey     string              `json:"static_sha256"`
-	VerifiedChain *verifiedProvenance `json:"verified_chain,omitempty"`
+	VerifiedChain *VerifiedProvenance `json:"verified_chain,omitempty"`
 }
 
-type retentionRecord struct {
+type RetentionRecord struct {
 	ID                   int                              `json:"retention_id"`
 	Task                 string                           `json:"task_id"`
 	Generation           int                              `json:"generation"`
@@ -94,49 +94,49 @@ func hasInputOutputOverlap(inputs, outputs []string) bool {
 	return false
 }
 
-func (r *planRun) builderStaticKey(t workflow.PlanTask) string {
-	return fingerprint([]any{t, r.state.Bindings[t.ID], r.state.Base, r.state.Plan.Verification, r.state.Config})
+func (r *Run) builderStaticKey(t workflow.PlanTask) string {
+	return Fingerprint([]any{t, r.Record.Bindings[t.ID], r.Record.Base, r.Record.Plan.Verification, r.Record.Config})
 }
 
 func candidateFailureKey(taskID, key, newBase, originBase, originCommit string) string {
-	return fingerprint([]string{taskID, key, newBase, originBase, originCommit})
+	return Fingerprint([]string{taskID, key, newBase, originBase, originCommit})
 }
 
-func activeCheckpointID(tree taskTree) string {
+func activeCheckpointID(tree TaskTree) string {
 	if len(tree.Active) == 0 {
 		return ""
 	}
 	return tree.Active[len(tree.Active)-1]
 }
 
-func (r *planRun) findRetention(id int) *retentionRecord {
-	if id <= 0 || id > len(r.state.Retentions) {
+func (r *Run) findRetention(id int) *RetentionRecord {
+	if id <= 0 || id > len(r.Record.Retentions) {
 		return nil
 	}
-	if r.state.Retentions[id-1].ID == id {
-		return &r.state.Retentions[id-1]
+	if r.Record.Retentions[id-1].ID == id {
+		return &r.Record.Retentions[id-1]
 	}
-	for i := range r.state.Retentions {
-		if r.state.Retentions[i].ID == id {
-			return &r.state.Retentions[i]
+	for i := range r.Record.Retentions {
+		if r.Record.Retentions[i].ID == id {
+			return &r.Record.Retentions[i]
 		}
 	}
 	return nil
 }
 
-func (r *planRun) appendRetention(rec retentionRecord) *retentionRecord {
+func (r *Run) appendRetention(rec RetentionRecord) *RetentionRecord {
 	now := time.Now().UTC()
-	rec.ID = len(r.state.Retentions) + 1
+	rec.ID = len(r.Record.Retentions) + 1
 	rec.CreatedAt = now
 	rec.UpdatedAt = now
-	r.state.Retentions = append(r.state.Retentions, rec)
-	return &r.state.Retentions[len(r.state.Retentions)-1]
+	r.Record.Retentions = append(r.Record.Retentions, rec)
+	return &r.Record.Retentions[len(r.Record.Retentions)-1]
 }
 
-func (r *planRun) revokePendingRetention(taskID, reason string) {
+func (r *Run) RevokePendingRetention(taskID, reason string) {
 	now := time.Now().UTC()
-	for i := range r.state.Retentions {
-		rec := &r.state.Retentions[i]
+	for i := range r.Record.Retentions {
+		rec := &r.Record.Retentions[i]
 		if rec.Task == taskID && (rec.Disposition == "pending_revalidation" || rec.Disposition == "replaying") {
 			rec.Disposition = "revoked"
 			rec.Reason = reason
@@ -145,8 +145,8 @@ func (r *planRun) revokePendingRetention(taskID, reason string) {
 	}
 }
 
-func (r *planRun) markFailedCandidate(taskID, reason, verifiedCommit string, reports []workflow.VerificationReportRef, disposition string) {
-	s := &r.state
+func (r *Run) markFailedCandidate(taskID, reason, verifiedCommit string, reports []workflow.VerificationReportRef, disposition string) {
+	s := &r.Record
 	res, ok := s.Results[taskID]
 	if !ok || !res.PendingRevalidation || res.RetentionID <= 0 {
 		return
@@ -166,8 +166,8 @@ func (r *planRun) markFailedCandidate(taskID, reason, verifiedCommit string, rep
 	rec.UpdatedAt = time.Now().UTC()
 }
 
-func (r *planRun) commandDigestByID(id string) (string, bool, error) {
-	for _, cmd := range r.state.Config.Commands {
+func (r *Run) commandDigestByID(id string) (string, bool, error) {
+	for _, cmd := range r.Record.Config.Commands {
 		if cmd.ID != id {
 			continue
 		}
@@ -177,8 +177,8 @@ func (r *planRun) commandDigestByID(id string) (string, bool, error) {
 	return "", false, nil
 }
 
-func (r *planRun) reportsCoverChecks(ctx context.Context, reports []workflow.VerificationReportRef, checkIDs []string, commit string) (bool, error) {
-	if err := verifier.CheckInputs(r.state.Config.Commands); err != nil {
+func (r *Run) ReportsCoverChecks(ctx context.Context, reports []workflow.VerificationReportRef, checkIDs []string, commit string) (bool, error) {
+	if err := verifier.CheckInputs(r.Record.Config.Commands); err != nil {
 		return false, err
 	}
 	for _, cid := range checkIDs {
@@ -191,7 +191,7 @@ func (r *planRun) reportsCoverChecks(ctx context.Context, reports []workflow.Ver
 			if ref.CommandSetSHA256 != digest || ref.VerifiedCommit != commit {
 				continue
 			}
-			report, err := r.store.LoadVerificationReport(r.state.ID, ref)
+			report, err := r.Store.LoadVerificationReport(r.Record.ID, ref)
 			if err != nil {
 				return false, err
 			}
@@ -208,14 +208,14 @@ func (r *planRun) reportsCoverChecks(ctx context.Context, reports []workflow.Ver
 	return true, nil
 }
 
-func (r *planRun) collectVerifiedReportsOnCommit(commit string) []workflow.VerificationReportRef {
+func (r *Run) collectVerifiedReportsOnCommit(commit string) []workflow.VerificationReportRef {
 	var out []workflow.VerificationReportRef
 	seen := map[string]bool{}
-	for _, t := range r.state.Plan.Tasks {
+	for _, t := range r.Record.Plan.Tasks {
 		if t.Role != "verifier" {
 			continue
 		}
-		res, ok := r.state.Results[t.ID]
+		res, ok := r.Record.Results[t.ID]
 		if !ok || res.Commit != commit {
 			continue
 		}
@@ -229,10 +229,10 @@ func (r *planRun) collectVerifiedReportsOnCommit(commit string) []workflow.Verif
 	return out
 }
 
-func (r *planRun) recordVerifiedOrigins(ctx context.Context, verifierTask workflow.PlanTask, verifiedCommit string, verifierReports []workflow.VerificationReportRef) error {
-	s := &r.state
+func (r *Run) recordVerifiedOrigins(ctx context.Context, verifierTask workflow.PlanTask, verifiedCommit string, verifierReports []workflow.VerificationReportRef) error {
+	s := &r.Record
 	if s.Origins == nil {
-		s.Origins = map[string]builderOrigin{}
+		s.Origins = map[string]BuilderOrigin{}
 	}
 	// Combine reports from this verifier and any sibling verifiers on the same commit.
 	allReports := slices.Clone(verifierReports)
@@ -246,7 +246,7 @@ func (r *planRun) recordVerifiedOrigins(ctx context.Context, verifierTask workfl
 			allReports = append(allReports, ref)
 		}
 	}
-	vSource := r.graph.Source[verifierTask.ID]
+	vSource := r.DAG.Source[verifierTask.ID]
 	vSrcRes, ok := s.Results[vSource]
 	if !ok || vSrcRes.Source < 0 || vSrcRes.Source >= len(s.Trees) {
 		return errors.New("missing verifier source tree")
@@ -258,14 +258,14 @@ func (r *planRun) recordVerifiedOrigins(ctx context.Context, verifierTask workfl
 		if task.Role != "builder" || len(task.RevalidateWith) == 0 {
 			continue
 		}
-		if r.graph.RevalidateSource[task.ID] != vSource {
+		if r.DAG.RevalidateSource[task.ID] != vSource {
 			continue
 		}
 		bRes, ok := s.Results[task.ID]
 		if !ok || !bRes.PendingRevalidation {
 			continue
 		}
-		covered, err := r.reportsCoverChecks(ctx, allReports, task.RevalidateWith, verifiedCommit)
+		covered, err := r.ReportsCoverChecks(ctx, allReports, task.RevalidateWith, verifiedCommit)
 		if err != nil {
 			return err
 		}
@@ -299,14 +299,14 @@ func (r *planRun) recordVerifiedOrigins(ctx context.Context, verifierTask workfl
 		if task.Role != "builder" || len(task.RevalidateWith) == 0 {
 			continue
 		}
-		if !r.graph.Ancestors[verifierTask.ID][task.ID] || r.graph.RevalidateSource[task.ID] != vSource {
+		if !r.DAG.Ancestors[verifierTask.ID][task.ID] || r.DAG.RevalidateSource[task.ID] != vSource {
 			continue
 		}
 		bRes, ok := s.Results[task.ID]
 		if !ok || bRes.PendingRevalidation || bRes.Source < 0 || bRes.Source >= len(s.Trees) {
 			continue
 		}
-		covered, err := r.reportsCoverChecks(ctx, allReports, task.RevalidateWith, verifiedCommit)
+		covered, err := r.ReportsCoverChecks(ctx, allReports, task.RevalidateWith, verifiedCommit)
 		if err != nil {
 			return err
 		}
@@ -321,7 +321,7 @@ func (r *planRun) recordVerifiedOrigins(ctx context.Context, verifierTask workfl
 		if !isAnc {
 			continue
 		}
-		s.Origins[task.ID] = builderOrigin{
+		s.Origins[task.ID] = BuilderOrigin{
 			Source:     bRes.Source,
 			Base:       bTree.Base,
 			Commit:     bRes.Commit,
@@ -329,7 +329,7 @@ func (r *planRun) recordVerifiedOrigins(ctx context.Context, verifierTask workfl
 			Artifacts:  maps.Clone(bRes.Artifacts),
 			Revision:   s.Revision,
 			StaticKey:  r.builderStaticKey(task),
-			VerifiedChain: &verifiedProvenance{
+			VerifiedChain: &VerifiedProvenance{
 				Revision:       s.Revision,
 				VerifierTask:   verifierTask.ID,
 				VerifiedCommit: verifiedCommit,
@@ -340,8 +340,8 @@ func (r *planRun) recordVerifiedOrigins(ctx context.Context, verifierTask workfl
 	return nil
 }
 
-func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, newBase, key string, inputVersions map[string]string, generation int) (retained bool, paused bool, fallbackReason string, err error) {
-	s := &r.state
+func (r *Run) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, newBase, key string, inputVersions map[string]string, generation int) (retained bool, paused bool, fallbackReason string, err error) {
+	s := &r.Record
 	if len(t.RevalidateWith) == 0 {
 		return false, false, "", nil
 	}
@@ -385,7 +385,7 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 		return false, false, "", err
 	}
 	for _, ref := range origin.VerifiedChain.Reports {
-		report, err := r.store.LoadVerificationReport(s.ID, ref)
+		report, err := r.Store.LoadVerificationReport(s.ID, ref)
 		if err != nil {
 			return false, false, "", fmt.Errorf("origin verification report invalid: %w", err)
 		}
@@ -393,7 +393,7 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 			return false, false, "", errors.New("origin verification report is not commit-bound and passing")
 		}
 	}
-	covered, err := r.reportsCoverChecks(ctx, origin.VerifiedChain.Reports, t.RevalidateWith, origin.VerifiedChain.VerifiedCommit)
+	covered, err := r.ReportsCoverChecks(ctx, origin.VerifiedChain.Reports, t.RevalidateWith, origin.VerifiedChain.VerifiedCommit)
 	if err != nil {
 		return false, false, "", err
 	}
@@ -420,7 +420,7 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 	if err != nil {
 		return false, false, "", err
 	}
-	if fingerprint(originVersions) != fingerprint(origin.Artifacts) {
+	if Fingerprint(originVersions) != Fingerprint(origin.Artifacts) {
 		return false, false, "", errors.New("origin artifact version mismatch")
 	}
 	originEntries, err := workspace.ArtifactEntries(ctx, originTree.Spec, origin.Commit, t.Outputs)
@@ -449,10 +449,10 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 	}
 
 	// Revoke any superseded pending candidate for this task before recording the new intent.
-	r.revokePendingRetention(t.ID, "upstream_changed")
+	r.RevokePendingRetention(t.ID, "upstream_changed")
 
 	// Persist intent before creating or mutating any worktree.
-	rec := r.appendRetention(retentionRecord{
+	rec := r.appendRetention(RetentionRecord{
 		Task:                 t.ID,
 		Generation:           generation,
 		Revision:             s.Revision,
@@ -474,7 +474,7 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 	})
 	recID := rec.ID
 	s.InFlight = fmt.Sprintf("retain %s %d", t.ID, recID)
-	if err := r.save(); err != nil {
+	if err := r.Save(); err != nil {
 		return false, false, "", err
 	}
 
@@ -486,14 +486,14 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 			cur.Reason = "checkout_failed"
 			cur.UpdatedAt = time.Now().UTC()
 		}
-		_ = r.save()
+		_ = r.Save()
 		return false, false, "", err
 	}
 	if cur := r.findRetention(recID); cur != nil {
 		cur.CandidateSource = idx
 		cur.UpdatedAt = time.Now().UTC()
 	}
-	if err := r.save(); err != nil {
+	if err := r.Save(); err != nil {
 		return false, false, "", err
 	}
 
@@ -506,8 +506,8 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 			cur.Reason = "merge_conflict"
 			cur.UpdatedAt = time.Now().UTC()
 		}
-		r.pause("merge_conflict", t.ID, err.Error(), newBase)
-		return false, true, "", r.save()
+		r.Pause("merge_conflict", t.ID, err.Error(), newBase)
+		return false, true, "", r.Save()
 	}
 	if err != nil {
 		s.InFlight = ""
@@ -516,14 +516,14 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 			cur.Reason = "replay_error"
 			cur.UpdatedAt = time.Now().UTC()
 		}
-		_ = r.save()
+		_ = r.Save()
 		return false, false, "", err
 	}
 
 	replayedPaths, err := workspace.ChangedPaths(ctx, tree.Spec, newBase, candidateHead)
 	if err != nil {
 		s.InFlight = ""
-		_ = r.save()
+		_ = r.Save()
 		return false, false, "", err
 	}
 	pathsValid := slices.Equal(replayedPaths, originPaths)
@@ -536,16 +536,16 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 	replayedVersions, err := workspace.ArtifactVersions(ctx, tree.Spec, candidateHead, t.Outputs)
 	if err != nil {
 		s.InFlight = ""
-		_ = r.save()
+		_ = r.Save()
 		return false, false, "", err
 	}
 	replayedEntries, err := workspace.ArtifactEntries(ctx, tree.Spec, candidateHead, t.Outputs)
 	if err != nil {
 		s.InFlight = ""
-		_ = r.save()
+		_ = r.Save()
 		return false, false, "", err
 	}
-	if !pathsValid || fingerprint(replayedVersions) != fingerprint(origin.Artifacts) || fingerprint(replayedEntries) != fingerprint(originEntries) {
+	if !pathsValid || Fingerprint(replayedVersions) != Fingerprint(origin.Artifacts) || Fingerprint(replayedEntries) != Fingerprint(originEntries) {
 		s.InFlight = ""
 		if cur := r.findRetention(recID); cur != nil {
 			cur.Disposition = "drift_blocked"
@@ -553,19 +553,19 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 			cur.CandidateCommit = candidateHead
 			cur.UpdatedAt = time.Now().UTC()
 		}
-		_ = r.save()
+		_ = r.Save()
 		return false, false, "", errors.New("retained candidate output drift detected")
 	}
 
 	tree.Head = candidateHead
 	if err := tree.pin(ctx); err != nil {
 		s.InFlight = ""
-		_ = r.save()
+		_ = r.Save()
 		return false, false, "", err
 	}
 	delete(s.Sessions, t.ID)
 	cpID := activeCheckpointID(*tree)
-	s.Results[t.ID] = taskResult{
+	s.Results[t.ID] = TaskResult{
 		Source:              idx,
 		Commit:              tree.Head,
 		Key:                 key,
@@ -587,11 +587,11 @@ func (r *planRun) tryRetainCandidate(ctx context.Context, t workflow.PlanTask, n
 		n.RetentionID = recID
 	}
 	s.Events = append(s.Events, "retain candidate "+t.ID+" "+origin.Commit+" -> "+tree.Head+" on "+newBase)
-	return true, false, "", r.save()
+	return true, false, "", r.Save()
 }
 
-func (r *planRun) recordFallbackRebuild(t workflow.PlanTask, base, key, reason string, generation int) int {
-	s := &r.state
+func (r *Run) recordFallbackRebuild(t workflow.PlanTask, base, key, reason string, generation int) int {
+	s := &r.Record
 	origin := s.Origins[t.ID]
 	originSource := -1
 	if _, ok := s.Origins[t.ID]; ok {
@@ -604,7 +604,7 @@ func (r *planRun) recordFallbackRebuild(t workflow.PlanTask, base, key, reason s
 			origin.Checkpoint = activeCheckpointID(s.Trees[old.Source])
 		}
 	}
-	rec := r.appendRetention(retentionRecord{
+	rec := r.appendRetention(RetentionRecord{
 		Task:             t.ID,
 		Generation:       generation,
 		Revision:         s.Revision,
@@ -631,11 +631,11 @@ func (r *planRun) recordFallbackRebuild(t workflow.PlanTask, base, key, reason s
 // recoverToPause verifies Git refs, worktrees, results, and in-flight operations
 // before deciding whether an abandoned run can safely resume or must block with
 // uncertain_effects.
-func (r *planRun) recoverToPause(ctx context.Context) error {
-	s := &r.state
+func (r *Run) RecoverToPause(ctx context.Context) error {
+	s := &r.Record
 	uncertain := func(reason string) error {
-		r.pause("uncertain_effects", "", reason, "")
-		return r.save()
+		r.Pause("uncertain_effects", "", reason, "")
+		return r.Save()
 	}
 	for i := range s.Trees {
 		tree := s.Trees[i]
@@ -650,11 +650,11 @@ func (r *planRun) recoverToPause(ctx context.Context) error {
 		}
 	}
 	for id, res := range s.Results {
-		if err := r.confirm(ctx, res); err != nil {
+		if err := r.Confirm(ctx, res); err != nil {
 			return uncertain(fmt.Sprintf("result %s failed integrity check: %v", id, err))
 		}
 	}
-	if slices.ContainsFunc(s.Attempts, func(a taskAttempt) bool { return a.Finished.IsZero() }) {
+	if slices.ContainsFunc(s.Attempts, func(a TaskAttempt) bool { return a.Finished.IsZero() }) {
 		return uncertain("unconfirmed builder attempt; inspect receipts and worktrees before aborting")
 	}
 	if s.InFlight != "" {
@@ -669,19 +669,19 @@ func (r *planRun) recoverToPause(ctx context.Context) error {
 						gen++
 					}
 				}
-				nextDir := filepath.Join(r.dir, "trees", r.branchID(taskID, gen))
+				nextDir := filepath.Join(r.Dir, "trees", r.BranchID(taskID, gen))
 				if _, statErr := os.Lstat(nextDir); os.IsNotExist(statErr) {
 					rec.Disposition = "revoked"
 					rec.Reason = "recovered_before_replay"
 					rec.UpdatedAt = time.Now().UTC()
 					s.InFlight = ""
-					r.pause("recovered", "", "pre-replay intent had no side effects; confirmed tasks will be reused", "")
-					return r.save()
+					r.Pause("recovered", "", "pre-replay intent had no side effects; confirmed tasks will be reused", "")
+					return r.Save()
 				}
 			}
 		}
 		return uncertain("unconfirmed operation (" + s.InFlight + "); inspect receipts and worktrees before aborting")
 	}
-	r.pause("recovered", "", "confirmed tasks will be reused", "")
-	return r.save()
+	r.Pause("recovered", "", "confirmed tasks will be reused", "")
+	return r.Save()
 }

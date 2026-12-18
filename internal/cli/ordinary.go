@@ -22,18 +22,18 @@ func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
 	return p, nil
 }
 func (r *planRun) validateWorkspaces() error {
-	for _, t := range r.state.Plan.Tasks {
-		if !t.Plain() && r.state.Base == "" {
+	for _, t := range r.Record.Plan.Tasks {
+		if !t.Plain() && r.Record.Base == "" {
 			return errors.New("Git nodes require a committed --workspace")
 		}
-		if t.Workspace == "direct" && (len(r.state.Plan.Tasks) > 1 || r.state.Repo == "") {
+		if t.Workspace == "direct" && (len(r.Record.Plan.Tasks) > 1 || r.Record.Repo == "") {
 			return errors.New("direct needs a single task and explicit workspace")
 		}
 	}
 	return nil
 }
 func (r *planRun) readResult(f *flag.FlagSet, out, stderr io.Writer) int {
-	s := &r.state
+	s := &r.Record
 	id := flagValue[string](f, "result")
 	v := flagValue[int](f, "result-version")
 	graph := flagValue[int](f, "graph")
@@ -49,7 +49,7 @@ func (r *planRun) readResult(f *flag.FlagSet, out, stderr io.Writer) int {
 		if ref.Graph != s.Revision || ref.Node != id || ref.Version != v {
 			return commandError(out, stderr, "invalid_result", "identity mismatch")
 		}
-		body, err := r.store.LoadResult(s.ID, *ref)
+		body, err := r.Store.LoadResult(s.ID, *ref)
 		if err != nil {
 			return commandError(out, stderr, "invalid_result", fmt.Sprint(err))
 		}

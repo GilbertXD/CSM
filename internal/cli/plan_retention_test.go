@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/GilbertXD/CSM/internal/orchestration"
 	"os"
 	"path/filepath"
 	"slices"
@@ -751,7 +752,7 @@ func TestCandidateRetentionCrashRecoveryAndDeliveryProtection(t *testing.T) {
 }
 
 func TestPriorityRespectsRevalidationDependencies(t *testing.T) {
-	r := planRun{graph: &workflow.TaskGraph{
+	r := orchestration.Run{DAG: &workflow.TaskGraph{
 		CheckOrder: []string{"core", "billing", "api"},
 		Checks: map[string]workflow.PlanCheck{
 			"core":    {ID: "core", Paths: []string{"core/"}},
@@ -759,15 +760,15 @@ func TestPriorityRespectsRevalidationDependencies(t *testing.T) {
 			"billing": {ID: "billing", Paths: []string{"billing/"}},
 		},
 	}}
-	task := workflow.PlanTask{Checks: r.graph.CheckOrder}
+	task := workflow.PlanTask{Checks: r.DAG.CheckOrder}
 	prior := map[string]checkRecord{"core": {Passed: new(true)}, "billing": {Passed: new(true)}, "api": {Passed: new(true)}}
-	reasons := r.priority(task, prior, []string{"api/code.go"}, "", map[string]string{"api": "revalidate:backend"})
+	reasons := r.Priority(task, prior, []string{"api/code.go"}, "", map[string]string{"api": "revalidate:backend"})
 	if reasons["api"] == "" || reasons["core"] == "" || reasons["billing"] != "" {
 		t.Fatalf("expected api and its dependency core in priority phase, got %v", reasons)
 	}
 	// Verify CheckOrder preserves core before api.
 	var phase1 []string
-	for _, id := range r.graph.CheckOrder {
+	for _, id := range r.DAG.CheckOrder {
 		if reasons[id] != "" {
 			phase1 = append(phase1, id)
 		}
