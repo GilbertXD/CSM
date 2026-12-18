@@ -24,7 +24,7 @@ internal/cli/testdata/legacy 是脱敏离线查询夹具。12 和 13 用 Mock �
 
 以 docs/orchestration.md 双 Fake 示例实跑，评审退出 10。两次派发，api-tests、client-tests、integration-tests 顺序验证，Fake 无修改，HEAD 和产出均 05204f2，树 6a37eed。另用 planProbe 直接计数有写入的 Execute。TestTaskPlanParallelReviewRollback 并行峰值 2，评审只重做 api，累计 3，回滚后父提交为 base，client 不变，再查 api、integration、client，旧审批拒绝，批准不派发。候选对照 TestCandidateRetentionBaselineVsEnabled 为 5 / 4 次。
 
-独立复跑 TestTaskPlanLastSlot、TestTaskPlanVerifyRepairs、TestTaskPlanCrashBoundaries、TestTaskPlanParallelReviewRollback、TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock 全过。最后名额 1 次，验证修复动作 continue、continue、new，恢复前后均 2 次，未确认回执阻断。另有长矩阵在基线测试进程继续运行。
+独立复跑 TestTaskPlanLastSlot、TestTaskPlanVerifyRepairs、TestTaskPlanCrashBoundaries、TestTaskPlanParallelReviewRollback、TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock 全过。最后名额 1 次，验证修复动作 continue、continue、new，恢复前后均 2 次，未确认回执阻断。长矩阵在 P1、P2 期间完成，结果随相应阶段列出。
 
 ## P1 · 单次执行
 
@@ -52,7 +52,7 @@ internal/orchestration.Run 持有调度、发布、验证、复验、评审、�
 
 TestRoundRetryThenVerification 直接观察 api 3 次、两轮 [1,1,2]、两个发布，client 1 次。TaskPlanParallelReviewRollback、TaskPlanVerifyRepairs、TaskPlanRetryBudgets、PlanRepairDoesNotDrainIndependentBranch 和 CandidateRetentionBaselineVsEnabled 通过。迁移后的完整工程矩阵另行记录。
 
-P4 长矩阵除 TestT05AndT06 对新记录仍断言 15 外均通过。改为精确断言 17，隔离、篡改和配置变更检查完整保留，和 replan_binding_change_rebuilds 一起复跑通过。
+P4 长矩阵除 TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock 对新记录仍断言 15 外均通过。改为精确断言 17，隔离、篡改和配置变更检查完整保留，和 replan_binding_change_rebuilds 一起复跑通过。
 
 ## P5 · 图边界与恢复
 
@@ -68,7 +68,7 @@ TestSerialGraphInputsAndSessions 三图累计 2+2+1 次。重名 api、显式选
 
 CLI 短矩阵先出现策略来源、预演错误响应、旧断言字段及直接目录多余 Git 探测等问题，逐项修复。TestDispatchBudgetBlocksRetryBeforeSecondExecution 改用不写文件的 protocol_error，原 protocol_error_always 会写入半成品，单列为禁止自动重放。评审和验证额度用真实 Git + 本地命令。TestCrossProcessP2/P3/P4、TestCLIRunsInspectMultiStep、TestCrossProcessP5InstanceSnapshotAndIsolation、TestCEPPProductionWorkflow、TestCEPPTransportResume、TestSDKExternalConsumerLocalReplace、TestResumeRefusalPreservesCheckpoint、TestSkillDriverStagesAndReusesWithoutReplay 通过。P6 综合过滤 20 通过、1 项旧 Planner 参数失败，迁移为 --start-paused 后 TestPlanSingleBuilderBaseline 及另外 8 项通过。TestLegacyReadOnlyMatrix 对 12–16 各查两次、拒绝 5 类写操作，含损坏样本，文件集合及内容不变。TestCrossProcessP7aWorktrees 修正夹具快照时点后通过，P7b 真实失败报告和篡改、P7c 脏工作树与新会话重试均通过。Monitor 临时目录 npm ci、build、test 共 12 项通过。首次从仓库以 --prefix 指向外部副本时 npm 误报缺少 monitor，自副本目录执行成功。未改动用户安装。
 
-对应前五阶段提交依次为 77b1ea4、9a0efa6、e9488a3、98eb8c7、a586054，P5 为 5e375f4。
+P0 至 P4 提交依次为 77b1ea4、9a0efa6、e9488a3、98eb8c7、a586054，P5 为 5e375f4。
 
 ## P7 · 退役固定引擎
 
@@ -85,3 +85,138 @@ P6 提交 40c6d3d。完成入口替换及对照后，移除固定 Eino 图、专
 在 e5a4772 之后单独复核原第 496 行。将原 Skills 断言放入独立子测试，错误期望、资源、认证和受控插件均保持，父测试仍失败。这样原先被 Fatal 阻断的装配、暂停、恢复和实例检查也能执行。隔离导出 da6c628 并仅作同样的子测试分组，对照发现旧简写单独提供 --run-mcp-file 时校验 managed_mcp，显式图和含资源引用的选择还校验传输子类型。合流后一度对简写多传 stdio，导致原本通过的临时 MCP 装配被拒绝。已恢复这处输入差异。显式 Plan 3 另有缺少 stdio 证据必拒绝的断言。未修改能力目录、准入判定、G5 证据派生、测试插件能力或原 Skills 断言。两种入口的历史差别与 Skills 差异都应留给单独的准入评审。
 
 `TestExecutorEnvironmentVerificationCLI` 在相同条件下依旧只因 Skills 子项失败，其他装配和续接检查跑完。复跑 `TestTaskPlanManagedPreview`、`TestCLIInstanceSecurityAndRemoval`、`TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock` 和显式图 stdio 子测试通过。
+
+## 验收证据
+
+P7 引擎退役在 e5a4772，简写准入等价修正在 33b81a7。以下按开发计划 §4 编号。自动化主要位于 [CLI](../internal/cli/)、[编排](../internal/orchestration/)、[存储](../internal/storage/)、[验证器](../internal/verifier/) 和 [Monitor](../monitor/monitor.test.mjs)。使用真实 Git、独立子进程、本地可信命令与受控 Executor。表中通过只覆盖离线场景。
+
+| ID | 结果和独立观测 | 实际测试 |
+|---|---|---|
+| A01 | 通过。预演 0，简写与显式图各 1。正文相同，无 Git、无工程交付 | TestOrdinaryShorthandAndGraph、TestPlanSingleBuilderBaseline |
+| A02 | 通过。并行峰值 2。独立终点 2 次，汇总 3 次。只传选定输出，私有任务原文未串入 | TestOrdinaryParallelAndFanIn、TestPlainInvalidGraph、TestEinoPublications |
+| A03 | 通过。同一预设独立可写目录，暂停后资源与实例快照仍生效，越权与篡改阻断 | TestT05AndT06TaskResourceIsolationPauseGlobalUpdateAndTamperBlock、TestCrossProcessP5InstanceSnapshotAndIsolation |
+| A04 | 通过。下游基线匹配上游 SHA。验证报告编号、摘要和对应提交可查。检查交接内容与私有信息边界 | TestTaskPlanSerialHandoff、TestTaskPlanVerifiedHandoff |
+| A05 | 通过。用同步屏障验证独立分支未阻塞。最后额度只执行一次。旧代次不能覆盖新发布。单独取消回收孙进程且保留独立结果 | TestPlanReadyHandoff、TestPlanRepairDoesNotDrainIndependentBranch、TestTaskPlanLastSlot、TestRetiredGenerationCannotPublish、TestCancelOneAttempt |
+| A06 | 通过。api 轮次 1、1、2，结果两个版本。传输和协议分别扣费，验证修复动作 continue、continue、new。脏写入和不明意图禁止自动重试 | TestRoundRetryThenVerification、TestTaskPlanRetryBudgets、TestTaskPlanVerifyRepairs、TestTaskPlanDirtyFailureDoesNotReplay、TestCrossProcessP7cBuilderFaults |
+| A07 | 通过。api 定向重做，client 保留。回滚后用 Git 核对父提交，旧审批被拒，审批不增加派发 | TestTaskPlanParallelReviewRollback、TestCrossProcessP7aWorktrees |
+| A08 | 通过。论坛夹具 5 对 4 次，均有独立检查与审批。覆盖复验失败、零预算、归属不明、无声明范围、引用损坏和重复返工 | TestCandidateRetentionBaselineVsEnabled、TestCandidateRetentionCompatibilityFailureAndRepair、TestCandidateRetentionAmbiguousZeroBudgetAndConsecutiveFailures、TestCandidateRetentionFallbackAndBlockingMatrix、TestCandidateRetentionMultiBranchAndRepeatedRework、TestTaskPlanImplicitScopeAfterRepair |
+| A09 | 通过。独立进程输出记录三模块首轮全查，第二轮仅 api，末轮 api、core、billing。脚本源件与固定快照分开检查，快照篡改拒绝 | TestTaskPlanThreeModuleTrace、TestReviewExternalScriptDrift、TestPinnedInputIdentityAndTamper |
+| A10 | 通过。命令变更只补 1 项检查，累计 2 次派发、4 项检查。质疑与普通 next 的额度区分。停止前不可切换，重名节点按图独立。三图派发 2+2+1。错版本、异仓、缺 Session 和模型冲突均拒绝 | TestTaskPlanChallengeAndCommandRevision、TestStopAndNext、TestSerialGraphInputsAndSessions、TestGraphBoundaryLockAndSource、TestGraphCorruptionAndMissingSession |
+| A11 | 通过。已确认工作恢复前后都是 2 次。替换账本或回退计数被拒，共享额度 1/1。锁冲突、旧响应、残留意图和损坏引用均不能产生交付 | TestCEPPTransportResume、TestDispatchBudgetBlocksRetryBeforeSecondExecution、TestDispatchBudgetEnforcesSharedCrossExecutorQuotaAcrossRuns、TestCrossProcessGraphBudget、TestTaskPlanCrashBoundaries、TestGraphRecoveryIntents、TestCandidateRetentionCrashRecoveryAndDeliveryProtection |
+| A12 | 通过。五种旧状态双版本读取一致，损坏数据受控拒绝。新格式老 CLI 拒写。Monitor 与实际 CLI 对照见下文 | TestLegacyReadOnlyMatrix、TestPlanSchemaVersionsAndIsolation、TestVersionedResultIsolation、TestSkillDriverStagesAndReusesWithoutReplay、monitor.test.mjs |
+| A13 | 通过。分析图不能降低工程交付条件。可信检查、审批、工作树与提交须同时有效。交付 SHA 与验证 SHA 相同，原 HEAD 不动 | TestNoEngineeringDowngrade、TestEngineeringAfterAnalysis、TestCLIRunsInspectMultiStep、TestCrossProcessP7bCommandVerification、TestCandidateRetentionCrashRecoveryAndDeliveryProtection |
+
+### 复现命令
+
+从根目录按[计划 §5.1](orchestration-refactor-plan.md#51-验证命令)设置临时目录、环境变量和 077 umask。每组单独看退出码。扩展过滤器保留原有场景并加入迁移用例。
+
+```sh
+go test -count=1 -v ./internal/cli ./internal/executor/pluginhost -run '^(TestExecutorEnvironmentVerificationCLI|TestDeriveLiveGateAuditCapabilities|TestHandshakeTimeoutTerminatesGroup)$'
+go test -count=1 -v ./internal/cli -run 'Test(PlanSingleBuilderBaseline|TaskPlan|CandidateRetention|PlanReadyHandoff|PlanRepairDoesNotDrainIndependentBranch|DispatchBudget|ReviewExternalScriptDrift|T05AndT06|Ordinary|PlainInvalid|CancelOne|RoundRetry|SerialGraph|CrossProcess|StopAndNext|GraphBoundary|GraphRecovery|GraphCorruption|EngineeringAfterAnalysis|NoEngineering|LegacyReadOnly|CLIRunsInspect|CEPPTransport|SkillDriver)'
+go test -count=1 ./internal/workflow ./internal/storage ./internal/workspace ./internal/verifier
+go test -count=1 ./internal/executor/... ./internal/permission ./internal/instance ./internal/resources ./internal/dispatchbudget
+go test -race -count=1 ./...
+GORACE=atexit_sleep_ms=0 go test -race -count=1 -json ./...
+go vet ./...
+(cd sdk/go && GOWORK=off go test -race -count=1 ./... && GOWORK=off go vet ./...)
+python3 -B -m unittest discover -s packaging -p 'test_*.py'
+GOPROXY=off go mod tidy -diff
+(cd sdk/go && GOWORK=off GOPROXY=off go mod tidy -diff)
+git diff --check da6c628..HEAD
+git status --short
+```
+
+首组退出 1，原因是保留的 G5 Skills 差异。第二组 58 个顶层用例全部通过，第三组 4 包及第四组 13 包全部通过。独立 SDK 7 个测试包、67 个顶层用例全部通过，plugintest 仅提供测试工具。根模块与 SDK 的 vet、离线 tidy 差异检查以及 5 个 Python 打包测试通过。Go 1.27.2 下 Sonic 提示回退到 encoding/json。
+
+全量竞态测试最初只复现上述 Skills 差异。一次与其他矩阵并发执行时，TestExternalGoPlugin/faults/unknown_field 收到 execution_error，信息为 could not terminate plugin process group，预期 protocol_error。检查未见遗留测试插件，pluginhost/execute.go 在回收失败时覆盖协议错误，未保留底层 errno，无法确定系统调用失败原因。internal/executor 与基线没有差异。以下两项各连续通过 6 次，其他全量结果见下文。未复现握手辅助进程缺标记。
+
+```sh
+GORACE=atexit_sleep_ms=0 go test -race -v -count=6 ./internal/executor/pluginhost -run '^TestExternalGoPlugin$/^faults$/^unknown_field$|^TestHandshakeTimeoutTerminatesGroup$'
+```
+
+### 对照与成本
+
+以 da6c628 与 69e9f4b 的所有已追踪生产 Go 文件为准，包含独立 SDK，排除 *_test.go。按 Git 识别移动后的差异新增 3,081 行、删除 5,588 行，净减 2,507 行（5.4%）。测试夹具单独保留，生产包不再链接历史写入与恢复实现。没有增加常驻进程、额外模型轮次或 Go 依赖。
+
+| 范围 | 基线行数 | 新行数 |
+|---|---:|---:|
+| 总计 | 46,348 | 43,841 |
+| internal/cli | 9,957 | 6,561 |
+| internal/orchestration | 1,265 | 3,215 |
+| internal/execruntime | 0 | 395 |
+| internal/roleadapter | 734 | 430 |
+| internal/storage | 2,982 | 2,070 |
+| internal/workflow | 2,057 | 2,134 |
+| internal/mockagent | 322 | 0 |
+| internal/dispatchbudget | 709 | 714 |
+
+P0 与最终二进制在同一临时 Git 样本对照。提交 05204f2d353d95e772beb81d4804cd287116bb6f，树 6a37eed315c585c9fb545da92971161d29e60f16。首轮都是 2 个磁盘 intent、2 次派发、3 项检查和 Fake 合成计量 60。两路并行的启动先后可不同。只退回 api 后累计 3 次、Fake 90，内容不变，仍为 3 项检查。批准、重放旧响应和确认收尾没有新用量。api v1、v2 可分别读取。收尾前写入未跟踪文件时拒绝，撤除测试写入后完成。账本和磁盘意图均为 3，清理后 git show-ref 不变，3 份报告可查。另按 orchestration.md 空库示例完整执行到清理。上述数字只用于相同输入的对照，不能推算付费模型 Token 或费用。多图增加归档元数据及本地校验，长历史有额外磁盘和序列化开销。
+
+### 双版本、进程与打包
+
+1. 将 P0 的 demo12–16 复制到新建私有状态根。分别用基线和新二进制运行 `status --run-id demoN`，五份 ID、状态一致，查询前后文件及其 SHA-256 一致。工程 Plan 1 及 2 在新入口仍需检查和批准。新二进制执行 `run --run-id survey --hold --plan internal/cli/testdata/ordinary.json` 后，由基线执行 `resume --run-id survey --interrupt-id "$pause" --abort` 返回 1 和 `incompatible storage schema version 17 (expected 12 or 13)`，文件未改。改回新二进制，next 返回 10，旧响应重放返回 1，图 2 finish 返回 0。
+2. 对另一个带 2 次共享硬上限的暂停 Run 用两个进程同时提交同一条 next。一方退出 10，另一方返回 lock_conflict，过期响应未生效。独立检查共 2 张图、2 个 intent、2 条账本记录。强制结束另一个仅用于故障注入的 CLI 前，确认 Fake 的 grandchild.lock 由孙进程持有，运行时恢复请求被拒。对该 CLI 发送 SIGKILL 后锁释放。新进程诊断无残留，恢复到 uncertain_effects，拒绝 --resume-build，中止后仍只有 1 个 intent、1 条原样保留的账本记录。另在图 2 派发后强制结束专用 CLI，锁释放，恢复到 uncertain_effects。按图号和版本取出的图 1 正文逐字相同。旧响应、自动重放和直接交付均被拒绝。两张图累计仍为 2 个 intent 和 2 条账本记录。未对用户进程发信号。
+3. 依照 §5.1 在临时副本构建并读取 `version`、`help --json` 和空实例列表。将 monitor 的 mjs、js、css、html 和 json 复制到临时 monitor 目录，在该目录中依次运行 `npm --prefix "$(pwd -P)" ci`、`npm --prefix "$(pwd -P)" run build`、`npm --prefix "$(pwd -P)" test`。12 项通过，无跳过。对同一批文件调用 state.mjs 的 snapshot，比较 CLI 的图号、节点数、派发数和交付 SHA。demo12、13 用量为 null，14–16 各 2 次派发。note、survey、delivery 分别为 1、1+1、1 次，只有 delivery 有验收提交。核对投影无会话 ID、任务提示、正文、MCP 参数和绝对仓库路径。未在用户桌面安装或加载面板。
+4. 把 packaging/codex 和 skills 复制到临时副本，以临时 HOME 和只写调用日志的 codex 测试桩运行副本的 install.sh --monitor。三条宿主管理命令只写入日志。对三个 Skill 目录做递归 diff，Monitor 两个 dist 文件逐一 cmp，完全相同。
+5. 在同一临时 Git 仓库、另一状态根重复使用已清理 Run 的原 ID 时，预演正确拒绝重名的私有检查点引用。换用新 Run ID 并重新定位对应 intent 目录后核对通过。回退不得删除保留的引用或篡改版本。旧任务只在原状态根使用匹配的二进制、插件和配置继续。新 Run 由支持 17 的 CLI 查询或恢复。部署回退前先分离状态根，保留两个版本和完整记录。
+
+### 最小 CLI 实测
+
+从仓库根目录执行以下离线命令。代码块共享临时环境，预期评审暂停退出 10。Fake 只检验执行链，工程示例先将两个相同的文件提交到样本库。这两段命令已从报告中提取并在同一临时环境运行通过。
+
+```sh
+umask 077
+scratch="$(mktemp -d)"
+export CSM_STATE_DIR="$scratch/runs" CSM_PLUGINS_DIR="$scratch/plugins"
+export CSM_RESOURCES_DIR="$scratch/resources" CSM_CONFIG="$scratch/config.json"
+printf '{}\n' >"$CSM_CONFIG"
+go build -o "$scratch/csm" ./cmd/csm
+export PATH="$scratch:$PATH"
+csm run --run-id note --executor fake --task 'Read the provided text' --dry-run
+csm run --run-id note --executor fake --task 'Read the provided text'
+csm status --run-id note --result task --result-version 1
+```
+
+实际返回中预演 status 为 ready，0 次派发，未创建 note。执行退出 0，status 为 completed，1 次派发，delivery 字段缺省。结果摘录如下。
+
+```json
+{"graph_id":1,"node_id":"task","text":"Fake Executor simulated agent work."}
+```
+
+```sh
+repo="$scratch/fixture"
+git init -qb main "$repo"
+printf 'ready\n' >"$repo/expected.txt"
+cp "$repo/expected.txt" "$repo/actual.txt"
+git -C "$repo" add .
+git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm baseline
+csm run --run-id delivery --executor fake --task 'Check the sample' \
+  --workspace "$repo" --verify-cmd 'cmp expected.txt actual.txt' \
+  >"$scratch/review.json" || test $? -eq 10
+csm runs verification --run-id delivery
+pause=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["interrupt"]["interrupt_id"])' "$scratch/review.json")
+csm resume --run-id delivery --interrupt-id "$pause" --decision approve --summary 'Compared both files'
+git -C "$repo" rev-parse HEAD
+```
+
+69e9f4b 的二进制返回 review_required，1 次 Executor、1 份真实 cmp 通过报告。批准后退出 0，派发仍为 1。实际 JSON 摘录如下。提交时间会影响重建样本的 SHA。
+
+```json
+{"run_id":"delivery","status":"completed","delivery":{"final_commit":"591a5335787cb77a48c8cd94d2ba66e6f77ee342","verified_commit":"591a5335787cb77a48c8cd94d2ba66e6f77ee342"}}
+```
+
+原 HEAD 也为 591a5335787cb77a48c8cd94d2ba66e6f77ee342，树为 411ae51be5812b2f2290641b24643a89c5563135。真实改树结果另见 A07、A08 及 TestGraphBoundaryLockAndSource。
+
+### 限制与合并判断
+
+本轮限 macOS arm64、本地可信 Git、Fake、受控测试插件及独立 SDK 消费者。未使用真实模型、付费额度、个人插件或真实在线授权。未验证 Linux、Windows、桌面实际安装、远端发布或生产负载。缺少 /Users/hiya/csm-test5 的历史 Git 对象，未执行可选的 test5 标签回放，A08 使用自包含夹具。平台相关写入隔离和继承进程锁保留原边界，脱离进程组且主动关闭锁的后代不在锁探测保证内。普通任务的输出不能作为可信工程验收。跨图续接保守限定为紧邻前图、同一私有绑定和独占可确认工作区。跨图交接只接受当前仍有效的发布版本，旧版本可显式读取。每次原子提交会读取并写回整份 Run，未做超长多图容量压测。
+
+原测试还发现旧会话参数拒绝的错误码一度从 invalid_resume 变成 invalid_arguments。69e9f4b 保留迁移提示并恢复原错误码，TestResumeRefusalPreservesCheckpoint 复跑通过，确认拒绝不改变固定输入或启动执行器。
+
+## 最终回归与判定
+
+2026-12-18，在 69e9f4b 上执行根模块完整竞态回归，另有本报告的文档改动。按 go test -json 顶层事件统计，362 项中 361 项通过，1 项失败，退出 1。21 个包通过，internal/cli 失败，cmd/csm 无测试文件。没有测试用例被跳过，未报告数据竞争。根模块 go vet 退出 0。
+
+唯一失败是 TestExecutorEnvironmentVerificationCLI 的 skills_admission_after_environment_verification 子项（当前 internal/cli/cli_test.go 第 486 行，原第 496 行）。原断言要求 capability_admission_denied，实际退出 0，与 P0 同条件复现。显式图的 MCP 传输证据检查、TestDeriveLiveGateAuditCapabilities、TestResumeRefusalPreservesCheckpoint、TestHandshakeTimeoutTerminatesGroup 和 TestExternalGoPlugin/faults/unknown_field 在此次全量回归中均通过。
+
+P0–P7 开发及 A01–A13 离线验收完成，可提交代码评审。根模块仍有上述基线失败，建议合并前明确接受该已知例外，或在独立的准入评审中解决。插件进程组回收的单次异常仍需关注。本次只在 codex/static-graphs 形成了本地提交，main 保留 da6c628。未合并、推送、安装或发布。
