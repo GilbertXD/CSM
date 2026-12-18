@@ -361,3 +361,9 @@ TestP8MixedResolution 永久覆盖 Rollback 和 Accept、Continue 的两种顺�
 TestP8ExternalReceiptGap 的五项均先复现重复派发，再通过修复版。覆盖缺失输出、JSON 截断、结构不符、适配器报告可重试的协议或传输错误。独立效果计数、调用数、账本都保持 1，原用量 30，重试额度未扣，工作树干净，未伪造结果或交付。只在宿主显式 Continue 后才有新调用。TestP8ReplayEvidenceCrash 在已保存重试请求后结束子进程。模拟旧记录缺少依据时拒绝直接续跑，保留 1 条派发。有依据时允许恢复并受协议额度限制，累计 2 条。真实受控插件进程的启动前预算拒绝和启动后畸形回执组通过，独立进程计数确认被拒的插件没有启动。
 
 原始仓外 overlay 未修改，未把同名测试复制进仓。按交接命令重跑 TestReviewMixedResolution 和 TestReviewExternalReceiptGap，退出 0。四种有回滚的顺序均返回 recovered，双 Accept 返回 review_required，五组均各 2 次调用、2 条计费。缺失输出组退出 10，状态 interrupted，模拟效果、调用、计费均为 1。
+
+### 并发顺序复核
+
+第一次联合竞态回归暴露 TestP8MixedResolution 的双回滚断言把并发启动顺序当作声明顺序。实际两个节点都等待授权，派发仍为 2，中断按图中声明顺序指向 api。修正测试，按声明顺序核对首个待重启任务，并从期望集合逐个扣除授权后的实际 Attempt，额外拒绝重复、缺失及错误节点。生产逻辑未改。双回滚场景单独 -race -count=3 通过。原始 overlay 也额外执行 -race -count=3，三轮均通过，覆盖两种实际启动顺序。
+
+另用临时 overlay 做两个独立对照。一个任务回滚后通过当前中断获准重启并发布，另一个任务随后失败并被 Accept。历史回滚决定仍在，原提交复用，累计 3 条派发、3 项检查，进入 review_required。另在 direct 和普通私有目录各模拟一次外部操作后丢失输出，都只开放 Continue 和 Abort，拒绝盲续跑，效果、调用与计费各 1 次。

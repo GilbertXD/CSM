@@ -327,7 +327,8 @@ func TestP8MixedResolution(t *testing.T) {
 				want--
 			}
 			v := f.start(10, "mixed", "--budget-ledger", ledger, "--max-live-turns", fmt.Sprint(want))
-			var rollback, accepted, pin string
+			var accepted, pin string
+			waiting := map[string]string{}
 			for _, choice := range pair {
 				args := resolveArgs(t, v, choice)
 				task := v.Recovery.Task
@@ -337,17 +338,23 @@ func TestP8MixedResolution(t *testing.T) {
 					t.Fatal("dispatch before authorization", v.Interrupt)
 				}
 				checkCharges(t, ledger, 2)
-				switch choice {
-				case "rollback":
-					if rollback == "" {
-						rollback = task
-					}
-				case "accept":
+				if choice == "accept" {
 					accepted, pin = task, v.Results[task].Commit
+				} else {
+					waiting[task] = choice
 				}
 			}
-			if v.Interrupt.Kind != "recovered" || v.Interrupt.Task != rollback || len(v.Recoveries) != 2 {
-				t.Fatal(v.Interrupt)
+			// Either worker can start first. The recovered interrupt names
+			// the first pending rollback in graph declaration order.
+			var rollback string
+			for _, task := range f.p.Tasks {
+				if waiting[task.ID] == "rollback" {
+					rollback = task.ID
+					break
+				}
+			}
+			if len(waiting) != want-2 || rollback == "" || v.Interrupt.Kind != "recovered" || v.Interrupt.Task != rollback || len(v.Recoveries) != 2 {
+				t.Fatal(v.Interrupt, waiting)
 			}
 			for range 2 {
 				q := f.call(0, "runs", "recover", "--run-id", v.ID)
@@ -375,9 +382,13 @@ func TestP8MixedResolution(t *testing.T) {
 				t.Fatal("rebuilt accepted sibling")
 			}
 			for _, a := range done.Attempts[2:] {
-				if a.Mode != "recovery" || a.Task == accepted {
-					t.Fatal("wrong attempt after restart", a)
+				if a.Mode != "recovery" || a.Task == accepted || waiting[a.Task] == "" {
+					t.Fatal("unexpected or duplicate attempt after restart", a)
 				}
+				delete(waiting, a.Task)
+			}
+			if len(waiting) != 0 {
+				t.Fatal("missing authorized attempts", waiting)
 			}
 			checkCharges(t, ledger, want)
 		})
