@@ -206,6 +206,11 @@ func TestP9RetryAndRepair(t *testing.T) {
 			}
 			assertWorktreeFixtureAbsent(t, filepath.Join(f.probe.calls[2].Workspace, "unowned"))
 			checkCharges(t, ledger, 3+limit)
+			for i, check := range b.Checks {
+				if check.Revoked != (i < len(a.Checks)) {
+					t.Fatal("incorrect verifier invalidation", b.Checks)
+				}
+			}
 			if limit == 0 {
 				if b.Status != "max_steps_exceeded" || len(b.Versions["api"]) != 1 {
 					t.Fatal(b.Status)
@@ -282,31 +287,50 @@ func TestP9UnmanagedAndRemoteBudget(t *testing.T) {
 // A26. Even a real, intact result with the same local ID, binding and
 // version from an earlier graph cannot replace the current publication.
 func TestP9WrongGraphPublication(t *testing.T) {
-	f := newPlanFixture(t)
-	f.probe.write = nil
-	v := f.call(10, "run", "--hold", "--plan", "testdata/ordinary.json")
-	next := f.nextGraph(10, v, `[{"id":"task","executor":"fake","task":"Read the provided text"}]`)
-	s := readPlanState(t, next.ID)
-	s.Results["task"] = v.Results["task"]
-	s.Versions["task"] = v.Versions["task"]
-	s.Status, s.Interrupt = workflow.StatusRunning, nil
-	store, err := storage.New(os.Getenv("CSM_STATE_DIR"), storage.StaticGraph)
-	if err != nil {
-		t.Fatal(err)
+	for _, mode := range []string{"wrong-graph", "missing-version", "unrelated-version"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPlanFixture(t)
+			f.probe.write = nil
+			v := f.call(10, "run", "--hold", "--plan", "testdata/ordinary.json")
+			next := f.nextGraph(10, v, `[{"id":"task","executor":"fake","task":"Read the provided text"}]`)
+			s := readPlanState(t, next.ID)
+			switch mode {
+			case "wrong-graph":
+				s.Results["task"] = v.Results["task"]
+				s.Versions["task"] = v.Versions["task"]
+			case "missing-version":
+				result := s.Results["task"]
+				result.Version = 0
+				s.Results["task"] = result
+			case "unrelated-version":
+				result := v.Results["task"]
+				result.Version = 2
+				s.Results["task"] = result
+				s.Versions["task"] = append(s.Versions["task"], result)
+			}
+			s.Status, s.Interrupt = workflow.StatusRunning, nil
+			store, err := storage.New(os.Getenv("CSM_STATE_DIR"), storage.StaticGraph)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := store.ReadPlan(v.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Status = s.Status
+			if err = store.SavePlan(h, s); err != nil {
+				t.Fatal(err)
+			}
+			recovered := f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+			if recovered.Error == nil || recovered.Error.Node != "task" || recovered.Error.Code != "publication_integrity" || recovered.Status != "failed" || len(f.probe.calls) != 2 {
+				t.Fatal(recovered.Error)
+			}
+			f.finish(1, next)
+			if len(readPlanState(t, next.ID).Versions["task"]) != len(s.Versions["task"]) {
+				t.Fatal("recovery manufactured a new version")
+			}
+		})
 	}
-	h, err := store.ReadPlan(v.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.Status = s.Status
-	if err = store.SavePlan(h, s); err != nil {
-		t.Fatal(err)
-	}
-	recovered := f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
-	if recovered.Error == nil || recovered.Error.Node != "task" || recovered.Error.Code != "publication_integrity" || recovered.Status != "failed" || len(f.probe.calls) != 2 {
-		t.Fatal(recovered.Error)
-	}
-	f.finish(1, next)
 }
 
 func TestP9UnownedHead(t *testing.T) {
@@ -323,5 +347,61 @@ func TestP9UnownedHead(t *testing.T) {
 	path := f.probe.calls[0].Workspace
 	if v.Status != "failed" || len(v.Recoveries) != 1 || v.Recoveries[0].Applied || worktreeFixtureGit(t, path, "show", "HEAD:foreign") != "other" || worktreeFixtureGit(t, path, "rev-parse", "HEAD^") != v.Base || len(f.probe.calls) != 1 {
 		t.Fatal(v.Error, v.Recoveries)
+	}
+}
+
+func TestP9DeadlineDuringRetry(t *testing.T) {
+	f := newPlanFixture(t)
+	ledger := filepath.Join(t.TempDir(), "ledger")
+	f.probe.write = func(_ string, _ int, _ executor.ExecuteRequest) error {
+		return &executor.ExecutionError{Kind: executor.FailureEnvError, Retryable: true, ReplaySafe: true, Message: "before launch"}
+	}
+	v := f.call(124, "run", "--workspace", f.repo, "--workspace-mode", "worktree", "--executor", "fake", "--task", "test", "--timeout", "4s", "--retry-backoff", "8s", "--max-live-turns", "2", "--budget-ledger", ledger)
+	if len(f.probe.calls) != 1 || v.Status != workflow.StatusTimedOut || v.Attempts[0].Disposition != "retry" {
+		t.Fatal(v.Attempts, v.Error)
+	}
+	f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+	checkCharges(t, ledger, 1)
+}
+
+// A24. A lost repair must not be accepted as output. The independent
+// branch survives, and only the new verified integration can be approved.
+func TestP9RecoveryDownstream(t *testing.T) {
+	for _, retain := range []bool{false, true} {
+		t.Run(fmt.Sprint(retain), func(t *testing.T) {
+			f := newForumFixture(t, retain, nil, 0)
+			f.p.Budgets.PerTask.Protocol = 1
+			ledger := filepath.Join(t.TempDir(), "charges")
+			a := f.startForum(10, "forum", "--budget-ledger", ledger, "--max-live-turns", "6")
+			f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
+				if err := f.defaultWrite(name, n, req); err != nil {
+					return err
+				}
+				if n == 4 && strings.Contains(req.Prompt, "Task ID: database\n") {
+					return &executor.ExecutionError{Kind: executor.FailureProtocolError, ReplaySafe: true, Message: "interrupted repair"}
+				}
+				return nil
+			}
+			c := f.resume(10, a, "revise", "--target", "database", "--feedback", "fix invalid author")
+			if len(c.Recoveries) != 1 || c.Recoveries[0].Stage != "restored" || c.Attempts[3].Version != 0 || c.Attempts[4].Session != "new" || c.Attempts[4].Round != 2 {
+				t.Fatal("unexpected replay", c.Recoveries, c.Attempts)
+			}
+			if c.Results["database"].Version != 2 || c.Results["database"].Commit == a.Results["database"].Commit || c.Results["frontend"].Commit != a.Results["frontend"].Commit || !c.Nodes["frontend"].Reused || c.Results["backend"].Commit == a.Results["backend"].Commit || c.Interrupt.Kind != "review_required" || c.Interrupt.ID == a.Interrupt.ID || c.Interrupt.Commit == a.Interrupt.Commit {
+				t.Fatal("incorrect invalidation", c.Interrupt)
+			}
+			f.resume(1, a, "approve")
+			if retain {
+				if len(f.probe.calls) != 5 || len(c.Retentions) != 1 || c.Retentions[0].Disposition != "confirmed" || c.Retentions[0].VerifiedCommit != c.Interrupt.Commit {
+					t.Fatal("candidate unverified", c.Retentions)
+				}
+			} else if len(f.probe.calls) != 6 {
+				t.Fatal("stale dependent retained")
+			}
+			d := f.resume(0, c, "approve")
+			checkCharges(t, ledger, len(f.probe.calls))
+			if d.Delivery == nil || d.Delivery.FinalCommit != d.Delivery.VerifiedCommit || d.Delivery.VerifiedCommit != c.Interrupt.Commit || !strings.Contains(worktreeFixtureGit(t, f.repo, "show", d.Delivery.FinalCommit+":db.py"), "fixed") || !strings.Contains(worktreeFixtureGit(t, f.repo, "show", a.Results["database"].Commit+":db.py"), "bug") {
+				t.Fatal("lost version")
+			}
+		})
 	}
 }

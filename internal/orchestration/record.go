@@ -106,14 +106,15 @@ type TaskRequest struct {
 	Retry    string                 `json:"retry,omitempty"`
 }
 type CheckRecord struct {
-	Graph  int                             `json:"graph_id,omitempty"`
-	Scope  string                          `json:"scope_sha256,omitempty"`
-	Task   string                          `json:"task_id"`
-	ID     string                          `json:"id"`
-	Commit string                          `json:"commit"`
-	Reason string                          `json:"reason"`
-	Passed *bool                           `json:"passed"`
-	Report *workflow.VerificationReportRef `json:"report,omitempty"`
+	Revoked bool                            `json:"revoked,omitempty"`
+	Graph   int                             `json:"graph_id,omitempty"`
+	Scope   string                          `json:"scope_sha256,omitempty"`
+	Task    string                          `json:"task_id"`
+	ID      string                          `json:"id"`
+	Commit  string                          `json:"commit"`
+	Reason  string                          `json:"reason"`
+	Passed  *bool                           `json:"passed"`
+	Report  *workflow.VerificationReportRef `json:"report,omitempty"`
 }
 type TaskStatus struct {
 	Observed    bool      `json:"observed,omitempty"`
@@ -256,10 +257,16 @@ func (s *PlanState) UpdateCounters() {
 // A failed directory sync may follow a successful rename. Never flush another
 // in-memory copy, including one from a sibling that was already executing.
 func (r *Run) Save() error {
+	return r.persist(true)
+}
+
+// Recovery may persist evidence, but must never manufacture a new version
+// from an unversioned entry in the cache read from disk.
+func (r *Run) persist(publish bool) error {
 	if r.saveErr != nil {
 		return r.saveErr
 	}
-	if err := r.save(); err != nil {
+	if err := r.save(publish); err != nil {
 		h, readErr := r.Store.ReadPlan(r.Record.ID)
 		var disk PlanState
 		if readErr == nil {
@@ -277,7 +284,7 @@ func (r *Run) Save() error {
 	return r.saveErr
 }
 
-func (r *Run) save() error {
+func (r *Run) save(publish bool) error {
 	r.Record.UpdateCounters()
 	s := &r.Record
 	// Revocation outlives the repair request until this exact node has
@@ -304,7 +311,7 @@ func (r *Run) save() error {
 		s.Versions = map[string][]TaskResult{}
 	}
 	for id, res := range s.Results {
-		if res.Version != 0 || res.Key == "" || res.PendingRevalidation || s.Status == workflow.StatusFailed {
+		if !publish || res.Version != 0 || res.Key == "" || res.PendingRevalidation || s.Status == workflow.StatusFailed {
 			continue
 		}
 		res = s.publish(id, res)

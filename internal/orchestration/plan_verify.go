@@ -127,6 +127,10 @@ func (r *Run) verify(ctx context.Context, t workflow.PlanTask, input TaskResult,
 	var last string
 	for _, c := range s.Checks {
 		if (c.Graph == s.Revision || s.Replans > 0 && c.Graph == s.Revision-1 && s.Archives[c.Graph-1].Reason == "replan") && c.Task == t.ID && c.Reason != "omitted_by_scope" {
+			if c.Revoked {
+				delete(previous, c.ID)
+				continue
+			}
 			previous[c.ID] = c
 			last = c.Commit
 		}

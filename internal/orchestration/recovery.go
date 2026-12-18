@@ -51,6 +51,16 @@ type RecoveryRecord struct {
 	Applied  bool                     `json:"applied"`
 }
 
+func (s *PlanState) exclusiveTree(idx int) bool {
+	spec := s.Trees[idx].Spec
+	for i, other := range s.Trees {
+		if i != idx && (other.Spec.RunID == spec.RunID || other.Spec.WorktreePath == spec.WorktreePath) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *PlanState) treeFor(a *TaskAttempt) int {
 	return slices.IndexFunc(s.Trees, func(t TaskTree) bool {
 		return a.Tree != "" && t.Spec.RunID == a.Tree && !t.Cleaned && t.Spec.RepoRoot == s.Repo && t.BoundGraph == a.Revision && t.BoundTask == a.Task
@@ -122,7 +132,7 @@ func (r *Run) settle(ctx context.Context) error {
 		}
 		s.Interrupt = nil
 	}
-	return r.Save()
+	return r.persist(false)
 }
 
 func finishTime(t time.Time) time.Time {
@@ -226,9 +236,7 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 	}
 	tree := &s.Trees[idx]
 	root, rootErr := filepath.EvalSymlinks(r.Dir)
-	if rootErr != nil || tree.Spec.RunDir != filepath.Join(root, "trees", a.Tree) || slices.ContainsFunc(s.Trees, func(other TaskTree) bool {
-		return other.Spec.RunID != a.Tree && other.Spec.WorktreePath == tree.Spec.WorktreePath
-	}) {
+	if rootErr != nil || tree.Spec.RunDir != filepath.Join(root, "trees", a.Tree) || !s.exclusiveTree(idx) {
 		return errors.New("ambiguous worktree ownership")
 	}
 	rec.Stage = "baseline"
@@ -256,7 +264,7 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 		if a.Prepared != nil {
 			rec.Stage, rec.Decision = "restore", "rollback"
 			rec.Pin, rec.Digest = &a.Prepared.Pin, a.Prepared.Digest
-			if err = r.Save(); err != nil {
+			if err = r.persist(false); err != nil {
 				return err
 			}
 		}
@@ -356,6 +364,13 @@ func (r *Run) invalidateAfterFailure(id string) {
 		}
 		if dep == id {
 			continue
+		}
+		if task.Role == "verifier" {
+			for i := range s.Checks {
+				if s.Checks[i].Task == dep && s.Checks[i].Graph == s.Revision {
+					s.Checks[i].Revoked = true
+				}
+			}
 		}
 		if task.Role == "reviewer" || task.Role == "verifier" || s.Results[dep].PendingRevalidation {
 			r.RevokePendingRetention(dep, "upstream_recovery")

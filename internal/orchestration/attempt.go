@@ -149,9 +149,45 @@ func (r *Run) ValidatePublications(ctx context.Context) error {
 		if !ok || res.Version < published.Version || res.Version != len(s.Versions[id]) || Fingerprint(res) != Fingerprint(s.Versions[id][res.Version-1]) {
 			return fail(errors.New("missing or stale published result"))
 		}
+		if res.Version != published.Version && !r.derivedResult(id, published, res) {
+			return fail(errors.New("unrelated version replaced published result"))
+		}
 		if err = r.Confirm(ctx, res); err != nil {
 			return fail(err)
 		}
 	}
 	return nil
+}
+
+// Only an integrated delta or a confirmed retention can supersede a
+// Builder's version without another dispatch in this graph.
+func (r *Run) derivedResult(id string, original, current TaskResult) bool {
+	s := &r.Record
+	if original.Source < 0 || current.Source < 0 || current.Source >= len(s.Trees) || current.Source == original.Source {
+		return false
+	}
+	tree := s.Trees[current.Source]
+	if tree.BoundGraph != s.Revision || tree.BoundTask != id {
+		return false
+	}
+	if rec := r.findRetention(current.RetentionID); rec != nil && rec.Disposition == "confirmed" &&
+		rec.Task == id && rec.Revision == s.Revision && rec.CandidateSource == current.Source &&
+		rec.CandidateCommit == current.Commit && rec.CandidateKey == current.Key {
+		return true
+	}
+	if current.Key != original.Key || Fingerprint(current.Artifacts) != Fingerprint(original.Artifacts) {
+		return false
+	}
+	if current.Body == nil || original.Body == nil {
+		return current.Body == original.Body
+	}
+	if current.Body.Graph != s.Revision || current.Body.Node != id || current.Body.Version != current.Version {
+		return false
+	}
+	before, err := r.Store.LoadResult(s.ID, *original.Body)
+	if err != nil {
+		return false
+	}
+	after, err := r.Store.LoadResult(s.ID, *current.Body)
+	return err == nil && Fingerprint(before) == Fingerprint(after)
 }

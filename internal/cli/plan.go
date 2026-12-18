@@ -360,9 +360,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			if s.Status == workflow.StatusTimedOut || s.Status == workflow.StatusCanceled {
 				s.Error.Code = string(s.Status)
 			}
-			for id, n := range s.Nodes {
-				if n.State == "failed" || n.State == "canceled" {
-					s.Error.Node = id
+			for _, task := range s.Plan.Tasks {
+				if n := s.Nodes[task.ID]; n != nil && (n.State == "failed" || n.State == "canceled") {
+					s.Error.Node = task.ID
 					break
 				}
 			}

@@ -48,7 +48,10 @@ func crashBinary(t *testing.T) string {
     // Corrupt the host retry proof without changing the request.
     if point=="old-retry" && len(s.Attempts)>0 && s.Attempts[0].Disposition=="retry" {s.Attempts[0].ReplaySafe=false}
     if err:=r.Store.SavePlan(h,s);err!=nil{return err}
-    if point=="sync-error" && len(s.Results)>0 {return fmt.Errorf("injected directory sync failure after rename")}
+    if (point=="sync-error" || point=="sync-parallel") && len(s.Results)>0 {
+        os.Unsetenv("TEST_CRASH") // only one failing save, even with a late sibling
+        return fmt.Errorf("injected directory sync failure after rename")
+    }
     if point=="before-intent" && len(s.Attempts)==0 && len(s.Nodes)>0 {
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
         time.Sleep(20*time.Second)
@@ -89,9 +92,23 @@ func crashBinary(t *testing.T) string {
        if e!=nil{panic(e)}
        f.WriteString(step.StepID+"\n")
        f.Close()
+       if os.Getenv("TEST_CRASH")=="sync-parallel" {
+          // Both Execute calls must return before either receipt can publish.
+          wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+          defer cancel()
+          for {
+             b, err := os.ReadFile(name)
+             if err==nil && len(strings.Fields(string(b)))==2 {break}
+             if wait.Err()!=nil {panic("workers did not overlap")}
+             time.Sleep(time.Millisecond)
+          }
+       }
        if result.OK && len(a.Schema)>0 {if err:=os.WriteFile(filepath.Join(a.Workspace,"written"),[]byte("work"),0600);err!=nil{panic(err)}}
     }
     observed := result.Observed`)
+	key = filepath.Join(root, "internal/execruntime/step.go")
+	data = string(readExecutorFile(t, files[key]))
+	writeWorktreeFixtureFile(t, files[key], strings.Replace(data, "import (", "import (\n \"time\"", 1))
 	overlay, err := json.Marshal(map[string]any{"Replace": files})
 	if err != nil {
 		t.Fatal(err)
@@ -298,6 +315,40 @@ func TestP9PublicationSyncFailure(t *testing.T) {
 		t.Fatal(v.Attempts)
 	}
 	checkCharges(t, ledger, 1)
+}
+
+func TestP9PublicationSyncParallel(t *testing.T) {
+	binary := crashBinary(t)
+	orchestrationRepo(t)
+	dir := t.TempDir()
+	ledger, effects := filepath.Join(dir, "charges"), filepath.Join(dir, "effects")
+	t.Setenv("TEST_EFFECT_FILE", effects)
+	t.Setenv("TEST_CRASH", "sync-parallel")
+	plan := writeResponseFile(t, `{"version":3,"max_parallel":2,"tasks":[{"id":"left","executor":"fake","task":"left"},{"id":"right","executor":"fake","task":"right"}]}`)
+	runProcessDiscovery(t, binary, 1, new(map[string]any), "run", "--run-id", "siblings", "--plan", plan, "--budget-ledger", ledger, "--max-live-turns", "3")
+	t.Setenv("TEST_CRASH", "")
+	s := readPlanState(t, "siblings")
+	if s.Status != workflow.StatusRunning || len(s.Attempts) != 2 || len(s.Results) != 1 || len(s.Versions) != 1 {
+		t.Fatal(s.Status, s.Attempts, s.Results)
+	}
+	var v planView
+	runProcessDiscovery(t, binary, 1, &v, "runs", "recover", "--run-id", s.ID, "--to-pause")
+	if v.Status != "failed" || len(v.Attempts) != 2 || len(v.Results) != 1 || len(v.Versions) != 1 || v.Error == nil || v.Delivery != nil {
+		t.Fatal(v.Status, v.Error, v.Attempts)
+	}
+	for _, a := range s.Attempts {
+		if a.Disposition == "published" {
+			if a.Version != 1 || len(v.Versions[a.Task]) != 1 || v.Attempts[a.ID-1].Publication != a.Publication || v.Results[a.Task].Version != 1 {
+				t.Fatal("lost confirmed sibling", a)
+			}
+		} else if a.Disposition != "intent" || v.Error.Node != a.Task || v.Attempts[a.ID-1].Disposition != "failed" {
+			t.Fatal("late save overwrote disk", a, v.Error)
+		}
+	}
+	checkCharges(t, ledger, 2)
+	if len(strings.Fields(string(readExecutorFile(t, effects)))) != 2 {
+		t.Fatal("expected exactly two effects")
+	}
 }
 
 // A26/A27. A real verifier and review follow the single Builder. Count the

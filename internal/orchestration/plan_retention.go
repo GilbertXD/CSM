@@ -639,7 +639,7 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 		s.Interrupt = nil
 		r.Pause("recovery_blocked", "", reason, "")
 		s.Error = &workflow.ErrorInfo{Code: "recovery_blocked", Message: reason}
-		return r.Save()
+		return r.persist(false)
 	}
 	if s.InFlight == "" {
 		if err := r.settle(ctx); err != nil || s.Status == workflow.StatusFailed || s.Status == workflow.StatusMaxStepsExceeded || s.Status == workflow.StatusCanceled {
@@ -647,7 +647,7 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 		}
 		if err := r.ValidatePublications(ctx); err != nil {
 			s.Status, s.Interrupt = workflow.StatusFailed, nil
-			return r.Save()
+			return r.persist(false)
 		}
 	}
 	for i := range s.Trees {
@@ -689,17 +689,17 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 					rec.UpdatedAt = time.Now().UTC()
 					s.InFlight = ""
 					r.Pause("recovered", "", "pre-replay intent had no side effects; confirmed tasks will be reused", "")
-					return r.Save()
+					return r.persist(false)
 				}
 			}
 		}
 		return uncertain("unconfirmed operation (" + s.InFlight + ")")
 	}
 	if s.Interrupt != nil {
-		return r.Save()
+		return r.persist(false)
 	}
 	if !s.NextPause() {
 		r.Pause("recovered", "", "confirmed tasks will be reused", "")
 	}
-	return r.Save()
+	return r.persist(false)
 }
