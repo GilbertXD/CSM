@@ -87,7 +87,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		return false, executorVersionError{"invalid_resume", "no matching plan interrupt"}
 	}
 	if flagWasSet(f, "builder-session-action") {
-		return false, executorVersionError{"invalid_arguments", "use imports with session on a new graph or the graph repair policy"}
+		return false, executorVersionError{"invalid_resume", "use imports with session on a new graph or the graph repair policy"}
 	}
 	if flagWasSet(f, "confirm-transport-from") {
 		return false, executorVersionError{"invalid_arguments", "use matching legacy CLI for schema 12"}
