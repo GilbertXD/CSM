@@ -167,6 +167,11 @@ func (r *Run) Cleanup(ctx context.Context, dirty bool) error {
 
 func (s *PlanState) AllRequests() []workflow.RunRequest {
 	reqs := slices.Clone(s.Retired)
+	for _, a := range s.Archives {
+		for _, req := range a.Requests {
+			reqs = append(reqs, req)
+		}
+	}
 	for _, req := range s.Requests {
 		reqs = append(reqs, req)
 	}

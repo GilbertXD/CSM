@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"slices"
 	"strings"
 	"sync"
@@ -29,9 +30,10 @@ type PlanPause struct {
 	Commit string `json:"commit,omitempty"`
 }
 type TaskAttempt struct {
-	Round  int    `json:"round,omitempty"`
-	Reason string `json:"round_reason,omitempty"`
-	Retry  string `json:"retry_reason,omitempty"`
+	Blocked bool   `json:"not_dispatched,omitempty"`
+	Round   int    `json:"round,omitempty"`
+	Reason  string `json:"round_reason,omitempty"`
+	Retry   string `json:"retry_reason,omitempty"`
 
 	Model           string                           `json:"model,omitempty"`
 	Effort          string                           `json:"effort,omitempty"`
@@ -108,6 +110,11 @@ type TaskStatus struct {
 	RetentionID int       `json:"retention_id,omitempty"`
 }
 type PlanView struct {
+	Error       *workflow.ErrorInfo `json:"error,omitempty"`
+	GraphStatus string              `json:"graph_status,omitempty"`
+	Replans     int                 `json:"replans,omitempty"`
+	Hold        bool                `json:"hold,omitempty"`
+
 	Versions     map[string][]TaskResult `json:"versions,omitempty"`
 	DeliveryMode string                  `json:"delivery_mode,omitempty"`
 
@@ -163,6 +170,10 @@ type TaskBinding struct {
 	CLI             string                 `json:"cli_version"`
 }
 type PlanState struct {
+	Archives  []Archive              `json:"archives,omitempty"`
+	Budget    *dispatchbudget.Config `json:"budget,omitempty"`
+	Continued map[string]int         `json:"continued,omitempty"`
+
 	GlobalPermissions permission.Profile `json:"global_permissions,omitempty"`
 	PlanView
 	Repo             string
@@ -201,6 +212,15 @@ func Fingerprint(value any) string {
 }
 
 func (s *PlanState) UpdateCounters() {
+	if s.Schema == storage.StaticSchema {
+		s.GraphStatus = string(s.Status)
+		if s.Interrupt != nil && s.Interrupt.Kind == "graph_complete" {
+			s.GraphStatus = "completed"
+		}
+		if s.Interrupt != nil && s.Interrupt.Kind == "graph_stopped" {
+			s.GraphStatus = "canceled"
+		}
+	}
 	s.NodeCount = len(s.Plan.Tasks)
 	s.ReworkCount = 0
 	for _, a := range s.Attempts {

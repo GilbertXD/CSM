@@ -76,8 +76,11 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	if pause == nil || pause.ID != flagValue[string](f, "interrupt-id") || s.Status != workflow.StatusInterrupted && s.Status != workflow.StatusPausedLimit {
 		return false, errors.New("no matching plan interrupt")
 	}
-	if err := onlyFlags(f, "run-id", "state-dir", "plugins-dir", "interrupt-id", "decision", "target", "challenge-file", "summary", "feedback", "rollback-to", "plan-file", "verify-spec", "config", "instances-dir", "resources-dir", "abort", "reason", "timeout", "resume-build", "max-live-turns", "executor-max-turns", "budget-ledger"); err != nil {
+	if err := onlyFlags(f, "graph", "run-id", "state-dir", "plugins-dir", "interrupt-id", "decision", "target", "challenge-file", "summary", "feedback", "rollback-to", "plan-file", "verify-spec", "config", "instances-dir", "resources-dir", "abort", "reason", "timeout", "resume-build", "max-live-turns", "executor-max-turns", "budget-ledger"); err != nil {
 		return false, err
+	}
+	if flagWasSet(f, "graph") && flagValue[int](f, "graph") != s.Revision {
+		return false, errors.New("stale graph")
 	}
 	if flagValue[bool](f, "abort") {
 		if err := onlyFlags(f, "run-id", "state-dir", "plugins-dir", "interrupt-id", "reason", "abort"); err != nil {
@@ -106,11 +109,55 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	summary := strings.TrimSpace(flagValue[string](f, "summary"))
 	feedback := strings.TrimSpace(flagValue[string](f, "feedback"))
 	rollback := flagValue[string](f, "rollback-to")
-	if pause.Kind == "paused_limit" && !flagValue[bool](f, "resume-build") {
+	if pause.Kind == "paused_limit" && decision != "stop" && !flagValue[bool](f, "resume-build") {
 		return false, errors.New("a provider limit requires --resume-build or --abort")
 	}
 	if pause.Kind == "uncertain_effects" {
 		return false, errors.New("unconfirmed side effects block replay; inspect and abort")
+	}
+	if decision == "stop" || decision == "finish" || decision == "next" {
+		if !flagWasSet(f, "graph") || flagWasSet(f, "resume-build") || target != "" || rollback != "" || flagWasSet(f, "challenge-file") {
+			return false, errors.New("graph action requires --graph and current interrupt")
+		}
+		if decision == "stop" {
+			if pause.Kind == "graph_complete" || pause.Kind == "graph_stopped" || s.InFlight != "" {
+				return false, errors.New("no stoppable graph")
+			}
+			r.Pause("graph_stopped", "", summary, "")
+			return false, r.Save()
+		}
+		if pause.Kind != "graph_complete" && pause.Kind != "graph_stopped" {
+			return false, errors.New("stop or complete the current graph first")
+		}
+		if decision == "finish" {
+			if pause.Kind != "graph_complete" || s.DeliveryMode == "engineering" && s.Delivery == nil {
+				return false, errors.New("delivery requirement unsatisfied")
+			}
+			if s.Delivery != nil && pause.Commit != s.Delivery.FinalCommit {
+				return false, errors.New("stale delivery")
+			}
+			if s.Delivery != nil {
+				if err := r.VerifyDelivery(ctx); err != nil {
+					return false, err
+				}
+			}
+			for _, id := range r.DAG.Ends {
+				if err := r.Confirm(ctx, s.Results[id]); err != nil {
+					return false, err
+				}
+			}
+			s.Status = workflow.StatusCompleted
+			s.Interrupt = nil
+			return false, r.Save()
+		}
+		if err := r.next(ctx, f); err != nil {
+			return false, err
+		}
+		s.Interrupt = nil
+		return true, nil
+	}
+	if pause.Kind == "graph_complete" || pause.Kind == "graph_stopped" {
+		return false, errors.New("expected next, finish or abort")
 	}
 	if flagWasSet(f, "challenge-file") {
 		if decision != "" || flagValue[bool](f, "resume-build") || target == "" || r.DAG.Tasks[target].Role != "builder" || target != pause.Task && !r.DAG.Ancestors[pause.Task][target] {
@@ -169,7 +216,7 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 	if s.Interrupt.Kind == "challenge_evidence_required" {
 		return errors.New("supply evidence before accepting a challenge")
 	}
-	if len(s.History) >= s.Plan.Budgets.Run.MaxReplans {
+	if s.Replans >= s.Plan.Budgets.Run.MaxReplans {
 		return errors.New("replan budget exhausted")
 	}
 	p, err := readTaskPlan(flagValue[string](f, "plan-file"))
@@ -199,13 +246,36 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 	if err != nil {
 		return err
 	}
+	if err = r.Seal("replan"); err != nil {
+		return err
+	}
+	s.Replans++
+	for id, res := range s.Results {
+		if res.PendingRevalidation || res.Key == "" || r.DAG.Tasks[id].Role == "reviewer" {
+			delete(s.Results, id)
+			continue
+		}
+		if res.Body != nil {
+			body, err := r.Store.LoadResult(s.ID, *res.Body)
+			if err != nil {
+				return err
+			}
+			ref, err := r.Store.SaveResult(s.ID, s.Revision, id, 1, body)
+			if err != nil {
+				return err
+			}
+			res.Body = &ref
+		}
+		res.Version = 0
+		s.Results[id] = res
+	}
 	var changed []workflow.PlanTask
 	for _, t := range p.Tasks {
 		old, found := r.DAG.Tasks[t.ID]
 		if found && (old.Role != t.Role || old.Kind != t.Kind) {
 			return fmt.Errorf("role changed for %s; choose a new ID", t.ID)
 		}
-		if t.Role != "builder" {
+		if !t.Dispatch() {
 			continue
 		}
 		if fingerprint(old) == fingerprint(t) {
@@ -233,10 +303,11 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 	}
 	s.Origins = map[string]builderOrigin{}
 	s.FailedRetentions = map[string]bool{}
-	s.ConfigHistory = append(s.ConfigHistory, s.Config.Clone())
-	s.History = append(s.History, s.Plan)
-	s.Revision++
+
 	s.Plan, s.Config, r.DAG = p, cfg, graph
+	if err = r.ValidateImports(ctx); err != nil {
+		return err
+	}
 	if len(changed) > 0 {
 		globals, _, err := r.loadRuntimeConfig(f)
 		if err != nil {
@@ -252,9 +323,7 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 			if err = r.resolveTask(ctx, t, f, globals, false); err != nil {
 				return err
 			}
-			req := s.Requests[t.ID]
-			req.RunID = newID()
-			s.Requests[t.ID] = req
+
 		}
 		for _, t := range changed {
 			if err = r.resolveTask(ctx, t, f, globals, true); err != nil {
@@ -270,4 +339,65 @@ func (r *planRun) replan(ctx context.Context, f *flag.FlagSet, reason string) er
 	}
 	s.Groups = r.Waves()
 	return nil
+}
+
+func (r *planRun) next(ctx context.Context, f *flag.FlagSet) error {
+	s := &r.Record
+	p, err := readTaskPlan(flagValue[string](f, "plan-file"))
+	if err != nil {
+		return err
+	}
+	if p.Budgets.Run != s.Plan.Budgets.Run {
+		return errors.New("next graph must retain the Run budget")
+	}
+	cfg := workflow.VerifierConfig{}
+	if flagWasSet(f, "verify-spec") {
+		tree := commandTree()
+		opts := tree.child("run").newFlagSet()
+		if err = opts.Set("verify-spec", flagValue[string](f, "verify-spec")); err != nil {
+			return err
+		}
+		cfg, err = readVerifierConfig(opts, workflow.RoleModeCommand)
+		if err != nil {
+			return err
+		}
+	}
+	graph, err := p.Compile(cfg.Commands)
+	if err != nil {
+		return err
+	}
+	if err = r.Seal("next"); err != nil {
+		return err
+	}
+	s.Plan, s.Config, r.DAG = p, cfg, graph
+	s.Requests = map[string]workflow.RunRequest{}
+	s.Results = map[string]taskResult{}
+	s.Bindings = map[string]taskBinding{}
+	s.Used = map[string]workflow.TaskBudget{}
+	if err = r.validateWorkspaces(); err != nil {
+		return err
+	}
+	if err = r.ValidateImports(ctx); err != nil {
+		return err
+	}
+	globals, _, err := r.loadRuntimeConfig(f)
+	if err != nil {
+		return err
+	}
+	globals.Permissions, globals.Proxy = s.GlobalPermissions, s.Proxy
+	for _, t := range p.Tasks {
+		if t.Dispatch() {
+			if err = r.resolveTask(ctx, t, f, globals, false); err != nil {
+				return err
+			}
+		}
+	}
+	if err = r.BindContinuations(ctx); err != nil {
+		return err
+	}
+	if err = verifier.PinInputs(r.Dir, cfg.Commands); err != nil {
+		return err
+	}
+	s.Groups = r.Waves()
+	return r.pin(ctx, f)
 }

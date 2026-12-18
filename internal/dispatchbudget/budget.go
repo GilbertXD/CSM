@@ -707,3 +707,8 @@ func (g *guardedExecutor) Execute(ctx context.Context, req executor.ExecuteReque
 	_ = lease.Finalize(status, res.Observed.ExitCode, failureKind)
 	return res, execErr
 }
+
+// Config returns the effective policy for binding future processes to this ledger.
+func (g *Guard) Config() Config {
+	return Config{LedgerPath: g.ledgerPath, MaxTurns: g.maxTurns, PerExecutorMax: maps.Clone(g.perExecutorMax), Scope: g.scope, IncludeSimulated: g.includeSimulated}
+}

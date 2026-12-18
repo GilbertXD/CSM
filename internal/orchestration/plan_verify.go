@@ -126,7 +126,7 @@ func (r *Run) verify(ctx context.Context, t workflow.PlanTask, input TaskResult,
 	previous := map[string]CheckRecord{}
 	var last string
 	for _, c := range s.Checks {
-		if c.Task == t.ID && c.Reason != "omitted_by_scope" {
+		if (c.Graph == s.Revision || s.Replans > 0 && c.Graph == s.Revision-1 && s.Archives[c.Graph-1].Reason == "replan") && c.Task == t.ID && c.Reason != "omitted_by_scope" {
 			previous[c.ID] = c
 			last = c.Commit
 		}
@@ -310,8 +310,9 @@ func (r *Run) deliver(ctx context.Context) error {
 				return err
 			}
 		}
-		if s.DeliveryMode != "ordinary" {
-			return errors.New("engineering acceptance required")
+		if s.Hold || s.DeliveryMode == "engineering" {
+			r.Pause("graph_complete", "", "select next graph or finish", "")
+			return nil
 		}
 		s.Status = workflow.StatusCompleted
 		return nil
@@ -387,6 +388,10 @@ func (r *Run) deliver(ctx context.Context) error {
 		VerificationMode: workflow.RoleModeCommand, VerificationNote: "Per-check evidence is in results.",
 		MainRepoDirtyAtStart: s.Dirty, MainRepoDirtyCount: s.DirtyCount, Limitations: s.Limits,
 	}
+	if s.Hold {
+		r.Pause("graph_complete", r.DAG.Final, "confirm verified delivery or continue", final.Commit)
+		return nil
+	}
 	s.Status = workflow.StatusCompleted
 	return nil
 }
@@ -399,3 +404,14 @@ type worktreeVerificationError struct {
 func (e *worktreeVerificationError) Error() string     { return e.err.Error() }
 func (e *worktreeVerificationError) ErrorCode() string { return e.code }
 func (e *worktreeVerificationError) Unwrap() error     { return e.err }
+
+func (r *Run) VerifyDelivery(ctx context.Context) error {
+	s := &r.Record
+	if r.DAG.Final == "" || s.Delivery == nil || s.Results[r.DAG.Final].Commit != s.Delivery.FinalCommit {
+		return errors.New("no approved target")
+	}
+	s.Hold = false
+	err := r.deliver(ctx)
+	s.Hold = true
+	return err
+}

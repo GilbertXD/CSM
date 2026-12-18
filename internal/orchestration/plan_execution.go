@@ -206,6 +206,15 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 		return false, nil
 	}
 	base := s.Base
+	if len(t.Imports) > 0 {
+		_, git, err := r.Imported(ctx, t)
+		if err != nil {
+			return false, err
+		}
+		if git != "" {
+			base = git
+		}
+	}
 	if len(commits) > 0 {
 		base = commits[0]
 	}
@@ -227,7 +236,9 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 		}
 	}
 	idx := old.Source
-	if !exists || s.Trees[idx].Base != base || (!pending && old.PendingRevalidation) {
+	if resume, ok := s.Continued[t.ID]; ok && !exists {
+		idx = resume
+	} else if !exists || s.Trees[idx].Base != base || (!pending && old.PendingRevalidation) {
 		var err error
 		idx, err = r.checkout(ctx, t.ID, base)
 		if err != nil {
@@ -339,6 +350,8 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	}
 	session := s.Sessions[t.ID]
 	continuation := mode == "verify_repair" && s.Bindings[t.ID].Resume && session.SessionID != "" && s.Consecutive[t.ID] <= s.Plan.Repair.ResumeRounds
+	_, cross := s.Continued[t.ID]
+	continuation = continuation || cross
 	dir, err := r.Tasks.RunDir(req.RunID)
 	if err != nil {
 		return false, err
@@ -355,6 +368,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		} else if statErr != nil {
 			return false, statErr
 		}
+	}
+	if cross && !continuation {
+		return false, errors.New("selected session no longer available")
 	}
 	if !continuation && t.RequireResume && request.Mode == workflow.ExecutionModeVerifyRework {
 		r.Pause("session_required", t.ID, "no compatible session", tree.Head)
@@ -394,6 +410,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			return false, err
 		}
 		upstream = append(upstream, res.Reports...)
+	}
+	if cross {
+		builder.SessionAction = workflow.SessionActionContinue
 	}
 	var seq int
 	// The allocator runs synchronously inside Execute before process launch.
@@ -483,6 +502,14 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	var body executor.AgentOutput
 	var prompt strings.Builder
 	prompt.WriteString(t.Task)
+	imported, _, err := r.Imported(ctx, t)
+	if err != nil {
+		return false, err
+	}
+	if imported != "" {
+		prompt.WriteString(imported)
+		input.Plan.Steps = append(input.Plan.Steps, imported)
+	}
 	if t.Plain() {
 		for _, id := range t.Depends {
 			res := s.Results[id]
@@ -504,7 +531,11 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		r.mu.Unlock()
 		defer r.mu.Lock()
 		if t.Plain() {
-			step := builder.Step(request.Mode, executor.SessionRef{}, prompt.String())
+			var native executor.SessionRef
+			if cross {
+				native = executor.SessionRef{Executor: session.Executor, SessionID: session.SessionID, EnvID: session.EnvID, Action: executor.SessionActionContinue}
+			}
+			step := builder.Step(request.Mode, native, prompt.String())
 			receipt, err := step.Execute(launchCtx)
 			body = receipt.Output
 			return workflow.BuilderOutput{Observed: receipt.Observed}, err
@@ -521,6 +552,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		return false, buildErr
 	}
+	delete(s.Continued, t.ID)
 	a := &s.Attempts[seq-1]
 	a.Finished = time.Now().UTC()
 	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
@@ -544,6 +576,12 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	}
 	if buildErr != nil {
 		a.Error = execruntime.ErrorCode(buildErr, "execution_error")
+		if a.Error == string(executor.FailureRequestBudget) {
+			a.Blocked = true
+			r.exhausted(buildErr.Error())
+			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error()}
+			return false, nil
+		}
 		var diag interface {
 			FailureDiagnostics() *workflow.FailureDiagnostics
 		}

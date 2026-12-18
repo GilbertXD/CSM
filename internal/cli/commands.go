@@ -140,7 +140,7 @@ func runFlags() []FlagSpec {
 	return slices.Concat([]FlagSpec{
 		flagSpec("allow-weak-isolation", "", false, "explicitly accept unconfined writes for one named executor in this run only"),
 		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
-		flagSpec("executor", "", false, "run one ordinary task with this Executor"),
+		flagSpec("hold", false, false, "pause between graphs for next or finish"), flagSpec("delivery", "", false, "fixed run delivery requirement: ordinary or engineering"), flagSpec("executor", "", false, "run one ordinary task with this Executor"),
 		flagSpec("plan", "", false, "task DAG JSON file, or external to pause for a plan (requires --workspace and --verify-spec)"),
 		flagSpec("task", "", false, "task requirement when --plan is absent"),
 		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
@@ -216,7 +216,7 @@ func commandTree() CommandSpec {
 				Flags: []FlagSpec{
 					runIDFlag,
 					flagSpec("interrupt-id", "", true, "pending interrupt identifier"),
-					flagSpec("target", "", false, "task plan Builder ID for targeted revision"),
+					flagSpec("graph", 0, false, "expected active graph number (required with next, stop, finish)"), flagSpec("target", "", false, "task plan Builder ID for targeted revision"),
 					flagSpec("challenge-file", "", false, "host-submitted task plan challenge with evidence"),
 					flagSpec("verify-spec", "", false, "trusted replacement checks with a revised task plan"),
 					instancesDirFlag, resourcesDirFlag, configFlag,

@@ -120,12 +120,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			if err = verifier.PinInputs(dir, s.Config.Commands); err != nil {
 				return fail(err)
 			}
-			if s.Revision == 0 {
-				if err = r.Save(); err != nil {
+			if s.Revision != 0 {
+				if err = r.pin(ctx, f); err != nil {
 					return fail(err)
 				}
-			} else if err = r.pin(ctx, f); err != nil {
-				return fail(err)
 			}
 		}
 	} else {
@@ -153,6 +151,11 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		}
 		if s.ID != id || s.Status != h.Status || s.Graph != h.Graph || s.Schema != h.Schema || (!readOnly && h.Schema != storage.StaticSchema) {
 			return fail(errors.New("inconsistent task run header"))
+		}
+		if readOnly && cmd != "cancel" && flagWasSet(f, "graph") {
+			if err = s.SelectGraph(flagValue[int](f, "graph")); err != nil {
+				return fail(err)
+			}
 		}
 		if cmd == "cancel" {
 			if err = r.Cancel(flagValue[int](f, "graph"), flagValue[string](f, "target"), flagValue[int](f, "attempt")); err != nil {
@@ -182,6 +185,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 		}
+		if cmd == "resume" && !s.Deadline.IsZero() && time.Now().After(s.Deadline) && !flagValue[bool](f, "abort") {
+			commandError(out, stderr, "timed_out", "Run deadline expired")
+			return 124
+		}
 		if cmd != "status" {
 			proceed, err := r.respond(ctx, cmd, f)
 			if err != nil {
@@ -195,13 +202,44 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	}
 	execute := !dry && s.Revision > 0 && (cmd == "run" || cmd == "execute")
 	if cmd == "run" || cmd == "execute" {
-		guard, budgetErr := resolveCommandDispatchBudget(f, filepath.Join(dir, "dispatch-budget.json"), "plan:"+id, true)
+		var guard *dispatchbudget.Guard
+		var budgetErr error
+		if cmd == "execute" && s.Budget != nil {
+			guard, budgetErr = dispatchbudget.New(*s.Budget)
+			if len(s.Attempts) > 0 {
+				if _, err := os.Stat(s.Budget.LedgerPath); err != nil {
+					return fail(errors.New("bound dispatch ledger missing"))
+				}
+			}
+			if flagWasSet(f, "budget-ledger") || flagWasSet(f, "max-live-turns") || flagWasSet(f, "executor-max-turns") {
+				override, e := resolveCommandDispatchBudget(f, filepath.Join(dir, "dispatch-budget.json"), "plan:"+id, true)
+				if e != nil || override == nil || fingerprint(override.Config()) != fingerprint(*s.Budget) {
+					return fail(errors.New("cannot replace bound dispatch budget"))
+				}
+			}
+		} else {
+			guard, budgetErr = resolveCommandDispatchBudget(f, filepath.Join(dir, "dispatch-budget.json"), "plan:"+id, true)
+			if guard != nil {
+				cfg := guard.Config()
+				s.Budget = &cfg
+			}
+		}
 		if budgetErr != nil {
 			return fail(budgetErr)
 		}
 		if guard != nil {
+			if !dry {
+				if _, err := guard.Snapshot(); err != nil {
+					return fail(err)
+				}
+			}
 			r.dispatchBudget = guard
 			ctx = dispatchbudget.WithGuard(ctx, guard)
+		}
+	}
+	if !dry && cmd == "run" && s.Revision == 0 {
+		if err = r.Save(); err != nil {
+			return fail(err)
 		}
 	}
 	if execute {
@@ -251,6 +289,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	}
 	result := struct {
 		planView
+		Graphs          []orchestration.GraphSummary           `json:"graphs,omitempty"`
 		Mode            string                                 `json:"mode"`
 		OK              bool                                   `json:"ok"`
 		Plan            workflow.TaskPlan                      `json:"plan"`
@@ -259,7 +298,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		UsageByExecutor map[string]workflow.ExecutorTokenTotal `json:"usage_by_executor,omitempty"`
 		UsageSummary    *usage.Summary                         `json:"usage_summary,omitempty"`
 		CostReport      *usage.CostReport                      `json:"cost_report,omitempty"`
-	}{planView: s.PlanView, Mode: mode, OK: dry || s.Status == workflow.StatusCompleted, Plan: s.Plan,
+	}{Graphs: s.Graphs(), planView: s.PlanView, Mode: mode, OK: dry || s.Status == workflow.StatusCompleted, Plan: s.Plan,
 		Resources: s.ResourceSummary(), UsageByTask: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Task }),
 		UsageByExecutor: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor }),
 		UsageSummary:    &unifiedUsage, CostReport: costReport}
@@ -298,7 +337,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 
 func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, timeout time.Duration) error {
 	external := flagValue[string](f, "plan") == "external"
-	allowed := []string{"allow-weak-isolation", "plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
+	allowed := []string{"hold", "delivery", "allow-weak-isolation", "plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
 	if !flagWasSet(f, "plan") {
 		allowed = append(allowed, "executor", "task", "task-id", "workspace-mode")
 	}
@@ -358,6 +397,10 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 			"Git-bound command verification restricts writes on macOS. See report for effective boundary.",
 		},
 	}
+	s.Hold = flagValue[bool](f, "hold")
+	if mode := flagValue[string](f, "delivery"); mode != "" && mode != "ordinary" && mode != "engineering" {
+		return errors.New("invalid delivery mode")
+	}
 	s.Repo, s.Config, s.Started = repo.RepoRoot, cfg, time.Now().UTC()
 	s.Requests = map[string]workflow.RunRequest{}
 	s.Sessions = map[string]workflow.SessionRef{}
@@ -369,6 +412,11 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 		s.Deadline = s.Started.Add(timeout)
 	}
 	if external {
+		globals, _, err := r.loadRuntimeConfig(f)
+		if err != nil {
+			return err
+		}
+		s.Proxy, s.GlobalPermissions = globals.Proxy, globals.Permissions
 		s.Requirement = flagValue[string](f, "task")
 		if strings.TrimSpace(s.Requirement) == "" {
 			return errors.New("--plan external requires --task")
@@ -393,8 +441,17 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 		return err
 	}
 	s.Plan, s.Revision = p, 1
-	if r.DAG.Final == "" {
+	if r.DAG.Final == "" && flagValue[string](f, "delivery") != "engineering" {
 		s.DeliveryMode = "ordinary"
+	}
+	if r.DAG.Final != "" && flagValue[string](f, "delivery") == "ordinary" {
+		return errors.New("engineering plan cannot downgrade delivery")
+	}
+	if s.DeliveryMode == "engineering" && s.Base == "" {
+		return errors.New("engineering Run requires Git")
+	}
+	if err = r.ValidateImports(ctx); err != nil {
+		return err
 	}
 	if err = r.validateWorkspaces(); err != nil {
 		return err
@@ -403,8 +460,12 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 	if err != nil {
 		return err
 	}
-	s.Proxy = globals.Proxy
-	s.GlobalPermissions = globals.Permissions
+	if s.Interrupt != nil {
+		globals.Proxy, globals.Permissions = s.Proxy, s.GlobalPermissions
+	} else {
+		s.Proxy = globals.Proxy
+		s.GlobalPermissions = globals.Permissions
+	}
 
 	for _, t := range p.Tasks {
 		if !t.Dispatch() {
@@ -426,6 +487,9 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 func (r *planRun) pin(ctx context.Context, f *flag.FlagSet) error {
 	for _, t := range r.Record.Plan.Tasks {
 		if !t.Dispatch() {
+			continue
+		}
+		if _, ok := r.Record.Continued[t.ID]; ok {
 			continue
 		}
 		if err := r.resolveTask(ctx, t, f, runtimeConfig{}, true); err != nil {
@@ -504,6 +568,9 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 		return errors.New("required session continuation unavailable")
 	}
 	req := workflow.RunRequest{RunID: t.ID, TaskID: t.ID, Requirement: t.Task, Workspace: s.Repo, WorkspaceMode: workflow.WorkspaceModeWorktree, RoleModes: workflow.DefaultRoleModes(), ExecutorSelection: workflow.ExecutorSelection{Builder: name, BuilderInstance: t.Instance}}
+	if s.Revision > 1 {
+		req.RunID = newID()
+	}
 	if t.Plain() {
 		req.WorkspaceMode = workflow.WorkspaceModeDirect
 		app.resolved.WorkspaceMode = req.WorkspaceMode

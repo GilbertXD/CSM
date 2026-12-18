@@ -48,7 +48,16 @@ type ResourceRef struct {
 	SHA256  string `json:"sha256,omitempty"`
 }
 
+type InputRef struct {
+	Graph   int    `json:"graph_id"`
+	Node    string `json:"node_id"`
+	Version int    `json:"version"`
+	Kind    string `json:"kind"`
+	Session string `json:"session,omitempty"`
+}
 type PlanTask struct {
+	Imports []InputRef `json:"imports,omitempty"`
+
 	SelfCheck               string             `json:"self_check,omitempty"`
 	Completion              string             `json:"completion,omitempty"`
 	Interfaces              string             `json:"interfaces,omitempty"`
@@ -238,6 +247,34 @@ func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
 	used := map[string]bool{}
 	for _, id := range slices.Concat(groups...) {
 		t := g.Tasks[id]
+		if len(t.Imports) > 0 {
+			if p.Version != 3 || !t.Dispatch() {
+				return nil, errors.New("imports require a Plan 3 executor node")
+			}
+			code, session := 0, 0
+			for _, ref := range t.Imports {
+				if ref.Graph < 1 || ref.Version < 1 || ValidateRunID(ref.Node) != nil {
+					return nil, errors.New("invalid input reference")
+				}
+				switch ref.Kind {
+				case "git":
+					code++
+				case "result":
+				default:
+					return nil, errors.New("expected git or result input")
+				}
+				switch ref.Session {
+				case "":
+				case "prefer", "require":
+					session++
+				default:
+					return nil, errors.New("invalid session preference")
+				}
+			}
+			if session > 1 || code > 1 || code == 1 && (t.Role != "builder" || len(t.Depends) > 0) {
+				return nil, errors.New("one git input per root Builder and at most one session")
+			}
+		}
 		if p.Version == 1 && len(t.ResourceRefs) > 0 {
 			return nil, fmt.Errorf("task %s: resource_refs requires plan version 2", id)
 		}
