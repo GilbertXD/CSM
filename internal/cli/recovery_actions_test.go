@@ -72,6 +72,9 @@ func TestP8Resolution(t *testing.T) {
 					t.Fatal("lost abort evidence")
 				}
 				f.call(1, args...)
+				if after := f.call(0, "runs", "recover", "--run-id", v.ID); after.Recovery != nil || after.Status != "aborted" || b.Attempts[0].Resolution != "abort" {
+					t.Fatal("terminal run still advertises recovery", after)
+				}
 				return
 			}
 			if choice == "continue" {
@@ -187,6 +190,9 @@ func TestP8DirectRecovery(t *testing.T) {
 	}
 	ledger := filepath.Join(t.TempDir(), "ledger")
 	v := f.call(1, "run", "--workspace", dir, "--task", "record response", "--executor", "fake", "--workspace-mode", "direct", "--budget-ledger", ledger)
+	if before := f.call(0, "runs", "recover", "--run-id", v.ID); before.Recovery == nil || len(before.Recovery.Actions) != 0 {
+		t.Fatal("unbound recovery actions before pause", before)
+	}
 	a := f.call(0, "runs", "recover", "--run-id", v.ID, "--to-pause")
 	for _, choice := range []string{"accept", "rollback"} {
 		f.call(1, resolveArgs(t, a, choice)...)

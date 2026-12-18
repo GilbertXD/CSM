@@ -261,3 +261,7 @@ Accept 和 Rollback 通过一次性索引创建 Git 快照。在 Run 里先持�
 中间一次完整竞态回归在 TestCrossProcessP7cBuilderFaults/protocol_error 发现明确耗尽协议预算后，新的并行回执收尾仍把退出 2 覆盖为 uncertain_effects 退出 10。现将 exhausted 和已停止的 Run 同步持久化，保留预算耗尽优先级。原断言未改。`go test -race -count=1 -v ./internal/cli -run 'Test(CrossProcessP7cBuilderFaults|TaskPlanRetryBudgets|DispatchBudgetBlocksRetryBeforeSecondExecution|TaskPlanLastSlot|TaskPlanPauseAndRetry)'` 全部通过。
 
 TestP8ResolutionCrash 再增加两个断点对照。保存 Accept 或 Rollback 意图后终止进程，随后改写原文件。两项均回到 uncertain_effects，新文字、原 HEAD 和单条账本均未变。再次执行 Git 操作前会复核回执、资源和预算预留。A16 改成独立 CLI 轮询残留进程租约，撤掉固定等待。A14–A18、A20 的进程组测试共 11 个子项通过。
+
+### 处置入口与终态查询
+
+使用独立二进制对已终止的 Run 再做只读查询时，发现仍返回四项不可提交的操作。修正后仅在当前 uncertain_effects 中断提供决定。未转暂停的事故可读证据，actions 为空。终止后从 status 读取处置记录，原失败事实不变。TestP8DirectRecovery 和 TestP8Resolution 新增两端断言。最终 Go 代码的 `go test -count=1 -v ./internal/cli -run '^TestP8'` 11 项通过。独立进程重做 A17 仍只有一次派发，Abort 后查询不再有待处置现场。

@@ -216,7 +216,11 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 						assessment.BlockingDetails[tree.Spec.RunID] = err.Error()
 					} else if _, paths, err := workspace.InspectEdits(ctx, tree.Spec, tree.Head); err != nil || len(paths) > 0 {
 						assessment.WorktreeClean = false
-						assessment.BlockingDetails[tree.Spec.RunID] = fmt.Sprintf("inspect and preserve edits at expected HEAD %s before restoring or aborting: %q (%v)", tree.Head, paths, err)
+						detail := fmt.Sprintf("%q", paths)
+						if err != nil {
+							detail = err.Error()
+						}
+						assessment.BlockingDetails[tree.Spec.RunID] = fmt.Sprintf("inspect and preserve edits at expected HEAD %s before restoring or aborting: %s", tree.Head, detail)
 					}
 				}
 				assessment.CheckpointIntact = assessment.CheckpointRefsIntact && assessment.WorktreeOwnershipIntact

@@ -86,12 +86,16 @@ func (r *Run) inspectWorkspace(ctx context.Context, a *TaskAttempt) (string, []s
 
 func (r *Run) InspectRecovery(ctx context.Context) *RecoveryEvidence {
 	s := &r.Record
+	paused := s.Status == workflow.StatusInterrupted && s.Interrupt != nil && s.Interrupt.Kind == "uncertain_effects"
+	if !paused && s.Status != workflow.StatusRunning && s.Status != workflow.StatusFailed {
+		return nil
+	}
 	a := s.Unresolved()
 	if a == nil {
 		return nil
 	}
 	e := &RecoveryEvidence{Graph: s.Revision, Task: a.Task, Attempt: a.ID, Base: a.Base, Version: s.Results[a.Task].Version, Error: a.Error, Receipt: "unknown", Disposition: a.Disposition, Attempts: len(s.Attempts), Limit: s.Plan.Budgets.Run.MaxAttempts, Used: s.Used[a.Task], Workspace: "worktree", Actions: []string{"abort"}, Limits: []string{"External effects are unknown. Check them independently. Git recovery affects managed files only."}}
-	if s.Interrupt != nil {
+	if paused {
 		e.Interrupt = s.Interrupt.ID
 	}
 	t, exists := r.DAG.Tasks[a.Task]
@@ -110,7 +114,13 @@ func (r *Run) InspectRecovery(ctx context.Context) *RecoveryEvidence {
 			e.Downstream = append(e.Downstream, node.ID)
 		}
 	}
-	defer func() { e.Scene = Fingerprint([]any{s.ID, a, e}) }()
+	defer func() {
+		if !paused {
+			e.Actions = []string{}
+			e.Limits = append(e.Limits, "Use runs recover --to-pause and inspect the resulting interrupt before deciding.")
+		}
+		e.Scene = Fingerprint([]any{s.ID, a, e})
+	}()
 	block := func(reason string) *RecoveryEvidence { e.Limits = append(e.Limits, reason); return e }
 	if !exists || !t.Dispatch() || s.InFlight != "" || a.Error == "superseded" || a.Step == "" {
 		return block("No independently recoverable executor intent.")
@@ -204,6 +214,7 @@ func (r *Run) Resolve(ctx context.Context, decision, task, token, summary, feedb
 	a := s.Unresolved()
 	rec := RecoveryRecord{RecoveryEvidence: *e, Decision: decision, Summary: summary, At: time.Now().UTC()}
 	if decision == "abort" {
+		a.Resolution = decision
 		rec.Applied = true
 		s.Recoveries = append(s.Recoveries, rec)
 		s.Status, s.Interrupt = workflow.StatusAborted, nil
@@ -345,6 +356,7 @@ func (r *Run) finishResolution(ctx context.Context) error {
 
 func (r *Run) RecordAbort(ctx context.Context, reason string) {
 	if e := r.InspectRecovery(ctx); e != nil {
+		r.Record.Unresolved().Resolution = "abort"
 		r.Record.Recoveries = append(r.Record.Recoveries, RecoveryRecord{RecoveryEvidence: *e, Decision: "abort", Summary: reason, At: time.Now().UTC(), Applied: true})
 	}
 }
