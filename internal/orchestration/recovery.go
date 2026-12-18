@@ -269,7 +269,22 @@ func (r *Run) Resolve(ctx context.Context, decision, task, token, summary, feedb
 	if err := r.finishResolution(ctx); err != nil {
 		return false, err
 	}
-	return decision != "rollback" && s.Interrupt.Kind == "recovered", nil
+	return s.Interrupt.Kind == "recovered" && s.pendingRollback() == nil, nil
+}
+
+// A later decision for a sibling cannot authorize the restart of a rolled
+// back task. Only live requests matter: old recoveries survive publication.
+func (s *PlanState) pendingRollback() *TaskAttempt {
+	for _, t := range s.Plan.Tasks {
+		n := s.Pending[t.ID].Recovery
+		if n > 0 && n <= len(s.Attempts) {
+			a := &s.Attempts[n-1]
+			if a.Revision == s.Revision && a.Task == t.ID && a.Resolution == "rollback" {
+				return a
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Run) finishResolution(ctx context.Context) error {
@@ -348,6 +363,8 @@ func (r *Run) finishResolution(ctx context.Context) error {
 	s.Events = append(s.Events, fmt.Sprintf("recovery %s %s attempt %d", rec.Decision, id, a.ID))
 	if next := s.Unresolved(); next != nil {
 		r.Pause("uncertain_effects", next.Task, "inspect the next unresolved attempt", next.Base)
+	} else if pending := s.pendingRollback(); pending != nil {
+		r.Pause("recovered", pending.Task, "rollback saved; check external effects and authorize pending work with --resume-build", pending.Base)
 	} else {
 		r.Pause("recovered", id, "host decision saved; check external effects before --resume-build", a.Base)
 	}

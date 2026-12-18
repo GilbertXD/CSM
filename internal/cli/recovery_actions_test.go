@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/internal/executor/fake"
 )
 
 func resolveArgs(t *testing.T, v planView, choice string) []string {
@@ -294,6 +296,90 @@ func TestP8ExecutorReportsBudgetAfterWrite(t *testing.T) {
 			if len(f.probe.calls) != 1 || string(readExecutorFile(t, filepath.Join(f.probe.calls[0].Workspace, "server/value.txt"))) != "ready\n" {
 				t.Fatal("unapproved execution")
 			}
+		})
+	}
+}
+
+// A20. Restart the CLI in a different process with the same pinned test
+// executable and a fresh probe. The parent also checks the on-disk charges.
+func TestP8MixedResolution(t *testing.T) {
+	if pause := os.Getenv("CSM_TEST_MIXED_PAUSE"); pause != "" {
+		f := &planFixture{t: t, probe: &planProbe{Executor: fake.New(fake.Config{}), write: writeModule}}
+		v := f.call(10, "resume", "--run-id", "mixed", "--interrupt-id", pause, "--resume-build")
+		if len(f.probe.calls) != len(v.Attempts)-2 || v.Interrupt.Kind != "review_required" {
+			t.Fatal("wrong execution count after restart", len(f.probe.calls), v.Interrupt)
+		}
+		return
+	}
+	for _, pair := range [][2]string{{"rollback", "accept"}, {"accept", "rollback"}, {"rollback", "continue"}, {"continue", "rollback"}, {"rollback", "rollback"}} {
+		t.Run(strings.Join(pair[:], "-"), func(t *testing.T) {
+			f := newPlanFixture(t)
+			f.probe.overlap = make(chan struct{})
+			f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
+				if err := writeModule(name, n, req); err != nil {
+					return err
+				}
+				return errors.New("missing receipt")
+			}
+			ledger := filepath.Join(t.TempDir(), "charges")
+			want := 4
+			if slices.Contains(pair[:], "accept") {
+				want--
+			}
+			v := f.start(10, "mixed", "--budget-ledger", ledger, "--max-live-turns", fmt.Sprint(want))
+			var rollback, accepted, pin string
+			for _, choice := range pair {
+				args := resolveArgs(t, v, choice)
+				task := v.Recovery.Task
+				v = f.call(10, args...)
+				f.call(1, args...)
+				if len(f.probe.calls) != 2 || len(v.Attempts) != 2 || len(v.Checks) != 0 {
+					t.Fatal("dispatch before authorization", v.Interrupt)
+				}
+				checkCharges(t, ledger, 2)
+				switch choice {
+				case "rollback":
+					if rollback == "" {
+						rollback = task
+					}
+				case "accept":
+					accepted, pin = task, v.Results[task].Commit
+				}
+			}
+			if v.Interrupt.Kind != "recovered" || v.Interrupt.Task != rollback || len(v.Recoveries) != 2 {
+				t.Fatal(v.Interrupt)
+			}
+			for range 2 {
+				q := f.call(0, "runs", "recover", "--run-id", v.ID)
+				if q.Interrupt.ID != v.Interrupt.ID || q.Recovery != nil {
+					t.Fatal("changed pending authorization", q.Interrupt)
+				}
+				f.call(1, "runs", "recover", "--run-id", v.ID, "--to-pause")
+			}
+			checkCharges(t, ledger, 2)
+			bin, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), bin, "-test.run=^TestP8MixedResolution$")
+			cmd.Env = append(os.Environ(), "CSM_TEST_MIXED_PAUSE="+v.Interrupt.ID)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("restart: %s %v", out, err)
+			}
+			f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--resume-build")
+			done := f.call(0, "status", "--run-id", v.ID)
+			if len(done.Attempts) != want || len(done.Checks) != 3 || done.Interrupt.Kind != "review_required" || done.Delivery != nil {
+				t.Fatal("invalid review after restart", done.Interrupt)
+			}
+			if accepted != "" && (pin == "" || done.Results[accepted].Commit != pin || !done.Nodes[accepted].Reused) {
+				t.Fatal("rebuilt accepted sibling")
+			}
+			for _, a := range done.Attempts[2:] {
+				if a.Mode != "recovery" || a.Task == accepted {
+					t.Fatal("wrong attempt after restart", a)
+				}
+			}
+			checkCharges(t, ledger, want)
 		})
 	}
 }
