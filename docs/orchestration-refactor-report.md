@@ -282,3 +282,11 @@ CLI 帮助列出 --attempt、--scene、--continue-session 及四种决定。更�
 | 现场被暂存 | 只开放 Abort，旧 Accept 和新 Rollback 均拒绝，内容不变 |
 
 Monitor 对以上六组真实记录与 CLI 逐项比对等待状态、尝试数、决定、保留提交和最终交付。投影未出现中断 ID、现场摘要、处置说明、预留 ID、变更文件名或工作树绝对路径。用临时副本执行 CLI version、help --json、空实例查询和 Monitor npm ci、build、test，13/13 通过。另以临时 HOME 和模拟的 codex 管理命令运行打包脚本 --monitor，3 份 Skills 目录与源一致，2 份 dist 文件逐字节相同，3 次模拟管理命令，Monitor 重测 13/13。Python 打包测试 5/5。未调用系统安装或实际插件管理。
+
+### 额外对照 · 派发前被拒与派发后返回同名错误
+
+检查启动边界发现另一个执行记录歧义。SDK 允许 Executor 在执行后报告 request_budget_exhausted，宿主的硬预算拒绝也使用这个错误码。先用 TestP8ExecutorReportsBudgetAfterWrite 在实际写入文件后返回同名错误。有无本地硬上限两组均错误地结束在 max_steps_exceeded 并把实际调用标记为未启动。现仅在本地预算启用且尚未绑定派发，或明确绑定失败时，认定为本地拒绝。已经调用的尝试保留失败和费用，受管树发生变化时交给宿主。未更改 CEPP、Executor 或准入策略。
+
+A14 再注入一次预留 ID 落盘失败。保留关联的 start_failed 条目，failure_kind 为 binding_failed，未消耗，现场没有文件。A15 在预留绑定成功后、实际启动前终止 CLI，现场同样没有文件，但回执未知，1 条已消耗预留不会退回，也不能盲续跑。两项都已纳入永久测试。`go test -count=1 -v ./internal/cli -run '^TestP8(ExecutorReportsBudgetAfterWrite|AttemptCrash)$'` 的 9 个子项通过。
+
+用 e7316d5 二进制另行生成 A17 的旧 Schema 17 事故记录，再由 P8 直接接管。缺步骤身份的旧记录只能 Abort，默认重放退出 1。按现场标识终止后账本 1 条，原文件未变。相同版本号不代表旧 CLI 能理解新处置，禁止用早期版本继续 P8 的活动 Run。保留匹配版本和状态根。

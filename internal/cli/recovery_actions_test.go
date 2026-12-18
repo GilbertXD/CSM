@@ -263,3 +263,37 @@ func TestP8ContinueBoundSession(t *testing.T) {
 		t.Fatal("failed to continue bound session")
 	}
 }
+
+// A CEPP executor can report the same failure kind as a local admission
+// refusal. Once Execute has run, a provider's label is not proof of zero work.
+func TestP8ExecutorReportsBudgetAfterWrite(t *testing.T) {
+	for _, capped := range []bool{false, true} {
+		t.Run(fmt.Sprint(capped), func(t *testing.T) {
+			f := newPlanFixture(t)
+			f.p.MaxParallel = 1
+			f.probe.write = func(name string, n int, req executor.ExecuteRequest) error {
+				if err := writeModule(name, n, req); err != nil {
+					return err
+				}
+				return &executor.ExecutionError{Outcome: executor.OutcomeFailed, Kind: executor.FailureRequestBudget, Message: "remote budget depleted"}
+			}
+			ledger := filepath.Join(t.TempDir(), "charges")
+			var options []string
+			if capped {
+				options = []string{"--budget-ledger", ledger, "--max-live-turns", "1"}
+			}
+			v := f.start(10, "remote-budget", options...)
+			if len(f.probe.calls) != 1 || v.Attempts[0].Blocked || v.Attempts[0].Disposition != "halt" || v.Recovery == nil || v.Recovery.Receipt != "failure" {
+				t.Fatal("lost actual dispatch", v.Attempts, v.Recovery)
+			}
+			f.call(1, "resume", "--run-id", v.ID, "--interrupt-id", v.Interrupt.ID, "--resume-build")
+			if capped {
+				f.call(1, resolveArgs(t, v, "continue")...)
+				checkCharges(t, ledger, 1)
+			}
+			if len(f.probe.calls) != 1 || string(readExecutorFile(t, filepath.Join(f.probe.calls[0].Workspace, "server/value.txt"))) != "ready\n" {
+				t.Fatal("unapproved execution")
+			}
+		})
+	}
+}

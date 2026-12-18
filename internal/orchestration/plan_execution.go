@@ -632,7 +632,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	}
 	if buildErr != nil {
 		a.Error = execruntime.ErrorCode(buildErr, "execution_error")
-		if a.Error == string(executor.FailureRequestBudget) {
+		// The same code can come from an executor after it wrote files.
+		// A local guard must bind the reservation before every launch.
+		if a.Error == string(executor.FailureRequestBudget) && s.Budget != nil && (a.Charge == "" || a.Blocked) {
 			a.Blocked, a.Disposition = true, "not_started"
 			r.exhausted(buildErr.Error())
 			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error()}

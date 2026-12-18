@@ -58,7 +58,12 @@ func (r *Run) BindReservation(step, id string) error {
 		a := &r.Record.Attempts[i]
 		if a.Step == step && a.Revision == r.Record.Revision && a.Charge == "" && a.Finished.IsZero() {
 			a.Charge = id
-			return r.Save()
+			if err := r.Save(); err != nil {
+				// Reserve will release this entry without invoking the executor.
+				a.Blocked = true
+				return err
+			}
+			return nil
 		}
 	}
 	return errors.New("no open intent for reservation")

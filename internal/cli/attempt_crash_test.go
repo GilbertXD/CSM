@@ -38,6 +38,7 @@ func crashBinary(t *testing.T) string {
 	replace("internal/orchestration/record.go", "return r.Store.SavePlan(h, s)", `
     point:=os.Getenv("TEST_CRASH")
     if point=="fail-intent" && len(s.Attempts)>0 && s.Attempts[0].Finished.IsZero(){return fmt.Errorf("injected save error")}
+    if point=="fail-bind" && len(s.Attempts)>0 && s.Attempts[0].Charge!="" && s.Attempts[0].Finished.IsZero(){return fmt.Errorf("injected binding failure")}
     if point=="applied" && len(s.Recoveries)>0 && s.Recoveries[0].Applied{
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
         time.Sleep(20*time.Second)
@@ -45,7 +46,7 @@ func crashBinary(t *testing.T) string {
     if err:=r.Store.SavePlan(h,s);err!=nil{return err}
     if len(s.Attempts)==0{return nil}
     a:=s.Attempts[0]
-    if point=="intent"&&a.Finished.IsZero() || point=="failed"&&s.Status==workflow.StatusRunning&&s.Nodes[a.Task].State=="failed" ||
+    if point=="bound" && a.Charge!="" || point=="intent"&&a.Finished.IsZero() || point=="failed"&&s.Status==workflow.StatusRunning&&s.Nodes[a.Task].State=="failed" ||
        point=="published"&&s.Status==workflow.StatusRunning&&s.Results[a.Task].Version>0 ||
        point=="resolving"&&strings.HasPrefix(s.InFlight,"resolve ") {
         if err:=os.WriteFile(os.Getenv("TEST_MARK"),[]byte(point),0600);err!=nil{return err}
@@ -118,8 +119,12 @@ func checkCharges(t *testing.T, path string, n int) {
 func TestP8AttemptCrash(t *testing.T) {
 	binary := crashBinary(t)
 	production := buildCSM(t)
-	for i, stage := range []string{"fail-intent", "intent", "editing", "failed", "published"} {
-		t.Run(fmt.Sprintf("A%d-%s", i+14, stage), func(t *testing.T) {
+	for _, test := range []struct {
+		id    int
+		stage string
+	}{{14, "fail-intent"}, {14, "fail-bind"}, {15, "intent"}, {15, "bound"}, {16, "editing"}, {17, "failed"}, {18, "published"}} {
+		stage := test.stage
+		t.Run(fmt.Sprintf("A%d-%s", test.id, stage), func(t *testing.T) {
 			orchestrationRepo(t)
 			dir := t.TempDir()
 			mark := filepath.Join(t.TempDir(), "saved")
@@ -132,6 +137,18 @@ func TestP8AttemptCrash(t *testing.T) {
 			if stage == "editing" {
 				mark = edit
 				writeWorktreeFixtureFile(t, filepath.Join(dir, "test-pause"), "ready")
+			}
+			if stage == "fail-bind" {
+				t.Setenv("TEST_CRASH", stage)
+				var v planView
+				runProcessDiscovery(t, binary, 2, &v, args...)
+				var l dispatchbudget.LedgerState
+				if err := json.Unmarshal(readExecutorFile(t, ledger), &l); err != nil || len(l.Entries) != 1 || l.Entries[0].Consumed || l.Entries[0].FailureKind != "binding_failed" ||
+					len(v.Attempts) != 1 || v.Attempts[0].Charge != l.Entries[0].ID || v.Attempts[0].Disposition != "not_started" || !v.Attempts[0].Blocked || v.Usage.TotalSteps != 0 {
+					t.Fatal("failed launch reservation", err, l, v.Attempts)
+				}
+				assertWorktreeFixtureAbsent(t, edit)
+				return
 			}
 			if stage == "fail-intent" {
 				t.Setenv("TEST_CRASH", stage)
@@ -193,6 +210,12 @@ func TestP8AttemptCrash(t *testing.T) {
 					t.Fatal(v.Interrupt)
 				}
 				runProcessDiscovery(t, production, 1, new(map[string]any), resume...)
+			}
+			if stage == "bound" {
+				if s.Attempts[0].Charge == "" || !s.Attempts[0].Finished.IsZero() || v.Recovery == nil || v.Recovery.Receipt != "unknown" {
+					t.Fatal("missing bound reservation", s.Attempts, v.Recovery)
+				}
+				assertWorktreeFixtureAbsent(t, edit)
 			}
 			if stage == "editing" || stage == "failed" {
 				if string(readExecutorFile(t, edit)) != "half-finished simulated edit\n" {
