@@ -112,6 +112,13 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 	}
 	old, exists := s.Results[t.ID]
 	request, pending := s.Pending[t.ID]
+	// Only the initial quota retry uses the imported session. Repairs and
+	// recovery retries have their own session and baseline rules.
+	if !exists && request.Retry != "" && request.RetryOf == 0 {
+		if err := r.resumeQuotaImport(ctx, t); err != nil {
+			return false, err
+		}
+	}
 	if exists && !old.PendingRevalidation && old.Key == key && !pending && (t.Role != "reviewer" || old.Approval != "") {
 		if err := r.Confirm(ctx, old); err != nil {
 			return false, err
@@ -318,6 +325,7 @@ func (r *Run) exhausted(reason string) {
 
 func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key string, request TaskRequest, node *TaskStatus) (bool, error) {
 	s := &r.Record
+	_, cross := s.Continued[t.ID]
 	var tree TaskTree
 	req := s.Requests[t.ID]
 	if idx >= 0 {
@@ -325,7 +333,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		tree = s.Trees[idx]
 		req.Workspace = tree.Spec.WorktreePath
 	} else if t.Workspace != "direct" {
-		if !privateScratch(r.Dir, req, true) {
+		if !privateScratch(r.Dir, req, !cross) {
 			return false, errors.New("invalid private workspace")
 		}
 	}
@@ -373,8 +381,6 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	}
 	session := s.Sessions[t.ID]
 	continuation := mode == "verify_repair" && s.Bindings[t.ID].Resume && session.SessionID != "" && s.Consecutive[t.ID] <= s.Plan.Repair.ResumeRounds
-	_, cross := s.Continued[t.ID]
-
 	continuation = continuation || cross
 	dir, err := r.Tasks.RunDir(req.RunID)
 	if err != nil {
@@ -386,11 +392,13 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			return false, err
 		}
 		path := storage.StepPaths(dir, req.ExecutorSelection, len(s.Attempts)+1, session.EnvID).SessionDataDir
-		if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+		if info, statErr := os.Lstat(path); os.IsNotExist(statErr) {
 			continuation = false
 			s.Events = append(s.Events, "session unavailable before dispatch "+t.ID)
 		} else if statErr != nil {
 			return false, statErr
+		} else if info.Mode() != os.ModeDir|0700 {
+			return false, errors.New("invalid session directory")
 		}
 	}
 	if cross && !continuation {
@@ -599,7 +607,6 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		return false, buildErr
 	}
-	delete(s.Continued, t.ID)
 	a := &s.Attempts[seq-1]
 	// We hold the scheduler mutex until a disposition and its evidence
 	// are saved together. Any early return, including a Git failure, is
@@ -618,6 +625,10 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		if usage := fault.FailureDiagnostics().Usage; usage.Known || usage.Detail != nil {
 			a.Usage = &usage
 		}
+	}
+	// Clearing a provider limit does not relax a required graph import.
+	if fault == nil || fault.FaultCategory() != workflow.FaultPausedLimit || requiredSessionImport(t) == nil {
+		delete(s.Continued, t.ID)
 	}
 	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
 		return false, err

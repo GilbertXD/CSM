@@ -188,6 +188,46 @@ func privateScratch(root string, req workflow.RunRequest, create bool) bool {
 	return true
 }
 
+func requiredSessionImport(t workflow.PlanTask) *workflow.InputRef {
+	for i := range t.Imports {
+		if t.Imports[i].Session == "require" {
+			return &t.Imports[i]
+		}
+	}
+	return nil
+}
+
+// Older schema 18 pauses dropped Continued even though the imported session
+// and its workspace were still bound. Reuse only that exact binding.
+func (r *Run) resumeQuotaImport(ctx context.Context, t workflow.PlanTask) error {
+	ref := requiredSessionImport(t)
+	if ref == nil {
+		return nil
+	}
+	s := &r.Record
+	res, err := r.importResult(ctx, *ref)
+	if err != nil {
+		return err
+	}
+	from := s.Archives[ref.Graph-1]
+	source, bound := s.Continued[t.ID]
+	if ref.Graph+1 != s.Revision || s.Requests[t.ID].RunID != from.Requests[ref.Node].RunID ||
+		s.Sessions[t.ID] != from.Sessions[ref.Node] || (bound && source != res.Source) {
+		return errors.New("required session binding changed during quota pause")
+	}
+	if res.Source >= 0 {
+		tree := s.Trees[res.Source]
+		if tree.BoundGraph != s.Revision || tree.BoundTask != t.ID || tree.Base != res.Commit || tree.Head != res.Commit {
+			return errors.New("required session worktree changed during quota pause")
+		}
+	}
+	if s.Continued == nil {
+		s.Continued = make(map[string]int)
+	}
+	s.Continued[t.ID] = res.Source
+	return nil
+}
+
 // Explicit continuation is exclusive to the immediately preceding graph. It
 // may reuse only the exact private environment and a confirmed workspace.
 func (r *Run) BindContinuations(ctx context.Context) error {

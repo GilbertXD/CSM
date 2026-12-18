@@ -108,7 +108,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 | `plan_required` | 初次提交使用 `--plan-file plan.json`，不传评审决定。 |
 | `merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
 | 计划质疑 | 在评审暂停时指定 `--target api --challenge-file challenge.json`。文件包含 `task_id`、`plan_revision`、`claim`、`evidence` 字符串数组、`proposal` 和 `impact` 任务数组。接受使用 replan，驳回使用 `--decision reject --summary ...`。缺证或重复质疑先补充证据 |
-| `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商 |
+| `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商。跨图导入指定 `session: "require"` 时，首轮因限额暂停后仍须使用原会话、私有目录和工作区。无法继续时在派发前失败。`prefer` 允许新建会话 |
 | 进程异常退出 | 先用 `runs recover --run-id ...` 只读检查。可接管时加 `--to-pause`，由程序[核验发布并恢复基线](runtime.md#异常恢复)。出现 `recovered` 后用当前中断 ID 和 `--resume-build` 继续。若返回业务暂停，仅按该项要求处理 |
 | 终止 | 暂停期间用独立的 `resume --abort`。运行中断且无法继续时使用 `runs recover --abort`。核对现场后再执行 `runs cleanup` |
 

@@ -294,7 +294,7 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 	if !a.ReplaySafe || (a.Fault != workflow.FaultProtocol && a.Fault != workflow.FaultEnvTransient) || receipt != "failure" {
 		return fmt.Errorf("%s; baseline %s, external effects unconfirmed", a.Error, a.Resolution)
 	}
-	if a.Session == workflow.SessionActionContinue && (task.RequireResume || slices.ContainsFunc(task.Imports, func(ref workflow.InputRef) bool { return ref.Session == "require" })) {
+	if a.Session == workflow.SessionActionContinue && (task.RequireResume || requiredSessionImport(task) != nil) {
 		return errors.New("required session cannot be continued after recovery")
 	}
 	if !s.Deadline.IsZero() && !time.Now().Before(s.Deadline) {
