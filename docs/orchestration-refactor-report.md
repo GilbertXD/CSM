@@ -290,3 +290,52 @@ Monitor 对以上六组真实记录与 CLI 逐项比对等待状态、尝试数�
 A14 再注入一次预留 ID 落盘失败。保留关联的 start_failed 条目，failure_kind 为 binding_failed，未消耗，现场没有文件。A15 在预留绑定成功后、实际启动前终止 CLI，现场同样没有文件，但回执未知，1 条已消耗预留不会退回，也不能盲续跑。两项都已纳入永久测试。`go test -count=1 -v ./internal/cli -run '^TestP8(ExecutorReportsBudgetAfterWrite|AttemptCrash)$'` 的 9 个子项通过。
 
 用 e7316d5 二进制另行生成 A17 的旧 Schema 17 事故记录，再由 P8 直接接管。缺步骤身份的旧记录只能 Abort，默认重放退出 1。按现场标识终止后账本 1 条，原文件未变。相同版本号不代表旧 CLI 能理解新处置，禁止用早期版本继续 P8 的活动 Run。保留匹配版本和状态根。
+
+### P8 成本、兼容与回退对照
+
+以 e7316d5 和 75ad972 两个二进制在同样的临时夹具、同一提交时间、各自独立的状态目录和两次硬上限下复跑本报告的普通与工程示例。记录字节数仅代表本轮样本，路径、时间戳和内容会影响字节数。
+
+| 场景 | 基线 → P8 派发 | Fake 合成 Token | 检查次数 | run.json 字节数 |
+|---|---|---|---|---|
+| 普通任务 | 1 → 1 | 30 → 30 | 0 → 0 | 10,521 → 10,616 |
+| 单 Builder 工程任务 | 1 → 1 | 30 → 30 | 1 → 1 | 17,423 → 17,686 |
+
+两版预演均不创建 Run 和账本。实际任务中的磁盘 intent、预算条目和执行次数分别相符。普通任务正文逐字一致，无工程交付。工程任务均经真实 cmp 后单独批准，批准前后账本字节不变。验证、交付及样本仓库 HEAD 相同，提交 68637c5404a10e701e17a465e8700a1cde889fde，树 411ae51be5812b2f2290641b24643a89c5563135。未用合成 Token 推断生产模型费用。Continue 及必要的下游重派会按实际调用另计。
+
+相对 e7316d5，已追踪 Go 源码（含 SDK，排除测试）新增 956 行、删除 51 行。净增 905 行，从 43,841 到 44,746（约 2.06%）。其中 orchestration 增 603，workspace 增 153，cli 增 84，storage 增 36，dispatchbudget 增 29。较原始 P0 仍少 1,602 行。3 个新增 Go 测试文件共 721 行。Monitor 实现净增 11 行，测试增 18 行。未增加依赖、模型调用、动态图、第二套执行引擎或独立恢复状态库。Eino 仍负责静态图编译、依赖触发、并行、边值和观测。执行前绑定硬预算多一次 Run 保存。现场检查增加本地内容散列及 Git 核验，Accept 和 Rollback 需要额外的 Git 对象和受保护引用。大型仓库和长历史的开销未压测。
+
+A12 双版本对照从 git archive 77b1ea4 离线构建 P0，复制 Schema 12–16 夹具。P0 和 P8 查询五份记录的 ID、状态一致，查询前后全部 20 个目录及文件条目、文件内容摘要相同。P0 尝试终止 P8 的两图样本时拒绝 Schema 17，文件未变。P8 用原中断切图，拒绝旧响应，正常收尾，核对到两个真实 intent。Monitor 读取 demo12、13 用量为 null，demo14–16 各两次、合成用量各 60，未出现原始任务、文本结果、本机状态根或会话标识。历史图和事故记录不降级重写。部署回退需要分离状态目录，保留匹配的 CLI 和运行环境。
+
+### P8 本地提交索引
+
+| 提交 | 内容 |
+|---|---|
+| f2eb403 | P8 计划、历史提交身份、当前执行基线和全部工作树边界，A21–A23 |
+| 11baf45 | 执行意图、预留关联、原子发布和处置，A14–A18 |
+| 2933ad7 | 宿主四种决定、Git 处置重入、下游重算，A19、A20、A24、A25 |
+| e401495 | 耗尽预算的终止优先级与处置重入前复核 |
+| f026725 | 只展示当前可用的操作，记录终止决定 |
+| c754921 | 宿主手册、Skills 和只读 Monitor |
+| 75ad972 | 区分本地拒绝和执行后额度错误，补充启动前两个断点 |
+
+### P8 最终验收 · 2026-12-19
+
+最终生产代码及测试为 75ad972。macOS arm64，Go 1.27.2，Git 2.54.0，Node 24.21.0，npm 11.19.0，Python 3.15.2。状态、配置、插件、Git 仓库和二进制均隔离。Go 1.27 下 sonic/ast 提示回退到 encoding/json。测试环境和构建依赖沿用 P7。
+
+| 检查 | 结果 |
+|---|---|
+| `GORACE=atexit_sleep_ms=0 go test -race -count=1 -timeout 20m -json ./...` | 00:17:28 至 00:25:34。按顶层事件统计共 374 项，373 通过，1 失败，退出 1。21 个包通过，internal/cli 失败，cmd/csm 无测试文件。未跳过测试用例，无数据竞争报告 |
+| A01–A13 | 13/13 离线通过。按上文 P7 表逐名比对最终事件，再核对 A12 的 P0/P8 双版本及 Monitor。A08 为自包含夹具 |
+| A14–A25 | 12/12 离线通过。`TestP8` 前缀的 12 个顶层测试、24 个子项通过。与 A01–A13 合并逐项核对共 68 个不同的 Go 测试或子测试名。进程测试见 [attempt_crash_test.go](../internal/cli/attempt_crash_test.go)，续接与边界见 [continuation_test.go](../internal/cli/continuation_test.go)，宿主和下游见 [recovery_actions_test.go](../internal/cli/recovery_actions_test.go) |
+| 第 5 节过滤组 | 扩展 CLI 组 58/58，workflow、storage、workspace、verifier 4 包通过，executor、permission、instance、resources、dispatchbudget 等 13 包通过。预算修正后联合过滤 P8、CLI 与 Skills、派发预算、最后额度和协议失败共 29/29，其中 Skills 及命令一致性 8/8 |
+| 独立 SDK | 在 sdk/go 执行 `GOWORK=off GORACE=atexit_sleep_ms=0 go test -race -count=1 -json ./...`，7 个包 67/67 通过，plugintest 无测试文件 |
+| 静态检查 | 根模块和 SDK 的 go vet ./...、GOPROXY=off go mod tidy -diff 均通过，SDK 设置 GOWORK=off。变更 Go 文件 gofmt -l 无输出，git diff --check 通过 |
+| 宿主和打包 | 最终二进制重跑 A17、旧 17 接管、六个独立 Git 样本和 Monitor 对照、手册演练均通过。手册本轮候选 5a0db5f1e032a416d4e6b8875e1415d7d5a52cd8，仍停在评审。临时构建和打包复测 Monitor 各 13/13，Python 5/5 |
+
+唯一未通过的根测试仍是 [cli_test.go 第 486 行](../internal/cli/cli_test.go#L486) 的 TestExecutorEnvironmentVerificationCLI/skills_admission_after_environment_verification。预期 capability_admission_denied，实得退出 0。过滤组与全量一致。显式图 MCP 断言、TestDeriveLiveGateAuditCapabilities 和 TestHandshakeTimeoutTerminatesGroup 均通过。对照 e7316d5，原断言、Executor、执行运行层、独立 SDK 和 Go 依赖均无改动。
+
+### 限制与合并建议
+
+恢复依赖私有记录、受保护的 Git 引用、进程租约和可信本机文件系统。原子落盘仅保护 CSM 决定。启动前后的交界可能保守占用预算，不能由此断言外部动作已经完成或未发生。主动关闭继承锁的脱离进程及数据库、网络服务需要宿主另查。Git 回滚只覆盖可完整保存的受管变更。暂存冲突、特殊文件、内容不可完整保存、资源漂移和身份不完整时会限制或拒绝操作。direct 和私有普通目录均无 Git 接受或回滚能力。
+
+未运行真实模型或在线额度、生产插件验收、系统安装和发布。未验证其他 OS、长历史高负载和桌面实装。缺少可选历史仓库 csm-test5，未做标签回放。未修改其他项目或个人 CSM 状态。建议进入代码评审，合并前须明确接受既有 Skills 例外，或在独立准入评审中解决并复测。当前 codex/static-graphs 仅有本地提交，main 保持 da6c628。
