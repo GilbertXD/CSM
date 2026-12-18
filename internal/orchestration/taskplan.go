@@ -2,6 +2,7 @@ package orchestration
 
 import (
 	"context"
+	"github.com/cloudwego/eino/callbacks"
 
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/cloudwego/eino/compose"
@@ -14,7 +15,7 @@ func PlanWaves(p workflow.TaskPlan, g *workflow.TaskGraph, executors map[string]
 	for _, group := range g.Groups {
 		var system, builders []string
 		for _, id := range group {
-			if g.Tasks[id].Role == "builder" {
+			if g.Tasks[id].Dispatch() {
 				builders = append(builders, id)
 			} else {
 				system = append(system, id)
@@ -42,17 +43,27 @@ func PlanWaves(p workflow.TaskPlan, g *workflow.TaskGraph, executors map[string]
 	return waves
 }
 
-// RunTaskGraph passes only completion signals through Eino. AllPredecessor
-// runs eagerly, including for a join with edges from different depths.
-func RunTaskGraph(ctx context.Context, p workflow.TaskPlan, g *workflow.TaskGraph, run func(context.Context, string)) error {
-	type signal = map[string]bool
-	graph := compose.NewGraph[signal, signal]()
+// Publication is the edge value. An absent version blocks a dependent even
+// if its lambda was triggered during a superseded traversal.
+type Publication struct {
+	Version       int
+	Commit, State string
+}
+type Inputs = map[string]Publication
+
+func RunTaskGraph(ctx context.Context, p workflow.TaskPlan, g *workflow.TaskGraph, run func(context.Context, string, Inputs) Publication, observe func(string)) error {
+	graph := compose.NewGraph[Inputs, Inputs]()
 	for _, task := range p.Tasks {
 		id := task.ID
-		if err := graph.AddLambdaNode("task-"+id, compose.InvokableLambda(func(ctx context.Context, _ signal) (signal, error) {
-			run(ctx, id)
-			return signal{id: true}, nil
-		})); err != nil {
+		if err := graph.AddLambdaNode("task-"+id, compose.InvokableLambda(func(ctx context.Context, in Inputs) (Inputs, error) {
+			for _, dep := range task.Depends {
+				v := in[dep]
+				if v.State != "completed" && !(v.State == "pending_revalidation" && (task.Kind == "join" || task.Role == "verifier")) {
+					return Inputs{id: {State: "blocked"}}, nil
+				}
+			}
+			return Inputs{id: run(ctx, id, in)}, nil
+		}), compose.WithNodeName(id)); err != nil {
 			return err
 		}
 	}
@@ -68,13 +79,21 @@ func RunTaskGraph(ctx context.Context, p workflow.TaskPlan, g *workflow.TaskGrap
 			}
 		}
 	}
-	if err := graph.AddEdge("task-"+g.Final, compose.END); err != nil {
-		return err
+	for _, end := range g.Ends {
+		if err := graph.AddEdge("task-"+end, compose.END); err != nil {
+			return err
+		}
 	}
 	runner, err := graph.Compile(ctx, compose.WithNodeTriggerMode(compose.AllPredecessor))
 	if err != nil {
 		return err
 	}
-	_, err = runner.Invoke(ctx, signal{})
+	handler := callbacks.NewHandlerBuilder().OnEndFn(func(ctx context.Context, info *callbacks.RunInfo, out callbacks.CallbackOutput) context.Context {
+		if _, ok := g.Tasks[info.Name]; ok {
+			observe(info.Name)
+		}
+		return ctx
+	}).Build()
+	_, err = runner.Invoke(ctx, Inputs{}, compose.WithCallbacks(handler))
 	return err
 }

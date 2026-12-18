@@ -48,6 +48,11 @@ func (r *planRun) advance(ctx context.Context) error {
 	if q.failure != nil || ctx.Err() != nil {
 		return errors.Join(q.failure, ctx.Err())
 	}
+	for _, n := range s.Nodes {
+		if n.State == "canceled" {
+			return context.Canceled
+		}
+	}
 	if s.Status == workflow.StatusRunning {
 		return r.deliver(ctx)
 	}
@@ -61,8 +66,14 @@ func (q *planScheduler) startGraph() {
 	q.generation++
 	generation := q.generation
 	q.graphs.Go(func() {
-		err := orchestration.RunTaskGraph(q.ctx, q.state.Plan, q.graph, func(ctx context.Context, id string) {
-			q.run(ctx, id, generation)
+		err := orchestration.RunTaskGraph(q.ctx, q.state.Plan, q.graph, func(ctx context.Context, id string, in orchestration.Inputs) orchestration.Publication {
+			return q.run(ctx, id, generation, in)
+		}, func(id string) {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			if generation == q.generation {
+				q.state.Nodes[id].Observed = true
+			}
 		})
 		if err != nil {
 			q.mu.Lock()
@@ -143,11 +154,25 @@ func (q *planScheduler) refresh() {
 	}
 }
 
-func (q *planScheduler) run(ctx context.Context, id string, generation int) {
+func (q *planScheduler) run(ctx context.Context, id string, generation int, in orchestration.Inputs) (pub orchestration.Publication) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	s := &q.state
 	n := s.Nodes[id]
+	defer func() {
+		if generation == q.generation && s.Nodes[id] == n {
+			res := s.Results[id]
+			pub = orchestration.Publication{Version: res.Version, Commit: res.Commit, State: n.State}
+		}
+	}()
+	for dep, edge := range in {
+		res := s.Results[dep]
+		if generation == q.generation && (res.Version != edge.Version || res.Commit != edge.Commit) {
+			q.failure = fmt.Errorf("stale dependency %s", dep)
+			q.changed.Broadcast()
+			return
+		}
+	}
 	for {
 		if generation != q.generation || q.stopped() || n.State == "completed" || n.State == "pending_revalidation" {
 			return
@@ -177,7 +202,7 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int) {
 	var retry bool
 	for err == nil {
 		retry, err = q.visit(ctx, task, n, generation)
-		if !retry || task.Role != "builder" || q.stopped() || s.Nodes[id] != n {
+		if !retry || !task.Dispatch() || q.stopped() || s.Nodes[id] != n {
 			break
 		}
 	}
@@ -185,6 +210,8 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int) {
 	q.counts[name]--
 	n.Finished = time.Now().UTC()
 	switch {
+	case errors.Is(err, context.Canceled):
+		n.State = "canceled"
 	case err != nil:
 		n.State = "failed"
 		q.failure = errors.Join(q.failure, fmt.Errorf("%s: %w", id, err))
@@ -213,4 +240,5 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int) {
 		q.failure = errors.Join(q.failure, err)
 	}
 	q.changed.Broadcast()
+	return
 }

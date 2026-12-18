@@ -37,3 +37,11 @@ P0 长矩阵 CLI 34 项、workflow/storage/workspace/verifier 均通过。
 ## P2 · 持久化
 
 新图写 csm-static-v1 / 17。SavePlan 仅写新格式，14–16 保留 ReadPlan 和列表，写前和锁内检查。12–13 固定入口切换时关闭写入。按节点追加 versions，当前 results 为可重用索引。独立正文含 Run、图、节点及版本，限制 4 MiB，0600，按 SHA-256 定位。先发布正文，再原子替换 run.json，孤立文件不参与执行。TestVersionedResultIsolation、TestPlanSchemaVersionsAndIsolation、TestTaskPlanParallelReviewRollback、TestTaskPlanCrashBoundaries、TestCandidateRetentionBaselineVsEnabled 通过。旧二进制 resume 新 external 暂停返回 1（incompatible storage schema version 17），当前二进制拒绝 demo14–16 写入。跨图切换随 P5 接入。
+
+P0 第四组 Executor 全包、Permission、Instance、Resources 和 DispatchBudget 均通过。
+
+## P3 · 普通图
+
+Plan 3 无角色节点用隔离目录，明确 direct 限单任务，Builder 用 Worktree。--executor 简写与 --plan 同编译器。Eino v0.9.23 源码 compose/graph.go、graph_compile_options.go、runnable.go、branch.go、checkpoint.go 核对过 AllPredecessor 的 eager DAG、回调注入、条件边和检查点。实际使用 AddLambdaNode / AddEdge / Compile、多个终点、带版本和提交的边值、WithCallbacks。阻断信号沿静态边传播，避免 Branch 跳过必要前驱。重新遍历共享同一份 CSM 记录，未另存不能证明 Git / 进程副作用的 Eino Checkpoint。
+
+TestOrdinaryShorthandAndGraph、TestOrdinaryParallelAndFanIn、TestPlainInvalidGraph、TestCancelOneAttempt 通过。预演 0，简写及显式图各 1，两终点 2，汇总 3。cancel 用图、节点及全局 Attempt 绑定，CLI 发请求，运行者收进程并保存回执。实测独立结果保留，后继未启动，锁验证 Fake 孙进程已回收。TaskPlanLastSlot、PlanReadyHandoff、PlanRepairDoesNotDrainIndependentBranch、TaskPlanVerifyRepairs 和 TaskPlanParallelReviewRollback 通过。

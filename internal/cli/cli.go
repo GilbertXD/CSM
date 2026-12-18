@@ -118,11 +118,11 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		command = cmd.AliasFor
 	}
 	switch command {
-	case "run", "resume", "status", "runs recover", "runs cleanup", "runs checkpoints", "runs verification", "runs diff":
+	case "cancel", "run", "resume", "status", "runs recover", "runs cleanup", "runs checkpoints", "runs verification", "runs diff":
 		probe := cmd.newFlagSet()
 		if probe.Parse(remaining) == nil && probe.NArg() == 0 {
 			store, err := openStore(probe)
-			if err == nil && (command == "run" && flagWasSet(probe, "plan") || command != "run" && store.IsPlan(flagValue[string](probe, "run-id"))) {
+			if err == nil && (command == "run" && (flagWasSet(probe, "plan") || flagWasSet(probe, "executor")) || command != "run" && store.IsPlan(flagValue[string](probe, "run-id"))) {
 				return app.planCommand(ctx, command, probe, store, stdout, stderr)
 			}
 			if command == "resume" && (flagWasSet(probe, "challenge-file") || flagWasSet(probe, "target") || flagWasSet(probe, "verify-spec") || flagWasSet(probe, "instances-dir") || flagWasSet(probe, "config")) {

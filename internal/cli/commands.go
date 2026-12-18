@@ -93,7 +93,7 @@ var (
 		flagSpec("builder-instance", "", false, "configured Builder instance name (implies executor mode)"),
 		workspaceFlag, instancesDirFlag, configFlag, executorConfigFlag, pluginsDirFlag,
 	}, executorPolicyFlags("builder-"))
-	statusFlags = []FlagSpec{stateDirFlag, runIDFlag,
+	statusFlags = []FlagSpec{flagSpec("result", "", false, "read the given node output"), flagSpec("result-version", 0, false, "published version (default current)"), flagSpec("graph", 0, false, "graph number (default active)"), stateDirFlag, runIDFlag,
 		flagSpec("rates", "", false, "optional rate card JSON file for exact decimal cost estimation")}
 
 	basicExitCodes    = []ExitCodeSpec{{0, "Success"}, {1, "Invalid arguments or command failed"}}
@@ -140,6 +140,7 @@ func runFlags() []FlagSpec {
 	return slices.Concat([]FlagSpec{
 		flagSpec("allow-weak-isolation", "", false, "explicitly accept unconfined writes for one named executor in this run only"),
 		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
+		flagSpec("executor", "", false, "run one ordinary task with this Executor"),
 		flagSpec("plan", "", false, "task DAG JSON file, or external to pause for a plan (requires --workspace and --verify-spec)"),
 		flagSpec("task", "", false, "task requirement when --plan is absent"),
 		flagSpec("task-id", "", false, "task identifier (generated if omitted)"),
@@ -205,6 +206,9 @@ func commandTree() CommandSpec {
 				Name: "run", Summary: "Start a new workflow run.",
 				Usage: "csm run (--task <requirement> | --plan <file>) [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
 				Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
+			},
+			{
+				Name: "cancel", Summary: "Request cancellation of one running attempt.", Usage: "csm cancel --run-id ID --graph N --target NODE --attempt N", Flags: []FlagSpec{stateDirFlag, runIDFlag, flagSpec("graph", 0, true, "active graph number"), flagSpec("target", "", true, "node ID"), flagSpec("attempt", 0, true, "in-flight attempt ID")}, ExitCodes: basicExitCodes,
 			},
 			{
 				Name: "resume", Summary: "Resume a paused workflow with a Planner response, Reviewer response, Builder retry, or abort request.",

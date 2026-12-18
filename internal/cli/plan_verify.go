@@ -294,6 +294,22 @@ func (r *planRun) deliver(ctx context.Context) error {
 		return err
 	}
 	s := &r.state
+	if r.graph.Final == "" {
+		for _, id := range r.graph.Ends {
+			res, ok := s.Results[id]
+			if !ok || res.Version < 1 {
+				return fmt.Errorf("missing terminal result %s", id)
+			}
+			if err := r.confirm(ctx, res); err != nil {
+				return err
+			}
+		}
+		if s.DeliveryMode != "ordinary" {
+			return errors.New("engineering acceptance required")
+		}
+		s.Status = workflow.StatusCompleted
+		return nil
+	}
 	final := s.Results[r.graph.Final]
 	if final.Approval == "" || len(final.Reports) == 0 {
 		return errors.New("final approval or verification missing")

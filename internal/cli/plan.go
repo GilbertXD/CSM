@@ -97,6 +97,7 @@ type checkRecord struct {
 	Report *workflow.VerificationReportRef `json:"report,omitempty"`
 }
 type taskStatus struct {
+	Observed    bool      `json:"observed,omitempty"`
 	State       string    `json:"state"`
 	Wait        string    `json:"wait_reason,omitempty"`
 	BlockedBy   []string  `json:"blocked_by,omitempty"`
@@ -319,7 +320,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			}
 		}
 	} else {
-		readOnly := cmd == "status" || cmd == "runs verification" || cmd == "runs diff" || cmd == "runs checkpoints"
+		readOnly := cmd == "cancel" || cmd == "status" || cmd == "runs verification" || cmd == "runs diff" || cmd == "runs checkpoints"
 		if !readOnly {
 			h, err := store.ReadPlan(id)
 			if err != nil {
@@ -344,6 +345,12 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		if s.ID != id || s.Status != h.Status || s.Graph != h.Graph || s.Schema != h.Schema || (!readOnly && h.Schema != storage.StaticSchema) {
 			return fail(errors.New("inconsistent task run header"))
 		}
+		if cmd == "cancel" {
+			if err = r.cancel(flagValue[int](f, "graph"), flagValue[string](f, "target"), flagValue[int](f, "attempt")); err != nil {
+				return fail(err)
+			}
+			return reportJSON(out, stderr, map[string]any{"requested": true})
+		}
 		if s.RoleVersion != 0 && !readOnly && (workflow.RoleContracts(s.RoleVersion) == nil || fingerprint(s.Contracts) != fingerprint(workflow.RoleContracts(s.RoleVersion))) {
 			return fail(errors.New("role contract version mismatch"))
 		}
@@ -352,11 +359,14 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			if err != nil {
 				return fail(err)
 			}
-			if s.Config.Validate(workflow.RoleModeCommand) != nil || fingerprint(s.Groups) != fingerprint(r.waves()) {
+			if len(s.Config.Commands) > 0 && s.Config.Validate(workflow.RoleModeCommand) != nil || fingerprint(s.Groups) != fingerprint(r.waves()) {
 				return fail(errors.New("inconsistent plan bindings"))
 			}
 		} else {
 			r.graph = &workflow.TaskGraph{}
+		}
+		if cmd == "status" && flagWasSet(f, "result") {
+			return r.readResult(f, out, stderr)
 		}
 		if cmd == "resume" && !flagValue[bool](f, "abort") && !flagWasSet(f, "verify-spec") {
 			if err = verifier.CheckInputs(s.Config.Commands); err != nil {
@@ -480,6 +490,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, timeout time.Duration) error {
 	external := flagValue[string](f, "plan") == "external"
 	allowed := []string{"allow-weak-isolation", "plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
+	if !flagWasSet(f, "plan") {
+		allowed = append(allowed, "executor", "task", "task-id", "workspace-mode")
+	}
 	if external {
 		allowed = append(allowed, "task", "resources-dir")
 	} else {
@@ -492,21 +505,35 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	if err != nil {
 		return err
 	}
-	if len(cfg.Commands) == 0 {
+	if external && len(cfg.Commands) == 0 {
 		return errors.New("a trusted --verify-spec is required")
 	}
 	if _, err = os.Lstat(r.dir); !os.IsNotExist(err) {
 		return fmt.Errorf("run directory already exists or inaccessible: %s", r.dir)
 	}
-	repo, err := workspace.InspectRepo(ctx, flagValue[string](f, "workspace"))
-	if err != nil {
-		return err
+	var repo workspace.RepoInfo
+	if path := flagValue[string](f, "workspace"); path != "" {
+		if path, err = filepath.Abs(path); err != nil {
+			return err
+		}
+		if err = isolation.ValidateNonOverlappingDirs(path, r.dir); err != nil {
+			return err
+		}
+		repo, err = workspace.InspectRepo(ctx, path)
+		if err != nil {
+			return err
+		}
+		if repo.IsGitRepo {
+			if err = isolation.ValidateNonOverlappingDirs(repo.RepoRoot, r.dir); err != nil {
+				return err
+			}
+		}
+		if !repo.IsGitRepo {
+			repo.RepoRoot = path
+		}
 	}
-	if !repo.IsGitRepo || flagValue[string](f, "workspace") == "" {
-		return errors.New("task plans require --workspace with a committed Git HEAD")
-	}
-	if err = isolation.ValidateNonOverlappingDirs(repo.RepoRoot, r.dir); err != nil {
-		return err
+	if external && !repo.IsGitRepo {
+		return errors.New("engineering delivery needs a Git workspace")
 	}
 	s := &r.state
 	s.planView = planView{
@@ -546,6 +573,9 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet) error {
 	s := &r.state
 	p, err := readTaskPlan(name)
+	if name == "" && !flagWasSet(f, "plan") {
+		p, err = r.shorthand(f)
+	}
 	if err != nil {
 		return err
 	}
@@ -554,6 +584,12 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 		return err
 	}
 	s.Plan, s.Revision = p, 1
+	if r.graph.Final == "" {
+		s.DeliveryMode = "ordinary"
+	}
+	if err = r.validateWorkspaces(); err != nil {
+		return err
+	}
 	globals, _, err := r.loadRuntimeConfig(f)
 	if err != nil {
 		return err
@@ -562,7 +598,7 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 	s.GlobalPermissions = globals.Permissions
 
 	for _, t := range p.Tasks {
-		if t.Role != "builder" {
+		if !t.Dispatch() {
 			continue
 		}
 		if err = r.resolveTask(ctx, t, f, globals, false); err != nil {
@@ -580,7 +616,7 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 
 func (r *planRun) pin(ctx context.Context, f *flag.FlagSet) error {
 	for _, t := range r.state.Plan.Tasks {
-		if t.Role != "builder" {
+		if !t.Dispatch() {
 			continue
 		}
 		if err := r.resolveTask(ctx, t, f, runtimeConfig{}, true); err != nil {
@@ -659,6 +695,26 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 		return errors.New("required session continuation unavailable")
 	}
 	req := workflow.RunRequest{RunID: t.ID, TaskID: t.ID, Requirement: t.Task, Workspace: s.Repo, WorkspaceMode: workflow.WorkspaceModeWorktree, RoleModes: workflow.DefaultRoleModes(), ExecutorSelection: workflow.ExecutorSelection{Builder: name, BuilderInstance: t.Instance}}
+	if t.Plain() {
+		req.WorkspaceMode = workflow.WorkspaceModeDirect
+		app.resolved.WorkspaceMode = req.WorkspaceMode
+		if t.Workspace == "direct" {
+			req.Workspace = flagValue[string](f, "workspace")
+			if req.Workspace == "" {
+				req.Workspace = s.Repo
+			}
+			req.Workspace, err = filepath.Abs(req.Workspace)
+			if err != nil {
+				return err
+			}
+		} else {
+			req.Workspace, err = os.MkdirTemp("", "csm-preview-*")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(req.Workspace)
+		}
+	}
 	req.RoleModes.Builder = workflow.RoleModeExecutor
 	req.RoleModes.Verifier = workflow.RoleModeCommand
 	req.RoleModes.Reviewer = workflow.RoleModeExternal
@@ -679,8 +735,14 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if t.RequireNetworkIsolation {
 		opts.Set("require-network-isolation", "true")
 	}
+	if !flagWasSet(f, "plan") && flagWasSet(f, "executor") {
+		opts = f
+	}
 	if err = app.configureBuilder(ctx, &req, globals, def, opts, base, input, t.Permissions); err != nil {
 		return err
+	}
+	if t.Plain() && t.Workspace != "direct" {
+		req.Workspace = filepath.Join(r.dir, "scratch", req.RunID)
 	}
 	if err = app.checkTaskAuditAdmission(ctx, t.ID, reg, req.BuilderConfig, req.BuilderAuth, t.RequireResume, input, base, mcpTransports); err != nil {
 		return err
@@ -695,18 +757,20 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if err != nil {
 		return err
 	}
-	generation := 0
-	for _, tree := range s.Trees {
-		if tree.Task == t.ID {
-			generation++
+	if !t.Plain() {
+		generation := 0
+		for _, tree := range s.Trees {
+			if tree.Task == t.ID {
+				generation++
+			}
 		}
+		branch := r.branchID(t.ID, generation)
+		planned, err := workspace.PlanWorktree(ctx, s.Repo, filepath.Join(r.dir, "trees", branch), branch, s.Base)
+		if err != nil {
+			return err
+		}
+		req.Workspace = planned.WorktreePath
 	}
-	branch := r.branchID(t.ID, generation)
-	planned, err := workspace.PlanWorktree(ctx, s.Repo, filepath.Join(r.dir, "trees", branch), branch, s.Base)
-	if err != nil {
-		return err
-	}
-	req.Workspace = planned.WorktreePath
 	if err = validateLayout(reg, req, dir, 1, "env-001"); err != nil {
 		return err
 	}

@@ -171,7 +171,12 @@ func checkPaths(paths []string) error {
 	return nil
 }
 
+func (t PlanTask) Plain() bool    { return t.Kind == "" && t.Role == "" }
+func (t PlanTask) Dispatch() bool { return t.Plain() || t.Role == "builder" }
+
 type TaskGraph struct {
+	Ends []string
+
 	Groups     [][]string
 	Tasks      map[string]PlanTask
 	Checks     map[string]PlanCheck
@@ -186,7 +191,7 @@ type TaskGraph struct {
 
 func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
 	b := p.Budgets
-	if (p.Version != 1 && p.Version != 2) || p.MaxParallel < 1 || b.Run.MaxAttempts < 1 || min(b.Run.MaxReplans, b.PerTask.Verify, b.PerTask.Review, b.PerTask.Env, b.PerTask.Protocol, p.Repair.ResumeRounds) < 0 || p.Repair.ReviewSession != "new" {
+	if (p.Version < 1 || p.Version > 3) || p.MaxParallel < 1 || b.Run.MaxAttempts < 1 || min(b.Run.MaxReplans, b.PerTask.Verify, b.PerTask.Review, b.PerTask.Env, b.PerTask.Protocol, p.Repair.ResumeRounds) < 0 || p.Repair.ReviewSession != "new" {
 		return nil, errors.New("invalid plan version, parallelism, budget or repair policy")
 	}
 	for k, n := range p.ExecutorLimits {
@@ -211,7 +216,7 @@ func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
 		RevalidateSource: map[string]string{}, RevalidateVerifiers: map[string][]string{},
 	}
 	for _, t := range p.Tasks {
-		if t.Kind == "" && t.Role != "builder" && t.Role != "verifier" && t.Role != "reviewer" {
+		if !(p.Version == 3 && t.Plain()) && t.Kind == "" && t.Role != "builder" && t.Role != "verifier" && t.Role != "reviewer" {
 			return nil, fmt.Errorf("task %s: unknown role %q", t.ID, t.Role)
 		}
 		g.Tasks[t.ID] = t
@@ -245,6 +250,31 @@ func (p TaskPlan) Compile(commands []VerifyCommandSpec) (*TaskGraph, error) {
 		if t.Role == "reviewer" && len(g.Ancestors[id]) == len(p.Tasks)-1 {
 			g.Final = id
 		}
+	}
+	ends := map[string]bool{}
+	for _, t := range p.Tasks {
+		for _, d := range t.Depends {
+			ends[d] = true
+		}
+	}
+	for _, t := range p.Tasks {
+		if !ends[t.ID] {
+			g.Ends = append(g.Ends, t.ID)
+		}
+	}
+	if len(g.Ends) == 0 {
+		return nil, errors.New("empty graph")
+	}
+	if p.Version == 3 && g.Final == "" {
+		if len(commands)+len(g.Checks)+len(p.Verification.GlobalPaths) > 0 {
+			return nil, errors.New("trusted checks require an engineering graph")
+		}
+		for _, t := range p.Tasks {
+			if t.Role == "reviewer" || t.Role == "verifier" || len(t.RevalidateWith) > 0 {
+				return nil, errors.New("incomplete engineering graph")
+			}
+		}
+		return g, nil
 	}
 	if g.Final == "" {
 		return nil, errors.New("a final external reviewer must depend on all tasks")
@@ -281,21 +311,24 @@ func (g *TaskGraph) validateTask(t PlanTask, used map[string]bool) error {
 			a[k] = true
 		}
 		src := g.Source[id]
-		if !slices.Contains(sources, src) {
+		if !g.Tasks[id].Plain() && !slices.Contains(sources, src) {
 			sources = append(sources, src)
 		}
 		if g.Tasks[id].Role == "verifier" || g.Tasks[id].Role == "reviewer" {
 			verified = true
 		}
 	}
+	if !t.Plain() && slices.ContainsFunc(t.Depends, func(d string) bool { return g.Tasks[d].Plain() }) {
+		return errors.New("code dependency requires a Git result")
+	}
 	g.Source[t.ID] = t.ID
 	if err := t.Permissions.Validate(); err != nil {
 		return err
 	}
-	if t.Role != "builder" && (t.SelfCheck != "" || t.Completion != "" || t.Interfaces != "" || t.Permissions != nil || t.Instance != "" || t.Model != "" || t.Effort != "" || t.Workspace != "" || len(t.Inputs)+len(t.Outputs)+len(t.Skills)+len(t.ResourceRefs) > 0 || t.RevalidateWith != nil || t.SkillsDir != "" || t.RulesDir != "" || t.MCPFile != "" || t.Instructions != "" || t.RequireResume || t.RequireNativeSandbox || t.RequireNetworkIsolation) {
+	if !t.Dispatch() && (t.SelfCheck != "" || t.Completion != "" || t.Interfaces != "" || t.Permissions != nil || t.Instance != "" || t.Model != "" || t.Effort != "" || t.Workspace != "" || len(t.Inputs)+len(t.Outputs)+len(t.Skills)+len(t.ResourceRefs) > 0 || t.RevalidateWith != nil || t.SkillsDir != "" || t.RulesDir != "" || t.MCPFile != "" || t.Instructions != "" || t.RequireResume || t.RequireNativeSandbox || t.RequireNetworkIsolation) {
 		return errors.New("only builders accept execution settings")
 	}
-	if t.Role != "reviewer" && t.Role != "builder" && t.Executor != "" || t.Role != "verifier" && len(t.Checks) != 0 {
+	if t.Role != "reviewer" && !t.Dispatch() && t.Executor != "" || t.Role != "verifier" && len(t.Checks) != 0 {
 		return errors.New("conflicting node settings")
 	}
 	if t.Kind != "" {
@@ -305,8 +338,14 @@ func (g *TaskGraph) validateTask(t PlanTask, used map[string]bool) error {
 		return nil
 	}
 	switch t.Role {
-	case "builder":
-		if (t.Executor == "") == (t.Instance == "") || strings.TrimSpace(t.Task) == "" || t.Workspace != "worktree" || len(sources) > 1 {
+	case "", "builder":
+		if t.Plain() {
+			if t.Workspace != "" && t.Workspace != "direct" || len(t.Inputs)+len(t.Outputs) > 0 || t.RevalidateWith != nil || t.Interfaces != "" || t.SelfCheck != "" || t.Completion != "" {
+				return errors.New("plain task accepts only an isolated or direct workspace and result inputs")
+			}
+		}
+
+		if (t.Executor == "") == (t.Instance == "") || strings.TrimSpace(t.Task) == "" || !t.Plain() && (t.Workspace != "worktree" || len(sources) > 1) {
 			return errors.New("builder needs a task, one executor or instance, worktree and at most one source (use join)")
 		}
 		if err := checkPaths(t.Inputs); err != nil {
