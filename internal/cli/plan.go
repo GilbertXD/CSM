@@ -269,6 +269,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				}
 				s.BudgetFloor = max(s.BudgetFloor, snap.TotalConsumed-snap.UncertainCount)
 			}
+			if err := s.CheckReservations(guard); err != nil {
+				return fail(err)
+			}
+			guard.Bind = r.BindReservation
 			r.dispatchBudget = guard
 			ctx = dispatchbudget.WithGuard(ctx, guard)
 		}

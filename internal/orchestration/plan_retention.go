@@ -637,6 +637,10 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 		r.Pause("uncertain_effects", "", reason, "")
 		return r.Save()
 	}
+	if a := s.Unresolved(); a != nil {
+		r.Pause("uncertain_effects", a.Task, "execution cannot be safely replayed; inspect with runs recover", a.Base)
+		return r.Save()
+	}
 	for i := range s.Trees {
 		tree := s.Trees[i]
 		if tree.Cleaned {
@@ -653,9 +657,6 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 		if err := r.Confirm(ctx, res); err != nil {
 			return uncertain(fmt.Sprintf("result %s failed integrity check: %v", id, err))
 		}
-	}
-	if slices.ContainsFunc(s.Attempts, func(a TaskAttempt) bool { return a.Finished.IsZero() }) {
-		return uncertain("unconfirmed builder attempt; inspect receipts and worktrees before aborting")
 	}
 	if s.InFlight != "" {
 		if fields := strings.Fields(s.InFlight); len(fields) == 3 && fields[0] == "retain" {

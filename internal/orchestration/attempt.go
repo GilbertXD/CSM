@@ -1,0 +1,70 @@
+package orchestration
+
+import (
+	"errors"
+
+	"github.com/GilbertXD/CSM/internal/dispatchbudget"
+)
+
+// Unresolved returns the first attempt requiring an explicit host decision.
+// Absence of an attempt is pending. A persisted attempt without a disposition
+// is running, even when a separate usage record has already been written.
+func (s *PlanState) Unresolved() *TaskAttempt {
+	for i := range s.Attempts {
+		a := &s.Attempts[i]
+		if a.Revision != s.Revision || a.Resolution != "" {
+			continue
+		}
+		if a.Finished.IsZero() {
+			return a
+		}
+		switch a.Disposition {
+		case "published", "retry", "paused", "challenge", "superseded", "not_started":
+			continue
+		case "":
+			// Pre-P8 schema 17. Require positive publication evidence, never just
+			// a finish time. Old failures have no durable retry authorization.
+			if a.Blocked {
+				continue
+			}
+			if a.Step == "" && a.Error == "" && a.Binding != "" {
+				confirmed := false
+				for _, v := range s.Versions[a.Task] {
+					if v.Key == a.Binding && v.Commit == a.Commit && (v.Commit != "" || v.Body != nil) {
+						confirmed = true
+						break
+					}
+				}
+				if confirmed {
+					continue
+				}
+			}
+		}
+		return a
+	}
+	return nil
+}
+
+// Called outside the ledger lock, before either a plugin or a builtin starts.
+func (r *Run) BindReservation(step, id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.Record.Attempts) - 1; i >= 0; i-- {
+		a := &r.Record.Attempts[i]
+		if a.Step == step && a.Revision == r.Record.Revision && a.Charge == "" && a.Finished.IsZero() {
+			a.Charge = id
+			return r.Save()
+		}
+	}
+	return errors.New("no open intent for reservation")
+}
+
+func (s *PlanState) CheckReservations(g *dispatchbudget.Guard) error {
+	bound := map[string]string{}
+	for _, a := range s.Attempts {
+		if a.Charge != "" {
+			bound[a.Charge] = a.Step
+		}
+	}
+	return g.CheckReservations(bound)
+}

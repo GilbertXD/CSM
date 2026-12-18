@@ -30,6 +30,12 @@ type PlanPause struct {
 	Commit string `json:"commit,omitempty"`
 }
 type TaskAttempt struct {
+	Step        string `json:"step_id,omitempty"`
+	Charge      string `json:"reservation_id,omitempty"`
+	Tree        string `json:"worktree_id,omitempty"`
+	Disposition string `json:"disposition,omitempty"`
+	Resolution  string `json:"resolution,omitempty"`
+
 	Blocked bool   `json:"not_dispatched,omitempty"`
 	Round   int    `json:"round,omitempty"`
 	Reason  string `json:"round_reason,omitempty"`

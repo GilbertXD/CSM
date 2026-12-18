@@ -108,6 +108,9 @@ func (e *ExceededError) Error() string {
 
 // Guard enforces dispatch budgets either in-memory or against a locked ledger file.
 type Guard struct {
+	// Bind runs after durable reservation and before control returns to
+	// the launcher. Set once before sharing the guard.
+	Bind             func(step, id string) error
 	mu               sync.Mutex
 	ledgerPath       string
 	maxTurns         int
@@ -333,7 +336,33 @@ func (g *Guard) Reserve(req DispatchRequest) (*Lease, error) {
 	if !reserved {
 		return nil, errors.New("dispatch budget reservation did not commit")
 	}
-	return &Lease{guard: g, id: entryID}, nil
+	lease := &Lease{guard: g, id: entryID}
+	if g.Bind != nil {
+		if err := g.Bind(req.StepID, entryID); err != nil {
+			return nil, errors.Join(err, lease.ReleaseStartFailed("binding_failed"))
+		}
+	}
+	return lease, nil
+}
+
+// CheckReservations detects rollback or replacement even if unrelated
+// charges in the same shared ledger hide the missing turns.
+func (g *Guard) CheckReservations(steps map[string]string) error {
+	if len(steps) == 0 {
+		return nil
+	}
+	return g.withLockedState(false, func(state *LedgerState) error {
+		pending := maps.Clone(steps)
+		for _, entry := range state.Entries {
+			if step, ok := pending[entry.ID]; ok && entry.Scope == g.scope && step == entry.StepID && (entry.Consumed || entry.Status == "start_failed") {
+				delete(pending, entry.ID)
+			}
+		}
+		if len(pending) != 0 {
+			return errors.New("bound dispatch reservation missing or changed")
+		}
+		return nil
+	})
 }
 
 // Snapshot returns current consumption and effective caps without mutating state.

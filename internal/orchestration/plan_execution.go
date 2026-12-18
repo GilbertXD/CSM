@@ -441,6 +441,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	builder.AllocateStep = func(_ string, m workflow.ExecutionMode, action workflow.SessionAction, env string) (workflow.StepAllocation, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		if node != nil && s.Nodes[t.ID] != node {
+			return workflow.StepAllocation{}, errors.New("retired before launch")
+		}
 		if s.Status != workflow.StatusRunning || len(s.Attempts) >= s.Plan.Budgets.Run.MaxAttempts {
 			return workflow.StepAllocation{}, errNoSlot
 		}
@@ -452,7 +455,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		s.Used[t.ID] = used
 		round, reason := s.round(t.ID, mode)
-		s.Attempts = append(s.Attempts, TaskAttempt{Round: round, Reason: reason, Retry: request.Retry,
+		s.Attempts = append(s.Attempts, TaskAttempt{Step: allocation.StepID, Tree: tree.Spec.RunID, Round: round, Reason: reason, Retry: request.Retry,
 			Model: s.Bindings[t.ID].Resolution.Effective["model"].Value, Effort: s.Bindings[t.ID].Resolution.Effective["effort"].Value, Instance: t.Instance,
 			ID: seq, Task: t.ID, Executor: req.ExecutorSelection.Builder, Revision: s.Revision,
 			Mode: mode, Session: action, Base: tree.Head, Binding: key, Feedback: request.Feedback,
@@ -466,6 +469,9 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			}
 		}
 		if err = r.Save(); err != nil {
+			a := &s.Attempts[seq-1]
+			a.Blocked, a.Error, a.Disposition, a.Finished = true, "intent_not_saved", "not_started", time.Now().UTC()
+			seq = 0
 			return allocation, err
 		}
 		watch, finish := watchCancel(launchCtx, r.Dir, seq)
@@ -567,12 +573,20 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	}
 	delete(s.Continued, t.ID)
 	a := &s.Attempts[seq-1]
-	a.Finished = time.Now().UTC()
+	// We hold the scheduler mutex until a disposition and its evidence
+	// are saved together. Any early return, including a Git failure, is
+	// non-replayable. A process death before the save leaves an open intent.
+	a.Finished, a.Disposition = time.Now().UTC(), "halt"
 	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
 		return false, err
 	}
 	if node != nil && s.Nodes[t.ID] != node {
 		a.Error = "superseded"
+		if idx < 0 || before.VerifyUnchanged(ctx, tree.Spec, tree.Head) != nil || workspace.VerifyExclusiveState(ctx, tree.Spec, tree.Head, true) != nil {
+			r.Pause("uncertain_effects", t.ID, "superseded attempt may have changed the workspace", tree.Head)
+		} else {
+			a.Disposition = "superseded"
+		}
 		if output.Observed != nil {
 			a.Usage = &output.Observed.Usage
 		}
@@ -590,7 +604,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	if buildErr != nil {
 		a.Error = execruntime.ErrorCode(buildErr, "execution_error")
 		if a.Error == string(executor.FailureRequestBudget) {
-			a.Blocked = true
+			a.Blocked, a.Disposition = true, "not_started"
 			r.exhausted(buildErr.Error())
 			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error()}
 			return false, nil
@@ -613,6 +627,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		if errors.As(buildErr, &fault) {
 			switch fault.FaultCategory() {
 			case workflow.FaultPausedLimit:
+				a.Disposition = "paused"
 				request.Retry = "Provider limit cleared by host. Check prior work before proceeding."
 				s.Pending[t.ID] = request
 				r.Pause("paused_limit", t.ID, "provider limit; resume when available", tree.Head)
@@ -636,6 +651,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 				return false, nil
 			}
 			s.Used[t.ID] = used
+			a.Disposition = "retry"
 			request.Retry = "Previous attempt failed: " + a.Error + ". Inspect the checkpoint first. Do not replay completed operations."
 			s.Pending[t.ID] = request
 			return true, r.Save()
@@ -677,6 +693,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			}
 		}
 		if report := output.Reported; report != nil && report.ErrorType == "plan_challenge" {
+			a.Disposition = "challenge"
 			challenge, parseErr := roleadapter.ParseChallenge([]byte(report.ErrorDetail), t.ID, s.Revision)
 			s.Results[t.ID] = TaskResult{Source: idx, Commit: tree.Head}
 			delete(s.Pending, t.ID)
@@ -718,6 +735,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 		res.Body = &ref
 	}
+	a.Disposition = "published"
 	s.Results[t.ID] = res
 	delete(s.Pending, t.ID)
 	return false, r.Save()

@@ -28,6 +28,9 @@ type planScheduler struct {
 func (r *Run) Advance(ctx context.Context) error {
 	q := &planScheduler{Run: r, ctx: ctx, changed: sync.NewCond(&r.mu), active: map[string]bool{}, counts: map[string]int{}}
 	s := &r.Record
+	if a := s.Unresolved(); a != nil {
+		return fmt.Errorf("unresolved attempt %d blocks dispatch", a.ID)
+	}
 	if len(s.Nodes) > 0 {
 		s.Schedule = append(s.Schedule, s.Nodes)
 	}

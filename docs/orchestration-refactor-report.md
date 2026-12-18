@@ -232,3 +232,9 @@ P0–P7 开发及 A01–A13 离线验收完成，可提交代码评审。根模�
 新实现用封存和当前清单中的同一条私有引用验证历史输入，仍核对来源仓库、结果版本、正文、验证证据和全部受保护引用。当前复用、交付和 Session 续接额外核对活动 HEAD、工作树和独占状态。创建信息保留，单独记录逻辑使用者，重新从导入提交建立本图活动链。图边界检查全部未清理工作树。原 CLI 仍在锁内探测所有历史和当前任务的进程。
 
 `go test -count=1 ./internal/cli -run '^Test(P8|GraphBoundaryLockAndSource|TaskPlanParallelReviewRollback|SerialGraphInputsAndSessions|GraphCorruptionAndMissingSession)'` 通过。A21 观察到三次图 2 派发，回滚后父提交为 A，拒绝旧图的 cp-001。A22 两种顺序及并发峰值 2 均有独立提交且父提交为 A，篡改受保护引用后拒绝导入。A23 拒绝后文件字节和原中断未变，清除测试改动后原响应可重提。
+
+### 执行屏障与 A14–A18
+
+原实现先赋 Finished，错误返回后在调度器保存 failed 节点，最后由 CLI 另存 Run 失败。RecoverToPause 只判断 Finished，direct 又没有受管 Git 树可检查，导致失败任务在第二次保存前崩溃时被重新派发。现在在调度锁内写入步骤意图、Attempt、绑定及已用额度。启用硬预算时，在真实启动前把已锁定的账本条目 ID 绑定本次步骤。账本与 Run 分别持久化，崩溃时保守计费。主记录中没有处置结论即视为未知。结束路径先默认禁止重放，只有明确成功发布、干净且允许重试、暂停、质疑、受控淘汰及未派发才记录相应处置。处置与可见结果、待重试请求及计数共用一次原子替换。旧 17 记录缺少结论时保守核对已发布版本。旧版本原有只读边界不变。
+
+`go test -v -count=1 ./internal/cli -run '^TestP8AttemptCrash'` 五个子项通过。测试使用 go build -overlay 仅在临时 CLI 中安插保存屏障和 Fake 写文件后的等待点，正式 CLI 没有故障开关。父进程在屏障处强制结束子进程，再启动未注入的 CLI 执行恢复。A14 注入写入错误，0 条派发和 0 个现场文件。A15 意图后中断，0 条派发且拒绝盲重放。A16 写文件后中断及 A17 节点失败落盘后中断，failed-edit.txt 字节未变，账本均为 1。A18 发布后中断，复用版本 1，账本仍为 1。原 TaskPlanCrashBoundaries、TaskPlanDirtyFailure、TaskPlanRetryBudgets、CrossProcessGraphBudget、TaskPlanPauseAndRetry、DispatchBudget、OrdinaryShorthand、RecoveredNodePanic、TaskPlanLastSlot、CEPPTransportResume 过滤组通过。

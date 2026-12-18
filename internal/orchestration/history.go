@@ -62,7 +62,7 @@ func (s *PlanState) SelectGraph(g int) error {
 
 func (r *Run) Seal(reason string) error {
 	s := &r.Record
-	if s.InFlight != "" || len(s.Archives)+1 != s.Revision || slices.ContainsFunc(s.Attempts, func(a TaskAttempt) bool { return a.Finished.IsZero() }) {
+	if s.InFlight != "" || len(s.Archives)+1 != s.Revision || s.Unresolved() != nil {
 		return errors.New("unfinished operations block graph switch")
 	}
 	view := s.PlanView
