@@ -2,6 +2,8 @@
 
 [English](README.md) · [任务编排](docs/orchestration.md) · [运行时与恢复](docs/runtime.md) · [文档导航](docs/README.md)
 
+本分支使用 `m01.6` 技能协议，新静态图的存储版本为 18。恢复旧任务时请沿用当时的 CLI、插件和状态目录。旧版说明见 [main 分支的 `m01.5` 指南](https://github.com/GilbertXD/CSM/blob/main/README.zh-CN.md)。
+
 CSM（Cursed Spirit Manipulation）是用 Go 编写的本地多执行器编排工具。你可以把需求拆成有依赖关系的任务，限制并发和调用次数，查看每次执行的证据，再从另一个终端继续。Codex、Antigravity 等宿主可以提交计划、处理暂停和评审结果。
 
 一个 Run 同一时间只执行一张静态图。普通任务可直接返回文本或结构化结果。工程交付还需要 Git 提交、可信检查和外部评审，最终交付的提交必须与通过验证的提交一致。

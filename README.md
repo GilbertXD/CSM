@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Architecture](docs/architecture.md) · [Documentation index](docs/README.md)
 
+This branch uses skill protocol `m01.6` and writes static graphs with storage schema 18. To resume older work, use the original CLI, plugins and state directory. See [the `m01.5` guide on main](https://github.com/GilbertXD/CSM/tree/main).
+
 CSM (Cursed Spirit Manipulation) coordinates coding agents from the command line. You can split a task across executors, inspect what ran and resume from another process. A host such as Codex or Antigravity supplies plans and reviews the resulting commits. Go and Eino run the graph. CSM keeps attempts, Git checkpoints, reports and decisions on disk.
 
 A Run executes one static graph at a time. An ordinary task can return text or structured data without Git or external review. An engineering delivery needs a verified Git commit and host approval. The [operator guide](docs/operations.md) covers parallel work, handoff and recovery.
