@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=20" },
-  "scripts": { "build": "node build.mjs", "test": "node --test monitor.test.mjs" },
+  "scripts": { "build": "node build.mjs", "pretest": "npm run build", "test": "node --test monitor.test.mjs" },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "2.0.4",
     "@modelcontextprotocol/sdk": "1.32.2",

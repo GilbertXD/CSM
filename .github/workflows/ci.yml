@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOWORK: 'off'
+  GOFLAGS: -mod=readonly
+  GORACE: atexit_sleep_ms=0
+
+jobs:
+  test:
+    name: Host, SDK and Monitor
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: monitor/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Check Go formatting and dependencies
+        run: |
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            printf 'Run gofmt on these files\n%s\n' "$unformatted"
+            exit 1
+          fi
+          go mod download
+          go mod verify
+          go vet ./...
+      - name: Build the CLI for the integration tests
+        run: |
+          go build -o "$RUNNER_TEMP/bin/csm" ./cmd/csm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Validate the plugin SDK
+        working-directory: sdk/go
+        run: |
+          go vet ./...
+          go test -race -count=1 -timeout=10m ./...
+      - name: Check packaging helpers
+        run: python3 -B -m unittest discover -s packaging -p 'test_*.py'
+      - name: Build and test Monitor over stdio
+        working-directory: monitor
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+      - name: Test the host and offline executors
+        run: go test -race -count=1 -timeout=20m ./...
