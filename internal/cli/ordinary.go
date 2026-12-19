@@ -49,7 +49,7 @@ func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
 			} else if s.Base != "" {
 				t.Workspace = "worktree"
 			} else if s.Repo != "" && inst == "" {
-				return p, errors.New("Builder requires a Git repository or explicit --workspace-mode direct")
+				return p, errors.New("the Builder requires a Git repository or explicit --workspace-mode direct")
 			}
 		}
 	}
@@ -136,7 +136,7 @@ func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
 func (r *planRun) validateWorkspaces() error {
 	for _, t := range r.Record.Plan.Tasks {
 		if !t.Plain() && r.Record.Base == "" {
-			return errors.New("Git nodes require a committed --workspace")
+			return errors.New("provide --workspace with a committed Git repository for Git nodes")
 		}
 		if t.Workspace == "direct" && (len(r.Record.Plan.Tasks) > 1 || r.Record.Repo == "") {
 			return errors.New("direct needs a single task and explicit workspace")

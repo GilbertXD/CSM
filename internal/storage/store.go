@@ -743,7 +743,7 @@ func validatePause(run RunMetadata, events []workflow.TraceEvent) error {
 		}
 	}
 	if run.Status == workflow.StatusPausedLimit && run.PendingInterrupt.PausedLimit == nil {
-		return errors.New("Builder pause is missing its usage-limit information")
+		return errors.New("the Builder pause is missing its usage-limit information")
 	}
 	if (run.Status == workflow.StatusPausedLimit) != (run.PendingInterrupt.Kind == workflow.InterruptBuilderPausedLimit) ||
 		last.Type != workflow.TraceInterrupted || last.InterruptID != run.PendingInterrupt.InterruptID {

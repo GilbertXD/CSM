@@ -196,15 +196,15 @@ func ValidateCommandSpec(spec CommandSpec) error {
 				return errors.New("unsafe Go execution or instrumentation flag")
 			case "C":
 				if i != 1 || !isGoTest(spec.Argv) {
-					return errors.New("Go chdir must be the leading go test flag")
+					return errors.New("place -C immediately after go test")
 				}
 				dir, _ := leadingChdir(spec.Argv)
 				if dir == "" || strings.HasPrefix(dir, "-") || !relativePath(dir) {
-					return errors.New("Go chdir must name a relative directory inside the workspace")
+					return errors.New("use a relative directory inside the workspace for go test -C")
 				}
 			}
 			if name == "json" && inline && value != "true" {
-				return errors.New("Go JSON instrumentation cannot be disabled")
+				return errors.New("keep JSON reporting enabled for go test")
 			}
 		}
 	}

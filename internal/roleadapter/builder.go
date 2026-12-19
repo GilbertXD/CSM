@@ -107,13 +107,13 @@ func decodeBuilderReport(output *executor.AgentOutput, requireSchema bool, redac
 	}
 	if !requireSchema && len(output.Structured) == 0 {
 		if len(output.Text) > maxBuilderOutputBytes {
-			return report, fmt.Errorf("Builder text output exceeds %d bytes", maxBuilderOutputBytes)
+			return report, fmt.Errorf("the Builder text output exceeds %d bytes", maxBuilderOutputBytes)
 		}
 		if !utf8.ValidString(output.Text) {
-			return report, errors.New("Builder text output must be valid UTF-8")
+			return report, errors.New("the Builder text output must be valid UTF-8")
 		}
 		if strings.TrimSpace(output.Text) == "" {
-			return report, errors.New("Builder text output is empty")
+			return report, errors.New("the Builder text output is empty")
 		}
 		report.Status = executor.OutcomeCompleted
 		report.SelfReportedSummary = workflow.SelfReportedSummary{Unverified: true, Summary: redactor.String(output.Text)}
@@ -125,21 +125,21 @@ func decodeBuilderReport(output *executor.AgentOutput, requireSchema bool, redac
 
 	payload, err := executor.ValidateJSONPayload(output.Structured, maxBuilderOutputBytes)
 	if err != nil {
-		return report, fmt.Errorf("Builder output JSON format: %w", err)
+		return report, fmt.Errorf("invalid Builder output JSON format: %w", err)
 	}
 	if err := executor.ValidateStructuredOutput(json.RawMessage(builderOutputSchema), payload); err != nil {
-		return report, fmt.Errorf("Builder output schema: %w", err)
+		return report, fmt.Errorf("invalid Builder output schema: %w", err)
 	}
 	if err := json.Unmarshal(payload, &report); err != nil {
 		return report, fmt.Errorf("decode Builder report: %w", err)
 	}
 	if strings.TrimSpace(report.Summary) == "" {
-		return report, errors.New("Builder report requires a non-empty summary")
+		return report, errors.New("the Builder report requires a non-empty summary")
 	}
 	switch report.Status {
 	case executor.OutcomeCompleted, executor.OutcomeFailed, executor.OutcomeBlocked:
 	default:
-		return report, errors.New("Builder report has an invalid status")
+		return report, errors.New("the Builder report has an invalid status")
 	}
 
 	report.Unverified = true

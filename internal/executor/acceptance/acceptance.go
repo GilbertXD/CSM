@@ -427,7 +427,7 @@ func (v *verifier) contract(ctx context.Context) error {
 		v.report.Auth.Level = registry.AuthVerifyNotApplicable
 	}
 	if !v.report.CLIVersion.ProbeOK {
-		return errors.New("Host could not establish the target CLI identity")
+		return errors.New("the host could not establish the target CLI identity")
 	}
 	v.root, err = os.MkdirTemp("", "csm-verify-")
 	return err
@@ -597,7 +597,7 @@ func (v *verifier) request(label string) (executor.ExecuteRequest, error) {
 	return req, nil
 }
 
-func observe(ctx context.Context, ex executor.Executor, req executor.ExecuteRequest, secret string) (executor.ExecuteResult, error, bool, bool) {
+func observe(ctx context.Context, ex executor.Executor, req executor.ExecuteRequest, secret string) (executor.ExecuteResult, bool, bool, error) {
 	var mu sync.Mutex
 	var eventLeak, eventRedacted bool
 	req.OnEvent = func(event executor.Event) {
@@ -612,7 +612,7 @@ func observe(ctx context.Context, ex executor.Executor, req executor.ExecuteRequ
 	payload, marshalErr := json.Marshal(result)
 	leak := eventLeak || (secret != "" && (marshalErr != nil || bytes.Contains(payload, []byte(secret)) ||
 		(err != nil && strings.Contains(err.Error(), secret))))
-	return result, err, leak, eventRedacted
+	return result, leak, eventRedacted, err
 }
 
 func completed(result executor.ExecuteResult, err error) bool {
@@ -625,7 +625,7 @@ func (v *verifier) checkPersonalConfig(ctx context.Context) {
 		v.failProbe(2, "Could not create isolated execution directories.", err)
 		return
 	}
-	result, err, leak, _ := observe(ctx, v.fixture, req, v.token)
+	result, leak, _, err := observe(ctx, v.fixture, req, v.token)
 	v.inspectPersonal(ctx, req, result, err, leak)
 }
 
@@ -1327,7 +1327,7 @@ func (v *verifier) combinedTurn(ctx context.Context, req executor.ExecuteRequest
 		return executor.ExecuteResult{}, errors.New("assembly unavailable")
 	}
 	v.report.Turns++
-	result, err, leak, _ := observe(ctx, v.fixture, req, v.token)
+	result, leak, _, err := observe(ctx, v.fixture, req, v.token)
 	v.inspectPersonal(ctx, req, result, err, leak)
 	v.inspectTools(req, marker, result, err)
 	if inspect != nil {
@@ -1618,7 +1618,7 @@ func (v *verifier) checkRedaction(ctx context.Context) bool {
 			return false
 		}
 		req.Prompt = RedactionTask
-		result, err, leak, eventRedacted := observe(ctx, ex, req, secret)
+		result, leak, eventRedacted, err := observe(ctx, ex, req, secret)
 		output := ""
 		if result.Output != nil {
 			output = result.Output.Text + string(result.Output.Structured)
@@ -1634,7 +1634,7 @@ func (v *verifier) checkRedaction(ctx context.Context) bool {
 			return false
 		}
 		req.Prompt = RedactionFailureTask
-		failed, turnErr, leak, _ := observe(ctx, ex, req, secret)
+		failed, leak, _, turnErr := observe(ctx, ex, req, secret)
 		if leak || turnErr == nil || failed.OK || failed.Observed.ExitCode < 0 || !strings.Contains(turnErr.Error(), "[REDACTED]") {
 			v.failRedactionTurn("Controlled credential failure leaked a credential or provided no observable error redaction.", failed, turnErr, secret)
 			return false
@@ -1842,7 +1842,7 @@ func (v *verifier) checkRejections(ctx context.Context) {
 func (v *verifier) checkConflicts(ctx context.Context) error {
 	if v.req.Assemble == nil {
 		if v.req.Registration.Capabilities.ManagedMCP || v.req.Registration.Capabilities.ManagedSkills {
-			return errors.New("Assembly conflict verification requires the framework assembly service.")
+			return errors.New("assembly conflict verification requires the framework assembly service")
 		}
 		return nil
 	}
@@ -1853,7 +1853,7 @@ func (v *verifier) checkConflicts(ctx context.Context) error {
 		}
 		inputs, _, err := v.layerInputs("duplicate-" + kind)
 		if err != nil {
-			return errors.New("Could not stage duplicate resource inputs.")
+			return errors.New("could not stage duplicate resource inputs")
 		}
 		// The two inputs intentionally select the same named resource.
 		if kind == "skill" {
@@ -1864,7 +1864,7 @@ func (v *verifier) checkConflicts(ctx context.Context) error {
 		_, err = v.req.Assemble(ctx, inputs)
 		var coded interface{ ErrorCode() string }
 		if !errors.As(err, &coded) || coded.ErrorCode() != "resource_conflict" {
-			return errors.New("Duplicate managed resources did not fail with resource_conflict.")
+			return errors.New("expected resource_conflict for duplicate managed resources")
 		}
 	}
 	return nil

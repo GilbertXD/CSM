@@ -264,7 +264,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 	emit, finishEvents := executor.DispatchEvents(req.OnEvent, redactor)
 	defer finishEvents()
-	out, tail, waitErr, failure := runExecution(ctx, cmd, req, frame, stdin.write, stdout.read, stderr.read,
+	out, tail, failure, waitErr := runExecution(ctx, cmd, req, frame, stdin.write, stdout.read, stderr.read,
 		started, emit, e.Capabilities().StreamingEvents, maxSecretLength(secrets), startupFailure)
 	result.Observed.DurationMs = time.Since(started).Milliseconds()
 	result.Observed.ExitCode = cmd.ProcessState.ExitCode()
@@ -693,7 +693,7 @@ func decodeRunResult(raw json.RawMessage, result *cepp.ExecuteRunResult) error {
 func runExecution(ctx context.Context, cmd *exec.Cmd, req executor.ExecuteRequest, frame []byte,
 	stdin, stdout, stderr *os.File, started time.Time, emit func(executor.Event), streaming bool, secretPadding int,
 	failure *executor.ExecutionError,
-) (out executionOutput, tail []byte, waitErr error, outcome *executor.ExecutionError) {
+) (out executionOutput, tail []byte, outcome *executor.ExecutionError, waitErr error) {
 	var lastProgress atomic.Int64
 	writeDone := make(chan error, 1)
 	outDone := make(chan executionOutput, 1)
@@ -794,7 +794,7 @@ func runExecution(ctx context.Context, cmd *exec.Cmd, req executor.ExecuteReques
 	if cleanupErr != nil && failure == nil {
 		failure = executionFailure(executor.FailureExecutionError, fmt.Sprintf("could not terminate plugin process group: %v", cleanupErr))
 	}
-	return out, tail, waitErr, failure
+	return out, tail, failure, waitErr
 }
 
 // tellCancel returns whether it consumed the request writer's result.

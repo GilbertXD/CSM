@@ -172,7 +172,7 @@ func (s WorkspaceSnapshot) Validate(runID string) error {
 	switch s.Mode {
 	case "", WorkspaceModeDirect:
 		if s != (WorkspaceSnapshot{Mode: s.Mode}) {
-			return errors.New("Git worktree identity requires worktree mode")
+			return errors.New("select worktree mode to supply a Git worktree identity")
 		}
 	case WorkspaceModeWorktree:
 		if err := ValidateRunID(runID); err != nil {

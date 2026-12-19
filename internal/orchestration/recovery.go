@@ -247,7 +247,7 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 			}
 			current, e := workspace.CaptureAttemptState(ctx, tree.Spec, a.Base)
 			if e != nil || current.Evidence() != a.GitGuard {
-				return errors.New("Git identity, history or protected refs changed since launch")
+				return errors.New("the Git identity, history or protected refs changed since launch")
 			}
 			scene, edits, e := workspace.InspectEdits(ctx, tree.Spec, a.Base)
 			if e != nil {

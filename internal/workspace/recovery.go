@@ -74,7 +74,7 @@ func verifyFiles(ctx context.Context, spec WorktreeSpec, sha string, paths []str
 		}
 		stored, err := gitLine(ctx, spec.WorktreePath, "rev-parse", "--verify", sha+":"+name)
 		if err != nil || stored != raw {
-			return errors.New("Git cannot preserve exact file content")
+			return errors.New("cannot preserve exact file content in Git")
 		}
 	}
 	return nil
@@ -130,7 +130,7 @@ func ApplyRecovery(ctx context.Context, spec WorktreeSpec, base, guard string, r
 		}
 	}
 	if state.Evidence() != guard {
-		return errors.New("Git identity, history or refs changed since dispatch")
+		return errors.New("the Git identity, history or refs changed since dispatch")
 	}
 	if len(resets) == 2 {
 		return nil

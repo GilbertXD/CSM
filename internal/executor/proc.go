@@ -175,7 +175,7 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
 
-	waitErr, out, diag, failure := awaitProcess(ctx, cmd, req.Policy, start, &lastProgress, waitDone, stdoutDone, stderrDone, stdin.write, stdout.read, stderr.read)
+	out, diag, failure, waitErr := awaitProcess(ctx, cmd, req.Policy, start, &lastProgress, waitDone, stdoutDone, stderrDone, stdin.write, stdout.read, stderr.read)
 	<-stdinDone
 	observed.ExitCode = cmd.ProcessState.ExitCode()
 	observed.EffectiveProgressCount = out.progressCount
@@ -281,7 +281,7 @@ func openProcessLogs(dir string) (artifacts Artifacts, stdout, stderr *os.File, 
 
 func awaitProcess(ctx context.Context, cmd *exec.Cmd, policy Policy, start time.Time, lastProgress *atomic.Int64,
 	waitDone <-chan error, stdoutDone <-chan stdoutCapture, stderrDone <-chan stderrCapture, stdin, stdout, stderr *os.File,
-) (waitErr error, out stdoutCapture, diag stderrCapture, failure *ExecutionError) {
+) (out stdoutCapture, diag stderrCapture, failure *ExecutionError, waitErr error) {
 	timeout, stopTimeout := processTimer(start, policy.Timeout)
 	defer stopTimeout()
 	idle, stopIdle := processTimer(start, policy.IdleTimeout)
@@ -341,7 +341,7 @@ func awaitProcess(ctx context.Context, cmd *exec.Cmd, policy Policy, start time.
 	if failure == nil && teardownErr != nil {
 		failure = &ExecutionError{Outcome: OutcomeFailed, Kind: FailureExecutionError, Message: fmt.Sprintf("tear down subprocess group: %v", teardownErr)}
 	}
-	return waitErr, out, diag, failure
+	return out, diag, failure, waitErr
 }
 
 func processTimer(start time.Time, limit time.Duration) (*time.Timer, func()) {

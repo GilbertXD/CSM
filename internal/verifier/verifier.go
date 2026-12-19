@@ -631,15 +631,6 @@ func validateCommandSet(commands []CommandSpec, digest string) error {
 
 func (r Report) Validate() error { return ValidateReportInvariants(r) }
 
-func (r Report) Repairable() bool {
-	switch r.FailureKind {
-	case CommandFailed, CommandTimedOut, TestSkipped, ZeroTestsExecuted:
-		return true
-	default:
-		return false
-	}
-}
-
 func ValidateReportInvariants(r Report) error {
 	if !verifyIDPattern.MatchString(r.VerifyID) || r.PlanVersion < 1 || len(r.Commands) == 0 ||
 		r.Simulated || (r.SecurityBoundary.OSSandboxEnforced && !r.GitCommitBound) || r.SecurityBoundary.NetworkIsolated ||
