@@ -28,16 +28,18 @@ type PreResumeBoundary struct {
 type RecoveryAssessment struct {
 	RunID                      string                        `json:"run_id"`
 	Status                     workflow.Status               `json:"status"`
-	Boundary                   PreResumeBoundary             `json:"pre_resume_boundary"`
-	NextStepSeq                int                           `json:"next_step_seq"`
-	NextSessionEnvSeq          int                           `json:"next_session_env_seq"`
-	NextVerifySeq              int                           `json:"next_verify_seq"`
+	ActiveLock                 bool                          `json:"active_lock"`
+	CheckedWorktrees           int                           `json:"checked_worktrees"`
+	Boundary                   PreResumeBoundary             `json:"pre_resume_boundary,omitzero"`
+	NextStepSeq                int                           `json:"next_step_seq,omitempty"`
+	NextSessionEnvSeq          int                           `json:"next_session_env_seq,omitempty"`
+	NextVerifySeq              int                           `json:"next_verify_seq,omitempty"`
 	ResidualProcessActive      bool                          `json:"residual_process_active"`
 	ResidualProcessSteps       []string                      `json:"residual_process_steps"`
 	ProcessDetectionScope      string                        `json:"process_detection_scope"`
 	ProcessDetectionLimitation string                        `json:"process_detection_limitation"`
 	CheckpointIntact           bool                          `json:"checkpoint_intact"`
-	TraceIntact                bool                          `json:"trace_intact"`
+	TraceIntact                bool                          `json:"trace_intact,omitempty"`
 	WorktreeOwnershipIntact    bool                          `json:"worktree_ownership_intact"`
 	WorktreeClean              bool                          `json:"worktree_clean"`
 	CheckpointRefsIntact       bool                          `json:"checkpoint_refs_intact"`

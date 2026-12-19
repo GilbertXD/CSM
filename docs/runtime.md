@@ -30,7 +30,9 @@ Plan 1、2 和 3 都按真实依赖边运行。前驱发布结果后，Eino 立�
 csm runs recover --run-id "$id"
 ```
 
-当 `can_recover_to_pause` 为真时，可以调用下面的命令。程序获取 Run 锁并复查进程租约，核验本图发布记录，必要时保全受管工作树并恢复本次尝试的启动基线。此命令不会派发 Executor。恢复期间再次退出时，可从只读检查重新开始。
+先看 `active_lock`、`residual_process_active` 和 `blocking_reasons`。活动宿主或继承租约的进程未退出时，先等待。`checked_worktrees` 表明实际检查了几个工作树，零个工作树不能证明有可恢复的 Git 基线。
+
+`can_recover_to_pause` 为真表示可以发起核验。普通任务已经派发却没有发布结果且缺少受管基线时，核验会结束为 `failed`，保留已消耗的派发额度。程序获取 Run 锁并复查进程租约，核验本图发布记录，必要时保全受管工作树并恢复本次尝试的启动基线。此命令不会派发 Executor。恢复期间再次退出时，可从只读检查重新开始。
 
 ```sh
 csm runs recover --run-id "$id" --to-pause

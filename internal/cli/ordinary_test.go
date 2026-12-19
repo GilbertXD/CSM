@@ -118,6 +118,15 @@ func TestCancelOneAttempt(t *testing.T) {
 					if err := json.Unmarshal(output.Bytes(), &brief); err != nil || brief.GraphID != 1 || brief.ActiveAttempts["a"] != a.ID {
 						t.Fatalf("missing active attempt: %v %v", brief.ActiveAttempts, err)
 					}
+					output.Reset()
+					if code := Run(t.Context(), []string{"runs", "recover", "--run-id", "cancel"}, &output, &diag); code != 0 {
+						t.Fatalf("recovery inspection: %s %.500s", &diag, output.String())
+					}
+					var assessment storage.RecoveryAssessment
+					if err := json.Unmarshal(output.Bytes(), &assessment); err != nil || !assessment.ActiveLock || assessment.CanRecoverToPause ||
+						assessment.CanAbort || !slices.Contains(assessment.BlockingReasons, "active_lock") {
+						t.Fatalf("missing active owner: %+v %v", assessment, err)
+					}
 					bad := f.call(1, append(args, "b")...)
 					if bad.Error == nil || bad.Error.Code != "invalid_cancel" {
 						t.Fatalf("wrong target: %+v", bad.Error)
@@ -214,6 +223,11 @@ func TestBriefRunShowsPauseAndPreservesFullStatus(t *testing.T) {
 		t.Fatal("finish returned stale status")
 	}
 	call(0, "status", "--run-id", "short", "--result", "task")
+	assessment := call(0, "runs", "recover", "--run-id", "short")
+	if string(assessment["blocking_reasons"]) != `["no_abandoned_work"]` || string(assessment["active_lock"]) != "false" ||
+		string(assessment["checked_worktrees"]) != "0" || assessment["pre_resume_boundary"] != nil || assessment["trace_intact"] != nil {
+		t.Fatalf("unexpected recovery report: %s", assessment)
+	}
 }
 
 func TestResumeHintUsesCurrentRunAndQuotesRoot(t *testing.T) {

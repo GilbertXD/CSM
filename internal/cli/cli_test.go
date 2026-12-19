@@ -972,7 +972,8 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 		var assessment storage.RecoveryAssessment
 		args := []string{"runs", "recover", "--run-id", run.id}
 		runProcessDiscovery(t, binary, 0, &assessment, args...)
-		if !assessment.ResidualProcessActive || assessment.CanAbort || !slices.Equal(assessment.ResidualProcessSteps, []string{"step-001-test-plugin"}) {
+		if !assessment.ResidualProcessActive || assessment.CanAbort || !slices.Contains(assessment.BlockingReasons, "residual_process_running") ||
+			!slices.Equal(assessment.ResidualProcessSteps, []string{"step-001-test-plugin"}) {
 			t.Fatalf("runs recover missed the CEPP orphan: %+v", assessment)
 		}
 		runProcessDiscovery(t, binary, 1, &assessment, append(slices.Clone(args), "--abort")...)

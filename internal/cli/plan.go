@@ -189,7 +189,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			if e != nil {
 				return fail(e)
 			}
-			assessment := storage.RecoveryAssessment{Status: s.Status, RunID: id}
+			assessment := storage.RecoveryAssessment{
+				Status: s.Status, RunID: id, ActiveLock: active, Error: s.Error,
+				ResidualProcessSteps: []string{}, BlockingReasons: []string{},
+			}
 			for _, req := range s.AllRequests() {
 				steps, e := r.Tasks.ProbeResidualProcesses(req.RunID)
 				if e != nil {
@@ -198,8 +201,22 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				assessment.ResidualProcessSteps = append(assessment.ResidualProcessSteps, steps...)
 			}
 			assessment.ResidualProcessActive = len(assessment.ResidualProcessSteps) > 0
-			assessment.CanAbort = s.Schema == storage.StaticSchema && !active && !assessment.ResidualProcessActive && s.Status == workflow.StatusRunning
-			assessment.CanRecoverToPause = s.Schema == storage.StaticSchema && !active && !assessment.ResidualProcessActive && s.CanRecover()
+			if s.Schema != storage.StaticSchema {
+				assessment.BlockingReasons = append(assessment.BlockingReasons, "read_only_run")
+			}
+			if active {
+				assessment.BlockingReasons = append(assessment.BlockingReasons, "active_lock")
+			}
+			if assessment.ResidualProcessActive {
+				assessment.BlockingReasons = append(assessment.BlockingReasons, "residual_process_running")
+			}
+			if len(assessment.BlockingReasons) == 0 && !s.CanRecover() {
+				assessment.BlockingReasons = append(assessment.BlockingReasons, "no_abandoned_work")
+			}
+			// Both recovery actions take the same lock and check CanRecover
+			// again. Eligibility does not predict the result of reconciliation.
+			assessment.CanRecoverToPause = len(assessment.BlockingReasons) == 0
+			assessment.CanAbort = assessment.CanRecoverToPause
 			assessment.ProcessDetectionScope = "Run lock and inherited task leases"
 			assessment.ProcessDetectionLimitation = "Locks cannot detect detached writers that closed their leases or prove external effects."
 			if !active && !assessment.ResidualProcessActive && s.Schema == storage.StaticSchema && s.Revision > 0 {
@@ -207,13 +224,13 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				if err != nil {
 					return fail(err)
 				}
-				assessment.Error = s.Error
 				assessment.BlockingDetails = map[string]string{}
 				assessment.CheckpointRefsIntact, assessment.WorktreeOwnershipIntact, assessment.WorktreeClean = true, true, true
 				for _, tree := range s.Trees {
 					if tree.Cleaned {
 						continue
 					}
+					assessment.CheckedWorktrees++
 					if err := workspace.VerifyCheckpointRefs(ctx, tree.Spec, tree.Refs); err != nil {
 						assessment.CheckpointRefsIntact = false
 						assessment.BlockingDetails[tree.Spec.RunID] = err.Error()

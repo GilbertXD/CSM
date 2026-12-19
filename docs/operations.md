@@ -127,9 +127,9 @@ Use `csm resume --run-id "$id" --interrupt-id "$pause" --abort` to terminate an 
 
 ## Recover without replaying work
 
-1. Inspect `csm runs recover --run-id "$id"`. A successful query can still report an active owner, residual processes or blocked recovery.
+1. Inspect `csm runs recover --run-id "$id"`. Read `active_lock`, `residual_process_active` and `blocking_reasons`. A successful query can still report an active owner or a surviving child. Only interpret the Git checks when `checked_worktrees` is positive.
 2. Wait for the owner and residual processes to stop. Preserve user edits. Check the evidence, protected references and bound dispatch ledger before taking over.
-3. When `can_recover_to_pause` allows it, use `csm runs recover --run-id "$id" --to-pause`. This reconciles published results and eligible managed worktrees without launching a model.
+3. When `can_recover_to_pause` allows it, use `csm runs recover --run-id "$id" --to-pause`. Eligibility permits reconciliation. It does not guarantee a new pause. This command checks published results and eligible managed worktrees without launching a model. A dispatched ordinary task with no published result and no managed baseline can end in `failed` with its charge preserved.
 4. Read the new state. Use the current interrupt for a business pause. A failed restore, an ambiguous external effect or a blocked recovery requires inspection. A clean checkout cannot show whether an executor incurred charges or changed a remote system.
 
 Only schema 18 is writable. For a paused Run in schemas 12–17, retain the original state root and use the matching CLI and plugins. Never edit the version or digest to force a resume. A new Run starts a separate history.
