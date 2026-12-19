@@ -16,7 +16,7 @@ import (
 
 // Scan the same on-disk names used by instances and Runs, including legacy
 // instance definitions. A corrupt or oversized record is never proof of absence.
-func scanReferences(idx storeIndex, instancesDir, stateDir, filterID, filterDigest string) ([]ReferenceInfo, ScanScope) {
+func scanReferences(idx storeIndex, instancesDir, stateDir, filterID string, selected *Version) ([]ReferenceInfo, ScanScope) {
 	scope := ScanScope{ScannedRoots: []string{}, UnknownScopes: []string{
 		"Custom --instances-dir or --state-dir roots outside the scanned roots are not inspected.",
 	}}
@@ -65,10 +65,10 @@ func scanReferences(idx storeIndex, instancesDir, stateDir, filterID, filterDige
 					}
 					if r.SHA256 == "" {
 						if v, ok := idx.Resources[r.ID].Version(r.Version); ok {
-							r.SHA256 = v.SHA256
+							r.Version, r.SHA256 = v.Version, v.SHA256
 						}
 					}
-					if filterDigest != "" && r.SHA256 != "" && filterDigest != r.SHA256 {
+					if selected != nil && ((r.Version != 0 && r.Version != selected.Version) || (r.SHA256 != "" && r.SHA256 != selected.SHA256)) {
 						continue
 					}
 					refs = append(refs, ReferenceInfo{Kind: kind, ID: e.Name(), Version: r.Version, Digest: r.SHA256, Active: kind == "instance" || !status.IsTerminal(), Root: root})

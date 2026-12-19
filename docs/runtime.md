@@ -98,6 +98,8 @@ csm runs recover --run-id "$id" --to-pause
 
 `resources remove ID` 预览移除全局可见性的影响，`resources prune` 预览回收内容对象。执行前要核对 `--instances-dir`、`--state-dir` 和 `scope`，其他自定义目录不会自动被发现。无论引用位于哪个历史版本，都应先解除或重绑仍依赖该 ID 的实例。引用扫描遇到损坏或超过 64 MiB 的记录时停止删除，保留不明目录。审核后可用 `--apply --if-version N` 移除，或用 `--apply --preview-digest DIGEST` 按预览回收。
 
+回收会保留已移除 ID 的末次版本号，重新注册该 ID 时继续递增，避免旧的 `--if-version` 条件再次生效。已回收的版本不再可查，仍被引用的历史对象继续保留。
+
 ## Run 级验收
 
 工程验证使用 [Run 级输入快照](../internal/verifier/inputs.go)。Core 将绝对路径脚本（py、js、mjs、cjs、ts、rb、pl、sh、bash、php、lua、ps1）和 `input_args` 指定的绝对文件参数（按 `argv` 从 0 开始计数）固定到 Run 下的 acceptance 目录，按 SHA-256 区分内容。每个输入为不超过 32 MiB 的普通文件，不允许符号链接。例子如下。

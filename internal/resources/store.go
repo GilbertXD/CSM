@@ -146,7 +146,7 @@ func (e Entry) Version(n int) (Version, bool) {
 		n = e.CurrentVersion
 	}
 	for _, v := range e.Versions {
-		if v.Version == n {
+		if v.Version == n && len(v.Files) > 0 {
 			return v, true
 		}
 	}
@@ -178,7 +178,14 @@ func (idx storeIndex) validate() error {
 		if err != nil || entry.ID != id || entry.Type != t || entry.Name != name || entry.CurrentVersion < 1 || len(entry.Versions) == 0 {
 			return fmt.Errorf("%w: invalid resource entry %q", ErrCorruptStore, id)
 		}
-		if _, ok := entry.Version(entry.CurrentVersion); !ok {
+		last := 0
+		for _, v := range entry.Versions {
+			if v.Version <= last || !digestPattern.MatchString(v.SHA256) || (len(v.Files) == 0 && !entry.Removed && v.Version == entry.CurrentVersion) {
+				return fmt.Errorf("%w: invalid version for %q", ErrCorruptStore, id)
+			}
+			last = v.Version
+		}
+		if last != entry.CurrentVersion {
 			return fmt.Errorf("%w: missing current version for %q", ErrCorruptStore, id)
 		}
 	}
@@ -534,7 +541,10 @@ func (s *Store) commitAddOrUpdate(
 		if entry.Purpose == "" {
 			entry.Purpose = existing.Purpose
 		}
-		entry.Versions = append(slices.Clone(existing.Versions), ver)
+		// A removed ID keeps its last version number even after all its
+		// objects were reclaimed. Only actual manifests return to the history.
+		versions := slices.DeleteFunc(existing.Versions, func(v Version) bool { return len(v.Files) == 0 })
+		entry.Versions = append(versions, ver)
 	}
 	idx.Resources[id] = entry
 	if err := writeIndexAtomic(root, idx); err != nil {
@@ -613,7 +623,7 @@ func (s *Store) Inspect(ctx context.Context, id string, version int, instancesDi
 	if !ok {
 		return InspectResult{}, codedError{"resource_version_not_found", fmt.Errorf("%w: %s version %d", ErrNotFound, id, version)}
 	}
-	refs, scope := scanReferences(idx, instancesDir, stateDir, id, ver.SHA256)
+	refs, scope := scanReferences(idx, instancesDir, stateDir, id, &ver)
 	res := InspectResult{
 		Entry:           entry,
 		SelectedVersion: ver,
@@ -670,7 +680,7 @@ func (s *Store) Remove(ctx context.Context, id string, apply bool, ifVersion int
 		return RemoveResult{}, codedError{"version_conflict", fmt.Errorf("%w: %s is at version %d, expected %d", ErrVersionConflict, id, entry.CurrentVersion, ifVersion)}
 	}
 	// Removing an ID hides every version, including previous instance pins.
-	refs, scope := scanReferences(idx, instancesDir, stateDir, id, "")
+	refs, scope := scanReferences(idx, instancesDir, stateDir, id, nil)
 	cur, _ := entry.Version(entry.CurrentVersion)
 	result := RemoveResult{
 		ID: id, CurrentVer: entry.CurrentVersion, References: refs, Scope: scope, BlockedBy: instanceBlockers(refs),
@@ -730,7 +740,7 @@ func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, in
 	if exists {
 		plan = planPrune(root, idx, instancesDir, stateDir)
 	} else {
-		_, scope := scanReferences(idx, instancesDir, stateDir, "", "")
+		_, scope := scanReferences(idx, instancesDir, stateDir, "", nil)
 		plan = PruneResult{Scope: scope, Candidates: []PruneCandidate{}, Skipped: []PruneCandidate{}}
 		plan.PreviewDigest = digestJSON(plan.Candidates)
 	}
@@ -775,29 +785,31 @@ func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, in
 			return plan, err
 		}
 	}
-	// Remove fully-pruned removed resource entries whose objects are all gone.
-	deletedSet := make(map[string]bool, len(plan.Candidates))
-	for _, c := range plan.Candidates {
-		if c.Action == "delete" {
-			deletedSet[c.SHA256] = true
-		}
+	// Reconcile from surviving objects, including after an interrupted prune.
+	// Keep a compact last version without files to prevent stale --if-version
+	// writes from matching after the same ID is registered again.
+	retained := make(map[string]bool, len(plan.Skipped))
+	for _, c := range plan.Skipped {
+		retained[c.SHA256] = true
 	}
 	changed := false
 	for id, entry := range idx.Resources {
 		if !entry.Removed {
 			continue
 		}
-		allPruned := true
+		versions := entry.Versions[:0]
 		for _, v := range entry.Versions {
-			if !deletedSet[v.SHA256] {
-				allPruned = false
-				break
+			if !retained[v.SHA256] && len(v.Files) > 0 {
+				changed = true
+				if v.Version != entry.CurrentVersion {
+					continue
+				}
+				v = Version{Version: v.Version, SHA256: v.SHA256}
 			}
+			versions = append(versions, v)
 		}
-		if allPruned {
-			delete(idx.Resources, id)
-			changed = true
-		}
+		entry.Versions = versions
+		idx.Resources[id] = entry
 	}
 	if changed {
 		if err := writeIndexAtomic(root, idx); err != nil {
@@ -810,7 +822,7 @@ func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, in
 }
 
 func planPrune(root *os.Root, idx storeIndex, instancesDir, stateDir string) PruneResult {
-	refs, scope := scanReferences(idx, instancesDir, stateDir, "", "")
+	refs, scope := scanReferences(idx, instancesDir, stateDir, "", nil)
 	activeDigests := map[string][]string{}
 	for _, entry := range idx.Resources {
 		if entry.Removed {
@@ -829,7 +841,9 @@ func planPrune(root *os.Root, idx storeIndex, instancesDir, stateDir string) Pru
 
 	// Detect any active staging directories in the store.
 	stagingActive := false
-	if entries, err := fs.ReadDir(root.FS(), "."); err == nil {
+	if entries, err := fs.ReadDir(root.FS(), "."); err != nil {
+		scope.ScanErrors = append(scope.ScanErrors, "resource staging: "+err.Error())
+	} else {
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), stagingPrefix) {
 				stagingActive = true
@@ -847,13 +861,13 @@ func planPrune(root *os.Root, idx storeIndex, instancesDir, stateDir string) Pru
 
 	objRoot, err := openDir(root, objectsDirName, true)
 	if err != nil {
-		res.PreviewDigest = digestJSON(res.Candidates)
+		res.Scope.ScanErrors = append(res.Scope.ScanErrors, "resource objects: "+err.Error())
 		return res
 	}
 	defer objRoot.Close()
 	objEntries, err := fs.ReadDir(objRoot.FS(), ".")
 	if err != nil {
-		res.PreviewDigest = digestJSON(res.Candidates)
+		res.Scope.ScanErrors = append(res.Scope.ScanErrors, "resource objects: "+err.Error())
 		return res
 	}
 	for _, e := range objEntries {

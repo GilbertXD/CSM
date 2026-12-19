@@ -391,3 +391,68 @@ func TestPruneDoesNotDeleteUnknownDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A stale editor must never win an update after removal, GC and re-registration.
+func TestPrunePreservesVersionFenceAndOnlyLiveHistory(t *testing.T) {
+	for _, pin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("version1_pinned_%t", pin), func(t *testing.T) {
+			base := t.TempDir()
+			store, err := resources.New(filepath.Join(base, "resources"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			one := writeSkillDir(t, filepath.Join(base, "one"), "one")
+			two := writeSkillDir(t, filepath.Join(base, "two"), "two")
+			input := resources.AddOptions{Type: resources.TypeSkill, Name: "stable", FromPath: one}
+			first, err := store.Add(t.Context(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale := resources.UpdateOptions{ID: first.ID, IfVersion: 1, FromPath: two}
+			if _, err := store.Update(t.Context(), stale); err != nil {
+				t.Fatal(err)
+			}
+			runs := filepath.Join(base, "runs")
+			if pin {
+				dir := filepath.Join(runs, "example")
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "run.json"), []byte(`{"pinned_resources":[{"id":"skill/stable","version":1}]}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.Remove(t.Context(), first.ID, true, 2, "", runs); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				preview, err := store.Prune(t.Context(), false, "", "", runs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = store.Prune(t.Context(), true, preview.PreviewDigest, "", runs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err = store.Inspect(t.Context(), first.ID, 2, "", runs); !errors.Is(err, resources.ErrNotFound) {
+				t.Errorf("pruned v2 is still visible: %v", err)
+			}
+			next, err := store.Add(t.Context(), input)
+			if err != nil || next.Version != 3 {
+				t.Errorf("unexpected version after re-adding %d, %v", next.Version, err)
+			}
+			if _, err = store.Update(t.Context(), stale); !errors.Is(err, resources.ErrVersionConflict) {
+				t.Errorf("stale v1 update after prune: %v", err)
+			}
+			info, err := store.Inspect(t.Context(), first.ID, 0, "", runs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, firstPresent := info.Entry.Version(1)
+			_, secondPresent := info.Entry.Version(2)
+			if firstPresent != pin || secondPresent || !info.IntegrityOK || len(info.References) != 0 {
+				t.Errorf("unexpected version history or references for v3: v1=%t, v2=%t, refs=%v", firstPresent, secondPresent, info.References)
+			}
+		})
+	}
+}
