@@ -265,3 +265,44 @@ test("schema 18 distinguishes baseline restoration, failure and pending business
     assert.ok(!JSON.stringify(plan).includes(secret));
   }
 });
+
+test("plans awaiting the first graph do not fall back to fixed roles", () => {
+  const {plan}=detail({run_id:"waiting",graph_version:"csm-static-v1",revision:0,
+    status:"interrupted",plan:{tasks:null},interrupt:{kind:"plan_required",reason:"private"}});
+  assert.equal(plan.revision,0);
+  assert.equal(plan.pause,"plan_required");
+  assert.deepEqual(plan.tasks,[]);
+  assert.ok(!JSON.stringify(plan).includes("private"));
+});
+
+test("graph counts, retention and verification stay local to a revision", async () => {
+  let reads=0;
+  const read=async (cmd,...args)=>{
+    if (cmd==="runs") return {runs:[]};
+    reads++;
+    const revision=args.includes("--graph") ? 1 : 2;
+    return {run_id:"history",graph_version:"csm-static-v1",revision,status:"completed",
+      graphs:[{graph_id:1},{graph_id:1},{graph_id:2}],
+      plan:{tasks:revision===1?[{id:"same"},{id:"old"}]:[{id:"same"}]},
+      retentions:[{task_id:"same",plan_revision:1,disposition:"confirmed"}],
+      delivery:revision===1?{code_verified:true}:null};
+  };
+  const {current}=await snapshot("history",read);
+  assert.equal(reads,2);
+  assert.equal(current.history[0].tasks.length,2);
+  assert.equal(current.history[0].stats.confirmed,1);
+  assert.equal(current.history[0].verifiedDelivery,true);
+  assert.equal(current.plan.tasks.length,1);
+  assert.equal(current.plan.stats.confirmed,0);
+  assert.equal(current.plan.verifiedDelivery,false);
+});
+
+test("invalid counts and nonnumeric cost strings are never presented as measurements", () => {
+  const d=detail({run_id:"counts",status:"completed",plan:{tasks:[]},
+    usage_summary:{run_total:{model_turns:{known_count:1,known_subtotal:-2}}},
+    cost_report:{by_currency:{USD:{estimated_total:"private",known_subtotal:"private",priced_attempts:1}}}});
+  assert.equal(d.plan.turns,null);
+  assert.equal(d.cost.USD.estimated_total,null);
+  assert.equal(d.cost.USD.known_subtotal,null);
+  assert.ok(!JSON.stringify(d).includes("private"));
+});

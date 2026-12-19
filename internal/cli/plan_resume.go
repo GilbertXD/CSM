@@ -53,20 +53,20 @@ func resumeHint(s *planState) string {
 	}
 	switch s.Interrupt.Kind {
 	case "graph_complete", "graph_stopped":
-		hint := fmt.Sprintf("resume with --graph %d --interrupt-id <id> --decision next --plan-file <file>", s.Revision)
+		hint := fmt.Sprintf("resume with --graph %d --interrupt-id ID --decision next --plan-file FILE", s.Revision)
 		if s.Interrupt.Kind == "graph_complete" && (s.DeliveryMode != "engineering" || s.Delivery != nil) {
 			hint += " or --decision finish"
 		}
 		return hint
 	case "plan_required":
 		if s.Revision == 0 {
-			return "resume with --interrupt-id <id> --plan-file <file>"
+			return "resume with --interrupt-id ID --plan-file FILE"
 		}
 		return "inspect runs verification before choosing --decision replan with --summary and --plan-file"
 	case "review_required":
 		return "inspect runs diff and runs verification before choosing a review decision"
 	case "task_ready", "recovered", "paused_limit":
-		return "when ready, resume with --interrupt-id <id> --resume-build"
+		return "when ready, resume with --interrupt-id ID --resume-build"
 	}
 	return ""
 }

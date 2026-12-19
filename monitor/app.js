@@ -119,8 +119,10 @@ function render({runs, current: data}) {
   const status = statuses[data.status] || (data.status.endsWith("exhausted") ? "预算耗尽" : data.status);
   put("status",status);
   $("status").classList.toggle("running",data.status === "running");
-  put("executor",[data.plan ? [...new Set(data.plan.tasks.map(t=>t.executor).filter(e=>e&&e!=="external"))].join(" · ") : r?.executor || data.modes[1],data.simulated?"含模拟角色":""].filter(Boolean).join(" · "));
-  put("total",data.plan?.tasks.length ?? data.steps.length+data.omitted);
+  put("executor",[r?.executor || data.modes[1],data.simulated?"含模拟角色":""].filter(Boolean).join(" · "));
+  put("nodesLabel",data.plan ? "本图节点" : "执行节点");
+  put("loopsLabel",data.plan ? "本图派发" : "返工 / 修订");
+  put("total",data.steps.length+data.omitted);
   put("loops",data.reworks+" / "+data.replans);
   put("tokens",data.tokens == null ? "—" : data.tokens.toLocaleString("en-US")+(data.partial?"+":""));
   put("proof",data.verified ? "✓ 交付提交已验证" : "无已验证交付提交");
@@ -160,6 +162,10 @@ async function refresh(id) {
   } catch { if (rev === revision) error(); }
   finally { busy = false; $("refresh").disabled = false; $("runs").disabled = !$("runs").options.length; }
 }
+
+window.addEventListener("resize", () => {
+  if (current?.plan && !$("panel").hidden) renderPlan(current);
+});
 
 $("theme").onclick = () => {
   const root = document.documentElement;

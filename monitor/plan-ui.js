@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-const names = {uncertain_effects:"旧版中断", recovered:"已核验，等待继续", recovery:"历史续做",
+const names = {graph_complete:"本图已完成",graph_stopped:"本图已停止",task_ready:"任务已就绪",canceled:"已取消",interrupted:"已暂停",uncertain_effects:"旧版中断", recovered:"已核验，等待继续", recovery:"历史续做",
   recovery_blocked:"恢复受阻", paused_limit:"等待额度恢复", verify:"检查基线", verified:"基线已核验", restored:"已恢复基线",
   evidence:"检查执行记录", baseline:"检查工作树", preserve:"保全变更", restore:"恢复工作树",
   accept:"接受现场候选",continue:"保留现场继续",rollback:"回滚工作树",abort:"终止",completed:"完成",running:"执行中",verifying:"验证中",ready:"就绪",waiting:"等待",
@@ -33,7 +33,17 @@ function el(tag,text,cls) {
   return e;
 }
 
-// Compute positions from actual dependencies. Rows are layout only.
+function nodeButton(t, select) {
+  const n=el("button",null,"node");
+  n.dataset.key=t.key;
+  n.dataset.state=t.state;
+  n.append(el("b",t.key),el("span",(t.executor || title(t.role))+" · "+title(t.state)));
+  n.title=t.key+" · "+title(t.state)+(t.wait?" · "+title(t.wait):"");
+  n.onclick=()=>select(t.key);
+  return n;
+}
+
+// Use dependency levels for layout only. A level need not run as one batch.
 function graph(tasks, select) {
   const dag=$("dag"), pos=new Map(), rows=[];
   let remaining=tasks;
@@ -44,40 +54,88 @@ function graph(tasks, select) {
     rows.push(row);
     remaining=remaining.filter(t=>!pos.has(t.key));
   }
-  const width=Math.max(280,...rows.map(r=>r.length*144))+24;
+  const widest=Math.max(1,...rows.map(r=>r.length));
+  const width=Math.min(dag.clientWidth,Math.max(280,widest*144)+16);
+  const layered=widest*112+16>width || remaining.length>0;
+  $("graphTools").hidden=!layered && tasks.length<8;
+  const jump=$("jump");
+  jump.replaceChildren(...tasks.map(t=>new Option(t.key+" · "+title(t.state),t.key)));
+  jump.onchange=()=>select(jump.value);
+  dag.replaceChildren();
+  if (!tasks.length) {
+    dag.append(el("span","尚未提交任务图"));
+    return;
+  }
+
+  // Wide graphs keep every node reachable without horizontal panning.
+  if (layered) {
+    if (remaining.length) rows.push(remaining);
+    for (const [i,row] of rows.entries()) {
+      const section=el("div",null,"layer");
+      const label=row===remaining?"未解析的依赖":"第 "+(i+1)+" 层";
+      section.append(el("strong",label+" · "+row.length+" 个节点"));
+      for (const t of row) section.append(nodeButton(t,select));
+      dag.append(section);
+    }
+    return;
+  }
+
+  const card=Math.min(132,Math.floor((width-16)/widest)-10);
   for (const p of pos.values()) {
-    p.x=(width-24)*(p.i+0.5)/rows[p.row].length;
+    p.x=(width-16)*(p.i+0.5)/rows[p.row].length;
     p.y=p.row*82+4;
   }
   const canvas=el("div",null,"canvas");
   canvas.style.width=width+"px";
   canvas.style.height=rows.length*82-18+"px";
   const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
-  svg.setAttribute("width",width);svg.setAttribute("height",rows.length*82);
+  svg.setAttribute("width",width);svg.setAttribute("height",rows.length*82-18);
   svg.setAttribute("aria-hidden","true");
   canvas.append(svg);
   for (const t of tasks) {
     const to=pos.get(t.key);
-    if (!to) continue;
     for (const dep of t.deps) {
       const from=pos.get(dep);
       const line=document.createElementNS(svg.namespaceURI,"path");
       const y=from.y+54, mid=y+13;
-      const via=to.row-from.row>1 ? "H"+(width-12)+"V"+(to.y-14) : "";
+      const via=to.row-from.row>1 ? "H"+(width-8)+"V"+(to.y-14) : "";
       line.setAttribute("d",`M${from.x} ${y}V${mid}${via}H${to.x}V${to.y-2}m-4 -5l4 5 4 -5`);
       line.setAttribute("class","link");
       line.dataset.from=dep;line.dataset.to=t.key;
       svg.append(line);
     }
-    const n=el("button",null,"node");
-    n.style.left=(to.x-66)+"px";n.style.top=to.y+"px";
-    n.dataset.key=t.key;n.dataset.state=t.state;
-    n.append(el("b",t.key),el("span",(t.executor || title(t.role))+" · "+title(t.state)));
-    n.title=t.key+" · "+title(t.state)+(t.wait?" · "+title(t.wait):"");
-    n.onclick=()=>select(t.key);
+    const n=nodeButton(t,select);
+    n.style.width=card+"px";
+    n.style.left=(to.x-card/2)+"px";n.style.top=to.y+"px";
     canvas.append(n);
   }
-  dag.replaceChildren(canvas);
+  dag.append(canvas);
+}
+
+function showNeighbors(p,key,select,reveal) {
+  const dag=$("dag"), adjacent=$("adjacent");
+  const upstream=p.tasks.find(t=>t.key===key)?.deps??[];
+  const downstream=p.tasks.filter(t=>t.deps.includes(key)).map(t=>t.key);
+  adjacent.replaceChildren();
+  $("jump").value=key;
+  const target=dag.querySelector('[aria-pressed="true"]');
+  if (!target) return;
+  const rect=target.getBoundingClientRect(), viewport=dag.getBoundingClientRect();
+  if (reveal && (rect.top<viewport.top+24 || rect.bottom>viewport.bottom)) {
+    dag.scrollTop+=rect.top-viewport.top-(viewport.height-rect.height)/2;
+  }
+  if (!dag.querySelector(".layer")) return;
+  for (const [label,names] of [["上游",upstream],["下游",downstream]]) {
+    if (!names.length) continue;
+    const row=el("div");
+    row.append(el("span",label));
+    for (const name of names) {
+      const button=el("button",name);
+      button.onclick=()=>{select(name);$("jump").focus({preventScroll:true});};
+      row.append(button);
+    }
+    adjacent.append(row);
+  }
 }
 
 function timeline(p,select) {
@@ -105,7 +163,7 @@ function timeline(p,select) {
 function inspect(p,key) {
   const task=p.tasks.find(t=>t.key===key), box=$("inspect");
   box.replaceChildren();
-  const t=task ?? {key,state:"已移出当前计划",deps:[],blocked:[],branch:"",checkpoints:[],checks:[],retentions:[],revalidateWith:[]};
+  const t=task ?? {key,state:"已移出当前计划",deps:[],blocked:[],branch:"",checkpoints:[],checks:[],retentions:[],revalidateWith:[],resolutions:[]};
   document.querySelectorAll("#dynamic button[data-key]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.key===key)));
   document.querySelectorAll(".link").forEach(e=>e.classList.toggle("selected",e.dataset.from===key||e.dataset.to===key));
   const line=(label,value)=>{
@@ -182,44 +240,83 @@ function inspect(p,key) {
   }
 }
 
-let selected,run,lastPause,chosen;
+let selected,run,lastPause,chosen,lastGraph;
 export function renderPlan(data) {
   if(run!==data.id) chosen=null;
   const graphs=[...(data.history??[]),data.plan];
   const p=graphs.find(g=>g.revision===chosen)??data.plan;
+  $("total").textContent=p.tasks.length;
+  $("loops").textContent=p.attempts.length;
+  const executors=[...new Set(p.tasks.map(t=>t.executor).filter(e=>e&&e!=="external"))];
+  if (p.tasks.some(t=>t.simulated)) executors.push("含模拟角色");
+  $("executor").textContent=executors.join(" · ");
+  $("proof").textContent=p.verifiedDelivery ? "✓ 本图交付提交已验证" : "本图无已验证交付提交";
+  const changed=run!==data.id || lastGraph!==p.revision;
+  const previous=selected;
   const picker=el("select");
   picker.setAttribute("aria-label","选择任务图");
   for(const g of graphs) {
-    const option=el("option","图 "+g.revision+(g===data.plan?" · 当前":""));
+    const option=el("option","图 "+g.revision+(g===data.plan?" · 当前":" · 历史"));
     option.value=String(g.revision);
     option.selected=g===p;
     picker.append(option);
   }
-  picker.onchange=()=>{chosen=Number(picker.value);selected=null;renderPlan(data);};
-  $("revision").replaceChildren(picker," · 并发上限 "+(p.parallel??"—"));
+  picker.onchange=()=>{
+    chosen=Number(picker.value);
+    renderPlan(data);
+    $("revision").querySelector("select")?.focus({preventScroll:true});
+  };
+  $("revision").replaceChildren(picker,el("span","并发上限 "+(p.parallel??"—")));
+  if (p.revision===0) $("revision").textContent="等待提交计划";
   const cost=Object.entries(data.cost??{}).filter(([,c])=>c.estimated_total!=null || c.priced_attempts>0 && c.known_subtotal!=null)
     .map(([unit,c])=>unit+" "+(c.estimated_total ?? (c.known_subtotal+"+"))).join(" / ");
-  $("usage").textContent=["本图 "+p.attempts.length+(p.attempts.some(a=>a.uncertain)?" 次尝试（含未确认）":" 次派发"),"Run 模型回合 "+metric(data.plan.turns),"供应商请求 "+metric(data.plan.requests),
-    data.plan.withRetries?"含重试请求 "+metric(data.plan.withRetries):"","估算费用 "+(cost||"未计价")].filter(Boolean).join("  ·  ");
-  if (p.pause) $("usage").append(el("small",title(p.pause)));
-  if (p.externalUnknown) $("usage").append(el("small","外部影响未确认。恢复本地文件无法撤销外部操作。"));
-  if (p.stats) {
-    const s=p.stats;
-    $("usage").append(el("small",`重试 ${s.retries} · 返工 ${s.repairs} · 重规划派发 ${s.replanDispatches} · Builder 直接复用 ${s.directReuse} · 候选复验通过 ${s.confirmed} / 失败 ${s.failed}`));
+  const stats=p.stats;
+  const activity=[
+    p.pause && p.revision!==0 && (p===data.plan?"":"历史记录 · ")+title(p.pause),
+    p.attempts.some(a=>a.uncertain) && "含未确认派发",
+    stats?.retries && "重试 "+stats.retries, stats?.repairs && "返工 "+stats.repairs,
+    stats?.replanDispatches && "重新派发 "+stats.replanDispatches,
+    stats?.directReuse && "直接复用 "+stats.directReuse,
+    stats?.confirmed && "复验通过 "+stats.confirmed, stats?.failed && "复验失败 "+stats.failed
+  ].filter(Boolean);
+  const usage=$("usage");
+  usage.replaceChildren();
+  if (activity.length) usage.append(el("div",activity.join(" · ")));
+  if (p.externalUnknown) usage.append(el("div","外部影响未确认。恢复本地文件无法撤销外部操作。","caution"));
+  const totals=[
+    data.plan.turns && "模型回合 "+metric(data.plan.turns),
+    data.plan.requests && "供应商请求 "+metric(data.plan.requests),
+    data.plan.withRetries && "含重试请求 "+metric(data.plan.withRetries),
+    cost && "估算费用 "+cost
+  ].filter(Boolean);
+  if (totals.length) usage.append(el("small","累计 · "+totals.join(" · ")));
+  if ([data.plan.turns,data.plan.requests,data.plan.withRetries].some(m=>m?.partial)||data.partial||cost.includes("+")) {
+    usage.append(el("small","＋ 表示仅统计已知部分，— 表示未报告"));
   }
-  if ([p.turns,p.requests,p.withRetries].some(m=>m?.partial)||data.partial||cost.includes("+")) {
-    $("usage").append(el("small","＋ 表示仅统计已知部分，— 表示未报告"));
+  const select=(key,reveal=true)=>{
+    selected=key;
+    if (key) {
+      inspect(p,key);
+      showNeighbors(p,key,select,reveal);
+    } else {
+      $("inspect").replaceChildren();
+      $("adjacent").replaceChildren();
+    }
+  };
+  if (changed) {
+    $("dag").scrollTop=0;
+    $("timeline").scrollTop=0;
   }
-  const select=key=>{selected=key;inspect(p,key);};
   graph(p.tasks,select);
   timeline(p,select);
   const paused=p.tasks.find(t=>t.paused);
   const active=paused ?? p.tasks.find(t=>["running","verifying","failed"].includes(t.state));
   const last=p.attempts.findLast(a=>a.mode.endsWith("repair"));
-  if (run!==data.id || (paused && lastPause!==paused.key) || !p.tasks.some(t=>t.key===selected)) selected=active?.key ?? last?.task ?? p.tasks[0]?.key;
+  if (changed || (paused && lastPause!==paused.key) || !p.tasks.some(t=>t.key===selected)) selected=active?.key ?? last?.task ?? p.tasks[0]?.key;
   lastPause=paused?.key;
   run=data.id;
-  select(selected);
+  lastGraph=p.revision;
+  select(selected,changed || previous!==selected);
   $("delivery").textContent=p.final ? [p.branch,"交付 "+short(p.final),"验证 "+(short(p.verified)||"—")].join(" · ") :
     paused ? [paused.key,title(paused.wait),"尚未交付"].join(" · ") : "";
 }

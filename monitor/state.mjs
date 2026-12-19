@@ -1,4 +1,4 @@
-import { planDetail } from "./plan.mjs";
+import { money, planDetail } from "./plan.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -56,8 +56,8 @@ export function detail(doc) {
         Object.entries(doc.cost_report.by_currency)
           .filter(([k]) => /^[A-Z]{2,8}$/.test(k))
           .map(([k, v]) => [k, {
-            known_subtotal: typeof v?.known_subtotal === "string" ? v.known_subtotal : null,
-            estimated_total: typeof v?.estimated_total === "string" ? v.estimated_total : null,
+            known_subtotal: money(v?.known_subtotal),
+            estimated_total: money(v?.estimated_total),
             priced_attempts: count(v?.priced_attempts)
           }])
       )
@@ -93,8 +93,10 @@ export async function snapshot(id, read = cli) {
   const current=detail(doc);
   if (doc.graph_version==="csm-static-v1" && current.plan) {
     current.history=[];
+    const seen = new Set();
     for (const {graph_id:g} of doc.graphs ?? []) {
-      if (!Number.isSafeInteger(g) || g<1 || g>=doc.revision) continue;
+      if (!Number.isSafeInteger(g) || g<1 || g>=doc.revision || seen.has(g)) continue;
+      seen.add(g);
       const prior=await read("status","--run-id",selected,"--graph",String(g),...(rates?["--rates",rates]:[]));
       if (prior.run_id!==selected || prior.revision!==g) throw Error("Mismatched graph");
       const plan=planDetail(prior);

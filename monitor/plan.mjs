@@ -2,11 +2,11 @@
 // config, credential selector, repository path or verification output.
 const id = v => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(v) ? v : "";
 const ref = v => typeof v === "string" && !v.startsWith("/") && !v.includes("..") && !v.includes("://") && /^[a-zA-Z0-9_.:/@+-]{1,160}$/.test(v) ? v : "";
-const ids = a => (a ?? []).map(id).filter(Boolean);
+const ids = a => Array.isArray(a) ? a.map(id).filter(Boolean) : [];
 const hash = v => typeof v === "string" && /^[a-f0-9]{40,64}$/.test(v) ? v : "";
 const time = v => typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null;
 const number = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
-const money = v => typeof v==="string" && /^\d{1,30}(?:\.\d{1,30})?$/.test(v) ? v : null;
+export const money = v => typeof v==="string" && /^\d{1,30}(?:\.\d{1,30})?$/.test(v) ? v : null;
 const tags = new Set(["Enforced","Configuration","Unsupported"]);
 
 function permissions(snapshot) {
@@ -19,11 +19,13 @@ function permissions(snapshot) {
 }
 
 function metric(field) {
-  return field?.known_count > 0 ? {value:number(field.known_subtotal), partial:field.unknown_count>0} : null;
+  const value = number(field?.known_subtotal);
+  return number(field?.known_count) > 0 && value != null ? {value, partial:field.unknown_count>0} : null;
 }
 
 export function planDetail(doc) {
-  if (!Array.isArray(doc.plan?.tasks)) return null;
+  const planning = doc.graph_version === "csm-static-v1" && doc.revision === 0;
+  if (!Array.isArray(doc.plan?.tasks) && !planning) return null;
   const summary = doc.usage_summary;
   const prices = new Map((doc.cost_report?.attempts ?? []).map(a => [a.dispatch_id,a]));
   const usage = new Map((summary?.attempts ?? []).map(a => [a.dispatch_id,a]));
@@ -52,7 +54,7 @@ export function planDetail(doc) {
       reports:ids(a.upstream_reports?.map(r => r.verify_id))
     };
   });
-  const retentions = (doc.retentions ?? []).map(r => ({
+  const retentions = (doc.retentions ?? []).filter(r => !current || r.plan_revision===doc.revision).map(r => ({
     id: number(r.retention_id),
     task: id(r.task_id),
     generation: number(r.generation),
@@ -75,7 +77,7 @@ export function planDetail(doc) {
     start: time(r.created_at),
     end: time(r.updated_at)
   }));
-  const tasks = doc.plan.tasks.map(t => {
+  const tasks = (planning ? [] : doc.plan.tasks).map(t => {
     const key=id(t.id), role=id(t.role || t.kind || "executor");
     const b=doc.bindings?.[key], r=b?.resolution, res=doc.task_resources?.[key];
     const node=doc.nodes?.[key], result=doc.results?.[key];
@@ -142,7 +144,7 @@ export function planDetail(doc) {
     confirmed:retentions.filter(r=>r.disposition==="confirmed").length,
     failed:retentions.filter(r=>r.disposition==="failed_revalidation" || r.reason.startsWith("verify_failed_")).length
   };
-  return {tasks, attempts, operations, retentions, stats, pause:id(doc.interrupt?.kind), externalUnknown:resolutions.some(r=>r.external==="unknown"), revision:number(doc.revision), parallel:number(doc.plan.max_parallel),
+  return {tasks, attempts, operations, retentions, stats, verifiedDelivery:doc.delivery?.code_verified===true, pause:id(doc.interrupt?.kind), externalUnknown:resolutions.some(r=>r.external==="unknown"), revision:number(doc.revision), parallel:number(doc.plan?.max_parallel),
     reworks:number(doc.rework_count) ?? attempts.filter(a=>["verify_repair","review_repair"].includes(a.mode)).length,
     turns:metric(totals?.model_turns),
     // Legacy CLI totals combined incompatible units. Never relabel them as requests.

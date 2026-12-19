@@ -24,14 +24,19 @@
   <div id="panel" hidden>
     <div class="line summary"><strong id="status"></strong><span id="executor"></span></div>
     <div class="metrics">
-      <div>执行节点<b id="total"></b></div>
-      <div>显式返工 / 计划修订<b id="loops"></b></div>
-      <div>Tokens<b id="tokens"></b></div>
+      <div><span id="nodesLabel">执行节点</span><b id="total"></b></div>
+      <div><span id="loopsLabel">返工 / 修订</span><b id="loops"></b></div>
+      <div>累计 Tokens<b id="tokens"></b></div>
     </div>
     <div id="dynamic" hidden>
       <div id="usage"></div>
       <div class="line section"><strong>任务依赖</strong><span id="revision"></span></div>
+      <div id="graphTools" hidden>
+        <label for="jump">定位节点</label>
+        <select id="jump" aria-label="定位节点"></select>
+      </div>
       <div id="dag" tabindex="0" aria-label="任务依赖图"></div>
+      <div id="adjacent" aria-live="polite"></div>
       <div class="line section"><strong>执行时间轴</strong><span id="span"></span></div>
       <div id="timeline"></div>
       <section id="inspect"></section>
