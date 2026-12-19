@@ -143,20 +143,20 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 			return commandError(stdout, stderr, "state_dir", err.Error())
 		}
 		if command == "run" {
-			return app.planCommand(ctx, command, flags, store, stdout, stderr)
+			return app.planCommand(ctx, command, flags, store, storage.PlanHeader{}, stdout, stderr)
 		}
-		schema, err := store.RunPlanSchema(id)
+		header, err := store.ReadPlan(id)
 		if errors.Is(err, os.ErrNotExist) {
 			return commandError(stdout, stderr, "run_not_found", fmt.Sprintf("run %q was not found. Check --state-dir or use csm runs list", id))
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, storage.ErrNotPlan) {
 			return commandError(stdout, stderr, "invalid_run_state", err.Error())
 		}
-		if schema != 0 {
-			if schema == storage.StaticSchema && (command == "resume" || command == "runs recover") {
+		if err == nil {
+			if header.Schema == storage.StaticSchema && (command == "resume" || command == "runs recover") {
 				app.discoverPlugins(ctx, flagValue[string](flags, "plugins-dir"))
 			}
-			return app.planCommand(ctx, command, flags, store, stdout, stderr)
+			return app.planCommand(ctx, command, flags, store, header, stdout, stderr)
 		}
 		if flagWasSet(flags, "result") || flagWasSet(flags, "graph") || flagWasSet(flags, "result-version") {
 			if command == "status" || command == "runs verification" || command == "runs diff" || command == "runs checkpoints" {

@@ -73,7 +73,7 @@ func onlyFlags(flags *flag.FlagSet, names ...string) error {
 	return err
 }
 
-func (app application) planCommand(ctx context.Context, cmd string, f *flag.FlagSet, store *storage.Store, out, stderr io.Writer) int {
+func (app application) planCommand(ctx context.Context, cmd string, f *flag.FlagSet, store *storage.Store, h storage.PlanHeader, out, stderr io.Writer) int {
 	fail := func(err error) int {
 		fallback := "task_plan"
 		if cmd == "run" && !flagWasSet(f, "plan") {
@@ -156,10 +156,6 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		inspectRecovery := cmd == "runs recover" && !flagValue[bool](f, "abort") && !flagValue[bool](f, "to-pause")
 		readOnly := inspectRecovery || cmd == "cancel" || cmd == "status" || cmd == "runs verification" || cmd == "runs diff" || cmd == "runs checkpoints"
 		if !readOnly {
-			h, err := store.ReadPlan(id)
-			if err != nil {
-				return fail(err)
-			}
 			if h.Schema != storage.StaticSchema {
 				return fail(errors.New("read-only historical run: use matching original CLI and state root"))
 			}
@@ -168,10 +164,12 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 			defer lock.Close()
-		}
-		h, err := store.ReadPlan(id)
-		if err != nil {
-			return fail(err)
+			// Only writers need to reload. The owner may have published a
+			// newer snapshot since command routing read the verified header.
+			h, err = store.ReadPlan(id)
+			if err != nil {
+				return fail(err)
+			}
 		}
 		if err = json.Unmarshal(h.State, s); err != nil {
 			return fail(err)

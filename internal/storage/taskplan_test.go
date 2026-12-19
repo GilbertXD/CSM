@@ -2,6 +2,7 @@ package storage
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -52,9 +53,6 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 			t.Fatal("overwrote historical run using new header")
 		}
 		lock.Close()
-		if schema, err := store.RunPlanSchema(tc.id); err != nil || schema != tc.schema {
-			t.Fatalf("%s (schema %d) not recognized as plan", tc.id, tc.schema)
-		}
 		got, err := store.ReadPlan(tc.id)
 		if err != nil || got.Schema != tc.schema {
 			t.Fatalf("%s: got schema %d, err %v", tc.id, got.Schema, err)
@@ -74,6 +72,22 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 	}
 	if isSupportedPlanSchema(PlanSchemaRevalidate + 1) {
 		t.Fatal("unsupported future plan schema must be rejected")
+	}
+}
+
+func TestReadPlanOnlyRoutesHistoricalHeadersToFallback(t *testing.T) {
+	for _, tc := range []struct {
+		data   string
+		legacy bool
+	}{
+		{`{"run_id":"demo","storage_schema_version":13,"graph_version":"csm-fixed"}`, true},
+		{`null`, false}, {`[]`, false}, {`{`, false},
+		{`{"run_id":"demo","storage_schema_version":18,"graph_version":"csm-static-v1","state_sha256":"damaged","plan_state":{}}`, false},
+	} {
+		_, err := decodePlanHeader([]byte(tc.data), "demo")
+		if err == nil || errors.Is(err, ErrNotPlan) != tc.legacy {
+			t.Errorf("%s: %v", tc.data, err)
+		}
 	}
 }
 

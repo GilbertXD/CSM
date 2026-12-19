@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,22 +47,9 @@ type PlanHeader struct {
 	SHA        string                       `json:"state_sha256"`
 }
 
-// RunPlanSchema returns zero for fixed or incompatible workflows. Missing
-// and unreadable records are errors, never evidence of a legacy workflow.
-func (s *Store) RunPlanSchema(id string) (int, error) {
-	dir, err := s.existingRunPath(id)
-	if err != nil {
-		return 0, err
-	}
-	m, err := readMetadata(dir)
-	if err != nil {
-		return 0, err
-	}
-	if !validPlan(m.StorageSchemaVersion, m.GraphVersion) {
-		return 0, nil
-	}
-	return m.StorageSchemaVersion, nil
-}
+// ErrNotPlan routes a fixed or unsupported workflow to the historical
+// reader. A missing, malformed or corrupt plan must never trigger fallback.
+var ErrNotPlan = errors.New("not a supported task graph")
 
 func (s *Store) SavePlan(h PlanHeader, state any) error {
 	dir, err := s.existingRunPath(h.RunID)
@@ -117,11 +105,17 @@ func (s *Store) ReadPlan(id string) (PlanHeader, error) {
 
 func decodePlanHeader(data []byte, id string) (PlanHeader, error) {
 	var h PlanHeader
+	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte{'{'}) {
+		return h, errors.New("run.json must contain a JSON object")
+	}
 	if err := json.Unmarshal(data, &h); err != nil {
 		return h, err
 	}
-	if !validPlan(h.Schema, h.Graph) || h.RunID != id || h.SHA != digest(h.State) {
-		return h, errors.New("invalid task graph version, identity or state SHA-256")
+	if !validPlan(h.Schema, h.Graph) {
+		return h, ErrNotPlan
+	}
+	if h.RunID != id || h.SHA != digest(h.State) {
+		return h, errors.New("invalid task graph identity or state SHA-256")
 	}
 	return h, nil
 }
