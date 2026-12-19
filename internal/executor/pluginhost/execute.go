@@ -798,9 +798,7 @@ func runExecution(ctx context.Context, cmd *exec.Cmd, req executor.ExecuteReques
 		timer.Stop()
 	}
 	stdin.Close()
-	if err := executor.TerminateProcessGroup(cmd.Process.Pid); err != nil && failure == nil {
-		failure = executionFailure(executor.FailureExecutionError, "could not terminate plugin process group")
-	}
+	cleanupErr := executor.TerminateProcessGroup(cmd.Process.Pid)
 	if waitDone != nil {
 		waitErr = <-waitDone
 	}
@@ -813,6 +811,14 @@ func runExecution(ctx context.Context, cmd *exec.Cmd, req executor.ExecuteReques
 		out = <-outDone
 	}
 	tail = <-tailDone
+	// Wait and stdout can become ready in either order. A malformed frame
+	// remains a protocol failure even if Wait won the select.
+	if failure == nil && out.err != nil && !errors.Is(out.err, errNoRunReply) {
+		failure = protocolError(out.err.Error())
+	}
+	if cleanupErr != nil && failure == nil {
+		failure = executionFailure(executor.FailureExecutionError, fmt.Sprintf("could not terminate plugin process group: %v", cleanupErr))
+	}
 	return out, tail, waitErr, failure
 }
 

@@ -128,6 +128,13 @@ func TestHostNetworkScope(t *testing.T) {
 	path, err := os.Executable()
 	must(t, err)
 	scope := &hostScope{proxyEnv: map[string]string{"HTTPS_PROXY": "http://" + endpoints[0]}}
+	if testing.CoverMode() != "" {
+		// The instrumented child creates its own coverage directory on exit.
+		dir := t.TempDir()
+		scope.writes = []string{dir}
+		t.Setenv("TMPDIR", dir)
+		t.Setenv("GOCOVERDIR", dir)
+	}
 	cmd, err := guardedCommand(path, nil, scope)
 	must(t, err)
 	cmd.Args = append(cmd.Args, "-test.run=^TestHostNetworkScope$")

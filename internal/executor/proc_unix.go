@@ -19,16 +19,36 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 
 // TerminateProcessGroup is lifecycle cleanup, not an OS security sandbox.
 func TerminateProcessGroup(pgid int) error {
-	err := syscall.Kill(-pgid, syscall.SIGINT)
-	if errors.Is(err, syscall.ESRCH) {
+	return terminateProcessGroup(pgid, syscall.Kill, 100*time.Millisecond)
+}
+
+func terminateProcessGroup(pgid int, kill func(int, syscall.Signal) error, grace time.Duration) error {
+	// kill(0, ...) and kill(-1, ...) target more than the managed group.
+	if pgid <= 1 {
+		return syscall.EINVAL
+	}
+	signal := func(sig syscall.Signal) error {
+		for {
+			if err := kill(-pgid, sig); !errors.Is(err, syscall.EINTR) {
+				return err
+			}
+		}
+	}
+	interrupt := signal(syscall.SIGINT)
+	if errors.Is(interrupt, syscall.ESRCH) {
 		return nil
 	}
-	time.Sleep(100 * time.Millisecond)
-	killErr := syscall.Kill(-pgid, syscall.SIGKILL)
-	if errors.Is(killErr, syscall.ESRCH) {
-		killErr = nil
+	time.Sleep(grace)
+	force := signal(syscall.SIGKILL)
+	if errors.Is(force, syscall.ESRCH) {
+		// On macOS a group can briefly report EPERM while its last member
+		// exits. Only the subsequent ESRCH confirms that the group is gone.
+		if errors.Is(interrupt, syscall.EPERM) {
+			return nil
+		}
+		return interrupt
 	}
-	return errors.Join(err, killErr)
+	return errors.Join(interrupt, force)
 }
 
 // CreateStepProcessLock reserves a new lock that a child can inherit.

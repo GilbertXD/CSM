@@ -15,7 +15,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -379,7 +378,7 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 		cmd.Env = append(cmd.Env, name+"="+value)
 	}
 	slices.Sort(cmd.Env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	executor.ConfigureProcessGroup(cmd)
 	cmd.WaitDelay = 250 * time.Millisecond
 
 	stdoutName := fmt.Sprintf("check-%03d-stdout.log", seq)
@@ -422,7 +421,7 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 	case <-timer.C:
 		result.TimedOut = true
 	}
-	cleanupErr := cleanupGroup(cmd.Process.Pid)
+	cleanupErr := executor.TerminateProcessGroup(cmd.Process.Pid)
 	if !waited {
 		err = <-done
 	}
@@ -470,19 +469,6 @@ func observedFailure(result CommandResult, spec CommandSpec, goTest bool) Failur
 	default:
 		return ""
 	}
-}
-
-func cleanupGroup(pgid int) error {
-	err := syscall.Kill(-pgid, syscall.SIGINT)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	time.Sleep(100 * time.Millisecond)
-	killed := syscall.Kill(-pgid, syscall.SIGKILL)
-	if errors.Is(killed, syscall.ESRCH) {
-		killed = nil
-	}
-	return errors.Join(err, killed)
 }
 
 type logStream struct {
