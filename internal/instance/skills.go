@@ -147,7 +147,7 @@ func readSkillFile(source, dest *os.Root, name string, private, document bool) (
 
 	var documentName, description string
 	if document {
-		documentName, description, err = skillDescription(stream)
+		documentName, description, err = SkillDescription(stream)
 		if err != nil {
 			return "", "", "", err
 		}
@@ -163,7 +163,8 @@ func readSkillFile(source, dest *os.Root, name string, private, document bool) (
 	return fmt.Sprintf("%x", hash.Sum(nil)), documentName, description, nil
 }
 
-func skillDescription(stream io.Reader) (string, string, error) {
+// SkillDescription validates the YAML header used for both import and assembly.
+func SkillDescription(stream io.Reader) (string, string, error) {
 	// The scanner can read beyond the frontmatter. The tee in the caller
 	// includes those buffered bytes in the digest and any snapshot copy.
 	scanner := bufio.NewScanner(io.LimitReader(stream, maxFrontmatterBytes))

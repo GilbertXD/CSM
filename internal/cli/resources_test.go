@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/resources"
@@ -95,4 +98,61 @@ func TestResourcesCLILifecycleAndPrecedence(t *testing.T) {
 	if !pruneApply.Applied || pruneApply.FreedBytes == 0 {
 		t.Fatalf("prune --apply failed: %+v", pruneApply)
 	}
+}
+
+func TestResourceCLIRejectsInvalidSourcesAndAmbiguousCleanup(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("CSM_RESOURCES_DIR", filepath.Join(root, "store"))
+	t.Setenv("CSM_STATE_DIR", filepath.Join(root, "runs"))
+	useEmptyCLIConfig(t)
+	call := func(code int, args ...string) map[string]any {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		got := Run(t.Context(), append([]string{"resources"}, args...), &stdout, &stderr)
+		var out map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || got != code {
+			t.Fatalf("%v: exit %d want %d: %.480s %.190s", args, got, code, stdout.String(), stderr.String())
+		}
+		return out
+	}
+	for _, tc := range []struct{ kind, name, text string }{
+		{"skill", "SKILL.md", "no metadata"},
+		{"rules", "instructions.json", "{}"},
+		{"rules", "binary.txt", string([]byte{255})},
+		{"rules", "large.md", strings.Repeat("a", 256*1024+1)},
+		{"rules", ".hidden.md", "a rule"},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, tc.name), []byte(tc.text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		call(1, "add", "--type", tc.kind, "--name", "rejected", "--from", dir)
+	}
+	if out := call(0, "list"); len(out["resources"].([]any)) != 0 {
+		t.Fatal(out)
+	}
+	rule := filepath.Join(root, "accepted.md")
+	if err := os.WriteFile(rule, []byte("name all public functions"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	call(0, "add", "--type", "rules", "--name", "api", "--from", rule)
+	call(0, "update", "rules/api", "--if-version", "1", "--from", rule)
+	call(1, "remove", "rules/api", "--apply", "--state-dir", "")
+	call(1, "remove", "rules/api", "--apply", "--instances-dir", "")
+	call(1, "remove", "rules/api", "--apply", "--if-version", "0")
+	if out := call(0, "inspect", "rules/api"); out["integrity_ok"] != true {
+		t.Fatal(out)
+	}
+	preview := call(0, "remove", "rules/api")
+	removed := call(0, "remove", "rules/api", "--apply", "--if-version", "1")
+	if preview["preview_digest"] != removed["preview_digest"] {
+		t.Fatal("remove preview changed")
+	}
+	call(1, "prune", "--apply", "--state-dir", "")
+	preview = call(0, "prune")
+	if len(preview["candidates"].([]any)) != 1 {
+		t.Fatal(preview)
+	}
+	call(0, "prune", "--apply", "--preview-digest", preview["preview_digest"].(string))
 }

@@ -18,6 +18,37 @@ const (
 	maxRulesFiles  = 256
 )
 
+func validateRulePath(name string) error {
+	if !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00\r\n") {
+		return errors.New("invalid managed rule path")
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if strings.HasPrefix(part, ".") {
+			return errors.New("managed rule paths must exclude hidden names")
+		}
+	}
+
+	return nil
+}
+
+// ValidateRule applies the same name, text and size limits before a rule
+// is registered and when a set of rules is assembled for an executor.
+func ValidateRule(name string, data []byte, count, total int) error {
+	if err := validateRulePath(name); err != nil {
+		return err
+	}
+	if ext := strings.ToLower(path.Ext(name)); ext != ".md" && ext != ".txt" {
+		return errors.New("managed rules must be regular .md or .txt files")
+	}
+	if count > maxRulesFiles {
+		return errors.New("managed rules exceed the file count limit")
+	}
+	if total > maxRulesBytes || len(data) > maxRuleBytes || !utf8.Valid(data) {
+		return errors.New("managed rules require UTF-8, up to 256 KiB per file and 4 MiB in total")
+	}
+	return nil
+}
+
 func readRules(source, dest *os.Root, private bool) (map[string]string, error) {
 	digests := make(map[string]string)
 	empty := make(map[string]bool)
@@ -26,15 +57,10 @@ func readRules(source, dest *os.Root, private bool) (map[string]string, error) {
 		if err != nil || name == "." {
 			return err
 		}
-		if !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00\r\n") {
-			return errors.New("invalid managed rule path")
-		}
-		for part := range strings.SplitSeq(name, "/") {
-			if strings.HasPrefix(part, ".") {
-				return errors.New("managed rule paths must exclude hidden names")
-			}
-		}
 		if entry.IsDir() {
+			if err := validateRulePath(name); err != nil {
+				return err
+			}
 			if private {
 				info, err := entry.Info()
 				if err != nil || info.Mode() != os.ModeDir|0o700 {
@@ -44,16 +70,15 @@ func readRules(source, dest *os.Root, private bool) (map[string]string, error) {
 			}
 			return nil
 		}
-		ext := strings.ToLower(path.Ext(name))
-		if !entry.Type().IsRegular() || ext != ".md" && ext != ".txt" {
+		if !entry.Type().IsRegular() {
 			return errors.New("managed rules must be regular .md or .txt files")
 		}
-		if len(digests) >= maxRulesFiles {
-			return errors.New("managed rules exceed the file count limit")
-		}
-		data, err := readBoundedText(source, name, private, min(bytesLeft, maxRuleBytes))
+		data, err := ReadResourceFile(source, name, private, int64(min(bytesLeft, maxRuleBytes)))
 		if err != nil {
 			return fmt.Errorf("read managed rule %q: %w", name, err)
+		}
+		if err := ValidateRule(name, data, len(digests)+1, maxRulesBytes-bytesLeft+len(data)); err != nil {
+			return err
 		}
 		bytesLeft -= len(data)
 		digests[name] = fmt.Sprintf("%x", sha256.Sum256(data))

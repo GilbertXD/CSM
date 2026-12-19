@@ -58,7 +58,8 @@ func (t Type) Valid() bool {
 }
 
 var (
-	namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	digestPattern = regexp.MustCompile("^[a-f0-9]{64}$")
+	namePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 	ErrNotFound        = errors.New("resource not found")
 	ErrAlreadyExists   = errors.New("resource already exists")
@@ -590,12 +591,18 @@ func (s *Store) Inspect(ctx context.Context, id string, version int, instancesDi
 	if _, _, err := ParseID(id); err != nil {
 		return InspectResult{}, err
 	}
-	idx, exists, err := s.readIndexReadOnly(ctx)
+	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	if errors.Is(err, fs.ErrNotExist) {
+		return InspectResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
+	}
 	if err != nil {
 		return InspectResult{}, err
 	}
-	if !exists {
-		return InspectResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
+	defer root.Close()
+	defer lock.Close()
+	idx, _, err := readIndexFromRoot(root)
+	if err != nil {
+		return InspectResult{}, err
 	}
 	entry, ok := idx.Resources[id]
 	if !ok {
@@ -605,7 +612,7 @@ func (s *Store) Inspect(ctx context.Context, id string, version int, instancesDi
 	if !ok {
 		return InspectResult{}, codedError{"resource_version_not_found", fmt.Errorf("%w: %s version %d", ErrNotFound, id, version)}
 	}
-	refs, scope := scanReferences(instancesDir, stateDir, id, ver.SHA256)
+	refs, scope := scanReferences(idx, instancesDir, stateDir, id, ver.SHA256)
 	res := InspectResult{
 		Entry:           entry,
 		SelectedVersion: ver,
@@ -614,14 +621,6 @@ func (s *Store) Inspect(ctx context.Context, id string, version int, instancesDi
 		Scope:           scope,
 		IntegrityOK:     true,
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
-	if err != nil {
-		res.IntegrityOK = false
-		res.IntegrityError = err.Error()
-		return res, nil
-	}
-	defer root.Close()
-	defer lock.Close()
 	files, err := readVerifiedObjectFiles(root, ver)
 	if err != nil {
 		res.IntegrityOK = false
@@ -641,142 +640,106 @@ func (s *Store) Remove(ctx context.Context, id string, apply bool, ifVersion int
 	if _, _, err := ParseID(id); err != nil {
 		return RemoveResult{}, err
 	}
-	if !apply {
-		idx, exists, err := s.readIndexReadOnly(ctx)
-		if err != nil {
-			return RemoveResult{}, err
-		}
-		if !exists {
-			return RemoveResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
-		}
-		entry, ok := idx.Resources[id]
-		if !ok || entry.Removed {
-			return RemoveResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
-		}
-		if ifVersion > 0 && entry.CurrentVersion != ifVersion {
-			return RemoveResult{}, codedError{"version_conflict", fmt.Errorf("%w: %s is at version %d, expected %d", ErrVersionConflict, id, entry.CurrentVersion, ifVersion)}
-		}
-		cur, _ := entry.Version(entry.CurrentVersion)
-		refs, scope := scanReferences(instancesDir, stateDir, id, cur.SHA256)
-		blocked := instanceBlockers(refs)
-		return RemoveResult{
-			ID:            id,
-			CurrentVer:    entry.CurrentVersion,
-			Applied:       false,
-			PreviewDigest: digestJSON(map[string]any{"id": id, "version": entry.CurrentVersion, "sha": cur.SHA256, "refs": refs}),
-			References:    refs,
-			Scope:         scope,
-			BlockedBy:     blocked,
-			Note:          "Preview only. Pass --apply to remove global visibility; pinned Run snapshots remain unaffected.",
-		}, nil
+	if ifVersion < 0 {
+		return RemoveResult{}, errors.New("--if-version must be positive when set")
 	}
-
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
+	mode := syscall.LOCK_SH
+	if apply {
+		mode = syscall.LOCK_EX
+	}
+	root, lock, err := s.lockRoot(ctx, mode)
+	missing := codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
+	if errors.Is(err, fs.ErrNotExist) {
+		return RemoveResult{}, missing
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return RemoveResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
-		}
 		return RemoveResult{}, err
 	}
 	defer root.Close()
 	defer lock.Close()
-
-	idx, exists, err := readIndexFromRoot(root)
+	idx, _, err := readIndexFromRoot(root)
 	if err != nil {
 		return RemoveResult{}, err
 	}
-	if !exists {
-		return RemoveResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
-	}
 	entry, ok := idx.Resources[id]
 	if !ok || entry.Removed {
-		return RemoveResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
+		return RemoveResult{}, missing
 	}
 	if ifVersion > 0 && entry.CurrentVersion != ifVersion {
 		return RemoveResult{}, codedError{"version_conflict", fmt.Errorf("%w: %s is at version %d, expected %d", ErrVersionConflict, id, entry.CurrentVersion, ifVersion)}
 	}
+	// Removing an ID hides every version, including previous instance pins.
+	refs, scope := scanReferences(idx, instancesDir, stateDir, id, "")
 	cur, _ := entry.Version(entry.CurrentVersion)
-	refs, scope := scanReferences(instancesDir, stateDir, id, cur.SHA256)
-	blocked := instanceBlockers(refs)
-	if len(blocked) > 0 {
-		return RemoveResult{
-			ID: id, CurrentVer: entry.CurrentVersion, Applied: false, References: refs, Scope: scope, BlockedBy: blocked,
-			Note: "Unbind or rebind dependent instances before removing this resource.",
-		}, codedError{"resource_in_use", fmt.Errorf("%w: referenced by instances %v", ErrInUse, blocked)}
+	result := RemoveResult{
+		ID: id, CurrentVer: entry.CurrentVersion, References: refs, Scope: scope, BlockedBy: instanceBlockers(refs),
+		PreviewDigest: digestJSON(map[string]any{"id": id, "version": entry.CurrentVersion, "sha": cur.SHA256, "refs": refs}),
+		Note:          "Preview only. Pass --apply to remove global visibility. Pinned Run snapshots remain unaffected.",
+	}
+	if !apply {
+		return result, nil
+	}
+	if len(scope.ScanErrors) > 0 {
+		return result, incompleteScan(scope)
+	}
+	if len(result.BlockedBy) > 0 {
+		result.Note = "Unbind or rebind dependent instances before removing this resource."
+		return result, codedError{"resource_in_use", fmt.Errorf("%w: referenced by instances %v", ErrInUse, result.BlockedBy)}
 	}
 	entry.Removed = true
 	entry.RemovedAt = time.Now().UTC()
 	idx.Resources[id] = entry
 	if err := writeIndexAtomic(root, idx); err != nil {
-		return RemoveResult{}, err
+		return result, err
 	}
-	return RemoveResult{
-		ID:            id,
-		CurrentVer:    entry.CurrentVersion,
-		Applied:       true,
-		PreviewDigest: digestJSON(map[string]any{"id": id, "version": entry.CurrentVersion, "sha": cur.SHA256, "refs": refs}),
-		References:    refs,
-		Scope:         scope,
-		Note:          "Global visibility removed. Existing pinned Run snapshots remain intact. Use resources prune to reclaim unreferenced objects.",
-	}, nil
+	result.Applied = true
+	result.Note = "Global visibility removed. Existing pinned Run snapshots remain intact. Use resources prune to reclaim unreferenced objects."
+	return result, nil
+}
+
+func incompleteScan(scope ScanScope) error {
+	return codedError{"resource_scan_incomplete", fmt.Errorf("reference scan incomplete: %s", strings.Join(scope.ScanErrors, ". "))}
 }
 
 // Prune previews (default) or reclaims unreferenced content objects from
 // removed resources. Active resources, shared objects, staging imports, and
 // objects with uncertain references are always protected.
 func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, instancesDir, stateDir string) (PruneResult, error) {
-	if !apply {
-		idx, exists, err := s.readIndexReadOnly(ctx)
-		if err != nil {
-			return PruneResult{}, err
-		}
-		if !exists {
-			_, scope := scanReferences(instancesDir, stateDir, "", "")
-			res := PruneResult{
-				Applied:    false,
-				Candidates: []PruneCandidate{},
-				Skipped:    []PruneCandidate{},
-				Scope:      scope,
-			}
-			res.PreviewDigest = digestJSON(res.Candidates)
-			return res, nil
-		}
-		root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
-		if err != nil {
-			return PruneResult{}, err
-		}
+	mode := syscall.LOCK_SH
+	if apply {
+		mode = syscall.LOCK_EX
+	}
+	root, lock, err := s.lockRoot(ctx, mode)
+	var idx storeIndex
+	var exists bool
+	if err == nil {
 		defer root.Close()
 		defer lock.Close()
-		return planPrune(root, idx, instancesDir, stateDir), nil
+		idx, exists, err = readIndexFromRoot(root)
 	}
-
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			_, scope := scanReferences(instancesDir, stateDir, "", "")
-			res := PruneResult{Applied: true, Candidates: []PruneCandidate{}, Skipped: []PruneCandidate{}, Scope: scope}
-			res.PreviewDigest = digestJSON(res.Candidates)
-			return res, nil
-		}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return PruneResult{}, err
 	}
-	defer root.Close()
-	defer lock.Close()
-
-	idx, exists, err := readIndexFromRoot(root)
-	if err != nil {
-		return PruneResult{}, err
+	var plan PruneResult
+	if exists {
+		plan = planPrune(root, idx, instancesDir, stateDir)
+	} else {
+		_, scope := scanReferences(idx, instancesDir, stateDir, "", "")
+		plan = PruneResult{Scope: scope, Candidates: []PruneCandidate{}, Skipped: []PruneCandidate{}}
+		plan.PreviewDigest = digestJSON(plan.Candidates)
 	}
-	if !exists {
-		_, scope := scanReferences(instancesDir, stateDir, "", "")
-		res := PruneResult{Applied: true, Candidates: []PruneCandidate{}, Skipped: []PruneCandidate{}, Scope: scope}
-		res.PreviewDigest = digestJSON(res.Candidates)
-		return res, nil
+	if !apply {
+		return plan, nil
 	}
-
-	plan := planPrune(root, idx, instancesDir, stateDir)
+	if len(plan.Scope.ScanErrors) > 0 {
+		return plan, incompleteScan(plan.Scope)
+	}
 	if expectedPreviewDigest != "" && expectedPreviewDigest != plan.PreviewDigest {
 		return plan, codedError{"preview_stale", fmt.Errorf("%w: recompute preview before --apply (got %s, current %s)", ErrPreviewStale, expectedPreviewDigest, plan.PreviewDigest)}
+	}
+	if !exists {
+		plan.Applied = true
+		return plan, nil
 	}
 	objRoot, err := openDir(root, objectsDirName, true)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -833,7 +796,7 @@ func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, in
 }
 
 func planPrune(root *os.Root, idx storeIndex, instancesDir, stateDir string) PruneResult {
-	refs, scope := scanReferences(instancesDir, stateDir, "", "")
+	refs, scope := scanReferences(idx, instancesDir, stateDir, "", "")
 	activeDigests := map[string]string{}
 	for _, entry := range idx.Resources {
 		if entry.Removed {
@@ -884,6 +847,10 @@ func planPrune(root *os.Root, idx storeIndex, instancesDir, stateDir string) Pru
 			continue
 		}
 		sha := e.Name()
+		if !digestPattern.MatchString(sha) {
+			res.Skipped = append(res.Skipped, PruneCandidate{SHA256: sha, Action: "skip", Reason: "unrecognized object directory"})
+			continue
+		}
 		size := dirSize(objRoot, sha)
 		if owner, ok := activeDigests[sha]; ok {
 			res.Skipped = append(res.Skipped, PruneCandidate{SHA256: sha, SizeBytes: size, Action: "skip", Reason: "referenced by active resource " + owner})
@@ -991,6 +958,9 @@ func readAndValidateSource(resType Type, name, fromPath string) (validatedPayloa
 		if !ok || !utf8.Valid(skillMD) || strings.TrimSpace(string(skillMD)) == "" {
 			return validatedPayload{}, errors.New("skill directory must contain a nonblank UTF-8 SKILL.md")
 		}
+		if _, _, err := instance.SkillDescription(bytes.NewReader(skillMD)); err != nil {
+			return validatedPayload{}, err
+		}
 
 	case TypeRules:
 		if info.Mode().IsRegular() {
@@ -1017,6 +987,11 @@ func readAndValidateSource(resType Type, name, fromPath string) (validatedPayloa
 			}
 		} else {
 			return validatedPayload{}, errors.New("rules resource requires a regular file or directory")
+		}
+		for file, data := range files {
+			if err := instance.ValidateRule(file, data, len(files), int(totalBytes)); err != nil {
+				return validatedPayload{}, fmt.Errorf("invalid rule %q: %w", file, err)
+			}
 		}
 	}
 
@@ -1075,7 +1050,7 @@ func walkValidatedTree(rootPath string, files map[string][]byte, modes map[strin
 			if rel != "." {
 				child = rel + "/" + name
 			}
-			if !fs.ValidPath(child) || strings.ContainsAny(child, "\\\x00\r\n") {
+			if strings.HasPrefix(name, ".") || !fs.ValidPath(child) || strings.ContainsAny(child, "\\\x00\r\n") {
 				return fmt.Errorf("invalid path %q in resource tree", child)
 			}
 			info, err := root.Lstat(child)
@@ -1281,6 +1256,9 @@ func writeIndexAtomic(root *os.Root, idx storeIndex) error {
 		return err
 	}
 	data = append(data, '\n')
+	if len(data) > maxIndexBytes {
+		return errors.New("resource index exceeds the 8 MiB limit")
+	}
 	temp := ".index-" + rand.Text()
 	defer root.Remove(temp)
 	if err := writePrivateFile(root, temp, data, 0o600); err != nil {
@@ -1304,7 +1282,7 @@ func (s *Store) lockRoot(ctx context.Context, mode int) (*os.Root, *os.File, err
 	if mode == syscall.LOCK_EX {
 		flags = os.O_RDWR | os.O_CREATE | syscall.O_NOFOLLOW
 	}
-	lockFile, err := root.OpenFile(lockFileName, flags, 0o600)
+	lockFile, err := root.OpenFile(lockFileName, flags|syscall.O_NONBLOCK, 0o600)
 	if errors.Is(err, fs.ErrNotExist) && mode == syscall.LOCK_SH {
 		// Store exists without lock file (e.g. read-only check before any writes).
 		return root, nil, nil
@@ -1313,7 +1291,17 @@ func (s *Store) lockRoot(ctx context.Context, mode int) (*os.Root, *os.File, err
 		root.Close()
 		return nil, nil, err
 	}
-	if err := syscall.Flock(int(lockFile.Fd()), mode); err != nil {
+	info, err := lockFile.Stat()
+	if err == nil {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 {
+			err = errors.New("resource lock must be a single-link regular file")
+		}
+	}
+	if err == nil {
+		err = syscall.Flock(int(lockFile.Fd()), mode)
+	}
+	if err != nil {
 		lockFile.Close()
 		root.Close()
 		return nil, nil, err
@@ -1417,176 +1405,5 @@ func instanceBlockers(refs []ReferenceInfo) []string {
 		}
 	}
 	slices.Sort(out)
-	return out
-}
-
-// scanReferences inspects visible Instance and Run roots for resource references
-// (both explicit resource_refs and matching content SHA-256 digests).
-func scanReferences(instancesDir, stateDir, filterID, filterDigest string) ([]ReferenceInfo, ScanScope) {
-	refs := []ReferenceInfo{}
-	scope := ScanScope{
-		ScannedRoots: []string{},
-		UnknownScopes: []string{
-			"Custom --instances-dir or --state-dir roots outside the scanned roots are not inspected.",
-		},
-	}
-
-	if instancesDir != "" {
-		abs, err := filepath.Abs(instancesDir)
-		if err == nil {
-			scope.ScannedRoots = append(scope.ScannedRoots, "instances:"+abs)
-			found, scanErr := scanInstanceRoot(abs, filterID, filterDigest)
-			refs = append(refs, found...)
-			if scanErr != nil {
-				scope.ScanErrors = append(scope.ScanErrors, "instances: "+scanErr.Error())
-			}
-		}
-	}
-	if stateDir != "" {
-		abs, err := filepath.Abs(stateDir)
-		if err == nil {
-			scope.ScannedRoots = append(scope.ScannedRoots, "runs:"+abs)
-			found, scanErr := scanRunsRoot(abs, filterID, filterDigest)
-			refs = append(refs, found...)
-			if scanErr != nil {
-				scope.ScanErrors = append(scope.ScanErrors, "runs: "+scanErr.Error())
-			}
-		}
-	}
-	return refs, scope
-}
-
-type refStub struct {
-	ID      string `json:"id"`
-	Version int    `json:"version,omitempty"`
-	SHA256  string `json:"sha256,omitempty"`
-}
-
-func scanInstanceRoot(dir, filterID, filterDigest string) ([]ReferenceInfo, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var refs []ReferenceInfo
-	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		defPath := filepath.Join(dir, e.Name(), "instance.json")
-		data, err := os.ReadFile(defPath)
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			Name         string    `json:"name"`
-			ResourceRefs []refStub `json:"resource_refs"`
-		}
-		if json.Unmarshal(data, &doc) != nil {
-			continue
-		}
-		for _, r := range doc.ResourceRefs {
-			if (filterID == "" || r.ID == filterID) && (filterDigest == "" || r.SHA256 == "" || r.SHA256 == filterDigest) {
-				refs = append(refs, ReferenceInfo{
-					Kind: "instance", ID: e.Name(), Version: r.Version, Digest: r.SHA256, Active: true, Root: dir,
-				})
-			}
-		}
-	}
-	return refs, nil
-}
-
-func scanRunsRoot(dir, filterID, filterDigest string) ([]ReferenceInfo, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var refs []ReferenceInfo
-	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		metaPath := filepath.Join(dir, e.Name(), "run.json")
-		data, err := os.ReadFile(metaPath)
-		if err != nil {
-			continue
-		}
-		// Check both direct resource_refs and embedded plan_state resource_refs.
-		var raw map[string]json.RawMessage
-		if json.Unmarshal(data, &raw) != nil {
-			continue
-		}
-		active := isNonTerminalRunStatus(raw["status"])
-		foundRefs := extractResourceRefs(data)
-		for _, r := range foundRefs {
-			if (filterID == "" || r.ID == filterID) && (filterDigest == "" || r.SHA256 == "" || r.SHA256 == filterDigest) {
-				refs = append(refs, ReferenceInfo{
-					Kind: "run", ID: e.Name(), Version: r.Version, Digest: r.SHA256, Active: active, Root: dir,
-				})
-			}
-		}
-	}
-	return refs, nil
-}
-
-func isNonTerminalRunStatus(raw json.RawMessage) bool {
-	var s string
-	if json.Unmarshal(raw, &s) != nil {
-		return true
-	}
-	switch s {
-	case "completed", "failed", "aborted", "timed_out", "canceled", "max_steps_exceeded":
-		return false
-	default:
-		return true
-	}
-}
-
-func extractResourceRefs(data []byte) []refStub {
-	// Quick check to avoid full recursive walk on unrelated legacy run files.
-	if !bytes.Contains(data, []byte(`"resource_refs"`)) && !bytes.Contains(data, []byte(`"pinned_resources"`)) {
-		return nil
-	}
-	var anyVal any
-	if json.Unmarshal(data, &anyVal) != nil {
-		return nil
-	}
-	var out []refStub
-	seen := map[string]bool{}
-	var walk func(v any)
-	walk = func(v any) {
-		switch node := v.(type) {
-		case map[string]any:
-			for k, val := range node {
-				if k == "resource_refs" || k == "pinned_resources" {
-					if arr, ok := val.([]any); ok {
-						for _, elem := range arr {
-							b, _ := json.Marshal(elem)
-							var stub refStub
-							if json.Unmarshal(b, &stub) == nil && stub.ID != "" {
-								key := fmt.Sprintf("%s@%d:%s", stub.ID, stub.Version, stub.SHA256)
-								if !seen[key] {
-									seen[key] = true
-									out = append(out, stub)
-								}
-							}
-						}
-					}
-				} else {
-					walk(val)
-				}
-			}
-		case []any:
-			for _, elem := range node {
-				walk(elem)
-			}
-		}
-	}
-	walk(anyVal)
 	return out
 }

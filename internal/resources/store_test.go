@@ -288,3 +288,106 @@ func TestResourceObjectRejectsHardlinkedContent(t *testing.T) {
 		t.Fatalf("expected a corrupt object, got files=%v err=%v", files, err)
 	}
 }
+
+func TestReferencesProtectVersionsAndIncompleteScans(t *testing.T) {
+	base := t.TempDir()
+	store, err := resources.New(filepath.Join(base, "resources"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Add(t.Context(), resources.AddOptions{Type: resources.TypeSkill, Name: "versioned", FromPath: writeSkillDir(t, filepath.Join(base, "one"), "initial")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Update(t.Context(), resources.UpdateOptions{ID: first.ID, IfVersion: 1, FromPath: writeSkillDir(t, filepath.Join(base, "two"), "changed")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances, runs := filepath.Join(base, "instances"), filepath.Join(base, "runs")
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"config.json", "instance.json"} {
+		config := filepath.Join(instances, "dev", file)
+		write(config, fmt.Sprintf(`{"name":"dev","resource_refs":[{"id":%q,"version":1,"sha256":%q}]}`, first.ID, first.SHA256))
+		if preview, err := store.Remove(t.Context(), first.ID, false, 2, instances, runs); err != nil || len(preview.BlockedBy) != 1 || preview.BlockedBy[0] != "dev" {
+			t.Fatalf("missed old instance binding in %s: %+v %v", file, preview, err)
+		}
+		if _, err := store.Remove(t.Context(), first.ID, true, 2, instances, runs); !errors.Is(err, resources.ErrInUse) {
+			t.Fatalf("removed pinned resource: %v", err)
+		}
+		write(config, "{")
+		if _, err := store.Remove(t.Context(), first.ID, true, 2, instances, runs); err == nil {
+			t.Fatal("malformed instance allowed deletion")
+		}
+		if err := os.Remove(config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := filepath.Join(runs, "audit", "run.json")
+	write(run, fmt.Sprintf(`{"status":"completed","plan_state":{"archives":[{"pinned_resources":[{"id":%q,"version":1}]}]}}`, first.ID))
+	if _, err := store.Remove(t.Context(), first.ID, true, 2, instances, runs); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := store.Prune(t.Context(), false, "", instances, runs)
+	if err != nil || len(plan.Candidates) != 1 || plan.Candidates[0].SHA256 != second.SHA256 {
+		t.Fatalf("old version must survive: %+v %v", plan, err)
+	}
+	for _, raw := range []string{"{", "null", `{"resource_refs":42}`, `{"pinned_resources":[{"id":""}]}`, `{"resource_refs":[],"resource_refs":[]}`} {
+		write(run, raw)
+		preview, err := store.Prune(t.Context(), false, "", instances, runs)
+		if err != nil || len(preview.Candidates) > 0 || len(preview.Scope.ScanErrors) == 0 {
+			t.Fatalf("unsafe preview for %q: %+v %v", raw, preview, err)
+		}
+		if _, err := store.Prune(t.Context(), true, "", instances, runs); err == nil {
+			t.Fatalf("accepted incomplete scan for %q", raw)
+		}
+	}
+	if err := os.Remove(run); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Prune(t.Context(), true, "", instances, runs); err == nil {
+		t.Fatal("followed broken symlink")
+	}
+	if err := os.Remove(run); err != nil {
+		t.Fatal(err)
+	}
+	if now, err := store.Prune(t.Context(), false, "", instances, runs); err != nil || len(now.Candidates) != 2 {
+		t.Fatalf("objects lost after refused prune: %+v %v", now, err)
+	}
+}
+
+func TestPruneDoesNotDeleteUnknownDirectories(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "resources")
+	store, err := resources.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Add(t.Context(), resources.AddOptions{Type: resources.TypeSkill, Name: "demo", FromPath: writeSkillDir(t, filepath.Join(base, "source"), "skill")}); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, "objects", "manual-backup")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := store.Prune(t.Context(), false, "", "", "")
+	if err != nil || len(preview.Candidates) > 0 {
+		t.Fatalf("offered unknown directory for deletion: %+v %v", preview, err)
+	}
+	if _, err := store.Prune(t.Context(), true, preview.PreviewDigest, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatal(err)
+	}
+}
