@@ -564,16 +564,25 @@ func privateFileMode(private bool) string {
 }
 
 func readJSONFile(root *os.Root, name string, private bool) ([]byte, error) {
-	file, err := openRegularFile(root, name, private)
+	return ReadResourceFile(root, name, private, maxJSONSize)
+}
+
+// ReadResourceFile reads a single-link regular file below root and enforces
+// the byte limit on the opened descriptor, including concurrent growth.
+func ReadResourceFile(root *os.Root, name string, private bool, limit int64) ([]byte, error) {
+	f, err := openRegularFile(root, name, private)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxJSONSize+1))
-	if len(data) > maxJSONSize {
-		return nil, fmt.Errorf("%q exceeds the 1 MiB JSON limit", name)
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
 	}
-	return data, err
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%q exceeds the %d byte limit", name, limit)
+	}
+	return data, nil
 }
 
 func writePrivateFile(root *os.Root, name string, data []byte) error {

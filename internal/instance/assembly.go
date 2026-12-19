@@ -253,6 +253,34 @@ func stageFile(stage *os.Root, name string, data []byte) error {
 	return writePrivateFile(stage, name, data)
 }
 
+// StageForMerge copies selected run inputs into a fresh staging directory
+// before registered resources are added. Apply the same file, link and
+// selection checks as final assembly. Keys are relative to the stage root.
+func (in RunAssemblyInput) StageForMerge(stage *os.Root) (map[string]string, map[string]MCPServer, error) {
+	files := map[string]assemblyFile{}
+	if in.SkillsDir != "" {
+		if _, err := assembleSkills(stage, nil, in.SkillsDir, in.Skills, files); err != nil {
+			return nil, nil, err
+		}
+	}
+	if in.RulesDir != "" {
+		rules, err := assembleRules(stage, in.RulesDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		recordDigests(files, rulesDirectory, "run", rules)
+	}
+	mcp, err := readCreateMCP(in.MCPFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	digests := make(map[string]string, len(files))
+	for name, f := range files {
+		digests[name] = f.SHA256
+	}
+	return digests, mcp.config.Servers, nil
+}
+
 func assembleRules(stage *os.Root, source string) (map[string]string, error) {
 	src, err := openDirectory(nil, source, false)
 	if err != nil {

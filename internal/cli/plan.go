@@ -692,12 +692,15 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 		if storeErr != nil {
 			return storeErr
 		}
-		var cleanupStage func()
-		input, pinnedRefs, cleanupStage, err = resolveAndStageResourceRefs(ctx, resStore, t.ResourceRefs, expectedPinned, input)
+		dir, err := os.MkdirTemp("", "csm-res-stage-")
 		if err != nil {
 			return err
 		}
-		defer cleanupStage()
+		defer os.RemoveAll(dir)
+		input, pinnedRefs, err = resolveAndStageResourceRefs(ctx, resStore, t.ResourceRefs, expectedPinned, input, dir)
+		if err != nil {
+			return err
+		}
 	}
 	if publish {
 		req := s.Requests[t.ID]

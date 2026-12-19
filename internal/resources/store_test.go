@@ -141,12 +141,12 @@ func TestSecurityRejectionsAndCorruptionDiagnosis(t *testing.T) {
 		t.Fatalf("valid MCP add failed: %+v err=%v", added, err)
 	}
 
-	// 4. Tamper with stored immutable object -> Resolve & Inspect diagnose corruption.
+	// 4. Tamper with stored immutable object -> ReadFiles and Inspect diagnose corruption.
 	objFile := filepath.Join(store.Dir(), "objects", added.SHA256, "mcp.json")
 	if err := os.WriteFile(objFile, []byte(`{"schema_version":1,"servers":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.Resolve(t.Context(), added.ID, 1); !errors.Is(err, resources.ErrCorruptStore) {
+	if _, _, _, err := store.ReadFiles(t.Context(), added.ID, 1); !errors.Is(err, resources.ErrCorruptStore) {
 		t.Fatalf("expected ErrCorruptStore after tampering, got %v", err)
 	}
 	insp, err := store.Inspect(t.Context(), added.ID, 1, "", "")
@@ -265,7 +265,26 @@ func TestRemoveAndPruneProtectSharedAndReferencedObjects(t *testing.T) {
 	if err != nil || !applied.Applied || applied.FreedBytes == 0 {
 		t.Fatalf("prune apply: %+v err=%v", applied, err)
 	}
-	if _, _, err := store.Resolve(t.Context(), b.ID, 1); err != nil {
+	if _, _, _, err := store.ReadFiles(t.Context(), b.ID, 1); err != nil {
 		t.Fatalf("shared-b must remain intact after removing shared-a and pruning: %v", err)
+	}
+}
+
+func TestResourceObjectRejectsHardlinkedContent(t *testing.T) {
+	store, err := resources.New(filepath.Join(t.TempDir(), "library"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := writeSkillDir(t, filepath.Join(t.TempDir(), "demo"), "valid bytes")
+	added, err := store.Add(t.Context(), resources.AddOptions{Type: resources.TypeSkill, Name: "demo", FromPath: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := filepath.Join(store.Dir(), "objects", added.SHA256, "SKILL.md")
+	if err := os.Link(obj, filepath.Join(t.TempDir(), "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, files, err := store.ReadFiles(t.Context(), added.ID, 1); !errors.Is(err, resources.ErrCorruptStore) || files != nil {
+		t.Fatalf("expected a corrupt object, got files=%v err=%v", files, err)
 	}
 }

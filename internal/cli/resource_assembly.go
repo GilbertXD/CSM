@@ -3,13 +3,13 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -59,265 +59,149 @@ func parseResourceRefFlags(flags *flag.FlagSet) ([]workflow.ResourceRef, error) 
 	return out, nil
 }
 
-// resolveAndStageResourceRefs resolves ResourceRefs from the user resource
-// store, checks preflight-to-pin digest stability when expectedPinned is set,
-// merges with any legacy RunAssemblyInput (detecting name collisions with
-// differing content), and stages verified copies into a disposable temp dir.
+// Resolve the exact versions seen by preflight. The caller owns the fresh
+// staging directory and removes it after preview or publication.
 func resolveAndStageResourceRefs(
 	ctx context.Context,
 	store *resources.Store,
-	refs []workflow.ResourceRef,
-	expectedPinned []workflow.ResourceRef,
-	baseInput instance.RunAssemblyInput,
-) (instance.RunAssemblyInput, []workflow.ResourceRef, func(), error) {
-	noop := func() {}
-	expectedByID := make(map[string]workflow.ResourceRef, len(expectedPinned))
+	refs, expectedPinned []workflow.ResourceRef,
+	input instance.RunAssemblyInput,
+	dir string,
+) (instance.RunAssemblyInput, []workflow.ResourceRef, error) {
+	expected := make(map[string]workflow.ResourceRef, len(expectedPinned))
 	for _, p := range expectedPinned {
-		expectedByID[p.ID] = p
+		expected[p.ID] = p
 	}
-
-	tmpDir, err := os.MkdirTemp("", "csm-res-stage-")
+	stage, err := os.OpenRoot(dir)
 	if err != nil {
-		return instance.RunAssemblyInput{}, nil, noop, err
+		return input, nil, err
 	}
-	cleanup := func() { _ = os.RemoveAll(tmpDir) }
-	if err := os.Chmod(tmpDir, 0o700); err != nil {
-		cleanup()
-		return instance.RunAssemblyInput{}, nil, noop, err
-	}
+	defer stage.Close()
 
-	merged := baseInput
+	// Only copy sources that need to be merged. Other input paths can go
+	// straight to normal assembly without a second pass over the tree.
+	var overlap instance.RunAssemblyInput
+	base := input
+	for _, ref := range refs {
+		kind, _, err := resources.ParseID(ref.ID)
+		if err != nil {
+			return input, nil, err
+		}
+		switch kind {
+		case resources.TypeSkill:
+			overlap.SkillsDir, overlap.Skills = base.SkillsDir, base.Skills
+			input.SkillsDir, input.Skills = filepath.Join(dir, "skills"), nil
+		case resources.TypeRules:
+			overlap.RulesDir = base.RulesDir
+			input.RulesDir = filepath.Join(dir, "rules")
+		case resources.TypeMCP:
+			overlap.MCPFile = base.MCPFile
+			input.MCPFile = filepath.Join(dir, "mcp.json")
+		}
+	}
+	digests, servers, err := overlap.StageForMerge(stage)
+	if err != nil {
+		return input, nil, err
+	}
 	var pinned []workflow.ResourceRef
-	var instructionParts []string
-	if strings.TrimSpace(baseInput.Instructions) != "" {
-		instructionParts = append(instructionParts, baseInput.Instructions)
+	var instructions []string
+	if strings.TrimSpace(input.Instructions) != "" {
+		instructions = append(instructions, input.Instructions)
 	}
-
-	skillsStage := filepath.Join(tmpDir, "skills")
-	hasStagedSkills := false
-	stagedSkillDigests := map[string]string{}
-
-	rulesStage := filepath.Join(tmpDir, "rules")
-	hasStagedRules := false
-	stagedRuleDigests := map[string]string{}
-
-	mergedMCP := map[string]instance.MCPServer{}
-	hasStagedMCP := false
-
-	// Pre-populate MCP servers from legacy baseInput.MCPFile if present.
-	if baseInput.MCPFile != "" {
-		data, err := os.ReadFile(baseInput.MCPFile)
-		if err != nil {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, err
-		}
-		cfg, err := instance.DecodeMCP(data)
-		if err != nil {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, err
-		}
-		maps.Copy(mergedMCP, cfg.Servers)
-		hasStagedMCP = true
-	}
-
-	// Pre-populate skills from legacy baseInput.SkillsDir if also using skill refs.
-	hasSkillRef := slices.ContainsFunc(refs, func(r workflow.ResourceRef) bool { return strings.HasPrefix(r.ID, "skill/") })
-	if hasSkillRef && baseInput.SkillsDir != "" {
-		if err := copyLegacyDirToStage(baseInput.SkillsDir, skillsStage, baseInput.Skills, stagedSkillDigests); err != nil {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, err
-		}
-		hasStagedSkills = true
-	}
-
-	// Pre-populate rules from legacy baseInput.RulesDir if also using rules refs.
-	hasRuleRef := slices.ContainsFunc(refs, func(r workflow.ResourceRef) bool { return strings.HasPrefix(r.ID, "rules/") })
-	if hasRuleRef && baseInput.RulesDir != "" {
-		if err := copyLegacyDirToStage(baseInput.RulesDir, rulesStage, nil, stagedRuleDigests); err != nil {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, err
-		}
-		hasStagedRules = true
-	}
-
 	for _, ref := range refs {
 		reqVer := ref.Version
-		if exp, ok := expectedByID[ref.ID]; ok && reqVer == 0 {
+		exp, hasExpected := expected[ref.ID]
+		if hasExpected && reqVer == 0 {
 			reqVer = exp.Version
 		}
 		entry, ver, files, err := store.ReadFiles(ctx, ref.ID, reqVer)
 		if err != nil {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, err
+			return input, nil, err
 		}
-		if exp, ok := expectedByID[ref.ID]; ok {
-			if ver.Version != exp.Version || ver.SHA256 != exp.SHA256 {
-				cleanup()
-				return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
-					code: "resource_changed_after_preflight",
-					msg:  fmt.Sprintf("resource %s changed between preflight (v%d %s) and pinning (v%d %s); refusing silent switch", ref.ID, exp.Version, exp.SHA256[:12], ver.Version, ver.SHA256[:12]),
-				}
-			}
+		if hasExpected && (ver.Version != exp.Version || ver.SHA256 != exp.SHA256) {
+			return input, nil, resourceAssemblyError{"resource_changed_after_preflight",
+				fmt.Sprintf("resource %s changed between preflight (v%d %.12s) and pinning (v%d %.12s)", ref.ID, exp.Version, exp.SHA256, ver.Version, ver.SHA256)}
 		}
 		if ref.SHA256 != "" && ref.SHA256 != ver.SHA256 {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
-				code: "resource_digest_mismatch",
-				msg:  fmt.Sprintf("resource %s digest mismatch (expected %s, got %s)", ref.ID, ref.SHA256, ver.SHA256),
-			}
+			return input, nil, resourceAssemblyError{"resource_digest_mismatch", fmt.Sprintf("resource %s digest mismatch (expected %s, got %s)", ref.ID, ref.SHA256, ver.SHA256)}
 		}
-		pinned = append(pinned, workflow.ResourceRef{
-			ID:      entry.ID,
-			Version: ver.Version,
-			SHA256:  ver.SHA256,
-		})
+		pinned = append(pinned, workflow.ResourceRef{ID: entry.ID, Version: ver.Version, SHA256: ver.SHA256})
 
 		switch entry.Type {
 		case resources.TypeInstructions:
 			text := string(files["instructions.md"])
-			if !slices.Contains(instructionParts, text) {
-				instructionParts = append(instructionParts, text)
+			if !slices.Contains(instructions, text) {
+				instructions = append(instructions, text)
 			}
-
-		case resources.TypeSkill:
-			hasStagedSkills = true
+		case resources.TypeSkill, resources.TypeRules:
 			for _, f := range ver.Files {
-				rel := entry.Name + "/" + f.Path
-				data := files[f.Path]
-				sum := fmt.Sprintf("%x", sha256.Sum256(data))
-				if prev, exists := stagedSkillDigests[rel]; exists {
-					if prev != sum {
-						cleanup()
-						return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
-							code: "resource_conflict",
-							msg:  fmt.Sprintf("duplicate skill file %q with differing content", rel),
-						}
+				dest := "skills/" + entry.Name + "/" + f.Path
+				mode := fs.FileMode(0600)
+				if entry.Type == resources.TypeRules {
+					dest = "rules/" + entry.Name + "-" + strings.ReplaceAll(f.Path, "/", "-")
+				} else if f.Mode == "0700" {
+					mode = 0700
+				}
+				if prev, ok := digests[dest]; ok {
+					if prev != f.SHA256 {
+						return input, nil, resourceAssemblyError{"resource_conflict", fmt.Sprintf("duplicate resource file %q with differing content", dest)}
 					}
 					continue
 				}
-				stagedSkillDigests[rel] = sum
-				dest := filepath.Join(skillsStage, filepath.FromSlash(rel))
-				if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-					cleanup()
-					return instance.RunAssemblyInput{}, nil, noop, err
+				if err := stageResourceFile(stage, dest, files[f.Path], mode); err != nil {
+					return input, nil, err
 				}
-				mode := fs.FileMode(0o600)
-				if f.Mode == "0700" {
-					mode = 0o700
-				}
-				if err := os.WriteFile(dest, data, mode); err != nil {
-					cleanup()
-					return instance.RunAssemblyInput{}, nil, noop, err
-				}
+				digests[dest] = f.SHA256
 			}
-
-		case resources.TypeRules:
-			hasStagedRules = true
-			for _, f := range ver.Files {
-				rel := entry.Name + "-" + strings.ReplaceAll(f.Path, "/", "-")
-				data := files[f.Path]
-				sum := fmt.Sprintf("%x", sha256.Sum256(data))
-				if prev, exists := stagedRuleDigests[rel]; exists {
-					if prev != sum {
-						cleanup()
-						return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
-							code: "resource_conflict",
-							msg:  fmt.Sprintf("duplicate rule file %q with differing content", rel),
-						}
-					}
-					continue
-				}
-				stagedRuleDigests[rel] = sum
-				dest := filepath.Join(rulesStage, rel)
-				if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-					cleanup()
-					return instance.RunAssemblyInput{}, nil, noop, err
-				}
-				if err := os.WriteFile(dest, data, 0o600); err != nil {
-					cleanup()
-					return instance.RunAssemblyInput{}, nil, noop, err
-				}
-			}
-
 		case resources.TypeMCP:
-			hasStagedMCP = true
 			cfg, err := instance.DecodeMCP(files["mcp.json"])
 			if err != nil {
-				cleanup()
-				return instance.RunAssemblyInput{}, nil, noop, err
+				return input, nil, err
 			}
-			for srvName, srv := range cfg.Servers {
-				if prev, exists := mergedMCP[srvName]; exists {
-					b1, _ := json.Marshal(prev)
-					b2, _ := json.Marshal(srv)
-					if !bytes.Equal(b1, b2) {
-						cleanup()
-						return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
-							code: "resource_conflict",
-							msg:  fmt.Sprintf("duplicate MCP server %q with differing definitions", srvName),
-						}
+			if servers == nil {
+				servers = make(map[string]instance.MCPServer)
+			}
+			for name, srv := range cfg.Servers {
+				if prev, ok := servers[name]; ok {
+					a, _ := json.Marshal(prev)
+					b, _ := json.Marshal(srv)
+					if !bytes.Equal(a, b) {
+						return input, nil, resourceAssemblyError{"resource_conflict", fmt.Sprintf("duplicate MCP server %q with differing definitions", name)}
 					}
-					continue
 				}
-				mergedMCP[srvName] = srv
+				servers[name] = srv
 			}
 		}
 	}
-
-	if len(instructionParts) > 0 {
-		merged.Instructions = strings.Join(instructionParts, "\n\n")
+	if len(instructions) > 0 {
+		input.Instructions = strings.Join(instructions, "\n\n")
 	}
-	if hasStagedSkills {
-		merged.SkillsDir = skillsStage
-		merged.Skills = nil // all selected skills are already materialized in skillsStage
-	}
-	if hasStagedRules {
-		merged.RulesDir = rulesStage
-	}
-	if hasStagedMCP {
-		mcpBytes, err := json.Marshal(instance.MCPConfig{SchemaVersion: 1, Servers: mergedMCP})
+	if servers != nil {
+		data, err := json.Marshal(instance.MCPConfig{SchemaVersion: 1, Servers: servers})
 		if err != nil {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, err
+			return input, nil, err
 		}
-		mcpPath := filepath.Join(tmpDir, "mcp.json")
-		if err := os.WriteFile(mcpPath, mcpBytes, 0o600); err != nil {
-			cleanup()
-			return instance.RunAssemblyInput{}, nil, noop, err
+		if err := stageResourceFile(stage, "mcp.json", data, 0600); err != nil {
+			return input, nil, err
 		}
-		merged.MCPFile = mcpPath
 	}
-
-	return merged, pinned, cleanup, nil
+	return input, pinned, nil
 }
 
-func copyLegacyDirToStage(srcDir, destDir string, selectedSkills []string, digests map[string]string) error {
-	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Name() == ".DS_Store" {
-			return err
-		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil {
-			return err
-		}
-		slashRel := filepath.ToSlash(rel)
-		if len(selectedSkills) > 0 {
-			top, _, _ := strings.Cut(slashRel, "/")
-			if !slices.Contains(selectedSkills, top) {
-				return nil
-			}
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		digests[slashRel] = fmt.Sprintf("%x", sha256.Sum256(data))
-		target := filepath.Join(destDir, rel)
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			return err
-		}
-		return os.WriteFile(target, data, 0o600)
-	})
+func stageResourceFile(stage *os.Root, name string, data []byte, mode fs.FileMode) error {
+	if err := stage.MkdirAll(path.Dir(name), 0700); err != nil {
+		return err
+	}
+	// O_EXCL also detects distinct names that alias on a case-insensitive volume.
+	f, err := stage.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
+	if errors.Is(err, fs.ErrExist) {
+		return resourceAssemblyError{"resource_conflict", fmt.Sprintf("resource file %q collides with another name", name)}
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
 // Admission and dispatch must use the same merged resource declaration on

@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -550,98 +549,39 @@ func (s *Store) commitAddOrUpdate(
 	}, nil
 }
 
-// Resolve retrieves a specific (or current) version of an active resource and
-// verifies its immutable content digest on disk before returning.
-func (s *Store) Resolve(ctx context.Context, id string, version int) (Entry, Version, error) {
+// ReadFiles selects the active or pinned version and verifies its bytes
+// under one shared lock. A concurrent prune cannot retire it mid-read.
+func (s *Store) ReadFiles(ctx context.Context, id string, version int) (Entry, Version, map[string][]byte, error) {
 	if _, _, err := ParseID(id); err != nil {
-		return Entry{}, Version{}, err
+		return Entry{}, Version{}, nil, err
 	}
-	idx, exists, err := s.readIndexReadOnly(ctx)
+	missing := codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
+	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Entry{}, Version{}, nil, missing
+	}
 	if err != nil {
-		return Entry{}, Version{}, err
+		return Entry{}, Version{}, nil, err
 	}
-	if !exists {
-		return Entry{}, Version{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
+	defer root.Close()
+	defer lock.Close()
+	idx, _, err := readIndexFromRoot(root)
+	if err != nil {
+		return Entry{}, Version{}, nil, err
 	}
 	entry, ok := idx.Resources[id]
 	if !ok || entry.Removed {
-		return Entry{}, Version{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
+		return Entry{}, Version{}, nil, missing
 	}
 	ver, ok := entry.Version(version)
 	if !ok {
-		return Entry{}, Version{}, codedError{"resource_version_not_found", fmt.Errorf("%w: %s version %d", ErrNotFound, id, version)}
+		return Entry{}, Version{}, nil, codedError{"resource_version_not_found", fmt.Errorf("%w: %s version %d", ErrNotFound, id, version)}
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
-	if err != nil {
-		return Entry{}, Version{}, err
-	}
-	defer root.Close()
-	defer lock.Close()
-	if err := verifyObject(root, ver); err != nil {
-		return Entry{}, Version{}, fmt.Errorf("%w: %s@v%d: %v", ErrCorruptStore, id, ver.Version, err)
-	}
-	return entry, ver, nil
-}
-
-// Materialize copies a verified resource version's immutable files into destDir
-// (never symlinks) while verifying SHA-256 digests.
-func (s *Store) Materialize(ctx context.Context, id string, version int, destDir string) (Entry, Version, error) {
-	entry, ver, err := s.Resolve(ctx, id, version)
-	if err != nil {
-		return Entry{}, Version{}, err
-	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
-	if err != nil {
-		return Entry{}, Version{}, err
-	}
-	defer root.Close()
-	defer lock.Close()
-
 	files, err := readVerifiedObjectFiles(root, ver)
 	if err != nil {
-		return Entry{}, Version{}, err
+		return Entry{}, Version{}, nil, fmt.Errorf("%w: %s@v%d: %w", ErrCorruptStore, id, ver.Version, err)
 	}
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
-		return Entry{}, Version{}, err
-	}
-	destRoot, err := os.OpenRoot(destDir)
-	if err != nil {
-		return Entry{}, Version{}, err
-	}
-	defer destRoot.Close()
-
-	for _, f := range ver.Files {
-		data := files[f.Path]
-		if dir := filepath.Dir(f.Path); dir != "." {
-			if err := destRoot.MkdirAll(dir, 0o700); err != nil {
-				return Entry{}, Version{}, err
-			}
-		}
-		mode := fs.FileMode(0o600)
-		if f.Mode == "0700" {
-			mode = 0o700
-		}
-		if err := writePrivateFile(destRoot, f.Path, data, mode); err != nil {
-			return Entry{}, Version{}, err
-		}
-	}
-	return entry, ver, nil
-}
-
-// ReadFiles returns the verified in-memory file bytes for a resource version.
-func (s *Store) ReadFiles(ctx context.Context, id string, version int) (Entry, Version, map[string][]byte, error) {
-	entry, ver, err := s.Resolve(ctx, id, version)
-	if err != nil {
-		return Entry{}, Version{}, nil, err
-	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
-	if err != nil {
-		return Entry{}, Version{}, nil, err
-	}
-	defer root.Close()
-	defer lock.Close()
-	files, err := readVerifiedObjectFiles(root, ver)
-	return entry, ver, files, err
+	return entry, ver, files, nil
 }
 
 // Inspect shows manifest, redacted content, provenance, versions, and visible
@@ -1105,29 +1045,12 @@ func readAndValidateSource(resType Type, name, fromPath string) (validatedPayloa
 }
 
 func readSingleRegularFile(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Lstat(path)
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("path must be a regular file (no symlinks or special files)")
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink != 1 {
-		return nil, errors.New("resource file must not be a hardlink")
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("resource file exceeds %d byte limit", maxBytes)
-	}
-	return data, nil
+	defer root.Close()
+	return instance.ReadResourceFile(root, filepath.Base(path), false, maxBytes)
 }
 
 func walkValidatedTree(rootPath string, files map[string][]byte, modes map[string]string, totalBytes *int64) error {
@@ -1168,23 +1091,12 @@ func walkValidatedTree(rootPath string, files map[string][]byte, modes map[strin
 					return err
 				}
 			case mode.IsRegular():
-				if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink != 1 {
-					return fmt.Errorf("hardlink %q is not allowed in resource", child)
-				}
 				if len(files) >= maxTreeFiles {
 					return fmt.Errorf("resource exceeds maximum %d files", maxTreeFiles)
 				}
-				f, err := root.OpenFile(child, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+				data, err := instance.ReadResourceFile(root, child, false, maxFileBytes)
 				if err != nil {
 					return err
-				}
-				data, readErr := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
-				f.Close()
-				if readErr != nil {
-					return readErr
-				}
-				if int64(len(data)) > maxFileBytes {
-					return fmt.Errorf("file %q exceeds %d byte limit", child, maxFileBytes)
 				}
 				*totalBytes += int64(len(data))
 				if *totalBytes > maxTreeTotalBytes {
@@ -1244,7 +1156,7 @@ func publishObject(root *os.Root, payload validatedPayload) (deduplicated bool, 
 
 	// Fast-path dedup: if immutable object already exists and passes verification, reuse it!
 	if info, statErr := objRoot.Lstat(payload.digest); statErr == nil && info.IsDir() {
-		if verifyErr := verifyObject(root, Version{SHA256: payload.digest, Files: payload.entries}); verifyErr == nil {
+		if _, verifyErr := readVerifiedObjectFiles(root, Version{SHA256: payload.digest, Files: payload.entries}); verifyErr == nil {
 			return true, nil
 		}
 		return false, fmt.Errorf("%w: existing content object %s failed integrity check", ErrCorruptStore, payload.digest)
@@ -1286,11 +1198,6 @@ func publishObject(root *os.Root, payload validatedPayload) (deduplicated bool, 
 	return false, errors.Join(syncDir(objRoot, "."), syncDir(root, "."))
 }
 
-func verifyObject(root *os.Root, ver Version) error {
-	_, err := readVerifiedObjectFiles(root, ver)
-	return err
-}
-
 func readVerifiedObjectFiles(root *os.Root, ver Version) (map[string][]byte, error) {
 	objRoot, err := openDir(root, objectsDirName, true)
 	if err != nil {
@@ -1303,17 +1210,21 @@ func readVerifiedObjectFiles(root *os.Root, ver Version) (map[string][]byte, err
 	}
 	defer dir.Close()
 
+	if len(ver.Files) == 0 || len(ver.Files) > maxTreeFiles {
+		return nil, errors.New("invalid resource object file count")
+	}
 	out := make(map[string][]byte, len(ver.Files))
 	h := sha256.New()
+	var total int64
 	for _, entry := range ver.Files {
-		f, err := dir.OpenFile(entry.Path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-		if err != nil {
-			return nil, fmt.Errorf("missing object file %q: %w", entry.Path, err)
+		total += entry.Size
+		_, duplicate := out[entry.Path]
+		if duplicate || !fs.ValidPath(entry.Path) || entry.Path == "." || (entry.Mode != "0600" && entry.Mode != "0700") || entry.Size < 0 || entry.Size > maxFileBytes || total > maxTreeTotalBytes {
+			return nil, fmt.Errorf("invalid resource object entry %q", entry.Path)
 		}
-		data, readErr := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
-		f.Close()
-		if readErr != nil {
-			return nil, readErr
+		data, err := instance.ReadResourceFile(dir, entry.Path, false, entry.Size)
+		if err != nil {
+			return nil, fmt.Errorf("read object file %q: %w", entry.Path, err)
 		}
 		sum := fmt.Sprintf("%x", sha256.Sum256(data))
 		if sum != entry.SHA256 || int64(len(data)) != entry.Size {
@@ -1345,20 +1256,12 @@ func (s *Store) readIndexReadOnly(ctx context.Context) (storeIndex, bool, error)
 }
 
 func readIndexFromRoot(root *os.Root) (storeIndex, bool, error) {
-	f, err := root.OpenFile(indexFileName, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	data, err := instance.ReadResourceFile(root, indexFileName, false, maxIndexBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return storeIndex{}, false, nil
 	}
 	if err != nil {
-		return storeIndex{}, false, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxIndexBytes+1))
-	if err != nil {
-		return storeIndex{}, false, err
-	}
-	if len(data) > maxIndexBytes {
-		return storeIndex{}, false, fmt.Errorf("%w: index.json exceeds size limit", ErrCorruptStore)
+		return storeIndex{}, false, fmt.Errorf("%w: read index.json: %w", ErrCorruptStore, err)
 	}
 	var idx storeIndex
 	if err := json.Unmarshal(data, &idx); err != nil {

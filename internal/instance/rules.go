@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -76,16 +75,11 @@ func readRules(source, dest *os.Root, private bool) (map[string]string, error) {
 }
 
 func readBoundedText(root *os.Root, name string, private bool, limit int) ([]byte, error) {
-	file, err := openRegularFile(root, name, private)
+	data, err := ReadResourceFile(root, name, private, int64(limit))
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > limit || !utf8.Valid(data) {
+	if !utf8.Valid(data) {
 		return nil, errors.New("text must be bounded UTF-8")
 	}
 	return data, nil

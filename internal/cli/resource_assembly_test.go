@@ -13,6 +13,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/fake"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/resources"
 	"github.com/GilbertXD/CSM/internal/workflow"
 )
@@ -301,4 +302,82 @@ func TestSingleBuilderResourceRefDryRun(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out["ok"] != true || out["mode"] != "dry_run" {
 		t.Fatalf("unexpected dry-run output: %s", stdout.String())
 	}
+}
+
+func TestMixedResourceSources(t *testing.T) {
+	store, err := resources.New(filepath.Join(t.TempDir(), "library"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	skill := filepath.Join(dir, "skills", "review")
+	write(filepath.Join(skill, "SKILL.md"), "---\nname: review\ndescription: Review output\n---\nRead notes.\n")
+	write(filepath.Join(skill, "notes.txt"), "identical")
+	write(filepath.Join(dir, "skills", "ignored", "invalid"), "not selected")
+	other := filepath.Join(dir, "other", "rule.md")
+	write(other, "Apply the contract.")
+	rule := filepath.Join(dir, "rules", "base-rule.md")
+	write(rule, "Apply the contract.")
+	mcp := filepath.Join(dir, "mcp.json")
+	write(mcp, "{\"schema_version\":1,\"servers\":{\"probe\":{\"transport\":\"stdio\",\"command\":\"fixture\"}}}")
+	input := instance.RunAssemblyInput{SkillsDir: filepath.Dir(skill), Skills: []string{"review"}, RulesDir: filepath.Dir(rule), MCPFile: mcp}
+	refs := []workflow.ResourceRef{}
+	for _, o := range []resources.AddOptions{
+		{Type: resources.TypeSkill, Name: "review", FromPath: skill},
+		{Type: resources.TypeRules, Name: "base", FromPath: other},
+		{Type: resources.TypeMCP, Name: "probe", FromPath: mcp},
+		{Type: resources.TypeMCP, Name: "also", FromPath: mcp},
+	} {
+		added, err := store.Add(t.Context(), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, workflow.ResourceRef{ID: added.ID})
+	}
+	out, pins, err := resolveAndStageResourceRefs(t.Context(), store, refs, nil, input, t.TempDir())
+	if err != nil || len(pins) != len(refs) || out.Skills != nil {
+		t.Fatalf("merge: %+v, %+v, %v", out, pins, err)
+	}
+	if _, err := os.Stat(filepath.Join(out.SkillsDir, "ignored")); !os.IsNotExist(err) {
+		t.Fatalf("unselected skill copied: %v", err)
+	}
+	for _, src := range []string{out.MCPFile, filepath.Join(out.RulesDir, "base-rule.md"), filepath.Join(out.SkillsDir, "review", "notes.txt")} {
+		if data, err := os.ReadFile(src); err != nil || len(data) == 0 {
+			t.Fatalf("read %q: %v", src, err)
+		}
+	}
+	check := func(in instance.RunAssemblyInput, expected []workflow.ResourceRef, match string) {
+		t.Helper()
+		if _, _, err := resolveAndStageResourceRefs(t.Context(), store, refs, expected, in, t.TempDir()); err == nil || !strings.Contains(err.Error(), match) {
+			t.Fatalf("expected %q, got %v", match, err)
+		}
+	}
+	pins[0].SHA256 = "short"
+	check(input, pins, "changed between preflight")
+	missing := input
+	missing.Skills = []string{"absent"}
+	check(missing, nil, "missing selected skill")
+	write(rule, "Different rule")
+	check(input, nil, "differing content")
+	write(rule, "Apply the contract.")
+	link := filepath.Join(dir, "linked.json")
+	if err := os.Symlink(mcp, link); err != nil {
+		t.Fatal(err)
+	}
+	badMCP := input
+	badMCP.MCPFile = link
+	check(badMCP, nil, "regular file")
+	if err := os.Symlink(other, filepath.Join(skill, "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	check(input, nil, "regular")
 }
