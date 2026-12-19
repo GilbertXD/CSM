@@ -277,7 +277,7 @@ func (e *ExecutionError) Unwrap() error {
 	return e.Cause
 }
 
-var transientHTTPStatus = regexp.MustCompile(`(?:http(?:/[0-9.]+)?(?: status)?|status code)[ :=]+(?:429|500|502|503|504)`)
+var transientHTTPStatus = regexp.MustCompile(`\b(?:http(?:/[0-9.]+)?(?: status)?|status code)[ :=]+(?:429|500|502|503|504)\b`)
 
 // IsTransientUpstreamDiagnostic recognizes known upstream failures in a
 // structured provider diagnostic. Callers must exclude arbitrary log text.

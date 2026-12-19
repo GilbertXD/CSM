@@ -165,7 +165,7 @@ func matchesConfigType(value json.RawMessage, name string) bool {
 	case "bool", "boolean":
 		return kind == 't' || kind == 'f'
 	case "int", "int64", "integer":
-		return kind == '0' && bytes.IndexAny(value, ".eE") < 0
+		return kind == '0' && !bytes.ContainsAny(value, ".eE")
 	case "number", "float64":
 		return kind == '0'
 	case "object":

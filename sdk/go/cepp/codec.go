@@ -61,7 +61,7 @@ func DecodeFrame(frame []byte, responseTo Method) (Message, error) {
 		return Message{}, ErrFrameTooLarge
 	}
 	var wire envelope
-	if bytes.IndexAny(frame, "\r\n") >= 0 || DecodeObject(frame, &wire) != nil || wire.JSONRPC != JSONRPCVersion {
+	if bytes.ContainsAny(frame, "\r\n") || DecodeObject(frame, &wire) != nil || wire.JSONRPC != JSONRPCVersion {
 		return Message{}, ErrInvalidFrame
 	}
 	if wire.Method != nil {
@@ -275,7 +275,7 @@ func encodeObject(value any) (json.RawMessage, error) {
 func encodeFrame(wire envelope, method Method) ([]byte, error) {
 	wire.JSONRPC = JSONRPCVersion
 	data, err := jsonv2.Marshal(wire)
-	if err != nil || bytes.IndexAny(data, "\r\n") >= 0 {
+	if err != nil || bytes.ContainsAny(data, "\r\n") {
 		return nil, ErrInvalidFrame
 	}
 	if len(data) > frameLimit(method) {
