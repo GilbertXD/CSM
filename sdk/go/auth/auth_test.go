@@ -327,3 +327,20 @@ func TestIsolatedLoginHintQuotesLiteralPath(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvMetadataAndRedactionAgree(t *testing.T) {
+	env := map[string]string{
+		"MODEL": "public", "LANG": "C", "model_ToKen": "example",
+		"Provider_API_Key": "example-long", "password": "example", "PRIVATE_FILE": "",
+	}
+	if !auth.SensitiveEnvName("model_ToKen") || auth.SensitiveEnvName("MODEL") {
+		t.Fatal("sensitive name detection must be case-insensitive")
+	}
+	if names := auth.NonSensitiveEnvNames(env); !slices.Equal(names, []string{"LANG", "MODEL"}) {
+		t.Fatalf("metadata names = %q", names)
+	}
+	redact := auth.NewRedactorFromEnv(env)
+	if got := redact.String("public example-long / example"); got != "public [REDACTED] / [REDACTED]" {
+		t.Fatalf("overlapping credentials: %q", got)
+	}
+}
