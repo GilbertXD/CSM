@@ -186,11 +186,36 @@ func TestBriefRunShowsPauseAndPreservesFullStatus(t *testing.T) {
 	if err := json.Unmarshal(run["interrupt"], &pause); err != nil || pause.Kind != "graph_complete" || pause.ID == "" {
 		t.Fatalf("pause: %+v %v", pause, err)
 	}
-	done := call(0, "resume", "--run-id", "short", "--interrupt-id", pause.ID, "--decision", "finish", "--graph", "1", "--brief")
+	var hint string
+	if err := json.Unmarshal(run["next"], &hint); err != nil {
+		t.Fatal(err)
+	}
+	next, finish, ok := strings.Cut(hint, " or ")
+	base := "csm resume --run-id short --interrupt-id " + pause.ID + " --brief --graph 1 --decision "
+	if !ok || next != base+"next --plan-file FILE" || finish != base+"finish" {
+		t.Fatalf("incomplete graph choices: %q", hint)
+	}
+	done := call(0, strings.Fields(finish)[1:]...)
 	if string(done["status"]) != `"completed"` || string(done["interrupt"]) != "null" {
 		t.Fatal("finish returned stale status")
 	}
 	call(0, "status", "--run-id", "short", "--result", "task")
+}
+
+func TestResumeHintUsesCurrentRunAndQuotesRoot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dev's files")
+	t.Setenv("CSM_PLUGINS_DIR", t.TempDir())
+	useEmptyCLIConfig(t)
+	var out, diag bytes.Buffer
+	code := Run(t.Context(), []string{"run", "--run-id", "pending", "--state-dir", dir, "--plan", "external", "--task", "Plan a test", "--brief"}, &out, &diag)
+	var response runResponse
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil || code != 10 || response.Interrupt == nil {
+		t.Fatalf("pause failed: %d %v %.240s %.100s", code, err, out.String(), diag.String())
+	}
+	if !strings.Contains(response.Next, "--state-dir '") || !strings.Contains(response.Next, `dev'\''s files'`) ||
+		!strings.Contains(response.Next, "--interrupt-id "+response.Interrupt.ID+" ") || !strings.HasSuffix(response.Next, "--plan-file FILE") {
+		t.Fatalf("invalid resume hint: %q", response.Next)
+	}
 }
 
 func TestRunArgumentDiagnostics(t *testing.T) {

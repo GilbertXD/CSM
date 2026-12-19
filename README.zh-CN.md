@@ -80,7 +80,7 @@ csm executors inspect fake
 | 新 Run | `csm-static-v1`，存储 Schema 18。Plan 1 和 2 继续使用工程验收语义，Plan 3 支持普通节点和工程图 |
 | 历史 Run | Schema 12–17 可查询，继续旧任务需匹配的旧 CLI、插件和原状态根。请保留原始记录，不要直接改写版本号或摘要 |
 
-旧的固定规划入口改为 `--plan external` 和完整图文件。冻结单任务配置可用 `--start-paused`。需要离线模拟时使用内置 Fake。详见[架构说明](docs/architecture.md)和[执行器协议](docs/cepp-v2.md)。
+旧的固定规划入口改为 `--plan external --task "需求"` 和完整图文件。冻结单任务配置可用 `--start-paused`。需要离线模拟时使用内置 Fake。详见[架构说明](docs/architecture.md)和[执行器协议](docs/cepp-v2.md)。
 
 ## 可选的只读 Monitor
 

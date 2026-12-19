@@ -47,29 +47,37 @@ func (r *planRun) evidence(ctx context.Context, cmd string, f *flag.FlagSet, out
 
 // Hints describe the next choice, without making a review decision or
 // suggesting a stale response from an archived graph.
-func resumeHint(s *planState) string {
+func resumeHint(s *planState, f *flag.FlagSet) string {
 	if s.Status == workflow.StatusMaxStepsExceeded && s.Error != nil && s.Error.Code == "request_budget_exhausted" {
 		return "run stopped at the dispatch cap and cannot resume. Inspect prior attempts and the shared ledger before starting new work"
 	}
-	if s.Interrupt == nil {
+	if s.Interrupt == nil || workflow.ValidateRunID(s.ID) != nil || workflow.ValidateRunID(s.Interrupt.ID) != nil {
 		return ""
 	}
+	// Include the active identity, never copy task text or authorization
+	// material into an example command. Quote explicit paths for POSIX shells.
+	run := " --run-id " + s.ID
+	if flagWasSet(f, "state-dir") {
+		run += " --state-dir '" + strings.ReplaceAll(flagValue[string](f, "state-dir"), "'", "'\\''") + "'"
+	}
+	base := "csm resume" + run + " --interrupt-id " + s.Interrupt.ID + " --brief"
 	switch s.Interrupt.Kind {
 	case "graph_complete", "graph_stopped":
-		hint := fmt.Sprintf("resume with --graph %d --interrupt-id ID --decision next --plan-file FILE", s.Revision)
+		base += fmt.Sprintf(" --graph %d", s.Revision)
+		hint := base + " --decision next --plan-file FILE"
 		if s.Interrupt.Kind == "graph_complete" && (s.DeliveryMode != "engineering" || s.Delivery != nil) {
-			hint += " or --decision finish"
+			hint += " or " + base + " --decision finish"
 		}
 		return hint
 	case "plan_required":
 		if s.Revision == 0 {
-			return "resume with --interrupt-id ID --plan-file FILE"
+			return base + " --plan-file FILE"
 		}
-		return "inspect runs verification before choosing --decision replan with --summary and --plan-file"
+		return "inspect csm runs verification" + run + " before " + base + " --decision replan --summary SUMMARY --plan-file FILE"
 	case "review_required":
-		return "inspect runs diff and runs verification before choosing a review decision"
+		return "inspect csm runs diff" + run + " and csm runs verification" + run + " before " + base + " --decision DECISION --summary SUMMARY"
 	case "task_ready", "recovered", "paused_limit":
-		return "when ready, resume with --interrupt-id ID --resume-build"
+		return base + " --resume-build"
 	}
 	return ""
 }

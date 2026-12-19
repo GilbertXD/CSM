@@ -489,7 +489,7 @@ func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
 			result.UsageScope = "graph"
 		}
 		if !result.Archived && s.Schema == storage.StaticSchema {
-			result.Next = resumeHint(s)
+			result.Next = resumeHint(s, f)
 		}
 		result.States = make(map[string]int)
 		for _, node := range s.Nodes {

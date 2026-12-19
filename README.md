@@ -73,7 +73,7 @@ Check `csm version` against the installed skills. The skill protocol is `m01.6`,
 | Static graphs | `csm-static-v1` | 18 for all new runs, including engineering Plan 1 and 2 inputs |
 | Historical | `csm-m01.4-v1`, `csm-task-plan-v1`, `csm-static-v1` | 12–13, 14–16, 17, read only |
 
-For an existing pause, use the matching CLI, plugins and state root. Keep the original run intact. Start a new run for new work. Replace fixed planner flags with `--plan external` and a full graph file. Use `--start-paused` to freeze a single selection. Replace mock scripts with Fake Executor scenarios. Use `--verify-cmd` or `--verify-spec` for engineering delivery. The former single Builder flags remain available for selecting a configured executor.
+For an existing pause, use the matching CLI, plugins and state root. Keep the original run intact. Start a new run for new work. Replace fixed planner flags with `--plan external --task "requirement"` and a full graph file. Use `--start-paused` to freeze a single selection. Replace mock scripts with Fake Executor scenarios. Use `--verify-cmd` or `--verify-spec` for engineering delivery. The former single Builder flags remain available for selecting a configured executor.
 
 ## Install or update
 

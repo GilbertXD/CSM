@@ -144,7 +144,7 @@ func runFlags() []FlagSpec {
 		flagSpec("allow-weak-isolation", "", false, "explicitly accept unconfined writes for one named executor in this run only"),
 		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
 		flagSpec("start-paused", false, false, "pin a single task and wait for --resume-build"), flagSpec("hold", false, false, "pause between graphs for next or finish"), flagSpec("delivery", "", false, "fixed run delivery requirement: ordinary or engineering"), flagSpec("executor", "", false, "run one ordinary task with this Executor"),
-		flagSpec("plan", "", false, "Plan 1/2/3 JSON file or external for a host plan"),
+		flagSpec("plan", "", false, "Plan 1/2/3 JSON file or external with --task for a host plan"),
 		flagSpec("task", "", false, "task requirement when --plan is absent"),
 		flagSpec("task-id", "", false, "node identifier (default task)"),
 		flagSpec("run-id", "", false, "new run identifier (generated if omitted)"),
@@ -207,8 +207,8 @@ func commandTree() CommandSpec {
 			},
 			{
 				Name: "run", Summary: "Start a static graph or a single Executor task.",
-				Usage: "csm run (--task <requirement> | --plan <file>) [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
-				Examples: []string{`csm run --task "Add a health check"`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
+				Usage: "csm run (--task <requirement> [--plan external] | --plan <file>) [options]", Flags: runFlags(), ExitCodes: workflowExitCodes,
+				Examples: []string{`csm run --task "Add a health check"`, `csm run --plan external --task "Review release readiness" --brief`, `csm run --task "Add a health check" --builder-instance dev --workspace "$PWD"`},
 			},
 			{
 				Name: "cancel", Summary: "Request cancellation of one running attempt.", Usage: "csm cancel --run-id ID --graph N --target NODE --attempt N", Flags: []FlagSpec{stateDirFlag, runIDFlag, flagSpec("graph", 0, true, "active graph number"), flagSpec("target", "", true, "node ID"), flagSpec("attempt", 0, true, "in-flight attempt ID")}, ExitCodes: basicExitCodes,
