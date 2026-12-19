@@ -14,6 +14,8 @@ Plan 1、2 和 3 都按真实依赖边运行。前驱发布结果后，Eino 立�
 
 默认 `status` 返回活动图以及整个 Run 的尝试与检查。指定 `--graph N` 后，尝试、检查和用量只覆盖选定图。不同图同名节点的身份由图号区分。历史图保留封存时的提交与活动链，实际工作树可能已被后图显式续用或在收尾后清理。使用 `status --graph N --result ID --result-version V` 查询该版本的输出。已撤销的版本保留审计用途，不能作为下一图的有效输入。
 
+可用 `jq -r .next pause.json` 查看 JSON 解码后的提示，避免把原始 JSON 中的转义符一同复制到终端。核对命令并按实际安装位置替换 `csm`。整个 Run 或图的暂停允许 `interrupt.task_id` 为空。`--task-id` 对应结果中的 `node_id`。`result.body` 是存储引用，正文在顶层 `text` 或 `structured`。没有 Git 工作树时，`source` 可以是 -1，`commit` 为空。
+
 ### 文件归属与返工
 
 使用 `--plan external` 时同时传入 `--task`。已知文件归属时，在 Builder 上填写 `outputs`，例如 `["app.py", "README.md", ".gitignore"]`。目录路径以 `/` 结尾。Core 校验提交差异是否在列表内，并要求每个声明产物在交接时存在。省略或留空时由任务正文约定归属，没有额外的路径校验。产物校验不能替代文件系统权限。
@@ -93,6 +95,8 @@ csm runs recover --run-id "$id" --to-pause
 
 先用 `csm executors inspect NAME` 看声明，`csm executors check NAME` 检查本地就绪，再用 `csm executors audit NAME` 看当前配置的能力证据。真实认证与环境验证会调用上游服务，需要取得授权并限定用量。
 
+- 收到 `policy_unavailable` 时，用相同配置和认证选择执行 `csm executors inspect NAME --refresh-policy`。刷新本地声明不调用模型。
+- `csm executors verify NAME --mode offline` 退出 1 时，分开查看 `summary.failed_gates` 和 `summary.unverified_gates`。缺少受控离线测试环境的插件可能只通过 G1，G2 到 G8 均未验证。这种情况无法证明真实认证可用。
 - 环境验证的 G5 通过说明分层装配标记到达。受管 Skill 的准入还会核对发现、正文读取、伴随文件、子集选择、冲突检测和跨任务隔离这六项证据。缺少证据时 `managed_skills` 仍可能是 `UNKNOWN`。
 - MCP 按传输方式检查。stdio 的实测结果不覆盖 HTTP。简写、图文件、实例和注册资源使用合并后实际需要的传输类型。
 - 有匹配的有效 live 记录且已有补充证据时，可用 `csm executors verify NAME --bind-existing-verification --audit-evidence FILE` 绑定证据，无需重跑付费回合。证据中出现重复项、未知字段或不适用的子类型会被拒绝。

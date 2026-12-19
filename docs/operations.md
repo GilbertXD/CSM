@@ -113,6 +113,8 @@ For real work, bind trusted commands separately through `--verify-spec`. Review 
 
 In a completed single-task graph, `--brief` includes a `next` command to read the published result. It names both the graph and the task. During a pause the same field describes the available decisions. Treat it as guidance, especially if it contains placeholders or alternatives. For a multi-task graph, use `status --graph N --result ID` with the node ID from the plan.
 
+Read the decoded value of `next` (for example, `jq -r .next pause.json`). Raw JSON adds another level of escaping to quoted paths. Review the command and substitute your local binary if you built it outside `PATH`. A Run-wide pause can have an empty `interrupt.task_id`. A task's `--task-id` becomes its `node_id` in a result. `result.body` identifies the stored body. Use the top-level `text` and `structured` fields for its contents.
+
 A pause is durable. Read `csm status --run-id "$id" --brief` and use the current `interrupt_id`. A second exit 10 means another decision is pending. Inspect the new interrupt even when it names the same node. Use the same state root, instance and plugin locations whenever required.
 
 | Kind | What the host does |
@@ -147,6 +149,8 @@ Only schema 18 is writable. For a paused Run in schemas 12–17, retain the orig
 ## Check the execution boundary
 
 Use `csm executors list --brief`, then `csm executors inspect NAME`, `csm executors check NAME` and `csm executors audit NAME`. A local readiness check makes no model request. Only run live authentication or verification with authorization. Provide credential references through a supported auth mode and keep values out of arguments, plans and run logs.
+
+If you see `policy_unavailable`, run `csm executors inspect NAME --refresh-policy` with the same configuration and auth selection. Refreshing the declaration does not call a model. For `csm executors verify NAME --mode offline`, check `summary.failed_gates` and `summary.unverified_gates` separately. Without a controlled offline fixture a plugin may pass G1 and leave G2–G8 unverified. This returns exit 1 even with no failed gate. Live verification requires separate authorization.
 
 A passing environment verification covers the checks actually observed. The G5 assembly probe establishes marker delivery. Skill admission also requires evidence for discovery, body reads, companion files, subset selection, conflict detection and cross-task isolation. A stdio MCP probe cannot authorize HTTP. With a matching valid live record and additional evidence, use `csm executors verify NAME --bind-existing-verification --audit-evidence FILE`. This binds evidence without repeating live turns. See [verification and capability assessment](architecture.md#executor-environment-verification).
 

@@ -653,8 +653,10 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 		Limits: []string{
 			"Trusted workspace only. Private HOME does not prevent external reads.",
 			"File reads and network access may expose data. Model turns do not measure HTTP requests.",
-			"Git-bound command verification restricts writes on macOS. See report for effective boundary.",
 		},
+	}
+	if repo.IsGitRepo {
+		s.Limits = append(s.Limits, "Git-bound verification restricts writes on macOS. After checks run, inspect security_boundary with csm runs verification --run-id "+id)
 	}
 	s.Hold = flagValue[bool](f, "hold")
 	if mode := flagValue[string](f, "delivery"); mode != "" && mode != "ordinary" && mode != "engineering" {

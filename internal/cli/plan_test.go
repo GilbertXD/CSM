@@ -468,6 +468,9 @@ func TestTaskPlanVerifiedHandoff(t *testing.T) {
 	commands := strings.Replace(string(spec), "[", `[{"id":"draft","kind":"custom","argv":["cmp","expected.txt","server/value.txt"]},`, 1)
 	plan, _ := json.Marshal(f.p)
 	v := f.call(10, "run", "--plan", writeResponseFile(t, string(plan)), "--verify-spec", writeResponseFile(t, commands), "--workspace", f.repo)
+	if !strings.Contains(strings.Join(v.Limits, "\n"), "csm runs verification --run-id "+v.ID) {
+		t.Fatal("missing verification report hint")
+	}
 	ref := v.Results["gate"].Reports[0]
 	prompt := f.probe.calls[1].Prompt
 	for _, expected := range []string{ref.VerifyID, ref.VerifiedCommit, ref.ReportSHA256} {

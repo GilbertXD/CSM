@@ -24,7 +24,7 @@ func (r *resolution) match(ctx context.Context, reg registry.Registration, pinne
 	status, err := reg.PolicyDescription(ctx, pinned.Config, pinned.Auth, version, false)
 	r.PolicyStatus = status.Status
 	if err != nil || status.Status != "unknown" && (status.Status != "valid" || status.Description == nil || status.Description.Validate() != nil) {
-		r.Blocker = &problem{Field: "policy_description", Reason: "refresh_required", Hint: "Refresh the matching selection with executors inspect --refresh-policy."}
+		r.Blocker = &problem{Field: "policy_description", Reason: "refresh_required", Hint: fmt.Sprintf("Use the same configuration and auth selection with csm executors inspect %s --refresh-policy", reg.Name)}
 		return executorVersionError{"policy_unavailable", r.Blocker.Hint}
 	}
 	if status.Status == "unknown" {

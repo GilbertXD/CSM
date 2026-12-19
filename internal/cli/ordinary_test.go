@@ -202,6 +202,9 @@ func TestBriefRunShowsPauseAndPreservesFullStatus(t *testing.T) {
 			t.Errorf("misplaced detail: %s", key)
 		}
 	}
+	if bytes.Contains(run["limitations"], []byte("Git-bound")) {
+		t.Fatal("ordinary task without Git advertised a verifier report")
+	}
 	if string(run["simulated_executors"]) != `["fake"]` || string(run["node_states"]) != `{"completed":1}` {
 		t.Fatal("missing simulation or progress summary")
 	}

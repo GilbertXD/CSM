@@ -79,7 +79,7 @@ var (
 	readinessFlags           = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag, liveAuthFlag}
 	executorCheckFlags       = slices.Concat(readinessFlags, authFlags(), dispatchBudgetFlags)
 	executorVerifyFlags      = slices.Concat([]FlagSpec{configFlag, workspaceFlag, timeoutFlag, executorConfigFlag, pluginsDirFlag,
-		flagSpec("mode", "offline", false, "verification mode (offline or live)"),
+		flagSpec("mode", "offline", false, "offline checks can leave gates unverified without a controlled fixture. Live mode can call a provider"),
 		flagSpec("step-timeout", time.Duration(0), false, "per-turn timeout (zero uses 90s live or 15s offline)"),
 		flagSpec("audit-evidence", "", false, "JSON file of capability audit evidence to bind and persist alongside verification"),
 		flagSpec("bind-existing-verification", false, false, "bind --audit-evidence to an existing valid live verification without re-running turns")}, authFlags(), dispatchBudgetFlags)
@@ -279,7 +279,7 @@ func commandTree() CommandSpec {
 					{
 						Name: "verify", Summary: "Verify the executor environment and authentication contract.",
 						Usage: "csm executors verify <name> [options]", Flags: executorVerifyFlags,
-						ExitCodes: []ExitCodeSpec{{0, "Required verification gates passed"}, {1, "Verification failed, evidence is incomplete, or arguments were invalid"}},
+						ExitCodes: []ExitCodeSpec{{0, "Required verification gates passed"}, {1, "Check summary.failed_gates and summary.unverified_gates, or the argument error"}},
 						Examples:  []string{"csm executors verify <name> --mode offline", "csm executors verify <name> --mode live"},
 					},
 				},
