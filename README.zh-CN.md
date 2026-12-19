@@ -24,7 +24,7 @@ CSM（Cursed Spirit Manipulation）是用 Go 编写的本地多执行器编排�
 )
 ```
 
-先看 `status` 是否为 `completed`、`node_states.completed` 是否为 1，以及 `simulated_executors` 是否包含 `fake`。最后一条命令从磁盘读回结果，正文在 `text` 或 `structured`。Fake 的响应是模拟数据，没有调用真实模型。下一步可做一次[离线 Git 交付演练](docs/orchestration.md#从空库进行本地演练)。
+先看 `status` 是否为 `completed`、`node_states.completed` 是否为 1，以及 `simulated_executors` 是否包含 `fake`。单任务发布结果后，`next` 会给出读回命令，请使用同一版本的 CSM 和相同的状态目录。最后一条命令从磁盘读回结果，正文在 `text` 或 `structured`。Fake 的响应是模拟数据，没有调用真实模型。下一步可做一次[离线 Git 交付演练](docs/orchestration.md#从空库进行本地演练)。
 
 | 想做什么 | 入口 |
 | --- | --- |

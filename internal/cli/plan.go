@@ -511,7 +511,7 @@ func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
 			result.UsageScope = "graph"
 		}
 		if !result.Archived && s.Schema == storage.StaticSchema {
-			result.Next = resumeHint(s, f)
+			result.Next = nextHint(s, f)
 			if s.ActiveLock && s.Status == workflow.StatusRunning {
 				result.ActiveAttempts = make(map[string]int)
 				for _, a := range s.Attempts {

@@ -24,7 +24,7 @@ From the checkout, use Go 1.27.2 and the dependencies in [go.mod](go.mod). The f
 )
 ```
 
-Look for `status` equal to `completed`, `node_states.completed` equal to 1 and `simulated_executors` containing `fake`. The saved body appears under `text` or `structured` in the last response. Fake runs a local subprocess without calling a model. For a complete offline delivery, follow the [Git walkthrough](docs/operations.md#review-a-git-delivery).
+Look for `status` equal to `completed`, `node_states.completed` equal to 1 and `simulated_executors` containing `fake`. When a single task publishes its result, `next` gives the command to read it. Use the same CSM binary and state directory. The saved body appears under `text` or `structured` in the last response. Fake runs a local subprocess without calling a model. For a complete offline delivery, follow the [Git walkthrough](docs/operations.md#review-a-git-delivery).
 
 | I want to… | Where to start |
 | --- | --- |

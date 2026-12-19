@@ -222,7 +222,13 @@ func TestBriefRunShowsPauseAndPreservesFullStatus(t *testing.T) {
 	if string(done["status"]) != `"completed"` || string(done["interrupt"]) != "null" {
 		t.Fatal("finish returned stale status")
 	}
-	call(0, "status", "--run-id", "short", "--result", "task")
+	if err := json.Unmarshal(done["next"], &hint); err != nil || hint != "csm status --run-id short --graph 1 --result task" {
+		t.Fatalf("missing result command: %q, %v", hint, err)
+	}
+	result := call(0, strings.Fields(hint)[1:]...)
+	if string(result["node_id"]) != `"task"` || len(result["text"]) == 0 {
+		t.Fatalf("result command returned %s", result["node_id"])
+	}
 	assessment := call(0, "runs", "recover", "--run-id", "short")
 	if string(assessment["blocking_reasons"]) != `["no_abandoned_work"]` || string(assessment["active_lock"]) != "false" ||
 		string(assessment["checked_worktrees"]) != "0" || assessment["pre_resume_boundary"] != nil || assessment["trace_intact"] != nil {
@@ -243,6 +249,23 @@ func TestResumeHintUsesCurrentRunAndQuotesRoot(t *testing.T) {
 	if !strings.Contains(response.Next, "--state-dir '") || !strings.Contains(response.Next, `dev'\''s files'`) ||
 		!strings.Contains(response.Next, "--interrupt-id "+response.Interrupt.ID+" ") || !strings.HasSuffix(response.Next, "--plan-file FILE") {
 		t.Fatalf("invalid resume hint: %q", response.Next)
+	}
+}
+
+func TestResultHintIdentifiesCustomTaskAndStateRoot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dev's files")
+	t.Setenv("CSM_PLUGINS_DIR", t.TempDir())
+	useEmptyCLIConfig(t)
+	var out, diag bytes.Buffer
+	code := Run(t.Context(), []string{"run", "--run-id", "custom", "--state-dir", dir, "--executor", "fake",
+		"--task", "private task text", "--task-id", "answer", "--brief"}, &out, &diag)
+	var response runResponse
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil || code != 0 {
+		t.Fatalf("run failed: %d %v %.240s %.100s", code, err, out.String(), diag.String())
+	}
+	want := "csm status --run-id custom --state-dir '" + strings.ReplaceAll(dir, "'", "'\\''") + "' --graph 1 --result answer"
+	if response.Next != want {
+		t.Fatalf("result hint = %q, want %q", response.Next, want)
 	}
 }
 

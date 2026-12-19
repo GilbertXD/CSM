@@ -111,6 +111,8 @@ For real work, bind trusted commands separately through `--verify-spec`. Review 
 
 ## Respond to a pause
 
+In a completed single-task graph, `--brief` includes a `next` command to read the published result. It names both the graph and the task. During a pause the same field describes the available decisions. Treat it as guidance, especially if it contains placeholders or alternatives. For a multi-task graph, use `status --graph N --result ID` with the node ID from the plan.
+
 A pause is durable. Read `csm status --run-id "$id" --brief` and use the current `interrupt_id`. A second exit 10 means another decision is pending. Inspect the new interrupt even when it names the same node. Use the same state root, instance and plugin locations whenever required.
 
 | Kind | What the host does |

@@ -47,11 +47,11 @@ func (r *planRun) evidence(ctx context.Context, cmd string, f *flag.FlagSet, out
 
 // Hints describe the next choice, without making a review decision or
 // suggesting a stale response from an archived graph.
-func resumeHint(s *planState, f *flag.FlagSet) string {
+func nextHint(s *planState, f *flag.FlagSet) string {
 	if s.Status == workflow.StatusMaxStepsExceeded && s.Error != nil && s.Error.Code == "request_budget_exhausted" {
 		return "run stopped at the dispatch cap and cannot resume. Inspect prior attempts and the shared ledger before starting new work"
 	}
-	if s.Interrupt == nil || workflow.ValidateRunID(s.ID) != nil || workflow.ValidateRunID(s.Interrupt.ID) != nil {
+	if workflow.ValidateRunID(s.ID) != nil {
 		return ""
 	}
 	// Include the active identity, never copy task text or authorization
@@ -59,6 +59,17 @@ func resumeHint(s *planState, f *flag.FlagSet) string {
 	run := " --run-id " + s.ID
 	if flagWasSet(f, "state-dir") {
 		run += " --state-dir '" + strings.ReplaceAll(flagValue[string](f, "state-dir"), "'", "'\\''") + "'"
+	}
+	// Only suggest a result when its identity is unambiguous. Large graphs
+	// keep their bounded summary, and invalidated outputs stay out of hints.
+	if s.Status == workflow.StatusCompleted && len(s.Plan.Tasks) == 1 {
+		id := s.Plan.Tasks[0].ID
+		if v := s.Results[id].Version; v > 0 && v <= len(s.Versions[id]) && !slices.Contains(s.Invalidated, id) && workflow.ValidateRunID(id) == nil {
+			return fmt.Sprintf("csm status%s --graph %d --result %s", run, s.Revision, id)
+		}
+	}
+	if s.Interrupt == nil || workflow.ValidateRunID(s.Interrupt.ID) != nil {
+		return ""
 	}
 	base := "csm resume" + run + " --interrupt-id " + s.Interrupt.ID + " --brief"
 	switch s.Interrupt.Kind {
