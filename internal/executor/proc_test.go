@@ -452,6 +452,9 @@ func TestProcessBaseEnvironment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := processRequest(t, "environment")
 			req.BaseEnv = tc.base
+			if testing.CoverMode() != "" {
+				req.Policy.Env["GOCOVERDIR"] = t.TempDir()
+			}
 			req.Policy.Env["CSM_SELECTED_VAR"] = "from-policy"
 			req.Policy.Env["PRIVATE_TOKEN"] = secret
 			got, err := RunProcess(t.Context(), req)
