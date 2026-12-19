@@ -112,7 +112,12 @@ func (s *Store) ReadPlan(id string) (PlanHeader, error) {
 	if err != nil {
 		return h, err
 	}
-	if err = json.Unmarshal(data, &h); err != nil {
+	return decodePlanHeader(data, id)
+}
+
+func decodePlanHeader(data []byte, id string) (PlanHeader, error) {
+	var h PlanHeader
+	if err := json.Unmarshal(data, &h); err != nil {
 		return h, err
 	}
 	if !validPlan(h.Schema, h.Graph) || h.RunID != id || h.SHA != digest(h.State) {

@@ -81,7 +81,7 @@ func (s *Store) ListRuns(opts ListRunsOptions) (RunListResult, error) {
 
 func (s *Store) listRun(runID string) (RunListItem, bool) {
 	dir := filepath.Join(s.root, runID)
-	run, metadataErr := readMetadata(dir)
+	run, data, metadataErr := readMetadataFile(dir)
 	active, lockErr := probeRunLock(dir, runID)
 	item := RunListItem{
 		RunID: runID, ActiveLock: active, Status: run.Status, StorageSchemaVersion: run.StorageSchemaVersion,
@@ -100,7 +100,13 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 		return item, true
 	}
 	if validPlan(run.StorageSchemaVersion, run.GraphVersion) {
-		h, err := s.ReadPlan(runID)
+		if err := errors.Join(checkPrivateDir(dir), lockErr); err != nil {
+			item.Error = err.Error()
+			return item, true
+		}
+		// A concurrent save may replace run.json between reads. Resolve the
+		// status, interrupt and failure from a single atomic publication.
+		h, err := decodePlanHeader(data, runID)
 		if err == nil {
 			if len(h.Selections) == 1 {
 				item.BuilderExecutor = h.Selections[0].Builder

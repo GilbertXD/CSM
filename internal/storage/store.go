@@ -460,12 +460,18 @@ func loadMetadata(dir, runID, graphVersion string) (RunMetadata, error) {
 }
 
 func readMetadata(dir string) (RunMetadata, error) {
+	run, _, err := readMetadataFile(dir)
+	return run, err
+}
+
+// Keep the bytes for callers that also need the plan in this exact snapshot.
+func readMetadataFile(dir string) (RunMetadata, []byte, error) {
 	data, err := readRegularFile(filepath.Join(dir, metadataFile))
 	if err != nil {
-		return RunMetadata{}, fmt.Errorf("read run.json: %w", err)
+		return RunMetadata{}, nil, fmt.Errorf("read run.json: %w", err)
 	}
 	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte{'{'}) {
-		return RunMetadata{}, errors.New("run.json must contain a JSON object")
+		return RunMetadata{}, nil, errors.New("run.json must contain a JSON object")
 	}
 	var run RunMetadata
 	var raw struct {
@@ -474,15 +480,15 @@ func readMetadata(dir string) (RunMetadata, error) {
 	}
 	raw.RunMetadata = &run
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return run, fmt.Errorf("parse run.json: %w", err)
+		return run, nil, fmt.Errorf("parse run.json: %w", err)
 	}
 	if len(raw.Transport) != 0 {
 		run.BuilderTransport = &executor.ProxyConfig{}
 		if err := registry.DecodeConfig(raw.Transport, run.BuilderTransport); err != nil {
-			return run, errors.New("invalid builder transport in run.json")
+			return run, nil, errors.New("invalid builder transport in run.json")
 		}
 	}
-	return run, nil
+	return run, data, nil
 }
 
 func validateMetadataVersion(run RunMetadata, graphVersion string) error {

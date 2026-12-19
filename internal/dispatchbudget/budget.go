@@ -77,6 +77,7 @@ type DispatchRequest struct {
 
 // Snapshot summarizes current consumption and effective caps.
 type Snapshot struct {
+	Scope              string         `json:"scope,omitempty"`
 	LedgerPath         string         `json:"ledger_path,omitempty"`
 	EffectiveMaxTurns  int            `json:"effective_max_turns,omitempty"`
 	EffectivePerExec   map[string]int `json:"effective_per_executor_max,omitempty"`
@@ -376,7 +377,12 @@ func (g *Guard) Snapshot() (Snapshot, error) {
 	err := g.withLockedState(false, func(state *LedgerState) error {
 		effMax, effPerExec := g.effectiveCaps(state)
 		total, byExec, uncertain := countConsumed(state.Entries)
+		scope := "process"
+		if g.ledgerPath != "" {
+			scope = "ledger"
+		}
 		snap = Snapshot{
+			Scope:              scope,
 			LedgerPath:         g.ledgerPath,
 			EffectiveMaxTurns:  effMax,
 			EffectivePerExec:   effPerExec,

@@ -146,3 +146,54 @@ func TestPlanFinishTimeSurvivesCleanup(t *testing.T) {
 		t.Fatal("cleanup changed the finish time")
 	}
 }
+
+func TestListPlanRequiresValidLockAndState(t *testing.T) {
+	store, err := New(t.TempDir(), StaticGraph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.CreateRun("check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	header := PlanHeader{RunID: "check", Schema: StaticSchema, Status: workflow.StatusInterrupted}
+	state := map[string]any{"interrupt": map[string]string{"kind": "plan_required"}}
+	if err := store.SavePlan(header, state); err != nil {
+		t.Fatal(err)
+	}
+	item, ok := store.listRun("check")
+	if !ok || !item.Readable || !item.ActiveLock || item.PendingInterruptKind != "plan_required" {
+		t.Fatal(item)
+	}
+	dir := filepath.Join(store.root, "check")
+	file := filepath.Join(dir, metadataFile)
+	original, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec PlanHeader
+	if err := json.Unmarshal(original, &rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.SHA = "tampered"
+	altered, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(dir, metadataFile, altered); err != nil {
+		t.Fatal(err)
+	}
+	if item, _ = store.listRun("check"); item.Readable || item.Error == "" {
+		t.Fatal(item)
+	}
+	if err := writeAtomic(dir, metadataFile, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, lockFile)); err != nil {
+		t.Fatal(err)
+	}
+	if item, _ = store.listRun("check"); item.Readable || item.Error == "" {
+		t.Fatal(item)
+	}
+}

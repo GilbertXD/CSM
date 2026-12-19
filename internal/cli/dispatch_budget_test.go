@@ -266,7 +266,7 @@ func TestSharedBudgetBriefAndListExplainBlockedRun(t *testing.T) {
 	for _, name := range []string{"first", "second"} {
 		result, code := runCLIForBudgetTest(t, "run", "--executor", "fake", "--run-id", name, "--task", "note", "--max-live-turns", "1", "--budget-ledger", ledger, "--brief")
 		snap, _ := result["last_dispatch_budget"].(map[string]any)
-		if snap["effective_max_turns"] != float64(1) || snap["total_consumed"] != float64(1) || snap["ledger_path"] != nil {
+		if snap["effective_max_turns"] != float64(1) || snap["total_consumed"] != float64(1) || snap["ledger_path"] != nil || snap["scope"] != "ledger" {
 			t.Fatalf("missing or unsafe dispatch totals: %v", snap)
 		}
 		if name == "first" {
