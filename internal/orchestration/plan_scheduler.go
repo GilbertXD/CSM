@@ -264,6 +264,8 @@ func (q *planScheduler) run(ctx context.Context, id string, generation int, in I
 		}
 	case q.settling && slices.ContainsFunc(s.Attempts, func(a TaskAttempt) bool { return a.Task == id && a.Revision == s.Revision && a.Disposition == "halt" }):
 		n.State = "failed"
+	case s.Status == workflow.StatusMaxStepsExceeded && s.Error != nil && s.Error.Node == id:
+		n.State, n.Wait = "failed", ""
 	case s.Interrupt != nil && s.Interrupt.Task == id:
 		n.State, n.Wait = "waiting", s.Interrupt.Kind
 	case s.Nodes[id] != n:

@@ -662,7 +662,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		if a.Error == string(executor.FailureRequestBudget) && s.Budget != nil && (a.Charge == "" || a.Blocked) {
 			a.Blocked, a.Disposition = true, "not_started"
 			r.exhausted(buildErr.Error())
-			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error()}
+			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error(), Node: t.ID}
 			return false, nil
 		}
 		if launchCtx.Err() != nil {

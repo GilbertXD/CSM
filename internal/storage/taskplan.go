@@ -40,6 +40,7 @@ type PlanHeader struct {
 	Status     workflow.Status              `json:"status"`
 	StartedAt  time.Time                    `json:"started_at"`
 	UpdatedAt  time.Time                    `json:"updated_at"`
+	FinishedAt *time.Time                   `json:"finished_at,omitempty"`
 	Selections []workflow.ExecutorSelection `json:"task_selections"`
 	State      json.RawMessage              `json:"plan_state"`
 	SHA        string                       `json:"state_sha256"`
@@ -70,15 +71,25 @@ func (s *Store) SavePlan(h PlanHeader, state any) error {
 	if h.Schema != StaticSchema {
 		return errors.New("only static graphs are writable")
 	}
+	// The first terminal save owns the finish time. Cleanup can update the
+	// header later without changing completion or backdating older records.
+	h.Graph, h.UpdatedAt = StaticGraph, time.Now().UTC()
+	if h.Status.IsTerminal() {
+		h.FinishedAt = &h.UpdatedAt
+	} else {
+		h.FinishedAt = nil
+	}
 	if _, err := os.Lstat(filepath.Join(dir, metadataFile)); err == nil {
 		previous, err := s.ReadPlan(h.RunID)
 		if err != nil || previous.Schema != StaticSchema {
 			return errors.New("cannot replace historical or damaged record")
 		}
+		if h.Status.IsTerminal() && previous.Status.IsTerminal() {
+			h.FinishedAt = previous.FinishedAt
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	h.Graph, h.UpdatedAt = StaticGraph, time.Now().UTC()
 	h.State, err = json.Marshal(state)
 	if err != nil {
 		return err

@@ -48,6 +48,9 @@ func (r *planRun) evidence(ctx context.Context, cmd string, f *flag.FlagSet, out
 // Hints describe the next choice, without making a review decision or
 // suggesting a stale response from an archived graph.
 func resumeHint(s *planState) string {
+	if s.Status == workflow.StatusMaxStepsExceeded && s.Error != nil && s.Error.Code == "request_budget_exhausted" {
+		return "run stopped at the dispatch cap and cannot resume. Inspect prior attempts and the shared ledger before starting new work"
+	}
 	if s.Interrupt == nil {
 		return ""
 	}

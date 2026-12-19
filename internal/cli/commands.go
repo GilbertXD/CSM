@@ -72,9 +72,9 @@ var (
 	resourcesDirFlag         = flagSpec("resources-dir", "", false, "resource store directory (overrides CSM_RESOURCES_DIR and ~/.csm/resources)")
 	preflightFlag            = flagSpec("preflight", false, false, "enable adapter-local fixture preflight when supported")
 	liveAuthFlag             = flagSpec("live-auth", false, false, "send at most one isolated authentication challenge without granting environment approval")
-	maxLiveTurnsFlag         = flagSpec("max-live-turns", 0, false, "hard dispatch-layer cap on live executor invocations across retries, rework, and executors (0 disables)")
+	maxLiveTurnsFlag         = flagSpec("max-live-turns", 0, false, "cap dispatches including retries and rework (run also counts fake). Zero leaves existing ledger caps in force")
 	executorMaxTurnsFlag     = flagSpec("executor-max-turns", "", false, "per-executor dispatch caps as comma-separated name=N pairs (e.g. alpha=2,beta=3)")
-	budgetLedgerFlag         = flagSpec("budget-ledger", "", false, "persistent locked JSON ledger file for shared cross-process and cross-executor dispatch budgets")
+	budgetLedgerFlag         = flagSpec("budget-ledger", "", false, "share cumulative caps across runs and executors via this locked JSON file. A blocked run exits 2")
 	dispatchBudgetFlags      = []FlagSpec{maxLiveTurnsFlag, executorMaxTurnsFlag, budgetLedgerFlag}
 	readinessFlags           = []FlagSpec{configFlag, workspaceFlag, timeoutFlag, preflightFlag, executorConfigFlag, pluginsDirFlag, liveAuthFlag}
 	executorCheckFlags       = slices.Concat(readinessFlags, authFlags(), dispatchBudgetFlags)

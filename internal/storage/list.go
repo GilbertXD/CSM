@@ -40,6 +40,7 @@ type RunListItem struct {
 	StartedAt            time.Time              `json:"started_at"`
 	FinishedAt           time.Time              `json:"finished_at"`
 	Error                string                 `json:"error"`
+	ErrorCode            string                 `json:"error_code,omitempty"`
 }
 
 // ListRuns reports available runs without changing their state. Individual
@@ -107,9 +108,15 @@ func (s *Store) listRun(runID string) (RunListItem, bool) {
 			}
 			var v struct {
 				Interrupt *struct{ Kind workflow.InterruptKind }
+				Error     *workflow.ErrorInfo
 			}
-			if err = json.Unmarshal(h.State, &v); err == nil && v.Interrupt != nil {
-				item.PendingInterruptKind = v.Interrupt.Kind
+			if err = json.Unmarshal(h.State, &v); err == nil {
+				if v.Interrupt != nil {
+					item.PendingInterruptKind = v.Interrupt.Kind
+				}
+				if v.Error != nil {
+					item.ErrorCode = v.Error.Code
+				}
 			}
 		}
 		if err != nil {

@@ -258,3 +258,52 @@ func TestDispatchBudgetEnforcesSharedCrossExecutorQuotaAcrossRuns(t *testing.T) 
 		t.Fatalf("expected 2 total (codex=1, fake=1), got %+v", snap)
 	}
 }
+
+func TestSharedBudgetBriefAndListExplainBlockedRun(t *testing.T) {
+	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	t.Setenv("CSM_PLUGINS_DIR", t.TempDir())
+	ledger := filepath.Join(t.TempDir(), "shared.json")
+	for _, name := range []string{"first", "second"} {
+		result, code := runCLIForBudgetTest(t, "run", "--executor", "fake", "--run-id", name, "--task", "note", "--max-live-turns", "1", "--budget-ledger", ledger, "--brief")
+		snap, _ := result["last_dispatch_budget"].(map[string]any)
+		if snap["effective_max_turns"] != float64(1) || snap["total_consumed"] != float64(1) || snap["ledger_path"] != nil {
+			t.Fatalf("missing or unsafe dispatch totals: %v", snap)
+		}
+		if name == "first" {
+			if code != 0 || result["status"] != "completed" {
+				t.Fatalf("first: %v", result)
+			}
+			continue
+		}
+		states, _ := result["node_states"].(map[string]any)
+		failure, _ := result["error"].(map[string]any)
+		if code != 2 || states["failed"] != float64(1) || failure["node"] != "task" || failure["code"] != "request_budget_exhausted" || result["next"] == nil || result["interrupt"] != nil {
+			t.Fatalf("ambiguous blocked task: %v", result)
+		}
+	}
+	// Status reads the saved observation. Looking up an arbitrary current
+	// ledger would mix later charges into this run and acquire a file lock.
+	if err := os.Rename(ledger, ledger+".old"); err != nil {
+		t.Fatal(err)
+	}
+	result, code := runCLIForBudgetTest(t, "status", "--run-id", "first", "--brief")
+	if code != 0 || result["last_dispatch_budget"] == nil {
+		t.Fatalf("status: %v", result)
+	}
+	if _, err := os.Stat(ledger); !os.IsNotExist(err) {
+		t.Fatal("status re-created ledger")
+	}
+	list, code := runCLIForBudgetTest(t, "runs", "list")
+	if code != 0 || list["total"] != float64(2) {
+		t.Fatal(list)
+	}
+	for _, raw := range list["runs"].([]any) {
+		row := raw.(map[string]any)
+		if row["finished_at"] == "0001-01-01T00:00:00Z" || row["finished_at"] == nil || row["error"] != "" || !row["readable"].(bool) {
+			t.Fatal(row)
+		}
+		if row["run_id"] == "second" && row["error_code"] != "request_budget_exhausted" {
+			t.Fatal(row)
+		}
+	}
+}

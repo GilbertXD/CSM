@@ -129,6 +129,8 @@ type TaskStatus struct {
 	RetentionID int       `json:"retention_id,omitempty"`
 }
 type PlanView struct {
+	LastDispatchBudget *dispatchbudget.Snapshot `json:"last_dispatch_budget,omitempty"`
+
 	Recoveries   []RecoveryRecord    `json:"recoveries,omitempty"`
 	CrashAborted bool                `json:"crash_aborted,omitempty"`
 	Error        *workflow.ErrorInfo `json:"error,omitempty"`

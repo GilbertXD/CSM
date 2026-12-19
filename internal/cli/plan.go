@@ -375,6 +375,10 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 			s.BudgetFloor = max(s.BudgetFloor, snap.TotalConsumed-snap.UncertainCount)
+			// Publish an observation for this graph. A later status call must
+			// neither lock the ledger nor attribute another run's turns here.
+			snap.LedgerPath = ""
+			s.LastDispatchBudget = &snap
 		}
 		if saveErr := r.Save(); saveErr != nil {
 			return fail(saveErr)
@@ -455,6 +459,8 @@ type runResponse struct {
 	Delivery     *workflow.DeliverySummary      `json:"delivery,omitempty"`
 	Usage        workflow.ExecutorTokenTotal    `json:"executor_usage"`
 	Limits       []string                       `json:"limitations"`
+
+	LastDispatchBudget *dispatchbudget.Snapshot `json:"last_dispatch_budget,omitempty"`
 	*planView
 	*orchestration.Resolution
 	Executor        string                                 `json:"executor,omitempty"`
@@ -469,7 +475,7 @@ type runResponse struct {
 
 func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
 	result := runResponse{
-		ID: s.ID, Status: s.Status, Interrupt: s.Interrupt, Error: s.Error,
+		ID: s.ID, Status: s.Status, Interrupt: s.Interrupt, Error: s.Error, LastDispatchBudget: s.LastDispatchBudget,
 		Schema:      s.Schema,
 		GraphStatus: s.GraphStatus, ActiveLock: s.ActiveLock, DeliveryMode: s.DeliveryMode,
 		WeakExecutor: s.WeakExecutor, RequireLive: s.RequireLive, NodeCount: s.NodeCount, ReworkCount: s.ReworkCount,

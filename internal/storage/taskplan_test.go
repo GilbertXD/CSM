@@ -112,3 +112,37 @@ func TestVersionedResultIsolation(t *testing.T) {
 		t.Fatal("drift")
 	}
 }
+
+func TestPlanFinishTimeSurvivesCleanup(t *testing.T) {
+	store, err := New(t.TempDir(), StaticGraph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.CreateRun("finish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	save := func(status workflow.Status) PlanHeader {
+		t.Helper()
+		header := PlanHeader{RunID: "finish", Schema: StaticSchema, Status: status}
+		if err := store.SavePlan(header, map[string]any{"status": status}); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := store.ReadPlan(header.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	for _, st := range []workflow.Status{workflow.StatusRunning, workflow.StatusInterrupted, workflow.StatusPausedLimit} {
+		if h := save(st); h.FinishedAt != nil {
+			t.Fatalf("premature finish for %s", st)
+		}
+	}
+	h := save(workflow.StatusCompleted)
+	after := save(workflow.StatusCompleted)
+	if h.FinishedAt == nil || !h.UpdatedAt.Equal(*h.FinishedAt) || after.FinishedAt == nil || !after.FinishedAt.Equal(*h.FinishedAt) {
+		t.Fatal("cleanup changed the finish time")
+	}
+}

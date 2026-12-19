@@ -56,7 +56,10 @@ const (
 
 // AllowsWorktreeCleanup reports whether a run in this status has reached a
 // terminal state whose managed worktree may be removed.
-func (s Status) AllowsWorktreeCleanup() bool {
+func (s Status) AllowsWorktreeCleanup() bool { return s.IsTerminal() }
+
+// IsTerminal distinguishes a finished run from one that can resume or recover.
+func (s Status) IsTerminal() bool {
 	switch s {
 	case StatusCompleted,
 		StatusAborted,
