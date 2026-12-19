@@ -1,6 +1,17 @@
 # CSM 文档导航
 
-首次使用从[项目 README](../README.md#quick-start)开始。先跑通离线示例，再根据任务选择普通节点或工程图。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
+[中文首页](../README.zh-CN.md) · [English quick start](../README.md) · [English operations](operations.md) · [CI](../.github/workflows/ci.yml)
+
+| 目标 · Goal | 中文 | English |
+| --- | --- | --- |
+| 首次运行 · First run | [离线示例](../README.zh-CN.md#快速开始) | [Fake subprocess](../README.md#quick-start) |
+| 图编排 · Graphs | [普通任务和连续多图](orchestration.md#普通任务和连续多图) | [Versioned imports](operations.md#pass-results-between-graphs) |
+| 工程交付 · Delivery | [空库演练](orchestration.md#从空库进行本地演练) | [Git rehearsal](operations.md#review-a-git-delivery) |
+| 中断与用量 · Recovery and usage | [异常恢复](runtime.md#异常恢复)与[计量](runtime.md#只读-monitor-和计量) | [Recovery](operations.md#recover-without-replaying-work) and [dispatch limits](operations.md#read-the-budget) |
+| 执行器 · Executors | [权限与能力证据](runtime.md#执行环境和协作契约) | [Verification](architecture.md#executor-environment-verification) and [SDK](../sdk/go/README.md) |
+| 可视化 · Monitor | [只读面板](../README.zh-CN.md#可选的只读-monitor) | [Install and inspect](../README.md#optional-csm-monitor) |
+
+首次使用从[中文首页](../README.zh-CN.md#快速开始)开始。先跑通离线示例，再根据任务选择普通节点或工程图。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
 
 ## 当前实现
 
@@ -21,11 +32,11 @@ P0–P8 的设计见[原开发计划](orchestration-refactor-plan.md)。[P9 收�
 
 ## Executor 接入与运行
 
-从[Executor 接入与运行系统现状](executor-overview.md)读起。沿参考插件的成功和超时案例，查看调用链、Session、回执、任务准入与历史记录。
+[Executor 接入与运行系统现状](executor-overview.md)记录了 `1a294e3` 的调用链。当前准入规则以[能力证据](runtime.md#执行环境和协作契约)为准。沿参考插件的成功和超时案例，查看调用链、Session、回执、任务准入与历史记录。
 
 接入时可对照[执行契约](architecture.md#executor-contract)、[环境验收](architecture.md#executor-environment-verification)和 [CEPP v2](cepp-v2.md)。离线示例见 [Go SDK 手册](../sdk/go/README.md#reference-plugin)与[参考插件](../sdk/go/examples/refplugin)。[Host 测试夹具](../internal/executor/pluginhost/testdata)用于协议与兼容性测试。
 
-[第二模块前置清理与现状梳理计划](executor-preparation-plan.md)说明可清理的范围、现状文档需要回答的问题和新会话交接提示。梳理完成后一起讨论。
+[第二模块前置清理与现状梳理计划](executor-preparation-plan.md)说明可清理的范围、现状文档需要回答的问题和新会话交接提示。后续重构范围仍待讨论。
 
 ## 历史归档
 

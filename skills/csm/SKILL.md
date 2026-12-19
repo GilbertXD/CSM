@@ -24,6 +24,8 @@ Use `--delivery engineering` with a committed repository at the start if final d
 
 Declare previous outputs inside the receiving task with `"imports":[{"graph_id":1,"node_id":"a","version":1,"kind":"result"}]`. Use kind `git` for a confirmed Git base. Start a fresh session by default. Only request `"session":"require"` when explicitly directed and compatible, or use `"session":"prefer"` when a new session is an acceptable fallback. A session cannot establish artifact identity.
 
+Use `csm status --run-id "$id" --brief` for graph identity, progress, warnings and the current pause. The same `--brief` option works on `run`, `resume` and `runs inspect`. Omit it for a dry run, result body, cost estimate or complete trace. For `last_dispatch_budget.scope` equal to `ledger` the totals can include other Runs. A terminal `request_budget_exhausted` requires inspecting prior attempts and the ledger before considering new work.
+
 ## Recover an abandoned run
 
 1. Inspect `csm runs recover --run-id "$id"` read-only. The exit code reports query success. Wait for the owner and outstanding processes to stop. If `can_recover_to_pause` is true, use `csm runs recover --run-id "$id" --to-pause`. The program verifies publication, preserves eligible worktree edits and restores the attempt baseline without calling an executor.
@@ -75,6 +77,8 @@ At exit 10 read the current interrupt with `csm status --run-id "$id"`. Inspect 
 3. If missing, stage the requested skill from its trusted upstream or a user-supplied source in a temporary directory. Inspect it and register the skill directory with `csm resources add --type skill --name <name> --from <path>`. Use an explicit versioned update for an existing resource when authorized.
 4. Bind the selected version only to the intended Builder tasks. Check `task_resources` and `bindings` for the expected names and pinned digests, including on unrelated tasks. Distinguish resource binding from an observed skill read when reporting usage.
 5. Keep task skills out of permanent Executor and Instance directories unless the user explicitly requests persistent installation. Leave existing installations untouched.
+
+A passing G5 marker alone leaves the full managed Skill capability unverified. Review the six Skill checks and the exact MCP transports needed after merging all sources. If evidence is incomplete, report the missing checks. Reuse a valid live binding with `csm executors verify NAME --bind-existing-verification --audit-evidence FILE` only when the required evidence is available.
 
 In Plan 2 or 3 (both stored in schema 18), bind registered resources on execution nodes via `resource_refs: [{"id":"skill/api-review","version":1}]`. Plan v1 strictly rejects `resource_refs`. Single-Builder runs accept repeatable `--resource-ref <id>[@<version>]` and `--resources-dir <dir>`. Legacy `skills` / `skills_dir` / `mcp_file` fields remain supported for transition. Inspect merged names and pinned digests in `task_resources` and `bindings`. Use the supported map in the brief list. Query the full audit only when needed. Reuse registered versions without upstream downloads. Do not demand proof of tool use. Preview does not establish MCP connectivity.
 

@@ -1,8 +1,10 @@
 # CSM
 
-CSM (Cursed Spirit Manipulation) is a Go CLI for coordinating coding agents. It uses Eino to run workflows and records execution attempts, Git checkpoints, verification reports and review decisions on disk. A host such as Codex or Antigravity can supply plans and review the resulting commits across CLI invocations.
+[简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Architecture](docs/architecture.md) · [Documentation index](docs/README.md)
 
-A Run executes one static graph at a time. An ordinary task can return text or structured data without Git or external review. An engineering delivery needs a verified Git commit and host approval. The [host guide](docs/orchestration.md) covers parallel work, handoff and recovery.
+CSM (Cursed Spirit Manipulation) coordinates coding agents from the command line. You can split a task across executors, inspect what ran and resume from another process. A host such as Codex or Antigravity supplies plans and reviews the resulting commits. Go and Eino run the graph. CSM keeps attempts, Git checkpoints, reports and decisions on disk.
+
+A Run executes one static graph at a time. An ordinary task can return text or structured data without Git or external review. An engineering delivery needs a verified Git commit and host approval. The [operator guide](docs/operations.md) covers parallel work, handoff and recovery.
 
 ## Quick start
 
@@ -11,18 +13,28 @@ From the checkout, use Go 1.27.2 and the dependencies in [go.mod](go.mod). The f
 ```sh
 (
   set -e
-  scratch="$(mktemp -d)"
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/csm.XXXXXXXX")"
   export CSM_CONFIG="$scratch/config.json" CSM_PLUGINS_DIR="$scratch/plugins"
   export CSM_STATE_DIR="$scratch/runs" CSM_RESOURCES_DIR="$scratch/resources"
   printf '%s\n' '{}' > "$CSM_CONFIG"
   go build -o "$scratch/csm" ./cmd/csm
   "$scratch/csm" version
-  "$scratch/csm" run --run-id quickstart --task "Simulate a health check" --executor fake
+  "$scratch/csm" run --run-id quickstart --task "Simulate a health check" --executor fake --brief
   "$scratch/csm" status --run-id quickstart --result task
 )
 ```
 
-The first response identifies the completed graph and its result version. The second retrieves the result. The built-in Fake Executor runs a subprocess without calling a model. For an offline engineering example see [the Git walkthrough](docs/orchestration.md#从空库进行本地演练).
+Look for `status` equal to `completed`, `node_states.completed` equal to 1 and `simulated_executors` containing `fake`. The saved body appears under `text` or `structured` in the last response. Fake runs a local subprocess without calling a model. For a complete offline delivery, follow the [Git walkthrough](docs/operations.md#review-a-git-delivery).
+
+| I want to… | Where to start |
+| --- | --- |
+| Get one answer | `csm run --executor fake --task "Summarize the supplied facts" --brief` |
+| Run parallel tasks or pass results between graphs | [Plan 3 example](docs/operations.md#pass-results-between-graphs) |
+| See what needs attention | `csm runs list` then `csm status --run-id "$id" --brief` |
+| Check a proposed change | `csm runs diff --run-id "$id"` and `csm runs verification --run-id "$id"` |
+| Recover after an interruption | [Recovery procedure](docs/operations.md#recover-without-replaying-work) |
+
+For a compact response, add `--brief` to `run`, `resume`, `status` or `runs inspect`. Omit it to request `--dry-run`, `--result` or `--rates`. An exit code of 10 means CSM saved a pause and expects a host response. Read the current `interrupt` before sending a decision.
 
 ## Run with an installed executor
 
@@ -34,18 +46,18 @@ csm run --dry-run --builder-executor "$name" --workspace "$PWD" --task "$task" \
   --verifier-mode command --verify-cmd "$check" --reviewer-mode external
 ```
 
-Review the selected model, permissions, warnings and budgets before removing `--dry-run`. Real plugins can incur charges. Worktree mode starts from committed HEAD and leaves uncommitted source edits behind. Worktrees share Git data. Check the [write and network boundaries](docs/runtime.md#执行环境和协作契约) before using an executor. Only use `--allow-weak-isolation NAME` with explicit authorization for that executor and Run.
+Review the selected model, permissions, warnings and budgets before removing `--dry-run`. Real plugins can incur charges. Worktree mode starts from committed HEAD and leaves uncommitted source edits behind. Worktrees share Git data. Check the [write and network boundaries](docs/operations.md#check-the-execution-boundary) before using an executor. Only use `--allow-weak-isolation NAME` with explicit authorization for that executor and Run.
 
 - Use `--builder-instance` in place of `--builder-executor` to select a saved preset. Configure defaults with `csm config init` and inspect their sources with `csm config show`.
 - For a task graph, preview with `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`. See the [Plan v2 example](skills/csm/SKILL.md#engineering-graphs) for task bindings, trusted checks and budgets.
-- On exit 10, inspect `csm status --run-id "$id"`. Respond with the current interrupt ID. See [review and recovery](docs/orchestration.md#返工与恢复).
-- After a crash, inspect `csm runs recover --run-id "$id"`. For abandoned work, add `--to-pause` to verify publications and restore eligible managed worktrees without dispatch. Resume a `recovered` interrupt with `--resume-build`. Stop on failure even if Git was restored. See [recovery and external effects](docs/runtime.md#异常恢复).
+- On exit 10, inspect `csm status --run-id "$id" --brief`. Respond with the current interrupt ID. See [review decisions](docs/operations.md#respond-to-a-pause).
+- After a crash, inspect `csm runs recover --run-id "$id"`. For abandoned work, add `--to-pause` to verify publications and restore eligible managed worktrees without dispatch. Resume a `recovered` interrupt with `--resume-build`. Stop on failure even if Git was restored. See [recovery and external effects](docs/operations.md#recover-without-replaying-work).
 - Keep the same state root across commands (`--state-dir`, `CSM_STATE_DIR` or the default `~/.csm/runs`). Use `csm runs list` to find runs, `csm runs verification --run-id "$id"` for reports and `csm status --run-id "$id" --rates rates.json` for cost estimates. Check usage coverage before quoting totals.
-- Limit dispatches with `--max-live-turns`, `--executor-max-turns` and a shared `--budget-ledger`. A dispatch may include multiple provider requests. See [budget and cost accounting](skills/csm/SKILL.md#task-skills-and-managed-resources).
+- Limit dispatches with `--max-live-turns`, `--executor-max-turns` and a shared `--budget-ledger`. A dispatch may include multiple provider requests. See [budget and cost accounting](docs/operations.md#read-the-budget).
 
 ## Documentation and compatibility
 
-Start with the [documentation index](docs/README.md) for current guides, the [refactor report](docs/orchestration-refactor-report.md) and historical evidence. Use `csm help --json` or `csm help --json run` for the command tree, flags, defaults and exit codes.
+Start with the [documentation index](docs/README.md) for English and Chinese guides, the [refactor report](docs/orchestration-refactor-report.md) and historical evidence. Use `csm help --json` or `csm help --json run` for the command tree, flags, defaults and exit codes.
 
 | Guide | What it covers |
 | --- | --- |
@@ -131,14 +143,14 @@ history and the original marketplace directory in place.
 
 ## Optional CSM Monitor
 
-The read-only MCP App filters the 30 most recently updated runs for readable, compatible entries. For task plans, select a DAG node or timeline bar to inspect waits, attempts, resource bindings, permissions, usage and delivery evidence. Set `CSM_MONITOR_RATES` on the server to a trusted rate card path to include Core cost estimates. Historical workflows retain trace replay. The graph selector separates repeated node IDs across graphs. It polls every five seconds
+The read-only MCP App filters the 30 most recently updated runs for readable, compatible entries. For task plans, select a DAG node or timeline bar to inspect waits, attempts, resource bindings, permissions, usage and delivery evidence. Set `CSM_MONITOR_RATES` on the server to a trusted rate card path to include Core cost estimates. Historical workflows retain trace replay. The graph selector separates repeated node IDs across graphs. On narrow panels, use the node picker and the direct upstream and downstream links. Each graph keeps its own node count and delivery evidence. It polls every five seconds
 while visible and stops polling during replay. A running workflow can have only
 a previous committed trace. The panel never infers uncommitted steps.
 
-Use Node 20+, npm and a matching CLI on PATH. Run `npm --prefix monitor ci` once in a fresh checkout. Build and test from the repository root. Replace `RUN_ID` with a saved run ID for an optional snapshot.
+Use Node 20+ and npm with a matching CLI on PATH. From a fresh checkout run the commands below. The test command builds the panel first. Replace `RUN_ID` with a saved run ID for an optional snapshot.
 
 ```sh
-npm --prefix monitor run build
+npm --prefix monitor ci
 npm --prefix monitor test
 node monitor/dist/server.mjs --snapshot RUN_ID > monitor-snapshot.html
 ```
@@ -180,6 +192,8 @@ Structured commands write a single JSON response to stdout. Read the JSON even w
 | 130 | Canceled |
 
 ## Test
+
+[GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests on Linux. It checks Go formatting and modules, builds the CLI, runs vet and race tests in both Go modules, and tests packaging and Monitor. CI uses controlled local fixtures. No account credentials are required.
 
 The default suites use simulated agents, controlled subprocesses and local Git repositories. The SDK is a separate Go module. For race detection add `-race` to the Go test commands. Run Monitor tests as described [above](#optional-csm-monitor).
 

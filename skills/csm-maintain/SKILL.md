@@ -39,6 +39,8 @@ For a real executor, full live acceptance shares one turn across independent can
 
 Run the authorized `csm executors verify <name> --mode live --plugins-dir "$scratch/plugins" --config "$scratch/config.json" --workspace "$scratch/repo"` (add `--audit-evidence "$scratch/evidence.json"` when binding capability audit records) with the intended auth selector. Preserve the redacted JSON. Stop on failure and leave the existing plugin and instances intact. When all applicable gates pass, publish with `csm plugins install --verified --from "$scratch/plugins/$name" --upgrade`. Confirm `csm executors audit <name>` on the destination store. A paused usage-limit run keeps its plugin pinned until resumed or aborted. Do not force replacement.
 
+Evaluate task-specific requirements separately. A G5 marker covers assembly only. Skill admission checks discovery, body reads, companion files, subset selection, conflict detection and cross-task isolation. Confirm MCP by transport. For additional evidence on the same valid live binding, use `csm executors verify NAME --bind-existing-verification --audit-evidence FILE` with the matching configuration and auth selector.
+
 Verify the formal binding with a local check using the same configuration. Do not repeat paid verification for an unchanged binding. If restoration becomes necessary after publication, use the backup and the rollback procedure in the diagnosis playbook. Never remove an existing plugin during repair.
 
 ## Stage 4 — Re-check instances and report

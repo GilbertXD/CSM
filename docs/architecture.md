@@ -1,5 +1,7 @@
 # CSM orchestration architecture
 
+[Operator guide](operations.md) · [中文运行手册](runtime.md) · [Documentation index](README.md)
+
 ## Versioned task graphs
 
 All new Runs use graph `csm-static-v1` and storage schema 18. The CLI translates shorthand into Plan 3. Plan 1 and 2 still require trusted commands, Git and review. An external Planner supplies a complete graph at an interrupt. A new graph may start only after an explicit boundary. The old graph, contract and evidence remain addressable.
@@ -93,11 +95,15 @@ The plugin store saves the record under `.verifications/` with private permissio
 
 A successful live plugin verification without a separate audit file [persists evidence from the gates](../internal/cli/executors.go). [Capability evaluation](../internal/cli/audit.go) distinguishes the covered capabilities from untested ones. For example, evidence for stdio MCP does not establish HTTP MCP support. Use `csm executors audit NAME` for the current assessment. Ordinary dispatch checks the binding without automatically running live acceptance.
 
+The G5 markers cover assembly into an isolated verification workspace. A task requiring managed Skills needs evidence for six [catalog checks](../internal/executor/audit/catalog.go) covering discovery, document reads, companion files, subset selection, conflict detection and cross-task isolation. A passing G5 can coexist with `managed_skills: UNKNOWN`. Check the required MCP transport after merging the task, instance and registered resource inputs. Stale bindings, an incompatible parent capability and ambiguous evidence cannot authorize a subtype.
+
+When additional evidence is available for a valid live binding, evaluate it with `csm executors audit NAME --evidence FILE` and bind it with `csm executors verify NAME --bind-existing-verification --audit-evidence FILE`. The binding operation reuses the matching live verification. It cannot make a stale record current.
+
 ## Executor contract
 
 `Executor` exposes `Name`, `Capabilities`, `Preflight`, and `Execute`. `ExecuteRequest` carries the prompt, optional `SystemInstruction`, workspace, execution directories, policy, session reference, managed resource snapshot, and optional `OutputSchema`. `RequireOutputSchema` requests fail-closed behavior before launch. An unsupported requirement yields `policy_unsupported`, and an absent required schema or malformed supplied schema yields `env_error`. The Builder adapter uses this interface for the initial build, verifier rework, reviewer rework, and replanning.
 
-Mock roles exercise graph behavior through in-process scripts. The Fake Executor drives a real child process to exercise execution and persistence behavior. Its work remains simulated. Its default security boundary reports native sandbox enforcement and network isolation as false. The Mock Verifier provides simulated verification, and real Builder self-reports need independent verification.
+The built-in Fake Executor drives a scripted child process. It reports simulated work and no native sandbox or network isolation. Engineering graphs run host-supplied verification commands and wait for an external review. Test-only stubs exercise failure paths independently of the production registry.
 
 `ExecuteResult.Output` is an optional `*AgentOutput` carrying unverified `Text` or `Structured` JSON. Structured output passes through three layers.
 
@@ -140,6 +146,12 @@ Only one interrupt is displayed. Independent pauses survive in the Run until eac
 Fault classification selects a retry budget. A separate host observation must establish that replay is safe. The plugin host tracks whether process launch succeeded. CEPP replies cannot grant replay permission. A missing or malformed business output after execution may hide a completed external operation, even with a clean checkout. The Run persists the replay evidence for an authorized automatic retry. A pending retry without that evidence fails. Restoring local files cannot establish replay safety.
 
 A new graph selects inputs by graph ID, node ID, version and kind. Results live in private digest-addressed snapshots. A Git import must resolve to a protected commit in the same repository. Advancing an active worktree does not invalidate that commit. An explicit continuation additionally requires a compatible binding and exclusive private environment from the immediately preceding graph. See the [host guide](orchestration.md) for syntax.
+
+### Dispatch accounting
+
+[The guard](../internal/dispatchbudget/budget.go) holds a process mutex and a file lock while reading caps and committing a reservation. A shared ledger applies the stricter positive cap to every executor and to the total. The caller binds the new ID to an open attempt before launch. The file lock is released before the binding callback acquires the scheduler mutex. A launch failure can release the prior reservation only if its original identity still matches.
+
+A completed call whose ledger cannot be finalized is reported as an accounting failure. A successful process exit alone cannot justify publication or replay. On recovery the Host checks the bound step, executor, scope, reservation ID and charge state against the ledger. `last_dispatch_budget` records the observed totals for later read-only inspection. Shared totals can include unrelated Runs. They measure dispatches, while token and provider request evidence comes from the adapter.
 
 ### Managed worktrees and code checkpoints
 

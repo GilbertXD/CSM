@@ -15,14 +15,14 @@
 | 现有实现 | 下一步 |
 |---|---|
 | [架构与版本](../../architecture.md)记录 M01.5、存储 13、CEPP v2。日常安装在调查时仍为 `c9ad429`、存储 12 | 分开记录仓库、被测二进制、插件和实例版本。开发验收使用独立状态根及插件库 |
-| [执行图](../../../internal/orchestration/engine.go)已有固定节点、条件分支、外部中断和检查点 | 保留控制流程。把计划版本内的任务依赖编译为独立子图，Eino 依赖留在 orchestration 包 |
+| [执行图](https://github.com/GilbertXD/CSM/blob/e6422275ea64c70146ff70d72ffe99f6d005ee0a/internal/orchestration/engine.go)已有固定节点、条件分支、外部中断和检查点 | 保留控制流程。把计划版本内的任务依赖编译为独立子图，Eino 依赖留在 orchestration 包 |
 | [Plan](../../../internal/workflow/types.go) 的步骤是字符串，[State](../../../internal/workflow/state.go) 只保存一份 Builder 结果和会话 | 新增版本化任务计划与按任务索引的状态，旧计划仍走原图 |
 | [CEPP](../../cepp-v2.md) 已有能力声明、模型策略和环境验证。[实例层](../../../internal/instance) 已有资源校验和快照 | 增补工具、授权与可用性证据。资源装配从运行级细化到任务级 |
 | [宿主沙箱](../../../internal/executor/pluginhost/readonly.go) 限制写入。私有 HOME 减少个人配置加载，工作区外普通文件仍可能可读，工具可共享模型代理端口 | 单独验证读、写、联网和进程间通信。没有强制手段的权限不能标记为已隔离 |
 
 调查时三个本机插件均委托宿主实施 workspace-write。Codex 已声明托管指令、规则、技能和会话续接。Pi 1.1.0 主动关闭历史会话、技能、扩展与 MCP。Hermes 1.0.2 使用单次 `run_agent` 入口，仅开放终端和文件工具。三个插件均未声明托管 MCP。G1–G8 通过只覆盖所验范围。原生入口存在、插件已接入、当前可用须分别记录。
 
-**返工策略来源**　参考 CodexDev `aa1bf2d` 的 `models.py`、`feedback.py`、`execute_gates.py`、`builder_loop.py`、`checkpoints.py` 和 `verifier.py`。其 `tests/test_orchestrator.py` 中 36、38–46 共 10 个用例已用 Mock Codex 复测通过。这些结果仅证明参考实现的行为。CSM 复用策略和测试场景，沿用自身的[分项预算与路由](../../../internal/orchestration/routing.go)、[会话选择与提示构造](../../../internal/roleadapter/builder.go)和[代码检查点](../../../internal/storage/checkpoints.go)，不引入 Python 运行依赖。
+**返工策略来源**　参考 CodexDev `aa1bf2d` 的 `models.py`、`feedback.py`、`execute_gates.py`、`builder_loop.py`、`checkpoints.py` 和 `verifier.py`。其 `tests/test_orchestrator.py` 中 36、38–46 共 10 个用例已用 Mock Codex 复测通过。这些结果仅证明参考实现的行为。CSM 复用策略和测试场景，沿用自身的[分项预算与路由](https://github.com/GilbertXD/CSM/blob/e6422275ea64c70146ff70d72ffe99f6d005ee0a/internal/orchestration/routing.go)、[会话选择与提示构造](../../../internal/roleadapter/builder.go)和[代码检查点](../../../internal/storage/checkpoints.go)，不引入 Python 运行依赖。
 
 ## 2. 谁保存配置，谁负责执行
 

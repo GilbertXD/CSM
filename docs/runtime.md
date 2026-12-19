@@ -1,5 +1,7 @@
 # 运行时调度与权限
 
+[English operations](operations.md) · [中文首页](../README.zh-CN.md)
+
 本文适用于[统一静态图](orchestration.md)。普通节点默认在私有目录执行，工程节点使用受控工作树。旧 Run 只读。
 
 ## 调度和交接
@@ -58,7 +60,7 @@ csm runs recover --run-id "$id" --to-pause
 (
   set -eu
   umask 077
-  lab="$(mktemp -d)"
+  lab="$(mktemp -d "${TMPDIR:-/tmp}/csm.XXXXXXXX")"
   export CSM_STATE_DIR="$lab/runs" CSM_CONFIG="$lab/config.json"
   export CSM_PLUGINS_DIR="$lab/plugins" CSM_RESOURCES_DIR="$lab/resources"
   printf '{}\n' > "$CSM_CONFIG"
@@ -81,6 +83,20 @@ csm runs recover --run-id "$id" --to-pause
 `csm executors list --brief` 的 supported 给出当前选择下的静态能力摘要。Core 对显式要求的续接和托管资源进行逐项准入，按需查询详细验收。旧版 Permission 入口保留为兼容层。无显式 proxy 块时，采用启动环境中通过无凭证格式校验的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY 及小写形式。旧 Run 保留固定的传输配置。不要复制整份个人配置。
 
 普通节点只接收任务和声明的输入。工程模式中 Role v1 固定 Planner、Builder、Verifier、Reviewer 的职责。计划固定文本和版本，Builder 首次、修复和续接都收到职责、任务和运行事实。任务只需要描述具体工作，可选字符串 `interfaces`、`self_check`、`completion` 补充交接与结束条件。未提供 workspace 的 Builder 使用 worktree。资源由 Adapter 装配，执行器自主选用。
+
+### 如何判断一个插件能否承担任务
+
+先用 `csm executors inspect NAME` 看声明，`csm executors check NAME` 检查本地就绪，再用 `csm executors audit NAME` 看当前配置的能力证据。真实认证与环境验证会调用上游服务，需要取得授权并限定用量。
+
+- 环境验证的 G5 通过说明分层装配标记到达。受管 Skill 的准入还会核对发现、正文读取、伴随文件、子集选择、冲突检测和跨任务隔离这六项证据。缺少证据时 `managed_skills` 仍可能是 `UNKNOWN`。
+- MCP 按传输方式检查。stdio 的实测结果不覆盖 HTTP。简写、图文件、实例和注册资源使用合并后实际需要的传输类型。
+- 有匹配的有效 live 记录且已有补充证据时，可用 `csm executors verify NAME --bind-existing-verification --audit-evidence FILE` 绑定证据，无需重跑付费回合。证据中出现重复项、未知字段或不适用的子类型会被拒绝。
+
+### 资源版本与回收
+
+先用 `resources inspect ID --version N` 核对来源、摘要和引用。`resources update ID --from PATH --if-version N` 检查更新前的版本。资源导入和任务装配共用 Skill 头信息与规则文件的校验。规则应为 UTF-8 的 `.md` 或 `.txt`，单个文件至多 256 KiB，一组至多 4 MiB、256 个文件。
+
+`resources remove ID` 预览移除全局可见性的影响，`resources prune` 预览回收内容对象。执行前要核对 `--instances-dir`、`--state-dir` 和 `scope`，其他自定义目录不会自动被发现。无论引用位于哪个历史版本，都应先解除或重绑仍依赖该 ID 的实例。引用扫描遇到损坏或超过 64 MiB 的记录时停止删除，保留不明目录。审核后可用 `--apply --if-version N` 移除，或用 `--apply --preview-digest DIGEST` 按预览回收。
 
 ## Run 级验收
 
@@ -142,3 +158,13 @@ Monitor 分开展示失败节点、基线核验或恢复结果、未确认的外
 `usage_summary` 按尝试、任务、执行器和 Run 汇总。`model_turns`、`provider_requests`、`requests_with_retries` 各自记录已知小计与缺失项。费用使用 `status --rates`，Monitor 服务进程可设置 `CSM_MONITOR_RATES` 指向同一费率文件。没有费率时不估算费用。用 `--max-live-turns`、`--executor-max-turns` 和 `--budget-ledger` 约束派发次数。一次派发可以包含多次模型请求，派发预算无法保证 Token 或费用上限。
 
 当期样本与缩时对照见[历史回归记录](archive/reports/runtime-observations.md)。
+
+### 共享派发预算
+
+`max_parallel` 和 `executor_limits` 限制同时执行的任务。`--max-live-turns` 与 `--executor-max-turns` 限制累计派发。多个进程或 Run 指向同一 `--budget-ledger` 时共享上限，已生效的正数上限只能收紧。显式为 Run 配置预算时也会计入 Fake。
+
+`last_dispatch_budget.scope` 为 `ledger` 时显示保存当时整份账本的观察值。另一个 Run 可能也用了这份账本。查询不会重新读取账本。`executor_usage.total_steps` 只看对应 Run 或图内的实际步骤。一次启动前拒绝可能同时显示本 Run 为 0 步、共享账本已用 1 次。
+
+`max_steps_exceeded` 且 `error.code` 为 `request_budget_exhausted` 表示派发上限已经耗尽，此 Run 不能直接续跑。先查已完成的步骤和外部影响。`runs list` 的 `error_code` 记录业务错误，`error` 留给记录读取故障。新 Run 的 `finished_at` 在首次进入终态时固定，清理工作树不改变该时间。
+
+进程在启动前先预留额度，再绑定预留 ID。只有确认未启动才释放额度。启动后的异常保守计入已用额度。若结算失败或预留被替换，程序报告失败，避免把不确定结果当作成功或自动重放。请保留账本和对应锁文件。

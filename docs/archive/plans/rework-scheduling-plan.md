@@ -58,10 +58,10 @@ CodexDev 在单任务工作树中处理分层检查点。CSM 有多 Builder、�
 
 | 入口 | 当前行为及需要关注的改动 |
 |---|---|
-| [plan_execution.go](../../../internal/cli/plan_execution.go) 的 `visit`、`reuseDelta` | Builder 指纹包含任务、输入版本、绑定和 Run 基线。相同指纹已能直接复用或迁移差异。输入变化使指纹失配，上游基线改变后直接新建工作树并重派。新增判断放在现有精确复用之后、重新派发之前 |
+| [plan_execution.go](https://github.com/GilbertXD/CSM/blob/e6422275ea64c70146ff70d72ffe99f6d005ee0a/internal/cli/plan_execution.go) 的 `visit`、`reuseDelta` | Builder 指纹包含任务、输入版本、绑定和 Run 基线。相同指纹已能直接复用或迁移差异。输入变化使指纹失配，上游基线改变后直接新建工作树并重派。新增判断放在现有精确复用之后、重新派发之前 |
 | [integration.go](../../../internal/workspace/integration.go) | 复用 `ReplayDelta`、`ChangedPaths`、`ArtifactVersions`。现有重放提交消息称产物已被接受，候选重放需避免这种误标 |
-| [plan_scheduler.go](../../../internal/cli/plan_scheduler.go) | 保留 Eino 依赖就绪调度、代次、并发名额与 Git 引用保护。局部失效时区分旧产物和旧证据 |
-| [plan_verify.go](../../../internal/cli/plan_verify.go) | `priority`、`verify`、`deliver` 已有两阶段检查和证据校验。扩展候选提交的完整性检查，复用现有调度路径 |
+| [plan_scheduler.go](https://github.com/GilbertXD/CSM/blob/e6422275ea64c70146ff70d72ffe99f6d005ee0a/internal/cli/plan_scheduler.go) | 保留 Eino 依赖就绪调度、代次、并发名额与 Git 引用保护。局部失效时区分旧产物和旧证据 |
+| [plan_verify.go](https://github.com/GilbertXD/CSM/blob/e6422275ea64c70146ff70d72ffe99f6d005ee0a/internal/cli/plan_verify.go) | `priority`、`verify`、`deliver` 已有两阶段检查和证据校验。扩展候选提交的完整性检查，复用现有调度路径 |
 | [plan_resume.go](../../../internal/cli/plan_resume.go)、[plan.go](../../../internal/cli/plan.go)、[存储](../../../internal/storage/taskplan.go) | 处理显式返工、重规划、回滚、恢复、状态摘要及历史兼容 |
 | [计划定义](../../../internal/workflow/taskplan.go)、[宿主技能](../../../skills/csm/SKILL.md) | 声明复验依据，预检时检查引用、拓扑和任务归属，向宿主说明适用条件 |
 | [Monitor 数据投影](../../../monitor/plan.mjs)、[任务图](../../../monitor/plan-ui.js) | 只读展示 Core 决策、候选来源、复验结果和实际派发 |

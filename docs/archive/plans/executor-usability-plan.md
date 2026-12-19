@@ -46,7 +46,7 @@
 | 启动 | `run/prepare` 确认配置和认证，未接收完整策略。`readiness/check` 可以传策略与资源，真实插件的 readiness 禁用 fixture preflight。实际 `execute/preflight` 在 Builder 内完成，此时已创建 run | [adapter.go](../../../internal/executor/pluginhost/adapter.go)、[builder.go](../../../internal/roleadapter/builder.go) 和 [cli.go](../../../internal/cli/cli.go) |
 | 隔离 | 资源装配和 worktree 创建依赖 run。分配步骤时才检查会话、配置、制品目录与工作区的关系，部分目录已创建。发起执行时再按插件保护路径校验 | [assembly.go](../../../internal/instance/assembly.go)、[worktree.go](../../../internal/cli/worktree.go)、[store.go](../../../internal/storage/store.go) 的 `AllocateStepForSession`、[policy.go](../../../internal/executor/policy.go)、[execute.go](../../../internal/executor/pluginhost/execute.go) |
 | 恢复 | 初次 run 用 `proxyExecutor` 包装 Execute。resume 从快照重建执行器，缺少同等代理注入。Builder 摘要已覆盖策略、认证选择、插件、CLI 和资源，未覆盖这个传输条件 | [cli.go](../../../internal/cli/cli.go) 的 `resumeWorkflow`、`proxyExecutor.Execute` 和 [store.go](../../../internal/storage/store.go) 的 `builderSnapshotDigest` |
-| 编排 | Eino 已编译 Planner、Builder、Verifier、Reviewer、Finalize 和既有分支。角色适配层负责 Builder 启动，检查点负责恢复 | [engine.go](../../../internal/orchestration/engine.go)、[checkpoint.go](../../../internal/orchestration/checkpoint.go)、[架构说明](../../architecture.md) |
+| 编排 | Eino 已编译 Planner、Builder、Verifier、Reviewer、Finalize 和既有分支。角色适配层负责 Builder 启动，检查点负责恢复 | [engine.go](https://github.com/GilbertXD/CSM/blob/e6422275ea64c70146ff70d72ffe99f6d005ee0a/internal/orchestration/engine.go)、[checkpoint.go](https://github.com/GilbertXD/CSM/blob/e6422275ea64c70146ff70d72ffe99f6d005ee0a/internal/orchestration/checkpoint.go)、[架构说明](../../architecture.md) |
 
 ### 1.3 本轮新做的离线复现
 

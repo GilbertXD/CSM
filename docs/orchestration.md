@@ -1,5 +1,11 @@
 # 多执行器任务计划
 
+[中文快速开始](../README.zh-CN.md#快速开始) · [English operations](operations.md) · [调度与恢复](runtime.md)
+
+需要快速判断进度时，给 `run`、`resume`、`status` 或 `runs inspect` 加 `--brief`。先看 `run_id`、`status`、`graph_id`、`interrupt` 或 `error`，再看 `node_states` 和 `next`。外部计划尚未提交时没有活动图。`next` 是提示，执行决定前仍需检查当前中断与证据。去掉 `--brief` 可看完整尝试，或使用 `--dry-run`、`--result`、`--rates`。
+
+`status --run-id survey --graph 1 --brief` 中的 `archived` 表示正在看已归档的图。`executor_usage_scope` 为 `graph` 时只统计选定图，默认 `run` 累计整个 Run 的执行器用量。`status --result 节点名` 返回的 `source: -1` 表示没有对应的 Git 工作树。
+
 ## 普通任务和连续多图
 
 `csm run --task "整理要点" --executor fake --run-id note` 等价于运行[单节点计划](../internal/cli/testdata/ordinary.json)并替换任务文字。先加 `--dry-run` 可预检。实际执行后用 `csm status --run-id note --result task` 取正文。普通完成只表示任务成功。需要验收时选择下文工程图。旧版 `--builder-executor` 和 `--builder-instance` 可继续选择执行器。指定 Git 工作区和可信 `--verify-cmd` 会生成 Builder、Verifier 和外部 Reviewer。
@@ -30,7 +36,7 @@ csm resume --run-id survey --graph 2 --interrupt-id "$second_pause" --decision f
 
 `kind: "git"` 为 Builder 指定已确认的提交基线。受保护的历史提交可由多个节点同时读取。只有一个节点可以显式续接其执行环境。后图的 `--rollback-to base` 回到导入的提交，前图检查点继续供审计。切图前检查 Run 内所有未清理的工作树，包括前图创建的树。如发现额外修改，使用 `runs recover` 查看 `blocking_details`，核对并另行保存变更，经授权恢复要求的干净状态后可重提原中断。跨图默认新会话。仅在明确要求时在引用中加 `session: "require"` 或允许回退的 `"prefer"`。续接要求紧邻前图、相容的执行器与策略、独占私有环境。会话不能代替输入。失效结果仍可按版本查阅。等待同图响应时可用 `--graph N --decision stop` 明确停止，收到新中断后才能换图。运行中使用 `csm cancel --run-id survey --graph 1 --target a --attempt 1` 请求取消指定尝试。
 
-用 `--plan external --task "需求"` 代替旧 Planner 参数，以 `resume --plan-file` 提交完整图。单节点冻结配置使用 `--start-paused` 和 `resume --resume-build`。Schema 12–16 可经 list、inspect 和 status 查询，写入使用原二进制与原状态根。新版本不迁移旧暂停。
+用 `--plan external --task "需求"` 代替旧 Planner 参数，以 `resume --plan-file` 提交完整图。单节点冻结配置使用 `--start-paused` 和 `resume --resume-build`。Schema 12–17 可经 list、inspect 和 status 查询，写入使用原二进制与原状态根。新版本不迁移旧暂停。
 
 Run 在启动时确定交付要求。需要先分析再验收的任务，从第一图就使用 `--delivery engineering`。下一图必须沿用相同的 Run 预算，另行声明本图的每任务额度。总额、重规划计数、授权和截止时间不会因换图重置。正常 `next` 不占用重规划额度。重规划保留原每任务额度和用量。每次只可导入尚有效的已发布版本。跨图默认不继承评审结论。
 
@@ -41,7 +47,7 @@ Run 在启动时确定交付要求。需要先分析再验收的任务，从第�
 在 CSM 仓库根目录用同一个临时终端执行两段命令。示例会在评审时返回 10，请使用不会因非零退出码自动结束的交互式 Shell。示例只使用模拟执行器、临时 Git 仓库和本地命令。Fake 不修改文件，因此先在样本库提交期望内容。演练覆盖真实的进程切换、Git 汇合、验证和外部评审。双分支实际写入、冲突和回滚由 Go 测试另行验证。
 
 ```sh
-demo=$(mktemp -d)
+demo=$(mktemp -d "${TMPDIR:-/tmp}/csm.XXXXXXXX")
 fixture="$PWD/internal/cli/testdata/orchestration"
 go build -o "$demo/csm" ./cmd/csm
 export CSM_STATE_DIR="$demo/runs" CSM_PLUGINS_DIR="$demo/plugins"
@@ -85,7 +91,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 ## 提交真实计划
 
 - 以[样本计划](../internal/cli/testdata/orchestration/plan.json)和[命令文件](../internal/cli/testdata/orchestration/checks.json)为起点。先用 `instances list` 和 `executors list --brief` 选择现有配置。真实验收在独立实例库使用已通过环境验证的真实插件。可用 `--require-live-verified` 要求已有的在线验证绑定。预检不会启动模型或创建工作树。
-- 样本使用 `"version": 1`。要使用资源引用 `resource_refs` 或候选复验 `revalidate_with`，请填写 `"version": 2`，并核对[复验条件](runtime.md#文件归属与返工)。运行结果的 `revision` 由 CSM 从 1 开始分配，提交或修订计划时都不要填写此字段。未知字段会导致预检失败。
+- 样本使用 `"version": 1`。要使用资源引用 `resource_refs` 或候选复验 `revalidate_with`，使用 Plan 2 或 3，并核对[复验条件](runtime.md#文件归属与返工)。运行结果的 `revision` 由 CSM 从 1 开始分配，提交或修订计划时都不要填写此字段。未知字段会导致预检失败。
 - 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 3 次、评审返工 1 次、环境及协议重试各 1 次。按实际授权设置预算。重试额度只规定次数上限。已经派发却缺少可靠回执时，干净的 Git 工作树无法证明外部操作可以重复。没有宿主重放安全依据时节点失败，详见[异常恢复](runtime.md#异常恢复)。使用 `--timeout` 设置含暂停时间的总截止时间。
 - Builder 仅支持 `workspace: "worktree"`，省略时使用该默认值。每个 Builder 选择 `instance` 或 `executor` 其中之一。使用已有提交的 Git 仓库，状态根放在仓库外。输入输出为相对路径，目录以斜杠结尾。声明输出时，提交中越界的改动会阻断交付。多个来源先经过 `kind: "join"`。Join 按依赖声明顺序汇合。
 - 任务可使用 `model`、`effort`、`instructions`、`rules_dir`、`skills_dir`、`mcp_file`。使用 `skills` 数组从任务技能目录或宿主 `--run-skills-dir` 中选择名称。单独传任务 `skills_dir` 会加载该目录内全部技能。资源路径按启动命令的工作目录解析。只接受可信的宿主计划和资源。硬性要求可用 `require_native_sandbox`、`require_network_isolation` 和 `require_resume` 声明。
@@ -105,7 +111,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 | 状态或操作 | 宿主处理 |
 |---|---|
 | `review_required` | 核对当前提交和报告。通过时指定 `--decision approve --summary ...`。返工使用 `--decision revise --target api --summary ... --feedback ...`，需要局部回滚时附加 `--rollback-to base` 或任务有效链上的 `cp-001` |
-| `plan_required` | 初次提交使用 `--plan-file plan.json`，不传评审决定。 |
+| `plan_required` | 初次提交使用 `--plan-file plan.json`，不传评审决定。已有图因验收归因不明而请求重规划时，先看失败报告，再以 `--decision replan --summary ... --plan-file ...` 提交新图。 |
 | `merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
 | 计划质疑 | 在评审暂停时指定 `--target api --challenge-file challenge.json`。文件包含 `task_id`、`plan_revision`、`claim`、`evidence` 字符串数组、`proposal` 和 `impact` 任务数组。接受使用 replan，驳回使用 `--decision reject --summary ...`。缺证或重复质疑先补充证据 |
 | `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商。跨图导入指定 `session: "require"` 时，首轮因限额暂停后仍须使用原会话、私有目录和工作区。无法继续时在派发前失败。`prefer` 允许新建会话 |
