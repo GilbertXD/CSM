@@ -21,20 +21,20 @@ const (
 type Method string
 
 const (
-	MethodHandshake      Method = "plugin/handshake"
-	MethodValidateConfig Method = "config/validate"
-	MethodInspectLocal   Method = "local/inspect"
+	MethodHandshake            Method = "plugin/handshake"
+	MethodValidateConfig       Method = "config/validate"
+	MethodInspectLocal         Method = "local/inspect"
 	MethodProbeVersion         Method = "version/probe"
 	MethodDescribePolicy       Method = "policy/describe"
 	MethodDescribeCapabilities Method = "capabilities/describe"
 	MethodReadUsageDetail      Method = "usage/detail"
 	MethodCheckReadiness       Method = "readiness/check"
-	MethodPrepareRun     Method = "run/prepare"
-	MethodVerifyFixtures Method = "verify/fixtures"
-	MethodPreflight      Method = "execute/preflight"
-	MethodExecuteRun     Method = "execute/run"
-	MethodExecuteEvent   Method = "execute/event"
-	MethodExecuteCancel  Method = "execute/cancel"
+	MethodPrepareRun           Method = "run/prepare"
+	MethodVerifyFixtures       Method = "verify/fixtures"
+	MethodPreflight            Method = "execute/preflight"
+	MethodExecuteRun           Method = "execute/run"
+	MethodExecuteEvent         Method = "execute/event"
+	MethodExecuteCancel        Method = "execute/cancel"
 )
 
 type Capabilities struct {

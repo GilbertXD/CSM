@@ -119,14 +119,14 @@ type FileEntry struct {
 
 // Version records one immutable published version of a resource.
 type Version struct {
-	Version      int        `json:"version"`
-	SHA256       string     `json:"sha256"`
-	SizeBytes    int64      `json:"size_bytes"`
-	FileCount    int        `json:"file_count"`
+	Version      int         `json:"version"`
+	SHA256       string      `json:"sha256"`
+	SizeBytes    int64       `json:"size_bytes"`
+	FileCount    int         `json:"file_count"`
 	Files        []FileEntry `json:"files,omitempty"`
-	Provenance   Provenance `json:"provenance"`
-	CreatedAt    time.Time  `json:"created_at"`
-	Deduplicated bool       `json:"deduplicated"`
+	Provenance   Provenance  `json:"provenance"`
+	CreatedAt    time.Time   `json:"created_at"`
+	Deduplicated bool        `json:"deduplicated"`
 }
 
 // Entry is one logical resource tracked in index.json.
