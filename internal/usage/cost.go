@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -584,10 +585,14 @@ func validateRateCard(card RateCard) error {
 	return nil
 }
 
+// big.Rat also accepts fractions and non-decimal bases. Keep numeric
+// exponents bounded before expanding them into a rational.
+var decimalPattern = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?$`)
+
 func parseDecimal(s string) (*big.Rat, error) {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, errors.New("empty decimal")
+	if !decimalPattern.MatchString(s) {
+		return nil, errors.New("expected a decimal number")
 	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok {

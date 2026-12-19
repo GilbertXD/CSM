@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/storage"
@@ -181,6 +182,28 @@ func TestOptionalUsageUnknownVsExplicitZero(t *testing.T) {
 			if (p != nil) != known {
 				t.Fatalf("known=%v attempt=%+v", known, a)
 			}
+		}
+	}
+}
+
+func TestRateCardsRequireOneUnambiguousDecimalDocument(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prices.json")
+	const legacy = `{"currency":"TEST","per_million":{"fake":{"uncached_input":0.5,"cached_input":"0","output":2e-3}}}`
+	const unified = `{"version":"test","rules":[{"executor":"fake","currency":"TEST","unit_tokens":1000,"uncached_input":"0.5","output":"2e-3"}]}`
+	for i, raw := range []string{
+		legacy, unified, legacy + "{}",
+		`{"currency":"A","currency":"B","per_million":{"fake":{"uncached_input":1,"output":2}}}`,
+		`{"currency":"TEST","per_million":{"fake":{"uncached_input":1,"output":2,"output":3}}}`,
+		strings.Replace(unified, "0.5", "1/2", 1),
+		strings.Replace(unified, "0.5", "0x11", 1),
+		strings.Replace(unified, "0.5", "012_345", 1),
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadAndEstimateCost(path, usage.Summary{})
+		if (i < 2) != (err == nil) {
+			t.Errorf("case %d: unexpected result: %v", i, err)
 		}
 	}
 }

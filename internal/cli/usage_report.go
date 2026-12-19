@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -177,7 +176,7 @@ func loadAndEstimateCost(ratesPath string, summary usage.Summary) (*usage.CostRe
 				Output        json.Number `json:"output"`
 			} `json:"per_million"`
 		}
-		if legacyErr := unmarshalLegacyPrices(data, &legacy); legacyErr == nil && legacy.Currency != "" && len(legacy.PerMillion) > 0 {
+		if legacyErr := jsonv2.Unmarshal(data, &legacy, jsonv2.RejectUnknownMembers(true)); legacyErr == nil && legacy.Currency != "" && len(legacy.PerMillion) > 0 {
 			card = usage.RateCard{Version: "legacy-per-million"}
 			for execName, row := range legacy.PerMillion {
 				card.Rules = append(card.Rules, usage.RateRule{
@@ -203,11 +202,4 @@ func loadAndEstimateCost(ratesPath string, summary usage.Summary) (*usage.CostRe
 		return nil, err
 	}
 	return &report, nil
-}
-
-func unmarshalLegacyPrices(data []byte, out any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	dec.DisallowUnknownFields()
-	return dec.Decode(out)
 }
