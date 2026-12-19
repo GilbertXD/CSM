@@ -127,7 +127,7 @@ A pause is durable. Read `csm status --run-id "$id" --brief` and use the current
 | `graph_complete` | Pass the current `--graph N` and choose `next` with a new plan, or `finish` when delivery requirements are met |
 | `graph_stopped` | Inspect the stopped graph and select an explicit next graph. A stopped graph alone cannot establish delivery |
 
-Use `csm resume --run-id "$id" --interrupt-id "$pause" --abort` to terminate an authorized pause. For a running graph, `csm status --run-id "$id" --brief` exposes `graph_id` and an `active_attempts` map from node ID to attempt number. Use those values in `csm cancel --run-id "$id" --graph N --target NODE --attempt A`. A successful request lets the owner stop the process and record the final result. Check status again before acting. Already published independent results remain available.
+Use `csm resume --run-id "$id" --interrupt-id "$pause" --abort` to terminate an authorized pause. For a running graph, `csm status --run-id "$id" --brief` exposes `graph_id` and an `active_attempts` map from node ID to attempt number. Use those values in `csm cancel --run-id "$id" --graph N --target NODE --attempt A`. A successful request lets the owner stop the process and record the final result. Check status again before acting. Already published independent results remain available. A `canceled`, `aborted` or `timed_out` Run is terminal. Inspect `results` and `nodes` in the full status, read published outputs with `--graph N --result NODE` and check for side effects before deciding whether to start a new Run.
 
 ## Recover without replaying work
 

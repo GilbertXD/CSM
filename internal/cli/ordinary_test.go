@@ -141,6 +141,13 @@ func TestCancelOneAttempt(t *testing.T) {
 						if end.Results["b"].Version != 1 || end.Nodes["a"].State != "canceled" || len(end.Attempts) != 2 || len(f.probe.calls) != 2 {
 							t.Fatal(end)
 						}
+						output.Reset()
+						var final runResponse
+						if code := Run(t.Context(), []string{"status", "--run-id", "cancel", "--brief"}, &output, &diag); code != 0 ||
+							json.Unmarshal(output.Bytes(), &final) != nil || final.Interrupt != nil || len(final.ActiveAttempts) != 0 ||
+							!strings.Contains(final.Next, "cannot resume") || !strings.Contains(final.Next, "csm status --run-id cancel --graph 1 --result NODE") {
+							t.Fatalf("missing terminal cancellation guidance: %s %.800s", &diag, output.String())
+						}
 						if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 							t.Fatal("surviving child", err)
 						}

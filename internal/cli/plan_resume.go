@@ -60,6 +60,13 @@ func nextHint(s *planState, f *flag.FlagSet) string {
 	if flagWasSet(f, "state-dir") {
 		run += " --state-dir '" + strings.ReplaceAll(flagValue[string](f, "state-dir"), "'", "'\\''") + "'"
 	}
+	if s.Status == workflow.StatusCanceled || s.Status == workflow.StatusAborted || s.Status == workflow.StatusTimedOut {
+		hint := "this run has ended and cannot resume. Inspect csm status" + run + " before starting a new run"
+		if s.Revision > 0 && len(s.Results) > 0 {
+			hint += fmt.Sprintf(". Read a published result with csm status%s --graph %d --result NODE", run, s.Revision)
+		}
+		return hint
+	}
 	// Only suggest a result when its identity is unambiguous. Large graphs
 	// keep their bounded summary, and invalidated outputs stay out of hints.
 	if s.Status == workflow.StatusCompleted && len(s.Plan.Tasks) == 1 {
