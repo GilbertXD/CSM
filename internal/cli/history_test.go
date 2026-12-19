@@ -88,6 +88,27 @@ func TestCrossProcessGraphBudget(t *testing.T) {
 	if err = json.Unmarshal(original, &state); err != nil {
 		t.Fatal(err)
 	}
+	// Another charge can hide a refunded published result from the numeric floor.
+	paid := state.Entries[0]
+	unrelated := paid
+	unrelated.ID, unrelated.Scope = "other-turn", "plan:other"
+	state.Entries = append(state.Entries, unrelated)
+	for _, change := range []string{"refund", "executor"} {
+		state.Entries[0] = paid
+		if change == "refund" {
+			state.Entries[0].Status, state.Entries[0].Consumed = "start_failed", false
+		} else {
+			state.Entries[0].Executor = "other-executor"
+		}
+		altered, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(ledger, altered, 0600); err != nil {
+			t.Fatal(err)
+		}
+		runProcessDiscovery(t, binary, 1, new(map[string]any), args...)
+	}
 	state.Entries = nil
 	reset, err := json.Marshal(state)
 	if err != nil {

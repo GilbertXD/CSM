@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -281,5 +282,136 @@ func TestLedgerRejectsInvalidStateBeforeReservation(t *testing.T) {
 				t.Fatal("overwrote invalid ledger")
 			}
 		})
+	}
+}
+
+func TestLostLedgerCannotRefundOrHideLaunchedTurn(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shared.json")
+	guard, err := New(Config{LedgerPath: path, MaxTurns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := guard.Reserve(DispatchRequest{Executor: "pi", StepID: "step"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Finalize("completed", 0, ""); err == nil {
+		t.Fatal("missing reservation accepted")
+	}
+	if _, err := guard.Snapshot(); err == nil {
+		t.Fatal("missing ledger presented as empty")
+	}
+	if _, err := guard.Reserve(DispatchRequest{Executor: "pi"}); err == nil {
+		t.Fatal("quota silently reset")
+	}
+	if err := os.Rename(path+".bak", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Finalize("completed", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.ReleaseStartFailed("too late"); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := guard.Snapshot()
+	if err != nil || snap.TotalConsumed != 1 || snap.UncertainCount != 0 {
+		t.Fatalf("finalization retry: %+v %v", snap, err)
+	}
+}
+
+func TestUnexpectedReservationCannotBeReleased(t *testing.T) {
+	guard, err := New(Config{MaxTurns: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := guard.Reserve(DispatchRequest{Executor: "pi", StepID: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &guard.memState.Entries[0]
+	entry.StepID = "two"
+	if err := lease.ReleaseStartFailed("start_failed"); err == nil {
+		t.Fatal("released a different step")
+	}
+	entry.StepID = "one"
+	entry.ID = "replacement"
+	if err := lease.Finalize("completed", 0, ""); err == nil {
+		t.Fatal("missing entry silently ignored")
+	}
+	if !entry.Consumed || entry.Status != "dispatched" {
+		t.Fatalf("unexpected mutation: %+v", entry)
+	}
+}
+
+type lostLedgerExecutor struct {
+	stubExec
+	ledger string
+}
+
+func (e *lostLedgerExecutor) Execute(ctx context.Context, req executor.ExecuteRequest) (executor.ExecuteResult, error) {
+	if err := os.Remove(e.ledger); err != nil {
+		return executor.ExecuteResult{}, err
+	}
+	return e.stubExec.Execute(ctx, req)
+}
+
+func TestWrapExecutorFailsClosedWhenAccountingIsLost(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "budget.json")
+	guard, err := New(Config{LedgerPath: path, MaxTurns: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := &lostLedgerExecutor{stubExec: stubExec{name: "fake"}, ledger: path}
+	ex := WrapExecutor(inner, guard, "example")
+	result, err := ex.Execute(context.Background(), executor.ExecuteRequest{StepID: "one"})
+	var failure *executor.ExecutionError
+	if !errors.As(err, &failure) || failure.ReplaySafe || failure.Retryable || result.OK || result.Outcome != executor.OutcomeFailed || result.FailureKind != executor.FailureEnvError {
+		t.Fatalf("lost accounting after launch: %+v %v", result, err)
+	}
+	if result, err := ex.Execute(context.Background(), executor.ExecuteRequest{StepID: "two"}); err == nil || result.FailureKind != executor.FailureEnvError || inner.calls.Load() != 1 {
+		t.Fatalf("unexpected second launch: %v", err)
+	}
+}
+
+func TestLedgerRejectsAliasesAndSpecialFiles(t *testing.T) {
+	if _, err := New(Config{PerExecutorMax: map[string]int{"PI ": 1, "pi": 2}}); err == nil {
+		t.Fatal("ambiguous caps accepted")
+	}
+	for _, suffix := range []string{"", ".lock"} {
+		for _, kind := range []string{"symlink", "hardlink", "fifo"} {
+			t.Run("ledger"+suffix+"/"+kind, func(t *testing.T) {
+				dir := t.TempDir()
+				path, other := filepath.Join(dir, "budget"), filepath.Join(dir, "original")
+				guard, err := New(Config{LedgerPath: path, MaxTurns: 2})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := guard.Reserve(DispatchRequest{Executor: "pi"}); err != nil {
+					t.Fatal(err)
+				}
+				target := path + suffix
+				if err := os.Rename(target, other); err != nil {
+					t.Fatal(err)
+				}
+				switch kind {
+				case "symlink":
+					err = os.Symlink(other, target)
+				case "hardlink":
+					err = os.Link(other, target)
+				case "fifo":
+					err = syscall.Mkfifo(target, 0600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := guard.Reserve(DispatchRequest{Executor: "pi"}); err == nil {
+					t.Fatal("unsafe ledger or lock accepted")
+				}
+			})
+		}
 	}
 }

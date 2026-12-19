@@ -71,13 +71,16 @@ func (r *Run) BindReservation(step, id string) error {
 }
 
 func (s *PlanState) CheckReservations(g *dispatchbudget.Guard) error {
-	bound := map[string]string{}
+	bound := map[string]dispatchbudget.Reservation{}
 	for _, a := range s.Attempts {
 		if a.Charge != "" {
 			if _, exists := bound[a.Charge]; exists {
 				return errors.New("duplicate reservation")
 			}
-			bound[a.Charge] = a.Step
+			bound[a.Charge] = dispatchbudget.Reservation{
+				Step: a.Step, Executor: a.Executor,
+				RequireConsumed: a.Version > 0 || a.Disposition == "published" || a.Disposition == "challenge" || a.Disposition == "paused",
+			}
 		}
 	}
 	return g.CheckReservations(bound)

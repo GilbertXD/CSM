@@ -217,12 +217,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	executor.ConfigureProcessGroup(cmd)
 	guard, budgetErr := e.resolveDispatchBudget(ctx)
 	if budgetErr != nil {
-		return result, &executor.ExecutionError{
-			Outcome:   executor.OutcomeBlocked,
-			Kind:      executor.FailureRequestBudget,
-			Retryable: false,
-			Message:   budgetErr.Error(),
-		}
+		return result, dispatchbudget.ReservationFailure(budgetErr)
 	}
 	var lease *dispatchbudget.Lease
 	if guard != nil && (!e.record.Manifest.Simulated || guard.IncludeSimulated()) {
@@ -232,12 +227,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 			StepID:   req.StepID,
 		})
 		if budgetErr != nil {
-			return result, &executor.ExecutionError{
-				Outcome:   executor.OutcomeBlocked,
-				Kind:      executor.FailureRequestBudget,
-				Retryable: false,
-				Message:   budgetErr.Error(),
-			}
+			return result, dispatchbudget.ReservationFailure(budgetErr)
 		}
 	}
 	var started time.Time
@@ -250,7 +240,9 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	lock.Close()
 	if err != nil {
 		if lease != nil {
-			_ = lease.ReleaseStartFailed("start_failed")
+			if releaseErr := lease.ReleaseStartFailed("start_failed"); releaseErr != nil {
+				return result, executionFailure(executor.FailureEnvError, "could not start pinned plugin or release its dispatch reservation: "+errors.Join(err, releaseErr).Error())
+			}
 		}
 		if ctx.Err() != nil {
 			return result, contextFailure(ctx.Err())
@@ -259,24 +251,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 	if lease != nil {
 		defer func() {
-			status := string(result.Outcome)
-			failureKind := string(result.FailureKind)
-			if failure, ok := err.(*executor.ExecutionError); ok {
-				if status == "" {
-					status = string(failure.Outcome)
-				}
-				if failureKind == "" {
-					failureKind = string(failure.Kind)
-				}
-			}
-			if status == "" {
-				if err == nil {
-					status = string(executor.OutcomeCompleted)
-				} else {
-					status = string(executor.OutcomeFailed)
-				}
-			}
-			_ = lease.Finalize(status, result.Observed.ExitCode, failureKind)
+			err = lease.Complete(&result, err)
 		}()
 	}
 	stdin.read.Close()

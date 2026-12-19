@@ -10,10 +10,10 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,6 +113,7 @@ type Guard struct {
 	Bind             func(step, id string) error
 	mu               sync.Mutex
 	ledgerPath       string
+	seenLedger       bool
 	maxTurns         int
 	perExecutorMax   map[string]int
 	scope            string
@@ -123,7 +124,7 @@ type Guard struct {
 // Lease represents an active reserved dispatch slot.
 type Lease struct {
 	guard    *Guard
-	id       string
+	entry    DispatchEntry
 	finished bool
 	mu       sync.Mutex
 }
@@ -178,6 +179,9 @@ func New(cfg Config) (*Guard, error) {
 			if limit <= 0 {
 				return nil, fmt.Errorf("per-executor budget cap for %q must be > 0 (got %d)", name, limit)
 			}
+			if _, exists := perExec[name]; exists {
+				return nil, fmt.Errorf("duplicate executor budget cap for %q", name)
+			}
 			perExec[name] = limit
 		}
 	}
@@ -207,7 +211,8 @@ func New(cfg Config) (*Guard, error) {
 	// If an existing ledger file already exists, validate it eagerly so corrupt
 	// ledgers fail closed immediately rather than silently continuing.
 	if ledgerPath != "" {
-		if _, err := os.Stat(ledgerPath); err == nil {
+		if _, err := os.Lstat(ledgerPath); err == nil {
+			g.seenLedger = true
 			if _, err := g.Snapshot(); err != nil {
 				return nil, err
 			}
@@ -287,9 +292,11 @@ func (g *Guard) Reserve(req DispatchRequest) (*Lease, error) {
 	if scope == "" {
 		scope = g.scope
 	}
-	entryID := newEntryID()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	var reserved bool
+	entry := DispatchEntry{
+		ID: newEntryID(), Executor: execName, Instance: strings.TrimSpace(req.Instance),
+		StepID: strings.TrimSpace(req.StepID), Scope: scope, Status: "dispatched",
+		Consumed: true, ReservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	err := g.withLockedState(true, func(state *LedgerState) error {
 		effMax, effPerExec := g.effectiveCaps(state)
 		total, byExec, _ := countConsumed(state.Entries)
@@ -316,45 +323,40 @@ func (g *Guard) Reserve(req DispatchRequest) (*Lease, error) {
 		if len(effPerExec) > 0 {
 			state.PerExecutorMax = effPerExec
 		}
-		state.UpdatedAt = now
-		state.Entries = append(state.Entries, DispatchEntry{
-			ID:         entryID,
-			Executor:   execName,
-			Instance:   strings.TrimSpace(req.Instance),
-			StepID:     strings.TrimSpace(req.StepID),
-			Scope:      scope,
-			Status:     "dispatched",
-			Consumed:   true,
-			ReservedAt: now,
-		})
-		reserved = true
+		state.UpdatedAt = entry.ReservedAt
+		state.Entries = append(state.Entries, entry)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if !reserved {
-		return nil, errors.New("dispatch budget reservation did not commit")
-	}
-	lease := &Lease{guard: g, id: entryID}
+	lease := &Lease{guard: g, entry: entry}
 	if g.Bind != nil {
-		if err := g.Bind(req.StepID, entryID); err != nil {
+		if err := g.Bind(req.StepID, entry.ID); err != nil {
 			return nil, errors.Join(err, lease.ReleaseStartFailed("binding_failed"))
 		}
 	}
 	return lease, nil
 }
 
+// Reservation identifies a charge persisted with a run attempt. Published
+// results must never be backed by a refunded pre-launch reservation.
+type Reservation struct {
+	Step, Executor  string
+	RequireConsumed bool
+}
+
 // CheckReservations detects rollback or replacement even if unrelated
 // charges in the same shared ledger hide the missing turns.
-func (g *Guard) CheckReservations(steps map[string]string) error {
+func (g *Guard) CheckReservations(steps map[string]Reservation) error {
 	if len(steps) == 0 {
 		return nil
 	}
 	return g.withLockedState(false, func(state *LedgerState) error {
 		pending := maps.Clone(steps)
 		for _, entry := range state.Entries {
-			if step, ok := pending[entry.ID]; ok && entry.Scope == g.scope && step == entry.StepID && (entry.Consumed || entry.Status == "start_failed") {
+			if want, ok := pending[entry.ID]; ok && entry.Scope == g.scope && want.Step == entry.StepID &&
+				want.Executor == entry.Executor && (!want.RequireConsumed || entry.Consumed) {
 				delete(pending, entry.ID)
 			}
 		}
@@ -390,86 +392,75 @@ func (g *Guard) Snapshot() (Snapshot, error) {
 // Finalize records the terminal status of a launched dispatch. The turn remains
 // permanently consumed.
 func (l *Lease) Finalize(status string, exitCode int, failureKind string) error {
-	if l == nil || l.guard == nil {
-		return nil
-	}
-	l.mu.Lock()
-	if l.finished {
-		l.mu.Unlock()
-		return nil
-	}
-	l.finished = true
-	l.mu.Unlock()
-
 	if status == "" {
 		status = "completed"
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	return l.guard.withLockedState(true, func(state *LedgerState) error {
-		for i := range state.Entries {
-			if state.Entries[i].ID == l.id {
-				state.Entries[i].Status = status
-				state.Entries[i].Consumed = true
-				state.Entries[i].ExitCode = exitCode
-				state.Entries[i].FailureKind = failureKind
-				state.Entries[i].FinishedAt = now
-				state.UpdatedAt = now
-				return nil
-			}
-		}
-		return nil
-	})
+	return l.finish(status, exitCode, failureKind, true)
 }
 
-// ReleaseStartFailed releases a reservation ONLY when the OS failed to start
-// the subprocess before any executor turn ran.
+// ReleaseStartFailed releases a reservation only if no executor was launched.
 func (l *Lease) ReleaseStartFailed(reason string) error {
+	return l.finish("start_failed", 0, reason, false)
+}
+
+func (l *Lease) finish(status string, exitCode int, kind string, consumed bool) error {
 	if l == nil || l.guard == nil {
 		return nil
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.finished {
-		l.mu.Unlock()
 		return nil
 	}
-	l.finished = true
-	l.mu.Unlock()
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	return l.guard.withLockedState(true, func(state *LedgerState) error {
-		for i := range state.Entries {
-			if state.Entries[i].ID == l.id {
-				state.Entries[i].Status = "start_failed"
-				state.Entries[i].Consumed = false
-				state.Entries[i].FailureKind = reason
-				state.Entries[i].FinishedAt = now
-				state.UpdatedAt = now
-				return nil
+	err := l.guard.withLockedState(true, func(state *LedgerState) error {
+		for i, entry := range state.Entries {
+			if entry.ID != l.entry.ID {
+				continue
 			}
+			if entry != l.entry {
+				return errors.New("dispatch reservation changed before completion")
+			}
+			entry.Status, entry.Consumed, entry.ExitCode, entry.FailureKind = status, consumed, exitCode, kind
+			entry.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			state.Entries[i], state.UpdatedAt = entry, entry.FinishedAt
+			return nil
 		}
-		return nil
+		return errors.New("dispatch reservation missing at completion")
 	})
+	l.finished = err == nil
+	return err
+}
+
+// Complete records what happened after launch for both plugin and builtin
+// executors. An accounting error cannot authorize a second execution.
+func (l *Lease) Complete(result *executor.ExecuteResult, execErr error) error {
+	outcome, kind := result.Outcome, result.FailureKind
+	var failure *executor.ExecutionError
+	if errors.As(execErr, &failure) {
+		outcome, kind = failure.Outcome, failure.Kind
+	}
+	if outcome == "" && (execErr != nil || !result.OK) {
+		outcome = executor.OutcomeFailed
+	}
+	if err := l.Finalize(string(outcome), result.Observed.ExitCode, string(kind)); err != nil {
+		result.OK, result.Retryable = false, false
+		result.Outcome, result.FailureKind = executor.OutcomeFailed, executor.FailureEnvError
+		result.FailureMessage = "could not finalize dispatch budget after launch: " + err.Error()
+		return &executor.ExecutionError{Kind: result.FailureKind, Outcome: result.Outcome, Message: result.FailureMessage, Cause: errors.Join(err, execErr)}
+	}
+	return execErr
 }
 
 func (g *Guard) effectiveCaps(state *LedgerState) (int, map[string]int) {
-	effMax := minPositive(g.maxTurns, state.MaxTurns)
-	var effPerExec map[string]int
-	keys := make(map[string]struct{})
-	for k := range g.perExecutorMax {
-		keys[k] = struct{}{}
+	// Both sources have already rejected duplicate and non-canonical keys.
+	caps := maps.Clone(g.perExecutorMax)
+	if caps == nil && len(state.PerExecutorMax) > 0 {
+		caps = make(map[string]int, len(state.PerExecutorMax))
 	}
-	for k := range state.PerExecutorMax {
-		keys[strings.ToLower(strings.TrimSpace(k))] = struct{}{}
+	for name, limit := range state.PerExecutorMax {
+		caps[name] = minPositive(caps[name], limit)
 	}
-	if len(keys) > 0 {
-		effPerExec = make(map[string]int, len(keys))
-		for _, k := range slices.Sorted(maps.Keys(keys)) {
-			if lim := minPositive(g.perExecutorMax[k], state.PerExecutorMax[k]); lim > 0 {
-				effPerExec[k] = lim
-			}
-		}
-	}
-	return effMax, effPerExec
+	return minPositive(g.maxTurns, state.MaxTurns), caps
 }
 
 func minPositive(a, b int) int {
@@ -521,26 +512,37 @@ func (g *Guard) withLockedState(write bool, fn func(state *LedgerState) error) e
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create budget ledger directory: %w", err)
 		}
-	} else {
-		if _, err := os.Stat(g.ledgerPath); errors.Is(err, os.ErrNotExist) {
+	} else if !g.seenLedger {
+		if _, err := os.Lstat(g.ledgerPath); errors.Is(err, os.ErrNotExist) {
 			empty := LedgerState{SchemaVersion: LedgerSchemaVersion}
 			return fn(&empty)
 		}
 	}
 	lockPath := g.ledgerPath + ".lock"
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lockFile, err := openLedgerFile(lockPath, os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return fmt.Errorf("open budget ledger lock: %w", err)
 	}
 	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+	for {
+		err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("lock budget ledger: %w", err)
 	}
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 
 	state, err := readLedgerFile(g.ledgerPath)
-	if err != nil {
+	switch {
+	case errors.Is(err, os.ErrNotExist) && !g.seenLedger:
+		state = LedgerState{SchemaVersion: LedgerSchemaVersion}
+	case err != nil:
 		return err
+	default:
+		g.seenLedger = true
 	}
 	if err := fn(&state); err != nil {
 		return err
@@ -548,14 +550,38 @@ func (g *Guard) withLockedState(write bool, fn func(state *LedgerState) error) e
 	if !write {
 		return nil
 	}
-	return writeLedgerFileAtomic(g.ledgerPath, state)
+	if err := writeLedgerFileAtomic(g.ledgerPath, state); err != nil {
+		return err
+	}
+	g.seenLedger = true
+	return nil
+}
+
+func openLedgerFile(path string, flags int) (*os.File, error) {
+	file, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 {
+		file.Close()
+		return nil, errors.New("budget ledger and lock must be single-link regular files")
+	}
+	return file, nil
 }
 
 func readLedgerFile(path string) (LedgerState, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return LedgerState{SchemaVersion: LedgerSchemaVersion}, nil
+	file, err := openLedgerFile(path, os.O_RDONLY)
+	if err != nil {
+		return LedgerState{}, fmt.Errorf("open budget ledger: %w", err)
 	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return LedgerState{}, fmt.Errorf("read budget ledger %s: %w", path, err)
 	}
@@ -668,7 +694,12 @@ func writeLedgerFileAtomic(path string, state LedgerState) error {
 		return fmt.Errorf("replace budget ledger: %w", err)
 	}
 	cleanup = false
-	return nil
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func newEntryID() string {
@@ -677,6 +708,20 @@ func newEntryID() string {
 		return fmt.Sprintf("disp-%d", time.Now().UnixNano())
 	}
 	return "disp-" + hex.EncodeToString(b[:])
+}
+
+// ReservationFailure keeps an exhausted quota distinct from a ledger or
+// persistence fault. No executor has started in either case.
+func ReservationFailure(err error) *executor.ExecutionError {
+	failure := &executor.ExecutionError{
+		Outcome: executor.OutcomeBlocked, Kind: executor.FailureEnvError,
+		Message: err.Error(), Cause: err, ReplaySafe: true,
+	}
+	var exhausted *ExceededError
+	if errors.As(err, &exhausted) {
+		failure.Kind = executor.FailureRequestBudget
+	}
+	return failure
 }
 
 // WrapExecutor enforces a Guard around any non-plugin executor.Executor (such
@@ -708,12 +753,7 @@ func (g *guardedExecutor) Execute(ctx context.Context, req executor.ExecuteReque
 		StepID:   req.StepID,
 	})
 	if err != nil {
-		failure := &executor.ExecutionError{
-			Outcome:   executor.OutcomeBlocked,
-			Kind:      executor.FailureRequestBudget,
-			Retryable: false,
-			Message:   err.Error(),
-		}
+		failure := ReservationFailure(err)
 		return executor.ExecuteResult{
 			OK:             false,
 			Executor:       g.inner.Name(),
@@ -725,15 +765,7 @@ func (g *guardedExecutor) Execute(ctx context.Context, req executor.ExecuteReque
 		}, failure
 	}
 	res, execErr := g.inner.Execute(ctx, req)
-	status := "completed"
-	failureKind := string(res.FailureKind)
-	if execErr != nil {
-		status = string(res.Outcome)
-		if status == "" {
-			status = "failed"
-		}
-	}
-	_ = lease.Finalize(status, res.Observed.ExitCode, failureKind)
+	execErr = lease.Complete(&res, execErr)
 	return res, execErr
 }
 
