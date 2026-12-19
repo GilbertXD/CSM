@@ -1,13 +1,16 @@
 package resources_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/GilbertXD/CSM/internal/resources"
 )
@@ -454,5 +457,62 @@ func TestPrunePreservesVersionFenceAndOnlyLiveHistory(t *testing.T) {
 				t.Errorf("unexpected version history or references for v3: v1=%t, v2=%t, refs=%v", firstPresent, secondPresent, info.References)
 			}
 		})
+	}
+}
+
+func TestResourceReadsRespectLockCancellationAndIdentity(t *testing.T) {
+	dir := t.TempDir()
+	store, err := resources.New(filepath.Join(dir, "library"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Add(t.Context(), resources.AddOptions{
+		Type: resources.TypeSkill, Name: "demo", FromPath: writeSkillDir(t, filepath.Join(dir, "demo"), "text"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.Dir(), ".resources.lock")
+	lock, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer cancel()
+	// Bound the regression if a blocking Flock is ever reintroduced.
+	stop := time.AfterFunc(3*time.Second, func() { lock.Close() })
+	defer stop.Stop()
+	if _, err := store.List(ctx, "", ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read bypassed the writer or ignored cancellation: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.List(t.Context(), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.List(t.Context(), "", ""); err == nil {
+		t.Fatal("accepted public lock")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, filepath.Join(dir, "other")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.List(t.Context(), "", ""); err == nil {
+		t.Fatal("accepted linked lock")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.List(t.Context(), "", ""); !errors.Is(err, resources.ErrCorruptStore) {
+		t.Fatalf("read index without lock: %v", err)
 	}
 }

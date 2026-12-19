@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/instance"
+	"github.com/GilbertXD/CSM/internal/storelock"
 )
 
 const (
@@ -1307,35 +1308,19 @@ func (s *Store) lockRoot(ctx context.Context, mode int) (*os.Root, *os.File, err
 	if err != nil {
 		return nil, nil, err
 	}
-	flags := os.O_RDONLY | syscall.O_NOFOLLOW
-	if mode == syscall.LOCK_EX {
-		flags = os.O_RDWR | os.O_CREATE | syscall.O_NOFOLLOW
-	}
-	lockFile, err := root.OpenFile(lockFileName, flags|syscall.O_NONBLOCK, 0o600)
+	lock, err := storelock.Acquire(ctx, root, lockFileName, mode, mode == syscall.LOCK_EX)
 	if errors.Is(err, fs.ErrNotExist) && mode == syscall.LOCK_SH {
-		// Store exists without lock file (e.g. read-only check before any writes).
-		return root, nil, nil
-	}
-	if err != nil {
-		root.Close()
-		return nil, nil, err
-	}
-	info, err := lockFile.Stat()
-	if err == nil {
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 {
-			err = errors.New("resource lock must be a single-link regular file")
+		// Never read an existing index without its lock. An empty directory
+		// should remain untouched by discovery.
+		if _, statErr := root.Lstat(indexFileName); !errors.Is(statErr, fs.ErrNotExist) {
+			err = fmt.Errorf("%w: missing %s", ErrCorruptStore, lockFileName)
 		}
 	}
-	if err == nil {
-		err = syscall.Flock(int(lockFile.Fd()), mode)
-	}
 	if err != nil {
-		lockFile.Close()
 		root.Close()
 		return nil, nil, err
 	}
-	return root, lockFile, nil
+	return root, lock, nil
 }
 
 func openDir(parent *os.Root, name string, requirePrivate bool) (*os.Root, error) {

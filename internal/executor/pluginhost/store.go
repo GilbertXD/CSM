@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/storelock"
 )
 
 const (
@@ -558,52 +558,10 @@ func (s *Store) lockRoot(ctx context.Context, mode int) (*os.Root, *os.File, err
 	if err != nil {
 		return nil, nil, err
 	}
-	if info, err := root.Lstat(storeLockFile); (err == nil && !privateFile(info)) || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
-		root.Close()
-		return nil, nil, errors.New("plugin store lock must be a private single-link 0600 file")
-	}
-	lock, err := root.OpenFile(storeLockFile, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	lock, err := storelock.Acquire(ctx, root, storeLockFile, mode, true)
 	if err != nil {
 		root.Close()
 		return nil, nil, err
 	}
-	if err := lockStoreFile(ctx, root, lock, mode); err != nil {
-		lock.Close()
-		root.Close()
-		return nil, nil, err
-	}
 	return root, lock, nil
-}
-
-func lockStoreFile(ctx context.Context, root *os.Root, lock *os.File, mode int) error {
-	info, err := lock.Stat()
-	if err != nil || !privateFile(info) {
-		return errors.New("plugin store lock must be a private single-link 0600 file")
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := syscall.Flock(int(lock.Fd()), mode|syscall.LOCK_NB)
-		switch {
-		case err == nil:
-			current, err := root.Lstat(storeLockFile)
-			if err != nil || !privateFile(current) || !os.SameFile(info, current) {
-				return errors.New("plugin store lock changed while opening")
-			}
-			return nil
-		case errors.Is(err, syscall.EINTR):
-			continue
-		case errors.Is(err, syscall.EWOULDBLOCK):
-			timer := time.NewTimer(10 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-		default:
-			return err
-		}
-	}
 }
