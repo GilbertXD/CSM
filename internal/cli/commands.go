@@ -381,8 +381,9 @@ func commandTree() CommandSpec {
 						Flags: []FlagSpec{
 							resourcesDirFlag, instancesDirFlag, stateDirFlag,
 							flagSpec("version", 0, false, "specific version number (zero selects current version)"),
+							flagSpec("brief", false, false, "show version, digest, integrity and reference count without content or provenance"),
 						},
-						ExitCodes: basicExitCodes, Examples: []string{"csm resources inspect skill/api-review"},
+						ExitCodes: basicExitCodes, Examples: []string{"csm resources inspect skill/api-review --brief", "csm resources inspect skill/api-review --version 1"},
 					},
 					{
 						Name: "add", Summary: "Import or register a local resource into the content-addressed store.",

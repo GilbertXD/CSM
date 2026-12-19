@@ -330,6 +330,7 @@ type PruneResult struct {
 	Skipped            []PruneCandidate `json:"skipped"`
 	EstimatedFreeBytes int64            `json:"estimated_free_bytes"`
 	FreedBytes         int64            `json:"freed_bytes"`
+	Note               string           `json:"note,omitempty"`
 	Scope              ScanScope        `json:"scope"`
 }
 
@@ -674,7 +675,13 @@ func (s *Store) Remove(ctx context.Context, id string, apply bool, ifVersion int
 	result := RemoveResult{
 		ID: id, CurrentVer: entry.CurrentVersion, References: refs, Scope: scope, BlockedBy: instanceBlockers(refs),
 		PreviewDigest: digestJSON(map[string]any{"id": id, "version": entry.CurrentVersion, "sha": cur.SHA256, "refs": refs}),
-		Note:          "Preview only. Pass --apply to remove global visibility. Pinned Run snapshots remain unaffected.",
+		Note:          fmt.Sprintf("Preview only. To hide this resource, pass --apply --if-version %d. The preview digest is informational.", entry.CurrentVersion),
+	}
+	switch {
+	case len(scope.ScanErrors) > 0:
+		result.Note = "Resolve the scan errors and preview again before removing this resource."
+	case len(result.BlockedBy) > 0:
+		result.Note = "Unbind or rebind dependent instances before removing this resource."
 	}
 	if !apply {
 		return result, nil
@@ -683,7 +690,6 @@ func (s *Store) Remove(ctx context.Context, id string, apply bool, ifVersion int
 		return result, incompleteScan(scope)
 	}
 	if len(result.BlockedBy) > 0 {
-		result.Note = "Unbind or rebind dependent instances before removing this resource."
 		return result, codedError{"resource_in_use", fmt.Errorf("%w: referenced by instances %v", ErrInUse, result.BlockedBy)}
 	}
 	entry.Removed = true
@@ -729,6 +735,14 @@ func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, in
 		plan.PreviewDigest = digestJSON(plan.Candidates)
 	}
 	if !apply {
+		switch {
+		case len(plan.Scope.ScanErrors) > 0:
+			plan.Note = "Resolve the scan errors and preview again before pruning."
+		case len(plan.Candidates) == 0:
+			plan.Note = "No unreferenced objects eligible for pruning in this scope."
+		default:
+			plan.Note = "Preview only. Check the scope and candidates, then pass --apply --preview-digest <preview_digest> to prune this selection."
+		}
 		return plan, nil
 	}
 	if len(plan.Scope.ScanErrors) > 0 {
@@ -797,13 +811,13 @@ func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, in
 
 func planPrune(root *os.Root, idx storeIndex, instancesDir, stateDir string) PruneResult {
 	refs, scope := scanReferences(idx, instancesDir, stateDir, "", "")
-	activeDigests := map[string]string{}
+	activeDigests := map[string][]string{}
 	for _, entry := range idx.Resources {
 		if entry.Removed {
 			continue
 		}
 		for _, v := range entry.Versions {
-			activeDigests[v.SHA256] = entry.ID
+			activeDigests[v.SHA256] = append(activeDigests[v.SHA256], fmt.Sprintf("%s@v%d", entry.ID, v.Version))
 		}
 	}
 	refDigests := map[string]string{}
@@ -852,8 +866,9 @@ func planPrune(root *os.Root, idx storeIndex, instancesDir, stateDir string) Pru
 			continue
 		}
 		size := dirSize(objRoot, sha)
-		if owner, ok := activeDigests[sha]; ok {
-			res.Skipped = append(res.Skipped, PruneCandidate{SHA256: sha, SizeBytes: size, Action: "skip", Reason: "referenced by active resource " + owner})
+		if owners, ok := activeDigests[sha]; ok {
+			slices.Sort(owners)
+			res.Skipped = append(res.Skipped, PruneCandidate{SHA256: sha, SizeBytes: size, Action: "skip", Reason: "referenced by active resource " + strings.Join(owners, ", ")})
 			continue
 		}
 		if owner, ok := refDigests[sha]; ok {

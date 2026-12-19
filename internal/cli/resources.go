@@ -81,7 +81,26 @@ func (app application) runResources(ctx context.Context, action string, flags *f
 			UpstreamVersion: flagValue[string](flags, "upstream-version"),
 		})
 	case "inspect":
-		result, err = store.Inspect(ctx, id, flagValue[int](flags, "version"), instDir, stDir)
+		var info resources.InspectResult
+		info, err = store.Inspect(ctx, id, flagValue[int](flags, "version"), instDir, stDir)
+		result = info
+		if flagValue[bool](flags, "brief") {
+			result = struct {
+				ID             string              `json:"id"`
+				Current        int                 `json:"current_version"`
+				Version        int                 `json:"version"`
+				SHA256         string              `json:"sha256"`
+				Removed        bool                `json:"removed"`
+				IntegrityOK    bool                `json:"integrity_ok"`
+				IntegrityError string              `json:"integrity_error,omitempty"`
+				References     int                 `json:"reference_count"`
+				Scope          resources.ScanScope `json:"scope"`
+			}{
+				ID: info.Entry.ID, Current: info.Entry.CurrentVersion, Version: info.SelectedVersion.Version,
+				SHA256: info.SelectedVersion.SHA256, Removed: info.Entry.Removed, IntegrityOK: info.IntegrityOK,
+				IntegrityError: info.IntegrityError, References: len(info.References), Scope: info.Scope,
+			}
+		}
 	case "update":
 		result, err = store.Update(ctx, resources.UpdateOptions{
 			ID:              id,
@@ -98,7 +117,11 @@ func (app application) runResources(ctx context.Context, action string, flags *f
 		}
 		result, err = store.Remove(ctx, id, flagValue[bool](flags, "apply"), flagValue[int](flags, "if-version"), instDir, stDir)
 	case "prune":
-		result, err = store.Prune(ctx, flagValue[bool](flags, "apply"), flagValue[string](flags, "preview-digest"), instDir, stDir)
+		digest := flagValue[string](flags, "preview-digest")
+		if flagWasSet(flags, "preview-digest") && digest == "" {
+			return invalid()
+		}
+		result, err = store.Prune(ctx, flagValue[bool](flags, "apply"), digest, instDir, stDir)
 	}
 	if err != nil {
 		return fail(err)

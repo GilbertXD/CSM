@@ -75,10 +75,32 @@ func TestResourcesCLILifecycleAndPrecedence(t *testing.T) {
 	var staleErr map[string]any
 	runProcessDiscovery(t, binary, 1, &staleErr, "resources", "update", "skill/api-review", "--from", skillDir, "--if-version", "1")
 
+	var brief map[string]any
+	runProcessDiscovery(t, binary, 0, &brief, "resources", "inspect", "skill/api-review", "--version", "1", "--brief")
+	if brief["id"] != insp.Entry.ID || brief["current_version"] != float64(2) || brief["version"] != float64(1) ||
+		brief["sha256"] != insp.SelectedVersion.SHA256 || brief["integrity_ok"] != true || brief["reference_count"] != float64(0) ||
+		brief["scope"] == nil || brief["entry"] != nil || brief["redacted_content"] != nil || brief["selected_version"] != nil {
+		t.Fatalf("unexpected brief inspect: %+v", brief)
+	}
+	var active resources.PruneResult
+	runProcessDiscovery(t, binary, 0, &active, "resources", "prune")
+	if len(active.Skipped) != 2 || !strings.Contains(active.Note, "No unreferenced") {
+		t.Fatalf("unexpected active preview: %+v", active)
+	}
+	for _, obj := range active.Skipped {
+		label := "skill/api-review@v2"
+		if obj.SHA256 == insp.SelectedVersion.SHA256 {
+			label = "skill/api-review@v1"
+		}
+		if !strings.Contains(obj.Reason, label) {
+			t.Fatalf("missing owner %s in %+v", label, obj)
+		}
+	}
+
 	// 6. Remove preview does not delete; --apply removes visibility.
 	var rmPreview resources.RemoveResult
 	runProcessDiscovery(t, binary, 0, &rmPreview, "resources", "remove", "skill/api-review")
-	if rmPreview.Applied {
+	if rmPreview.Applied || !strings.Contains(rmPreview.Note, "--if-version 2") {
 		t.Fatalf("remove without --apply must be preview only")
 	}
 	var rmApply resources.RemoveResult
@@ -90,7 +112,7 @@ func TestResourcesCLILifecycleAndPrecedence(t *testing.T) {
 	// 7. Prune preview then apply with matching preview digest.
 	var prunePreview resources.PruneResult
 	runProcessDiscovery(t, binary, 0, &prunePreview, "resources", "prune")
-	if prunePreview.Applied || len(prunePreview.Candidates) != 2 {
+	if prunePreview.Applied || len(prunePreview.Candidates) != 2 || !strings.Contains(prunePreview.Note, "--preview-digest") {
 		t.Fatalf("expected 2 unreferenced objects (v1 & v2), got %+v", prunePreview)
 	}
 	var pruneApply resources.PruneResult
@@ -150,6 +172,7 @@ func TestResourceCLIRejectsInvalidSourcesAndAmbiguousCleanup(t *testing.T) {
 		t.Fatal("remove preview changed")
 	}
 	call(1, "prune", "--apply", "--state-dir", "")
+	call(1, "prune", "--apply", "--preview-digest", "")
 	preview = call(0, "prune")
 	if len(preview["candidates"].([]any)) != 1 {
 		t.Fatal(preview)

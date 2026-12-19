@@ -94,7 +94,7 @@ csm runs recover --run-id "$id" --to-pause
 
 ### 资源版本与回收
 
-先用 `resources inspect ID --version N` 核对来源、摘要和引用。`resources update ID --from PATH --if-version N` 检查更新前的版本。资源导入和任务装配共用 Skill 头信息与规则文件的校验。规则应为 UTF-8 的 `.md` 或 `.txt`，单个文件至多 256 KiB，一组至多 4 MiB、256 个文件。
+用 `resources inspect ID --version N --brief` 对照所选版本与当前版本、摘要、完整性和扫描范围内的引用数。去掉 `--brief` 可查看来源、文件预览和引用详情。`resources update ID --from PATH --if-version N` 检查更新前的版本。资源导入和任务装配共用 Skill 头信息与规则文件的校验。规则应为 UTF-8 的 `.md` 或 `.txt`，单个文件至多 256 KiB，一组至多 4 MiB、256 个文件。
 
 `resources remove ID` 预览移除全局可见性的影响，`resources prune` 预览回收内容对象。执行前要核对 `--instances-dir`、`--state-dir` 和 `scope`，其他自定义目录不会自动被发现。无论引用位于哪个历史版本，都应先解除或重绑仍依赖该 ID 的实例。引用扫描遇到损坏或超过 64 MiB 的记录时停止删除，保留不明目录。审核后可用 `--apply --if-version N` 移除，或用 `--apply --preview-digest DIGEST` 按预览回收。
 
