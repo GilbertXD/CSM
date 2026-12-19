@@ -760,3 +760,48 @@ func TestRecoveryAfterInterruptedCheckpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestSavedInspectionChecksGitMetadataWithoutInvokingGit(t *testing.T) {
+	ctx := t.Context()
+	spec, base := fixtureWorktree(t)
+	ref, err := CreateCheckpointRef(ctx, spec, "cp-001", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := []CheckpointRef{{ID: "cp-001", Ref: ref, CommitSHA: base}}
+	digest, err := InspectionDigest(ctx, spec.WorktreePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := InspectionReftableDigest(ctx, spec.WorktreeGitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() error { return VerifySavedInspection(ctx, spec, base, digest, table, false, expected) }
+	if err := check(); err != nil {
+		t.Fatalf("initial inspection: %v", err)
+	}
+	if table == "" {
+		fixtureGit(t, spec.RepoRoot, "pack-refs", "--all")
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := check(); err != nil {
+		t.Fatalf("inspection after packing refs: %v", err)
+	}
+	writeFile(t, spec.WorktreePath, "tracked.txt", "unsaved\n")
+	assertGitViolation(t, check())
+	writeFile(t, spec.WorktreePath, "tracked.txt", "base\n")
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	// Metadata must be read from the expected file, even when the redirected
+	// file has byte-for-byte identical contents.
+	head := filepath.Join(spec.WorktreeGitDir, "HEAD")
+	if err := os.Rename(head, head+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(head+".saved", head); err != nil {
+		t.Fatal(err)
+	}
+	assertGitViolation(t, check())
+}

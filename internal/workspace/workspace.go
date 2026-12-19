@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 type RepoInfo struct {
@@ -310,7 +312,7 @@ func captureGitState(ctx context.Context, spec WorktreeSpec, expectedHEAD string
 	if err != nil {
 		return GitStateSnapshot{}, gitViolation("inspect worktree .git file: %v", err)
 	}
-	pointer, err := os.ReadFile(gitPath)
+	pointer, err := readGitMetadata(gitPath)
 	if err != nil {
 		return GitStateSnapshot{}, gitViolation("read worktree .git file: %v", err)
 	}
@@ -1063,7 +1065,7 @@ func VerifySavedInspection(ctx context.Context, spec WorktreeSpec, head, checkou
 			!filePointsTo(filepath.Join(spec.WorktreeGitDir, "gitdir"), "", filepath.Join(spec.WorktreePath, ".git")) {
 			return gitViolation("managed worktree Git registration changed")
 		}
-		data, err := os.ReadFile(filepath.Join(spec.WorktreeGitDir, "HEAD"))
+		data, err := readGitMetadata(filepath.Join(spec.WorktreeGitDir, "HEAD"))
 		if err != nil || strings.TrimSpace(string(data)) != "ref: refs/heads/"+spec.Branch {
 			return gitViolation("managed checkout HEAD changed")
 		}
@@ -1125,12 +1127,17 @@ func inspectionReftableDigest(ctx context.Context, common string) (string, error
 	return InspectionDigest(ctx, dir)
 }
 
-func filePointsTo(path, prefix, target string) bool {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
+func readGitMetadata(path string) ([]byte, error) {
+	file, err := isolation.OpenNoFollowRegular(path)
+	if err != nil {
+		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+func filePointsTo(path, prefix, target string) bool {
+	data, err := readGitMetadata(path)
 	if err != nil {
 		return false
 	}
@@ -1143,7 +1150,7 @@ func filePointsTo(path, prefix, target string) bool {
 
 func inspectionRefs(common, prefix, branch string) (map[string]string, error) {
 	refs := make(map[string]string)
-	packed, err := os.ReadFile(filepath.Join(common, "packed-refs"))
+	packed, err := readGitMetadata(filepath.Join(common, "packed-refs"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -1154,14 +1161,7 @@ func inspectionRefs(common, prefix, branch string) (map[string]string, error) {
 		}
 	}
 	read := func(path, ref string) error {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return errors.New("loose ref must be a regular file")
-		}
-		data, err := os.ReadFile(path)
+		data, err := readGitMetadata(path)
 		if err != nil {
 			return err
 		}
