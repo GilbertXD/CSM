@@ -40,7 +40,7 @@ func checkResumeBuilder(ctx context.Context, reg registry.Registration, req work
 	if err := validateLayout(reg, req, runDir, next, envID); err != nil {
 		return err
 	}
-	policy, resources := executionPolicy(req.BuilderPolicy), managedResources(req.BuilderResources)
+	policy, resources := executionPolicy(req.BuilderPolicy), req.BuilderResources.Managed()
 	if err := reg.ValidatePolicy(policy, resources); err != nil {
 		return err
 	}

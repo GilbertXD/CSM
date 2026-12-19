@@ -686,18 +686,14 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 		expectedPinned = s.Bindings[t.ID].PinnedResources
 	}
 	var pinnedRefs []workflow.ResourceRef
-	var mcpTransports []string
-	// Preserve the pre-migration admission inputs. A standalone shorthand
-	// --run-mcp-file uses the general managed_mcp check. Plan files and
-	// registered resource selections also supplied transport subtypes.
 	shorthand := f.Lookup("executor") != nil && !flagWasSet(f, "plan")
-	if len(t.ResourceRefs) > 0 || input.MCPFile != "" && !shorthand {
+	if len(t.ResourceRefs) > 0 {
 		resStore, storeErr := openResourceStore(f)
 		if storeErr != nil {
 			return storeErr
 		}
 		var cleanupStage func()
-		input, pinnedRefs, mcpTransports, cleanupStage, err = resolveAndStageResourceRefs(ctx, resStore, t.ResourceRefs, expectedPinned, input)
+		input, pinnedRefs, cleanupStage, err = resolveAndStageResourceRefs(ctx, resStore, t.ResourceRefs, expectedPinned, input)
 		if err != nil {
 			return err
 		}
@@ -785,7 +781,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 	if err = checkWrites(reg, req); err != nil {
 		return err
 	}
-	if err = app.checkTaskAuditAdmission(ctx, t.ID, reg, req.BuilderConfig, req.BuilderAuth, t.RequireResume, input, base, mcpTransports); err != nil {
+	if err = app.checkTaskAuditAdmission(ctx, reg, req, t.RequireResume); err != nil {
 		return err
 	}
 	if _, err = app.selectedBuilder(req); err != nil {
@@ -877,7 +873,7 @@ func (r *planRun) prepareStep(ctx context.Context, req workflow.RunRequest, dir 
 	if err = validateLayout(reg, req, dir, next, env); err != nil {
 		return nil, err
 	}
-	if err = reg.ValidatePolicy(executionPolicy(req.BuilderPolicy), managedResources(req.BuilderResources)); err != nil {
+	if err = reg.ValidatePolicy(executionPolicy(req.BuilderPolicy), req.BuilderResources.Managed()); err != nil {
 		return nil, err
 	}
 	return r.executorBuilder(req, withTransport(ex, r.Record.Proxy), r.Tasks), nil

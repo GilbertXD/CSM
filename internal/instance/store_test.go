@@ -869,3 +869,45 @@ func TestTaskSkillSelectionAndPresetUpdate(t *testing.T) {
 		t.Fatal("unexpected resource change")
 	}
 }
+
+func TestPreviewMergedMCPTransports(t *testing.T) {
+	store := newStore(t)
+	auth := registry.AuthSelector{Mode: registry.AuthEnvVar, EnvVar: "BUILDER_TOKEN"}
+	dir := t.TempDir()
+	baseFile, runFile := filepath.Join(dir, "base.json"), filepath.Join(dir, "run.json")
+	writeFile(t, baseFile, mcpText)
+	writeFile(t, runFile, `{"schema_version":1,"servers":{"run":{"transport":"stdio","command":"local"}}}`)
+	for _, enabled := range []bool{true, false} {
+		name := fmt.Sprintf("preset-%t", enabled)
+		def := Definition{Name: name, Executor: teststub.Name, Auth: auth, Resources: Resources{MCPEnabled: enabled}}
+		if err := store.Create(def, CreateOptions{MCPFile: baseFile}); err != nil {
+			t.Fatal(err)
+		}
+		base, err := store.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range []string{"", runFile} {
+			preview, err := PreviewRun(base, RunAssemblyInput{MCPFile: file}, teststub.Registration(), auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			if enabled {
+				want = []string{"http", "stdio"}
+			} else if file != "" {
+				want = []string{"stdio"}
+			}
+			if !slices.Equal(preview.MCPTransports, want) {
+				t.Errorf("enabled=%t run=%t transports=%v want %v", enabled, file != "", preview.MCPTransports, want)
+			}
+			data, err := json.Marshal(preview)
+			if err != nil || strings.Contains(string(data), "MCPTransports") || strings.Contains(string(data), "stdio") {
+				t.Fatalf("transient transport evidence leaked: %s %v", data, err)
+			}
+		}
+		if err := base.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

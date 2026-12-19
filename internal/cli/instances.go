@@ -368,12 +368,12 @@ func (app application) configureBuilder(ctx context.Context, req *workflow.RunRe
 		if err != nil {
 			return executorVersionError{executorErrorCode(err, "invalid_instance_snapshot"), err.Error()}
 		}
-		req.BuilderResources = workflow.ResourceSnapshot(snapshot)
+		req.BuilderResources = snapshot
 	}
 	if req.VerifierConfig.VerifyRepairSessionAction == workflow.SessionActionContinue && !reg.Capabilities.SessionResume {
 		return executorVersionError{"policy_unsupported", "Verification repair continuation requires session resume capability."}
 	}
-	check.Resources = managedResources(req.BuilderResources)
+	check.Resources = req.BuilderResources.Managed()
 	if err := app.resolved.resolvePermissions(reg, globals, def.Policy, task, check.Resources); err != nil {
 		return err
 	}

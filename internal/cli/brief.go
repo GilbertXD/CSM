@@ -70,13 +70,14 @@ func (app application) listBrief(ctx context.Context, cfg runtimeConfig, stdout,
 		auditReport := app.evaluateStaticAudit(ctx, reg, rawCfg, registry.AuthSelector{}, nil, "")
 		c := auditReport.Completeness
 		item.Supported = map[string]bool{}
+		ready := c.BasicUsable && c.AuditStatus == "audited"
 		for _, cap := range auditReport.Capabilities.Entries {
-			item.Supported[cap.Capability] = c.BasicUsable && c.AuditStatus == "audited" && cap.Status == audit.StatusVerified
+			item.Supported[cap.Capability] = ready && cap.Status == audit.StatusVerified
 			for _, sub := range cap.Subtypes {
-				item.Supported[cap.Capability+"."+sub.Name] = c.BasicUsable && c.AuditStatus == "audited" && sub.Status == audit.StatusVerified
+				item.Supported[cap.Capability+"."+sub.Name] = ready && cap.AllowsSubtypeEvidence() && sub.Status == audit.StatusVerified
 			}
 		}
-		item.Supported["write_isolation"] = c.BasicUsable && c.AuditStatus == "audited" && hostWrites(reg)
+		item.Supported["write_isolation"] = ready && hostWrites(reg)
 		if reg.Plugin != nil && !hostWrites(reg) {
 			item.Limits = append(item.Limits, "user authorization required for weak isolation")
 		}

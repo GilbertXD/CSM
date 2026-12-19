@@ -296,7 +296,7 @@ func (app application) prepareRunAssembly(store *storage.Store, req *workflow.Ru
 		return errors.New("resource sources changed after validation")
 	}
 	if err == nil {
-		req.BuilderResources = workflow.ResourceSnapshot(snapshot)
+		req.BuilderResources = snapshot
 	}
 	return err
 }

@@ -22,9 +22,9 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
-	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
+	sdkresources "github.com/GilbertXD/CSM/sdk/go/resources"
 )
 
 const (
@@ -588,19 +588,9 @@ func managedMCPEnv(data []byte, resources executor.ManagedResources) ([]string, 
 		}
 		return nil, nil
 	}
-	// Read the shared declaration format without importing Instance storage.
-	var config struct {
-		SchemaVersion int `json:"schema_version"`
-		Servers       map[string]struct {
-			Transport string   `json:"transport"`
-			Command   string   `json:"command"`
-			Args      []string `json:"args"`
-			URL       string   `json:"url"`
-			EnvVars   []string `json:"env_vars"`
-		} `json:"servers"`
-	}
-	if registry.DecodeConfig(data, &config) != nil || config.SchemaVersion != 1 || config.Servers == nil {
-		return nil, errors.New("invalid mcp.json declaration")
+	config, err := sdkresources.DecodeMCP(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid mcp.json declaration: %w", err)
 	}
 	names := slices.Sorted(maps.Keys(config.Servers))
 	declaredNames := slices.Clone(resources.MCPServerNames)
@@ -610,11 +600,7 @@ func managedMCPEnv(data []byte, resources executor.ManagedResources) ([]string, 
 	}
 	var env []string
 	for _, name := range names {
-		server := config.Servers[name]
-		if !registry.ValidName(name) || (server.Transport != "stdio" && server.Transport != "http") {
-			return nil, errors.New("invalid MCP server in the snapshot")
-		}
-		env = append(env, server.EnvVars...)
+		env = append(env, config.Servers[name].EnvVars...)
 	}
 	slices.Sort(env)
 	return slices.Compact(env), nil

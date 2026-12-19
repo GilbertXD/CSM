@@ -470,15 +470,6 @@ func executionPolicy(policy workflow.BuilderPolicy) executor.Policy {
 	}
 }
 
-func managedResources(snapshot workflow.ResourceSnapshot) executor.ManagedResources {
-	return executor.ManagedResources{
-		InstructionsFile: snapshot.InstructionsFile, InstructionsDigest: snapshot.InstructionsDigest,
-		RulesDir: snapshot.RulesDir, RuleDigests: snapshot.RuleDigests,
-		MCPFile: snapshot.MCPFile, MCPDigest: snapshot.MCPDigest,
-		SkillsDir: snapshot.SkillsDir, SkillDigests: snapshot.SkillDigests, MCPEnabled: snapshot.MCPEnabled, MCPServerNames: snapshot.MCPServerNames,
-	}
-}
-
 func authFlagsSelection(flags *flag.FlagSet, auth registry.AuthSelector) registry.AuthSelector {
 	if flagWasSet(flags, "auth-mode") {
 		auth.Mode = registry.AuthMode(flagValue[string](flags, "auth-mode"))
@@ -646,7 +637,7 @@ func (app application) verificationAssembly(_ context.Context, req acceptance.As
 	}
 	return acceptance.Assembly{
 		InstanceDir: filepath.Join(store.Dir(), name), ConfigDir: configDir, SystemInstruction: instruction,
-		Resources: managedResources(workflow.ResourceSnapshot(snapshot)),
+		Resources: snapshot.Managed(),
 	}, nil
 }
 

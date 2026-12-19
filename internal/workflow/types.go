@@ -6,6 +6,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/permission"
 	"github.com/GilbertXD/CSM/internal/verifier"
 )
@@ -332,19 +333,7 @@ type PluginSnapshot struct {
 func (p PluginSnapshot) IsZero() bool { return p == (PluginSnapshot{}) }
 
 // ResourceSnapshot pins the managed resources copied into the run directory.
-type ResourceSnapshot struct {
-	AssemblyDigest     string            `json:"assembly_digest,omitempty"`
-	InstructionsFile   string            `json:"instructions_file,omitempty"`
-	InstructionsDigest string            `json:"instructions_digest,omitempty"`
-	RulesDir           string            `json:"rules_dir,omitempty"`
-	RuleDigests        map[string]string `json:"rule_digests,omitempty"`
-	MCPFile            string            `json:"mcp_file,omitempty"`
-	SkillsDir          string            `json:"skills_dir,omitempty"`
-	SkillDigests       map[string]string `json:"skill_digests,omitempty"`
-	MCPEnabled         bool              `json:"mcp_enabled"`
-	MCPServerNames     []string          `json:"mcp_server_names,omitempty"`
-	MCPDigest          string            `json:"mcp_digest,omitempty"`
-}
+type ResourceSnapshot = instance.ResourceSnapshot
 
 type RoleModes struct {
 	Planner  RoleMode `json:"planner"`

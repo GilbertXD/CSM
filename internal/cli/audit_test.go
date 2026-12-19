@@ -118,7 +118,8 @@ func TestExecutorsAuditReadOnlyAndBriefSummary(t *testing.T) {
 	}
 }
 
-func bindFixtureAudit(t *testing.T, dir, name string) {
+func bindFixtureAudit(t *testing.T, dir, name string, transports ...string) {
+	t.Helper()
 	store, err := pluginhost.New(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +149,22 @@ func bindFixtureAudit(t *testing.T, dir, name string) {
 			})
 			continue
 		}
+		var probes []string
+		switch item.ID {
+		case audit.CapManagedSkills:
+			probes = item.Subtypes
+		case audit.CapManagedMCP:
+			probes = transports
+		}
+		var subtypes []audit.SubtypeRecord
+		for _, probe := range probes {
+			subtypes = append(subtypes, audit.SubtypeRecord{
+				Name: probe, Status: audit.StatusVerified, PositiveTested: true, NegativeTested: true, LiveVerified: true,
+				HostObserved: []registry.EvidenceItem{{Name: probe, Detail: "controlled fixture"}},
+			})
+		}
 		completeCaps = append(completeCaps, audit.CapabilityRecord{
+			Subtypes:        subtypes,
 			Capability:      item.ID,
 			Status:          audit.StatusVerified,
 			NativeSupport:   audit.NativeSupported,
@@ -226,5 +242,36 @@ func TestDeriveLiveGateAuditCapabilities(t *testing.T) {
 		if rec := byID[id]; rec.Status != audit.StatusUnknown {
 			t.Fatalf("expected unexercised %s to remain UNKNOWN, got %+v", id, rec)
 		}
+	}
+}
+
+func TestAuditEvidenceRejectsAmbiguousRecords(t *testing.T) {
+	row := map[string]any{"capability": "managed_mcp", "status": "VERIFIED"}
+	sub := map[string]any{"name": "stdio", "status": "VERIFIED"}
+	for _, input := range []any{
+		map[string]any{"capabilities": []any{row, row}},
+		map[string]any{"capabilities": []any{map[string]any{"capability": "managed_mcp", "status": "UNKNOWN", "subtypes": []any{sub, sub}}}},
+		map[string]any{"capabilities": []any{row}, "typo": true},
+		map[string]any{"capabilities": []any{map[string]any{"capability": "managed_mcp", "status": "VERIFIED", "untested": true}}},
+	} {
+		if _, err := readAuditEvidenceFile(writeJSONTemp(t, input)); err == nil {
+			t.Fatalf("accepted ambiguous audit file: %v", input)
+		}
+	}
+}
+
+func TestLivePromotionPreservesEvidence(t *testing.T) {
+	reg := registry.Registration{Capabilities: executor.Capabilities{ManagedMCP: true, ManagedSkills: true}}
+	report := acceptance.Report{Mode: registry.VerificationLive, Summary: registry.VerificationSummary{OK: true}, Gates: []registry.GateResult{{ID: "G5", Status: registry.GatePassed}}}
+	in := []audit.CapabilityRecord{
+		{Capability: audit.CapManagedMCP, Status: audit.StatusUnknown, Subtypes: []audit.SubtypeRecord{
+			{Name: "stdio", Status: audit.StatusUnknown}, {Name: "http", Status: audit.StatusFailed},
+		}},
+		{Capability: audit.CapManagedSkills, Status: audit.StatusFailed},
+		{Capability: audit.CapManagedRules, Status: audit.StatusUnknown},
+	}
+	got := promoteLiveGateCapabilities(in, reg, report)
+	if got[0].NegativeTested || got[0].Subtypes[0].NegativeTested || got[0].Subtypes[0].Status != audit.StatusVerified || got[0].Subtypes[1].Status != audit.StatusFailed || got[1].Status != audit.StatusFailed || got[2].Status != audit.StatusUnknown || in[0].Subtypes[0].Status != audit.StatusUnknown {
+		t.Fatalf("unexpected promotion: %+v (original %+v)", got, in)
 	}
 }

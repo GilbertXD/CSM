@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -118,6 +120,7 @@ type CreateOptions struct {
 
 type ActiveRunLookup func(instanceName string) (runID string, active bool)
 
+// ResourceSnapshot binds the merged instance and task resources to a run.
 type ResourceSnapshot struct {
 	AssemblyDigest     string            `json:"assembly_digest,omitempty"`
 	InstructionsFile   string            `json:"instructions_file,omitempty"`
@@ -130,6 +133,34 @@ type ResourceSnapshot struct {
 	MCPEnabled         bool              `json:"mcp_enabled"`
 	MCPServerNames     []string          `json:"mcp_server_names,omitempty"`
 	MCPDigest          string            `json:"mcp_digest,omitempty"`
+
+	// Admission uses the merged transports at preview time. The MCP digest
+	// pins their declaration without adding a field to persisted run data.
+	MCPTransports []string `json:"-"`
+}
+
+func (r ResourceSnapshot) Clone() ResourceSnapshot {
+	r.SkillDigests = maps.Clone(r.SkillDigests)
+	r.RuleDigests = maps.Clone(r.RuleDigests)
+	r.MCPServerNames = slices.Clone(r.MCPServerNames)
+	r.MCPTransports = slices.Clone(r.MCPTransports)
+	return r
+}
+
+func (r ResourceSnapshot) IsZero() bool {
+	return r.AssemblyDigest == "" && r.InstructionsFile == "" && r.InstructionsDigest == "" &&
+		r.RulesDir == "" && len(r.RuleDigests) == 0 && r.SkillsDir == "" && len(r.SkillDigests) == 0 &&
+		!r.MCPEnabled && len(r.MCPServerNames) == 0 && len(r.MCPTransports) == 0 && r.MCPFile == "" && r.MCPDigest == ""
+}
+
+// Managed returns the executor-facing subset of a validated snapshot.
+func (snapshot ResourceSnapshot) Managed() executor.ManagedResources {
+	return executor.ManagedResources{
+		InstructionsFile: snapshot.InstructionsFile, InstructionsDigest: snapshot.InstructionsDigest,
+		RulesDir: snapshot.RulesDir, RuleDigests: snapshot.RuleDigests,
+		MCPFile: snapshot.MCPFile, MCPDigest: snapshot.MCPDigest,
+		SkillsDir: snapshot.SkillsDir, SkillDigests: snapshot.SkillDigests, MCPEnabled: snapshot.MCPEnabled, MCPServerNames: snapshot.MCPServerNames,
+	}
 }
 
 func (def Definition) validatePolicy(reg registry.Registration) error {

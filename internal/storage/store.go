@@ -610,7 +610,7 @@ func builderSnapshotDigest(run RunMetadata) (string, error) {
 	if err := run.BuilderAuth.Validate(); err != nil {
 		return "", err
 	}
-	if err := run.BuilderResources.Validate(); err != nil {
+	if err := workflow.ValidateResourceSnapshot(run.BuilderResources); err != nil {
 		return "", err
 	}
 	data, err := json.Marshal(struct {

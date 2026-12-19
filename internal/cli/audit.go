@@ -19,6 +19,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/permission"
+	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
 )
 
@@ -208,11 +209,14 @@ func readAuditEvidenceFile(path string) (auditEvidenceFile, error) {
 		return auditEvidenceFile{}, fmt.Errorf("read audit evidence: %w", err)
 	}
 	var file auditEvidenceFile
-	if err := json.Unmarshal(data, &file); err != nil {
+	if err := cepp.DecodeObject(data, &file); err != nil {
 		return auditEvidenceFile{}, fmt.Errorf("parse audit evidence JSON: %w", err)
 	}
 	if len(file.Capabilities) == 0 {
 		return auditEvidenceFile{}, errors.New("audit evidence file must contain at least one capability record")
+	}
+	if err := audit.ValidateRecords(file.Capabilities); err != nil {
+		return auditEvidenceFile{}, err
 	}
 	return file, nil
 }
@@ -303,117 +307,85 @@ func promoteLiveGateCapabilities(records []audit.CapabilityRecord, reg registry.
 	if report.Mode != registry.VerificationLive || !report.Summary.OK {
 		return records
 	}
-	gatePassed := func(id string) bool {
-		for _, g := range report.Gates {
-			if g.ID == id && g.Status == registry.GatePassed {
-				return true
-			}
-		}
-		return false
+	passed := make(map[string]bool)
+	for _, g := range report.Gates {
+		passed[g.ID] = g.Status == registry.GatePassed
 	}
-	g5 := gatePassed("G5")
-	g6 := gatePassed("G6")
-	awaitingLive := func(status audit.CapabilityStatus, liveVerified bool) bool {
-		return status == audit.StatusUnknown || (status == audit.StatusVerified && !liveVerified)
-	}
-	out := make([]audit.CapabilityRecord, len(records))
-	copy(out, records)
+	out := slices.Clone(records)
 	for i := range out {
 		r := &out[i]
+		declared, _ := audit.AdapterDeclares(reg, r.Capability)
+		if !declared || !awaitingLive(r.Status, r.LiveVerified) || r.NativeSupport == audit.NativeUnsupported {
+			continue
+		}
+		gate := "G5"
+		var detail string
 		switch r.Capability {
 		case audit.CapSystemInstruction:
-			if g5 && reg.Capabilities.SystemInstruction && awaitingLive(r.Status, r.LiveVerified) {
-				r.Status = audit.StatusVerified
-				r.NativeSupport = audit.NativeSupported
-				r.LiveVerified = true
-				r.PositiveTested = true
-				r.NegativeTested = true
-				r.HostObserved = append(r.HostObserved, registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Layered system instruction markers verified in live G5."})
-				r.Limitations = nil
-			}
+			detail = "Layered system instruction markers verified in live G5."
 		case audit.CapManagedRules:
-			if g5 && reg.Capabilities.ManagedRules && awaitingLive(r.Status, r.LiveVerified) {
-				r.Status = audit.StatusVerified
-				r.NativeSupport = audit.NativeSupported
-				r.LiveVerified = true
-				r.PositiveTested = true
-				r.NegativeTested = true
-				r.HostObserved = append(r.HostObserved, registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Managed rule verify.md marker verified in live G5."})
-				r.Limitations = nil
-			}
+			detail = "Managed rule verify.md marker verified in live G5."
 		case audit.CapManagedSkills:
-			if g5 && reg.Capabilities.ManagedSkills && awaitingLive(r.Status, r.LiveVerified) {
-				r.Status = audit.StatusVerified
-				r.NativeSupport = audit.NativeSupported
-				r.LiveVerified = true
-				r.PositiveTested = true
-				r.NegativeTested = true
-				r.HostObserved = append(r.HostObserved, registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Layered instance-verify and run-verify skill markers verified in live G5."})
-				r.Limitations = nil
-			}
+			detail = "Layered instance-verify and run-verify skill markers verified in live G5."
 		case audit.CapManagedMCP:
-			if g5 && reg.Capabilities.ManagedMCP && awaitingLive(r.Status, r.LiveVerified) {
-				r.Status = audit.StatusVerified
-				r.NativeSupport = audit.NativeSupported
-				r.LiveVerified = true
-				r.PositiveTested = true
-				r.NegativeTested = true
-				r.HostObserved = append(r.HostObserved, registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Controlled stdio MCP probe tool markers verified in live G5."})
-				r.Limitations = []string{"Only stdio MCP transport was verified in live G5; http transport remains UNKNOWN unless separately verified."}
-				if len(r.Subtypes) == 0 {
-					r.Subtypes = []audit.SubtypeRecord{
-						{
-							Name:           "stdio",
-							Status:         audit.StatusVerified,
-							PositiveTested: true,
-							NegativeTested: true,
-							LiveRequired:   true,
-							LiveVerified:   true,
-							HostObserved:   []registry.EvidenceItem{{Name: "live_acceptance_G5", Detail: "Controlled stdio MCP server probe verified in live G5."}},
-						},
-						{
-							Name:        "http",
-							Status:      audit.StatusUnknown,
-							Limitations: []string{"http MCP transport was not exercised in live G5"},
-						},
-					}
-				} else {
-					for j := range r.Subtypes {
-						if r.Subtypes[j].Name == "stdio" && awaitingLive(r.Subtypes[j].Status, r.Subtypes[j].LiveVerified) {
-							r.Subtypes[j].Status = audit.StatusVerified
-							r.Subtypes[j].PositiveTested = true
-							r.Subtypes[j].NegativeTested = true
-							r.Subtypes[j].LiveVerified = true
-							r.Subtypes[j].HostObserved = append(r.Subtypes[j].HostObserved, registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Controlled stdio MCP server probe verified in live G5."})
-							r.Subtypes[j].Limitations = nil
-						}
-					}
-				}
-			}
+			detail = "Controlled stdio MCP probe tool markers verified in live G5."
 		case audit.CapSessionResume:
-			if g6 && reg.Capabilities.SessionResume && awaitingLive(r.Status, r.LiveVerified) {
-				r.Status = audit.StatusVerified
-				r.NativeSupport = audit.NativeSupported
-				r.LiveVerified = true
-				r.PositiveTested = true
-				r.NegativeTested = true
-				r.HostObserved = append(r.HostObserved, registry.EvidenceItem{Name: "live_acceptance_G6", Detail: "Session continuation on env-001 verified in live G6."})
-				r.Limitations = nil
-			}
+			gate, detail = "G6", "Session continuation on env-001 verified in live G6."
+		default:
+			continue
+		}
+		if !passed[gate] {
+			continue
+		}
+		// A successful marker does not establish any negative test result.
+		r.Status, r.NativeSupport = audit.StatusVerified, audit.NativeSupported
+		r.LiveVerified, r.PositiveTested = true, true
+		r.HostObserved = append(slices.Clone(r.HostObserved), registry.EvidenceItem{Name: "live_acceptance_" + gate, Detail: detail})
+		r.Limitations = nil
+		if r.Capability == audit.CapManagedMCP {
+			promoteStdio(r)
 		}
 	}
 	return out
+}
+
+func awaitingLive(status audit.CapabilityStatus, live bool) bool {
+	return status == audit.StatusUnknown || (status == audit.StatusVerified && !live)
+}
+
+func promoteStdio(r *audit.CapabilityRecord) {
+	r.Subtypes = slices.Clone(r.Subtypes)
+	idx := slices.IndexFunc(r.Subtypes, func(s audit.SubtypeRecord) bool { return s.Name == "stdio" })
+	if idx < 0 {
+		idx = len(r.Subtypes)
+		r.Subtypes = append(r.Subtypes, audit.SubtypeRecord{Name: "stdio", Status: audit.StatusUnknown})
+	}
+	sub := &r.Subtypes[idx]
+	if awaitingLive(sub.Status, sub.LiveVerified) {
+		sub.Status = audit.StatusVerified
+		sub.PositiveTested, sub.LiveRequired, sub.LiveVerified = true, true, true
+		sub.HostObserved = append(slices.Clone(sub.HostObserved), registry.EvidenceItem{Name: "live_acceptance_G5", Detail: "Controlled stdio MCP server probe verified in live G5."})
+		sub.Limitations = nil
+	}
+	if !slices.ContainsFunc(r.Subtypes, func(s audit.SubtypeRecord) bool { return s.Name == "http" }) {
+		r.Subtypes = append(r.Subtypes, audit.SubtypeRecord{Name: "http", Status: audit.StatusUnknown, Limitations: []string{"http MCP transport was not exercised in live G5"}})
+	}
 }
 
 func fileSHA256(path string) string {
 	if path == "" || !filepath.IsAbs(path) {
 		return ""
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
-	return fmt.Sprintf("%x", sha256.Sum256(data))
+	defer file.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, file); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 func firstNonEmptyStr(values ...string) string {
@@ -427,41 +399,28 @@ func firstNonEmptyStr(values ...string) string {
 
 // buildTaskAuditRequirement derives the concrete capability needs for a task's
 // requested resources and flags, used by pre-dispatch admission checks.
-func buildTaskAuditRequirement(taskID string, policy executorPolicySpec, res managedResourceSpec, mcpTransports []string) audit.TaskRequirement {
+func buildTaskAuditRequirement(taskID string, requireResume bool, res workflow.ResourceSnapshot) audit.TaskRequirement {
 	req := audit.TaskRequirement{TaskID: taskID}
-	if policy.requireSessionResume {
+	if requireResume {
 		req.Needs = append(req.Needs, audit.TaskCapabilityNeed{Capability: audit.CapSessionResume})
 	}
-	if res.hasInstructions {
+	if res.InstructionsFile != "" {
 		req.Needs = append(req.Needs, audit.TaskCapabilityNeed{Capability: audit.CapSystemInstruction, Resource: "instructions"})
 	}
-	if res.hasRules {
+	if res.RulesDir != "" {
 		req.Needs = append(req.Needs, audit.TaskCapabilityNeed{Capability: audit.CapManagedRules, Resource: "rules"})
 	}
-	if res.hasSkills {
+	if res.SkillsDir != "" {
 		req.Needs = append(req.Needs, audit.TaskCapabilityNeed{Capability: audit.CapManagedSkills, Resource: "skills"})
 	}
-	if res.hasMCP {
-		if len(mcpTransports) == 0 {
+	if res.MCPEnabled {
+		if len(res.MCPTransports) == 0 {
 			req.Needs = append(req.Needs, audit.TaskCapabilityNeed{Capability: audit.CapManagedMCP, Resource: "mcp"})
 		} else {
-			sorted := slices.Clone(mcpTransports)
-			slices.Sort(sorted)
-			for _, transport := range slices.Compact(sorted) {
+			for _, transport := range res.MCPTransports {
 				req.Needs = append(req.Needs, audit.TaskCapabilityNeed{Capability: audit.CapManagedMCP, Subtype: transport, Resource: "mcp:" + transport})
 			}
 		}
 	}
 	return req
-}
-
-type executorPolicySpec struct {
-	requireSessionResume bool
-}
-
-type managedResourceSpec struct {
-	hasInstructions bool
-	hasRules        bool
-	hasSkills       bool
-	hasMCP          bool
 }

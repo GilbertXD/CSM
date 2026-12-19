@@ -147,7 +147,7 @@ func (req RunRequest) Validate() error {
 	if err := req.BuilderAuth.Validate(); err != nil {
 		return err
 	}
-	if err := req.BuilderResources.Validate(); err != nil {
+	if err := ValidateResourceSnapshot(req.BuilderResources); err != nil {
 		return err
 	}
 	if req.WorkspaceMode == WorkspaceModeDirect || req.WorkspaceSpec.Mode == WorkspaceModeDirect {
@@ -326,7 +326,8 @@ func (ref SessionRef) Validate() error {
 	}
 }
 
-func (r ResourceSnapshot) Validate() error {
+// ValidateResourceSnapshot checks the shape of a persisted run binding.
+func ValidateResourceSnapshot(r ResourceSnapshot) error {
 	if r.IsZero() {
 		return nil
 	}

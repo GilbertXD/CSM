@@ -219,6 +219,13 @@ func assemble(configDir string, dest, stage *os.Root, instance *Instance, input 
 		}
 		snapshot.MCPFile, snapshot.MCPDigest = filepath.Join(configDir, mcpFileName), mcp.digest()
 		snapshot.MCPEnabled, snapshot.MCPServerNames = enabled, mcp.names
+		if enabled {
+			for _, server := range mcp.config.Servers {
+				snapshot.MCPTransports = append(snapshot.MCPTransports, server.Transport)
+			}
+			slices.Sort(snapshot.MCPTransports)
+			snapshot.MCPTransports = slices.Compact(snapshot.MCPTransports)
+		}
 		manifest.MCPServers = mcpLayers
 		manifest.Files[mcpFileName] = assemblyFile{SHA256: snapshot.MCPDigest, Layers: declarationLayers(mcpLayers, baseline, runMCP)}
 	}

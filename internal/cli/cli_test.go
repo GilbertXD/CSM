@@ -478,15 +478,13 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	}
 	writeWorktreeFixtureFile(t, filepath.Join(skills, "run-skill", "SKILL.md"), "---\nname: run-skill\ndescription: Run layer skill\n---\nRun-layer skill\n")
 	mcp := writeResponseFile(t, `{"schema_version":1,"servers":{"run-fixture":{"transport":"stdio","command":"run-fixture"}}}`)
-	// Keep the independent post-audit checks reachable even when the G5
-	// expectation fails. A failure here still fails the entire CLI test.
 	t.Run("skills admission after environment verification", func(t *testing.T) {
 		run := newProcessRun(t, binary)
 		blocked, exit := start(run, append(slices.Clone(runFlags), "--run-skills-dir", skills)...)
 		assertRejectedRun(t, blocked, exit, "capability_admission_denied")
 	})
 	run = newProcessRun(t, binary)
-	bindFixtureAudit(t, plugins, name)
+	bindFixtureAudit(t, plugins, name, "stdio")
 	paused, code := start(run, append(slices.Clone(runFlags), "--start-paused", "--require-live-verified",
 		"--run-instructions-file", instructions, "--run-rules-dir", rules, "--run-skills-dir", skills, "--run-mcp-file", mcp)...)
 	if paused.Error != nil {
@@ -519,7 +517,13 @@ func TestExecutorEnvironmentVerificationCLI(t *testing.T) {
 	if !checked.LiveAuthVerified || checked.Verification == nil || checked.VerificationStatus.Status != "valid" {
 		t.Fatalf("explicit instance live check did not report Host evidence: %+v", checked)
 	}
-	t.Run("explicit graph still checks MCP transport evidence", func(t *testing.T) {
+	t.Run("shorthand and explicit graph both require transport evidence", func(t *testing.T) {
+		bindFixtureAudit(t, plugins, name)
+		blocked, exit := start(newProcessRun(t, binary), append(slices.Clone(runFlags), "--run-mcp-file", mcp)...)
+		assertRejectedRun(t, blocked, exit, "capability_admission_denied")
+		if !strings.Contains(blocked.Error.Message, "stdio") {
+			t.Fatalf("missing shorthand transport gate: %+v", blocked.Error)
+		}
 		plan := writeResponseFile(t, fmt.Sprintf(`{"version":3,"tasks":[{"id":"fixture","instance":"verified","task":"inspect","mcp_file":%q}]}`, mcp))
 		var denied struct{ Error *workflow.ErrorInfo }
 		runProcessDiscovery(t, binary, 1, &denied, "run", "--dry-run", "--plan", plan, "--instances-dir", instances, "--allow-weak-isolation", name)

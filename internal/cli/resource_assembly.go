@@ -69,22 +69,8 @@ func resolveAndStageResourceRefs(
 	refs []workflow.ResourceRef,
 	expectedPinned []workflow.ResourceRef,
 	baseInput instance.RunAssemblyInput,
-) (instance.RunAssemblyInput, []workflow.ResourceRef, []string, func(), error) {
+) (instance.RunAssemblyInput, []workflow.ResourceRef, func(), error) {
 	noop := func() {}
-	if len(refs) == 0 {
-		var transports []string
-		if baseInput.MCPFile != "" {
-			if data, err := os.ReadFile(baseInput.MCPFile); err == nil {
-				if cfg, err := instance.DecodeMCP(data); err == nil {
-					for _, srv := range cfg.Servers {
-						transports = append(transports, srv.Transport)
-					}
-				}
-			}
-		}
-		return baseInput, nil, transports, noop, nil
-	}
-
 	expectedByID := make(map[string]workflow.ResourceRef, len(expectedPinned))
 	for _, p := range expectedPinned {
 		expectedByID[p.ID] = p
@@ -92,12 +78,12 @@ func resolveAndStageResourceRefs(
 
 	tmpDir, err := os.MkdirTemp("", "csm-res-stage-")
 	if err != nil {
-		return instance.RunAssemblyInput{}, nil, nil, noop, err
+		return instance.RunAssemblyInput{}, nil, noop, err
 	}
 	cleanup := func() { _ = os.RemoveAll(tmpDir) }
 	if err := os.Chmod(tmpDir, 0o700); err != nil {
 		cleanup()
-		return instance.RunAssemblyInput{}, nil, nil, noop, err
+		return instance.RunAssemblyInput{}, nil, noop, err
 	}
 
 	merged := baseInput
@@ -117,19 +103,18 @@ func resolveAndStageResourceRefs(
 
 	mergedMCP := map[string]instance.MCPServer{}
 	hasStagedMCP := false
-	var mcpTransports []string
 
 	// Pre-populate MCP servers from legacy baseInput.MCPFile if present.
 	if baseInput.MCPFile != "" {
 		data, err := os.ReadFile(baseInput.MCPFile)
 		if err != nil {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, err
+			return instance.RunAssemblyInput{}, nil, noop, err
 		}
 		cfg, err := instance.DecodeMCP(data)
 		if err != nil {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, err
+			return instance.RunAssemblyInput{}, nil, noop, err
 		}
 		maps.Copy(mergedMCP, cfg.Servers)
 		hasStagedMCP = true
@@ -140,7 +125,7 @@ func resolveAndStageResourceRefs(
 	if hasSkillRef && baseInput.SkillsDir != "" {
 		if err := copyLegacyDirToStage(baseInput.SkillsDir, skillsStage, baseInput.Skills, stagedSkillDigests); err != nil {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, err
+			return instance.RunAssemblyInput{}, nil, noop, err
 		}
 		hasStagedSkills = true
 	}
@@ -150,7 +135,7 @@ func resolveAndStageResourceRefs(
 	if hasRuleRef && baseInput.RulesDir != "" {
 		if err := copyLegacyDirToStage(baseInput.RulesDir, rulesStage, nil, stagedRuleDigests); err != nil {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, err
+			return instance.RunAssemblyInput{}, nil, noop, err
 		}
 		hasStagedRules = true
 	}
@@ -163,12 +148,12 @@ func resolveAndStageResourceRefs(
 		entry, ver, files, err := store.ReadFiles(ctx, ref.ID, reqVer)
 		if err != nil {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, err
+			return instance.RunAssemblyInput{}, nil, noop, err
 		}
 		if exp, ok := expectedByID[ref.ID]; ok {
 			if ver.Version != exp.Version || ver.SHA256 != exp.SHA256 {
 				cleanup()
-				return instance.RunAssemblyInput{}, nil, nil, noop, resourceAssemblyError{
+				return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
 					code: "resource_changed_after_preflight",
 					msg:  fmt.Sprintf("resource %s changed between preflight (v%d %s) and pinning (v%d %s); refusing silent switch", ref.ID, exp.Version, exp.SHA256[:12], ver.Version, ver.SHA256[:12]),
 				}
@@ -176,7 +161,7 @@ func resolveAndStageResourceRefs(
 		}
 		if ref.SHA256 != "" && ref.SHA256 != ver.SHA256 {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, resourceAssemblyError{
+			return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
 				code: "resource_digest_mismatch",
 				msg:  fmt.Sprintf("resource %s digest mismatch (expected %s, got %s)", ref.ID, ref.SHA256, ver.SHA256),
 			}
@@ -203,7 +188,7 @@ func resolveAndStageResourceRefs(
 				if prev, exists := stagedSkillDigests[rel]; exists {
 					if prev != sum {
 						cleanup()
-						return instance.RunAssemblyInput{}, nil, nil, noop, resourceAssemblyError{
+						return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
 							code: "resource_conflict",
 							msg:  fmt.Sprintf("duplicate skill file %q with differing content", rel),
 						}
@@ -214,7 +199,7 @@ func resolveAndStageResourceRefs(
 				dest := filepath.Join(skillsStage, filepath.FromSlash(rel))
 				if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 					cleanup()
-					return instance.RunAssemblyInput{}, nil, nil, noop, err
+					return instance.RunAssemblyInput{}, nil, noop, err
 				}
 				mode := fs.FileMode(0o600)
 				if f.Mode == "0700" {
@@ -222,7 +207,7 @@ func resolveAndStageResourceRefs(
 				}
 				if err := os.WriteFile(dest, data, mode); err != nil {
 					cleanup()
-					return instance.RunAssemblyInput{}, nil, nil, noop, err
+					return instance.RunAssemblyInput{}, nil, noop, err
 				}
 			}
 
@@ -235,7 +220,7 @@ func resolveAndStageResourceRefs(
 				if prev, exists := stagedRuleDigests[rel]; exists {
 					if prev != sum {
 						cleanup()
-						return instance.RunAssemblyInput{}, nil, nil, noop, resourceAssemblyError{
+						return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
 							code: "resource_conflict",
 							msg:  fmt.Sprintf("duplicate rule file %q with differing content", rel),
 						}
@@ -246,11 +231,11 @@ func resolveAndStageResourceRefs(
 				dest := filepath.Join(rulesStage, rel)
 				if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 					cleanup()
-					return instance.RunAssemblyInput{}, nil, nil, noop, err
+					return instance.RunAssemblyInput{}, nil, noop, err
 				}
 				if err := os.WriteFile(dest, data, 0o600); err != nil {
 					cleanup()
-					return instance.RunAssemblyInput{}, nil, nil, noop, err
+					return instance.RunAssemblyInput{}, nil, noop, err
 				}
 			}
 
@@ -259,7 +244,7 @@ func resolveAndStageResourceRefs(
 			cfg, err := instance.DecodeMCP(files["mcp.json"])
 			if err != nil {
 				cleanup()
-				return instance.RunAssemblyInput{}, nil, nil, noop, err
+				return instance.RunAssemblyInput{}, nil, noop, err
 			}
 			for srvName, srv := range cfg.Servers {
 				if prev, exists := mergedMCP[srvName]; exists {
@@ -267,7 +252,7 @@ func resolveAndStageResourceRefs(
 					b2, _ := json.Marshal(srv)
 					if !bytes.Equal(b1, b2) {
 						cleanup()
-						return instance.RunAssemblyInput{}, nil, nil, noop, resourceAssemblyError{
+						return instance.RunAssemblyInput{}, nil, noop, resourceAssemblyError{
 							code: "resource_conflict",
 							msg:  fmt.Sprintf("duplicate MCP server %q with differing definitions", srvName),
 						}
@@ -290,23 +275,20 @@ func resolveAndStageResourceRefs(
 		merged.RulesDir = rulesStage
 	}
 	if hasStagedMCP {
-		for _, srv := range mergedMCP {
-			mcpTransports = append(mcpTransports, srv.Transport)
-		}
 		mcpBytes, err := json.Marshal(instance.MCPConfig{SchemaVersion: 1, Servers: mergedMCP})
 		if err != nil {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, err
+			return instance.RunAssemblyInput{}, nil, noop, err
 		}
 		mcpPath := filepath.Join(tmpDir, "mcp.json")
 		if err := os.WriteFile(mcpPath, mcpBytes, 0o600); err != nil {
 			cleanup()
-			return instance.RunAssemblyInput{}, nil, nil, noop, err
+			return instance.RunAssemblyInput{}, nil, noop, err
 		}
 		merged.MCPFile = mcpPath
 	}
 
-	return merged, pinned, mcpTransports, cleanup, nil
+	return merged, pinned, cleanup, nil
 }
 
 func copyLegacyDirToStage(srcDir, destDir string, selectedSkills []string, digests map[string]string) error {
@@ -338,38 +320,25 @@ func copyLegacyDirToStage(srcDir, destDir string, selectedSkills []string, diges
 	})
 }
 
-// checkTaskAuditAdmission verifies per-capability and per-subtype audit status
-// before model dispatch whenever an audit record exists for the executor.
-func (app application) checkTaskAuditAdmission(
-	ctx context.Context,
-	taskID string,
-	reg registry.Registration,
-	rawConfig json.RawMessage,
-	authSel registry.AuthSelector,
-	requireResume bool,
-	input instance.RunAssemblyInput,
-	base *instance.Instance,
-	mcpTransports []string,
-) error {
+// Admission and dispatch must use the same merged resource declaration on
+// every entry path, including shorthand, registered resources and instances.
+func (app application) checkTaskAuditAdmission(ctx context.Context, reg registry.Registration, run workflow.RunRequest, requireResume bool) error {
 	if reg.Plugin == nil || app.plugins == nil {
 		return nil
 	}
-	report := app.evaluateStaticAudit(ctx, reg, rawConfig, authSel, nil, "")
-
-	hasInst := input.Instructions != "" || (base != nil && base.Definition().Resources.PromptEnabled)
-	hasRules := input.RulesDir != ""
-	hasSkills := input.SkillsDir != "" || (base != nil && base.Definition().Resources.SkillsEnabled)
-	hasMCP := input.MCPFile != "" || (base != nil && base.Definition().Resources.MCPEnabled)
-	req := buildTaskAuditRequirement(taskID, executorPolicySpec{requireSessionResume: requireResume}, managedResourceSpec{
-		hasInstructions: hasInst, hasRules: hasRules, hasSkills: hasSkills, hasMCP: hasMCP,
-	}, mcpTransports)
+	taskID := run.TaskID
+	req := buildTaskAuditRequirement(taskID, requireResume, run.BuilderResources)
 	if len(req.Needs) == 0 {
 		return nil
 	}
+	report := app.evaluateStaticAudit(ctx, reg, run.BuilderConfig, run.BuilderAuth, nil, "")
 	if report.Completeness.AuditStatus != "audited" {
 		return resourceAssemblyError{code: "capability_admission_denied", msg: "task " + taskID + " needs verified capabilities, audit is " + report.Completeness.AuditStatus}
 	}
-	// Collect alternative executors for helpful non-downgrading error output.
+	if audit.AdmitTask(report, req, nil).Allowed {
+		return nil
+	}
+	// Only hash other CLI binaries when reporting a rejected selection.
 	var alts []audit.ExecutorAlternative
 	for _, other := range app.registry.List() {
 		if other.Name == reg.Name {
@@ -381,9 +350,6 @@ func (app application) checkTaskAuditAdmission(
 		})
 	}
 	admission := audit.AdmitTask(report, req, alts)
-	if admission.Allowed {
-		return nil
-	}
 	var reasons []string
 	for _, v := range admission.Violations {
 		reasons = append(reasons, fmt.Sprintf("%s (%s): %s", v.Capability, v.Status, v.Reason))

@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"maps"
 	"slices"
 	"time"
 )
@@ -14,19 +13,6 @@ func (v CLIVersionSnapshot) Clone() CLIVersionSnapshot {
 func (v CLIVersionSnapshot) IsZero() bool {
 	return v.BinaryPath == "" && v.BinarySHA256 == "" && v.Raw == "" && v.Normalized == "" &&
 		v.Status == "" && len(v.VerifiedVersions) == 0 && !v.UnverifiedAllowed
-}
-
-func (r ResourceSnapshot) Clone() ResourceSnapshot {
-	r.SkillDigests = maps.Clone(r.SkillDigests)
-	r.RuleDigests = maps.Clone(r.RuleDigests)
-	r.MCPServerNames = slices.Clone(r.MCPServerNames)
-	return r
-}
-
-func (r ResourceSnapshot) IsZero() bool {
-	return r.AssemblyDigest == "" && r.InstructionsFile == "" && r.InstructionsDigest == "" &&
-		r.RulesDir == "" && len(r.RuleDigests) == 0 && r.SkillsDir == "" && len(r.SkillDigests) == 0 &&
-		!r.MCPEnabled && len(r.MCPServerNames) == 0 && r.MCPFile == "" && r.MCPDigest == ""
 }
 
 // Clone copies the checkpoint and its list of changed files.

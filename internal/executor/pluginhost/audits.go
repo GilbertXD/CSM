@@ -87,12 +87,10 @@ func (r AuditRecord) validate() error {
 	if r.Checksum == "" || r.Checksum != r.digest() {
 		return errors.New("audit record checksum mismatch")
 	}
-	seen := make(map[string]bool, len(r.Capabilities))
+	if err := audit.ValidateRecords(r.Capabilities); err != nil {
+		return err
+	}
 	for _, rec := range r.Capabilities {
-		if rec.Capability == "" || seen[rec.Capability] || !rec.Status.Valid() {
-			return errors.New("invalid capability entry in audit record")
-		}
-		seen[rec.Capability] = true
 		if rec.EvidenceDigest != "" && rec.EvidenceDigest != rec.ComputeDigest() {
 			return fmt.Errorf("evidence digest mismatch for capability %q", rec.Capability)
 		}

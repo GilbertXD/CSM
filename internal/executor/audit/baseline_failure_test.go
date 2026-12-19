@@ -123,7 +123,7 @@ type syntheticExec struct {
 	usage executor.Usage
 }
 
-func (s syntheticExec) Name() string                      { return s.name }
+func (s syntheticExec) Name() string                        { return s.name }
 func (s syntheticExec) Capabilities() executor.Capabilities { return s.caps }
 func (s syntheticExec) Preflight(context.Context, executor.PreflightRequest) error {
 	return nil
@@ -400,6 +400,14 @@ func TestA1AntiForgeryAndSixStatuses(t *testing.T) {
 				HostObserved:    []registry.EvidenceItem{{Name: "test", Detail: "verified"}},
 				VerifiedAt:      time.Now().UTC(),
 			}
+			if item.ID == audit.CapManagedSkills {
+				for _, name := range item.Subtypes {
+					rec.Subtypes = append(rec.Subtypes, audit.SubtypeRecord{
+						Name: name, Status: audit.StatusVerified, PositiveTested: true, NegativeTested: true,
+						HostObserved: []registry.EvidenceItem{{Name: name, Detail: "fixture"}},
+					})
+				}
+			}
 			if item.ID == audit.CapManagedMCP {
 				rec.Subtypes = []audit.SubtypeRecord{
 					{
@@ -548,4 +556,49 @@ func TestA1AntiForgeryAndSixStatuses(t *testing.T) {
 	if admitHTTP.Allowed || len(admitHTTP.Violations) != 1 || admitHTTP.Violations[0].Status != audit.StatusRestricted {
 		t.Fatalf("expected restricted http MCP to be rejected before dispatch, got %+v", admitHTTP)
 	}
+}
+
+func TestTaskAdmissionNeedsBoundEvidence(t *testing.T) {
+	reg := syntheticAdapter(t, "admission", executor.Capabilities{ManagedSkills: true, ManagedMCP: true}, executor.Usage{})
+	observed := []registry.EvidenceItem{{Name: "fixture", Detail: "verified"}}
+	sub := func(name string) audit.SubtypeRecord {
+		return audit.SubtypeRecord{Name: name, Status: audit.StatusVerified, PositiveTested: true, LiveVerified: true, HostObserved: observed}
+	}
+	check := func(rec audit.CapabilityRecord, subtype string, valid, want bool) {
+		t.Helper()
+		digest := rec.ComputeDigest()
+		report := audit.Evaluate(audit.Input{
+			Registration: reg, EnvStatus: registry.VerificationStatus{Status: "valid", Mode: registry.VerificationLive, OK: true},
+			AuditRecordPresent: true, AuditBindingValid: valid, CatalogVersion: audit.CatalogVersion,
+			Evidence: []audit.CapabilityRecord{rec},
+		})
+		if rec.ComputeDigest() != digest {
+			t.Fatal("evaluation mutated the original evidence")
+		}
+		res := audit.AdmitTask(report, audit.TaskRequirement{Needs: []audit.TaskCapabilityNeed{{Capability: rec.Capability, Subtype: subtype}}}, nil)
+		if res.Allowed != want {
+			t.Fatalf("admission for %s/%s with valid=%t got %+v, want %t", rec.Capability, subtype, valid, res, want)
+		}
+	}
+	rec := audit.CapabilityRecord{Capability: audit.CapManagedSkills, Status: audit.StatusVerified, NativeSupport: audit.NativeSupported,
+		PositiveTested: true, LiveVerified: true, HostObserved: observed}
+	check(rec, "", true, false)
+	for _, name := range audit.CatalogIndex()[audit.CapManagedSkills].Subtypes {
+		check(rec, "", true, false)
+		rec.Subtypes = append(rec.Subtypes, sub(name))
+	}
+	check(rec, "", true, true)
+	rec.Subtypes[0].HostObserved = nil
+	check(rec, "", true, false)
+	rec.Subtypes[0] = sub("discovery")
+	rec.Subtypes[0].LiveVerified = false
+	check(rec, "", true, false)
+
+	rec.Capability = audit.CapManagedMCP
+	rec.Subtypes = []audit.SubtypeRecord{sub("stdio"), {Name: "http", Status: audit.StatusUnknown}}
+	check(rec, "stdio", true, true)
+	check(rec, "http", true, false)
+	check(rec, "stdio", false, false)
+	rec.Status = audit.StatusFailed
+	check(rec, "stdio", true, false)
 }

@@ -73,13 +73,7 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 
 	caps := a.Executor.Capabilities()
 	resources := a.Resources.Clone()
-	managed := executor.ManagedResources{
-		InstructionsFile: resources.InstructionsFile, InstructionsDigest: resources.InstructionsDigest,
-		RulesDir: resources.RulesDir, RuleDigests: resources.RuleDigests,
-		SkillsDir: resources.SkillsDir, SkillDigests: resources.SkillDigests,
-		MCPEnabled: resources.MCPEnabled, MCPServerNames: resources.MCPServerNames,
-		MCPFile: resources.MCPFile, MCPDigest: resources.MCPDigest,
-	}
+	managed := resources.Managed()
 	if err := executor.ValidatePolicy(caps, a.Policy, managed); err != nil {
 		return fail(ErrorCode(err, "env_error"), err)
 	}
@@ -147,7 +141,7 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 	if err := validateAllocation(a.Workspace, step, dirs); err != nil {
 		return fail(ErrorCode(err, "env_error"), err)
 	}
-	instruction, err := instance.ReadSnapshotInstruction(step.InstanceConfigDir, instance.ResourceSnapshot(resources))
+	instruction, err := instance.ReadSnapshotInstruction(step.InstanceConfigDir, resources)
 	if err != nil {
 		return fail("env_error", err)
 	}
