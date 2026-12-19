@@ -12,8 +12,6 @@ import (
 	"github.com/GilbertXD/CSM/internal/workspace"
 )
 
-const worktreeIsolationNote = "A Git worktree has a separate checkout and shares the repository's Git data. It provides no OS sandbox. Executors with host access can read and write the main checkout and other files outside the worktree."
-
 func savedWorktreeSpec(store *storage.Store, meta storage.RunMetadata) (workspace.WorktreeSpec, error) {
 	runDir, err := store.RunDir(meta.RunID)
 	if err != nil {

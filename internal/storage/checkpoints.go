@@ -11,14 +11,6 @@ import (
 
 const codeCheckpointsFile = "checkpoints.json"
 
-func (s *Store) LoadCodeCheckpoints(runID, expectedSHA256 string) (workflow.CodeCheckpointManifest, error) {
-	dir, err := s.existingRunPath(runID)
-	if err != nil {
-		return workflow.CodeCheckpointManifest{}, err
-	}
-	return loadCodeCheckpoints(dir, runID, expectedSHA256)
-}
-
 func loadCodeCheckpoints(dir, runID, expectedSHA256 string) (workflow.CodeCheckpointManifest, error) {
 	var manifest workflow.CodeCheckpointManifest
 	data, err := readRegularFile(filepath.Join(dir, codeCheckpointsFile))

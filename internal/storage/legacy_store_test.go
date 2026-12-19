@@ -174,22 +174,6 @@ func (s *Store) ValidateForResume(runID, expectedGraphVersion string) (RunSnapsh
 	return snapshot, nil
 }
 
-// ValidateResumeAllocation rejects leftover allocations before the engine
-// consumes a Builder interrupt. Reuse the crash-recovery cursor checks.
-func (s *Store) ValidateResumeAllocation(run RunMetadata) error {
-	dir, err := s.existingRunPath(run.RunID)
-	if err != nil {
-		return err
-	}
-	if entry, err := postBoundarySessionEnv(dir, run, run.NextSessionEnvSeq); err != nil || entry != "" {
-		return errors.New("session directories do not match the saved allocation cursor")
-	}
-	if extra, _, err := s.HasPostBoundaryArtifacts(run.RunID, run.NextStepSeq, run.NextVerifySeq); err != nil || extra {
-		return errors.New("artifact directories do not match the saved allocation cursors")
-	}
-	return nil
-}
-
 // MarkRunning publishes the resume transition before graph execution. The
 // caller must first validate the snapshot and payload under the held run lock.
 func (s *Store) MarkRunning(runID string) error {

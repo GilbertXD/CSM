@@ -53,7 +53,6 @@ type BuilderExecutorAdapter struct {
 	Workspace                 string
 	Policy                    executor.Policy
 	Resources                 workflow.ResourceSnapshot
-	Simulated                 bool
 	SessionAction             workflow.SessionAction
 	ResumeSessionOverride     bool
 	VerifyRepairSessionAction workflow.SessionAction
@@ -65,9 +64,6 @@ type BuilderExecutorAdapter struct {
 }
 
 var _ workflow.Builder = (*BuilderExecutorAdapter)(nil)
-
-// IsSimulated describes the selected executor before the first Builder step.
-func (a *BuilderExecutorAdapter) IsSimulated() bool { return a.Simulated }
 
 func (a *BuilderExecutorAdapter) Build(ctx context.Context, in workflow.BuilderInput) (output workflow.BuilderOutput, buildErr error) {
 	if a.Executor == nil {

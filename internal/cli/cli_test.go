@@ -1423,11 +1423,6 @@ func waitForExecutorCondition(t *testing.T, description string, check func() boo
 
 const fakeStubVersionBranch = "if [ \"$1\" = --version ]; then printf '%s\\n' 'stub 1.0.0'; exit 0; fi\n"
 
-func cliFakeStub(t *testing.T) string {
-	t.Helper()
-	return writeCLITestLauncher(t, "stub", "TestCLIControlledStubProcess", "csm-p4", fakeStubVersionBranch)
-}
-
 func fixtureArg(t *testing.T, args []string, name string) string {
 	t.Helper()
 	i := slices.Index(args, name)
@@ -1435,67 +1430,6 @@ func fixtureArg(t *testing.T, args []string, name string) string {
 		t.Fatalf("missing value for %s in %q", name, args)
 	}
 	return args[i+1]
-}
-
-func TestCLIControlledStubProcess(t *testing.T) {
-	i := slices.Index(os.Args, "--")
-	if i < 0 || len(os.Args) <= i+1 || os.Args[i+1] != "csm-p4" {
-		return
-	}
-	args := os.Args[i+2:]
-	home, tmp := os.Getenv("STUB_HOME"), os.Getenv("TMPDIR")
-	if home == "" || tmp == "" || os.Getenv("HTTPS_PROXY") != "http://proxy.invalid:8888" ||
-		os.Getenv("https_proxy") != "http://proxy.invalid:8888" || os.Getenv("NO_PROXY") != "internal.invalid" {
-		t.Fatal("persisted proxy environment was not restored")
-	}
-	if !slices.Contains(args, "--network-access=false") || !slices.Contains(args, "--project-docs=false") {
-		t.Fatalf("missing network or project documentation setting: %q", args)
-	}
-	for flag, want := range map[string]string{
-		"--sandbox": "workspace-write", "--approval": "never", "--model": "offline-model", "--effort": "high",
-	} {
-		if value := fixtureArg(t, args, flag); value != want {
-			t.Fatalf("%s = %q, want %q", flag, value, want)
-		}
-	}
-	assertExecutorFileMode(t, filepath.Join(home, "auth.json"), 0o600)
-	schema := fixtureArg(t, args, "--output-schema")
-	assertExecutorFileMode(t, schema, 0o600)
-	session := filepath.Join(os.Getenv("STUB_SESSION_DIR"), "session")
-	if slices.Contains(args, "--session") {
-		if id := fixtureArg(t, args, "--session"); id != "cli-offline-thread" {
-			t.Fatalf("incorrect session ID: %q", id)
-		}
-		if _, err := os.Stat(session); err != nil {
-			var auth struct {
-				Tokens struct {
-					AccessToken string `json:"access_token"`
-				} `json:"tokens"`
-			}
-			if err := json.Unmarshal(readExecutorFile(t, filepath.Join(home, "auth.json")), &auth); err != nil || auth.Tokens.AccessToken == "" {
-				t.Fatalf("missing staged auth secret: %v", err)
-			}
-			os.Stderr.WriteString("session is missing: " + auth.Tokens.AccessToken + "\n")
-			os.Exit(44)
-		}
-	} else if err := os.WriteFile(session, []byte("persisted"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	output := fixtureArg(t, args, "--output")
-	report := json.RawMessage(`{"status":"completed","summary":"offline stub execution","files_changed":[],"commands_run":[],"risks_or_notes":[],"error_type":null,"error_detail":null}`)
-	if err := executor.ValidateStructuredOutput(readExecutorFile(t, schema), report); err != nil {
-		t.Fatalf("fixture did not receive the Builder adapter's output schema: %v", err)
-	}
-	if err := os.WriteFile(output, report, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout.WriteString(`{"type":"session.started","session_id":"cli-offline-thread"}
-{"type":"output.delta","message":"fixture output"}
-{"type":"usage","usage":{"input_tokens":120,"cached_input_tokens":30,"output_tokens":15,"reasoning_output_tokens":5}}
-{"type":"usage","usage":{"input_tokens":120,"cached_input_tokens":30,"output_tokens":15,"reasoning_output_tokens":5}}
-{"type":"turn.completed","usage":{"input_tokens":15,"cached_input_tokens":5,"output_tokens":3,"reasoning_output_tokens":2}}
-`)
-	os.Exit(0)
 }
 
 func executorConfigArg(t *testing.T, config any) string {

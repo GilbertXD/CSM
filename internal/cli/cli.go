@@ -240,7 +240,7 @@ func (app application) executorBuilder(req workflow.RunRequest, ex executor.Exec
 	return &roleadapter.BuilderExecutorAdapter{
 		RoleVersion: req.BuilderPolicy.RoleVersion, Permissions: req.BuilderPolicy.Permissions, VerifierMode: req.RoleModes.Verifier, ReviewerMode: req.RoleModes.Reviewer,
 		Executor: ex, Workspace: req.Workspace, SessionAction: req.BuilderPolicy.SessionAction, Resources: req.BuilderResources,
-		Policy: executionPolicy(req.BuilderPolicy), Simulated: !app.realBuilder(req),
+		Policy:                    executionPolicy(req.BuilderPolicy),
 		VerifyRepairSessionAction: req.VerifierConfig.VerifyRepairSessionAction,
 
 		VerifyBinaries: func(ctx context.Context) error {
@@ -353,11 +353,6 @@ func executionContext(ctx context.Context, timeout time.Duration) (context.Conte
 		return context.WithTimeout(ctx, timeout)
 	}
 	return ctx, func() {}
-}
-
-func (app application) realBuilder(req workflow.RunRequest) bool {
-	reg, ok := app.registry.Lookup(req.ExecutorSelection.Builder)
-	return req.RoleModes.Builder == workflow.RoleModeExecutor && ok && !reg.Simulated
 }
 
 func flagWasSet(flags *flag.FlagSet, name string) bool {
