@@ -19,6 +19,14 @@
 
 P0–P8 的设计见[原开发计划](orchestration-refactor-plan.md)。[P9 收尾计划](orchestration-closeout-plan.md)已实施，验收数据、已知限制和回退方法见[实施与验收记录](orchestration-refactor-report.md#p9-程序恢复与发布边界)。进程异常退出时请按[异常恢复](runtime.md#异常恢复)操作。
 
+## Executor 接入与运行
+
+从[Executor 接入与运行系统现状](executor-overview.md)读起。沿参考插件的成功和超时案例，查看调用链、Session、回执、任务准入与历史记录。
+
+接入时可对照[执行契约](architecture.md#executor-contract)、[环境验收](architecture.md#executor-environment-verification)和 [CEPP v2](cepp-v2.md)。离线示例见 [Go SDK 手册](../sdk/go/README.md#reference-plugin)与[参考插件](../sdk/go/examples/refplugin)。[Host 测试夹具](../internal/executor/pluginhost/testdata)用于协议与兼容性测试。
+
+[第二模块前置清理与现状梳理计划](executor-preparation-plan.md)说明可清理的范围、现状文档需要回答的问题和新会话交接提示。梳理完成后一起讨论。
+
 ## 历史归档
 
 归档保留原文的日期、分支、环境、命令及当期结论。旧计划中的“待实施”和报告中的“当前”都以各自的记录时间为准。历史路径、版本与验收结果不能代替当前预检。
