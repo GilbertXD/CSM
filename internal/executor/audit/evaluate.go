@@ -13,9 +13,9 @@ import (
 type CompletenessStatus string
 
 const (
-	CompletenessComplete            CompletenessStatus = "complete"
-	CompletenessBasicUsableOnly     CompletenessStatus = "basic_usable_incomplete"
-	CompletenessNotUsable           CompletenessStatus = "not_usable"
+	CompletenessComplete        CompletenessStatus = "complete"
+	CompletenessBasicUsableOnly CompletenessStatus = "basic_usable_incomplete"
+	CompletenessNotUsable       CompletenessStatus = "not_usable"
 )
 
 // LegacyVerificationInput wraps existing G1-G8 verification evidence without
@@ -325,6 +325,13 @@ func evaluateCapability(
 	}
 	if provided {
 		rec = raw
+		// Normalization must not rewrite the caller's bound evidence or a
+		// subsequent evaluation with a different binding.
+		rec.Subtypes = slices.Clone(raw.Subtypes)
+		rec.Limitations = slices.Clone(raw.Limitations)
+		for i := range rec.Subtypes {
+			rec.Subtypes[i].Limitations = slices.Clone(rec.Subtypes[i].Limitations)
+		}
 		rec.Capability = item.ID
 		rec.Mandatory = item.Mandatory
 		if rec.ImplementationVersion == "" {
@@ -373,6 +380,9 @@ func evaluateCapability(
 			reason = fmt.Sprintf("catalog version mismatch (%q vs %q)", in.CatalogVersion, CatalogVersion)
 		}
 		rec.Status = StatusUnknown
+		for i := range rec.Subtypes {
+			rec.Subtypes[i].Status = StatusUnknown
+		}
 		rec.Limitations = appendUnique(rec.Limitations, reason)
 		rec.EvidenceDigest = rec.ComputeDigest()
 		return rec
@@ -418,6 +428,22 @@ func evaluateCapability(
 		}
 	}
 
+	// A live layer marker proves that the selected SKILL.md text reached the
+	// turn. A task can also expose companion files and mixes independently
+	// selected layers. Require the catalog checks even for old G5-only records.
+	if item.ID == CapManagedSkills && rec.Status == StatusVerified {
+		var missing []string
+		for _, name := range item.Subtypes {
+			sub, ok := findSubtype(rec.Subtypes, name)
+			if !ok || sub.Status != StatusVerified || len(sub.HostObserved) == 0 {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) > 0 {
+			rec.Status = StatusUnknown
+			rec.Limitations = appendUnique(rec.Limitations, "missing verified skill checks: "+strings.Join(missing, ", "))
+		}
+	}
 	rec.EvidenceDigest = rec.ComputeDigest()
 	return rec
 }
@@ -644,22 +670,14 @@ func AdmitTask(report Report, req TaskRequirement, alternatives []ExecutorAltern
 			})
 			continue
 		}
-		if need.Subtype != "" {
+		if need.Subtype != "" && rec.AllowsSubtypeEvidence() {
 			sub, found := findSubtype(rec.Subtypes, need.Subtype)
 			if !found {
-				if rec.Status != StatusVerified {
-					res.Allowed = false
-					res.Violations = append(res.Violations, AdmissionViolation{
-						Capability: need.Capability, Subtype: need.Subtype, Resource: need.Resource,
-						Status: rec.Status, Reason: fmt.Sprintf("capability %s (subtype %s) is %s", need.Capability, need.Subtype, rec.Status),
-					})
-				} else {
-					res.Allowed = false
-					res.Violations = append(res.Violations, AdmissionViolation{
-						Capability: need.Capability, Subtype: need.Subtype, Resource: need.Resource,
-						Status: StatusUnknown, Reason: fmt.Sprintf("subtype %s of %s has no verified evidence", need.Subtype, need.Capability),
-					})
-				}
+				res.Allowed = false
+				res.Violations = append(res.Violations, AdmissionViolation{
+					Capability: need.Capability, Subtype: need.Subtype, Resource: need.Resource,
+					Status: StatusUnknown, Reason: fmt.Sprintf("subtype %s of %s has no verified evidence", need.Subtype, need.Capability),
+				})
 				continue
 			}
 			if sub.Status != StatusVerified {
@@ -674,7 +692,7 @@ func AdmitTask(report Report, req TaskRequirement, alternatives []ExecutorAltern
 		if rec.Status != StatusVerified {
 			res.Allowed = false
 			res.Violations = append(res.Violations, AdmissionViolation{
-				Capability: need.Capability, Resource: need.Resource,
+				Capability: need.Capability, Subtype: need.Subtype, Resource: need.Resource,
 				Status: rec.Status, Reason: fmt.Sprintf("capability %s is %s (%s)", need.Capability, rec.Status, firstNonEmpty(firstLimitation(rec.Limitations), "not verified")),
 			})
 		}
@@ -691,6 +709,12 @@ func AdmitTask(report Report, req TaskRequirement, alternatives []ExecutorAltern
 		slices.Sort(res.Alternatives)
 	}
 	return res
+}
+
+// AllowsSubtypeEvidence permits a proven transport when a sibling is still
+// unknown. An explicit failure or restriction on the parent always wins.
+func (rec CapabilityRecord) AllowsSubtypeEvidence() bool {
+	return rec.Status == StatusVerified || rec.Status == StatusUnknown
 }
 
 func findSubtype(list []SubtypeRecord, name string) (SubtypeRecord, bool) {

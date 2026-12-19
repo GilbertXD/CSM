@@ -61,23 +61,23 @@ func (n NativeSupportState) Valid() bool {
 
 // Capability IDs in the default catalog (Section 3.2).
 const (
-	CapCoreExecution          = "core_execution"
-	CapIsolationPermissions   = "isolation_and_permissions"
-	CapModelDiscovery         = "model_discovery"
-	CapModelSelection         = "model_selection"
-	CapReasoningEffort        = "reasoning_effort"
-	CapSystemInstruction      = "system_instruction"
-	CapManagedRules           = "managed_rules"
-	CapManagedSkills          = "managed_skills"
-	CapManagedMCP             = "managed_mcp"
-	CapSessionResume          = "session_resume"
-	CapInterruptedTurnRecov   = "interrupted_turn_recovery"
-	CapUsageAccounting        = "usage_accounting"
-	CapCostEstimation         = "cost_estimation"
-	CapOutputSchema           = "output_schema"
-	CapStreamingEvents        = "streaming_events"
-	CapPausedLimit            = "paused_limit"
-	CapProviderRequestLimit   = "provider_request_limit"
+	CapCoreExecution        = "core_execution"
+	CapIsolationPermissions = "isolation_and_permissions"
+	CapModelDiscovery       = "model_discovery"
+	CapModelSelection       = "model_selection"
+	CapReasoningEffort      = "reasoning_effort"
+	CapSystemInstruction    = "system_instruction"
+	CapManagedRules         = "managed_rules"
+	CapManagedSkills        = "managed_skills"
+	CapManagedMCP           = "managed_mcp"
+	CapSessionResume        = "session_resume"
+	CapInterruptedTurnRecov = "interrupted_turn_recovery"
+	CapUsageAccounting      = "usage_accounting"
+	CapCostEstimation       = "cost_estimation"
+	CapOutputSchema         = "output_schema"
+	CapStreamingEvents      = "streaming_events"
+	CapPausedLimit          = "paused_limit"
+	CapProviderRequestLimit = "provider_request_limit"
 )
 
 // CatalogEntry describes one required row in the completeness audit matrix.
@@ -95,27 +95,27 @@ func DefaultCatalog() []CatalogEntry {
 	return []CatalogEntry{
 		{
 			ID: CapCoreExecution, Title: "Core execution, cancellation, timeout, error handling", Mandatory: true,
-			Subtypes: []string{"normal_completion", "idle_timeout", "cancel", "abnormal_exit", "process_cleanup", "redaction"},
+			Subtypes:           []string{"normal_completion", "idle_timeout", "cancel", "abnormal_exit", "process_cleanup", "redaction"},
 			MinimumRequirement: "Verify normal completion, idle timeout, cancellation, abnormal exit, subprocess release, and credential redaction.",
 		},
 		{
 			ID: CapIsolationPermissions, Title: "Permission and configuration isolation", Mandatory: true,
-			Subtypes: []string{"personal_config", "credentials", "filesystem", "network", "proxy", "subprocess"},
+			Subtypes:           []string{"personal_config", "credentials", "filesystem", "network", "proxy", "subprocess"},
 			MinimumRequirement: "Verify personal config, credential, filesystem, network, proxy, and subprocess boundaries; unguaranteed boundaries must not be marked enforced.",
 		},
 		{
 			ID: CapModelDiscovery, Title: "Model discovery",
-			Subtypes: []string{"local_selectable", "account_available"},
+			Subtypes:           []string{"local_selectable", "account_available"},
 			MinimumRequirement: "Distinguish locally selectable models from account-available models.",
 		},
 		{
 			ID: CapModelSelection, Title: "Model selection",
-			Subtypes: []string{"default_model", "selectable_range", "invalid_rejection"},
+			Subtypes:           []string{"default_model", "selectable_range", "invalid_rejection"},
 			MinimumRequirement: "Verify default, selectable range, fixed model behavior, and invalid model rejection.",
 		},
 		{
 			ID: CapReasoningEffort, Title: "Reasoning effort",
-			Subtypes: []string{"default_effort", "selectable_range", "invalid_rejection"},
+			Subtypes:           []string{"default_effort", "selectable_range", "invalid_rejection"},
 			MinimumRequirement: "Verify default, selectable range, per-model effort mapping, and invalid value rejection.",
 		},
 		{
@@ -128,12 +128,12 @@ func DefaultCatalog() []CatalogEntry {
 		},
 		{
 			ID: CapManagedSkills, Title: "Managed skills", LiveRequiredForReal: true,
-			Subtypes: []string{"discovery", "body_read", "companion_files", "subset_selection", "conflict_detection", "cross_task_isolation"},
+			Subtypes:           []string{"discovery", "body_read", "companion_files", "subset_selection", "conflict_detection", "cross_task_isolation"},
 			MinimumRequirement: "Verify directory discovery, body reading, companion files, subset selection, name conflict, and cross-task isolation.",
 		},
 		{
 			ID: CapManagedMCP, Title: "Managed MCP", LiveRequiredForReal: true,
-			Subtypes: []string{"stdio", "http", "credential_forwarding", "subprocess_permissions"},
+			Subtypes:           []string{"stdio", "http", "credential_forwarding", "subprocess_permissions"},
 			MinimumRequirement: "Verify stdio/http transports, credential forwarding, subprocess permissions, positive tool call, and negative unauthorized/residual checks.",
 		},
 		{
@@ -146,7 +146,7 @@ func DefaultCatalog() []CatalogEntry {
 		},
 		{
 			ID: CapUsageAccounting, Title: "Token, cache, reasoning, and provider request usage", LiveRequiredForReal: true,
-			Subtypes: []string{"input_output_total", "cached_input", "cache_write", "reasoning_tokens", "provider_requests"},
+			Subtypes:           []string{"input_output_total", "cached_input", "cache_write", "reasoning_tokens", "provider_requests"},
 			MinimumRequirement: "Verify per-field source, accounting scope, multi-call reconciliation, missing/retry/truncation/cumulative handling.",
 		},
 		{
@@ -312,4 +312,24 @@ func hasValidNativeEvidence(refs []EvidenceRef) bool {
 		}
 	}
 	return false
+}
+
+// ValidateRecords prevents conflicting evidence from depending on array order.
+// It accepts new capability names so records from newer catalogs remain readable.
+func ValidateRecords(records []CapabilityRecord) error {
+	seen := make(map[string]bool, len(records))
+	for _, rec := range records {
+		if rec.Capability == "" || seen[rec.Capability] || !rec.Status.Valid() {
+			return fmt.Errorf("invalid or duplicate capability in audit record: %q", rec.Capability)
+		}
+		seen[rec.Capability] = true
+		subs := make(map[string]bool, len(rec.Subtypes))
+		for _, sub := range rec.Subtypes {
+			if sub.Name == "" || subs[sub.Name] || !sub.Status.Valid() {
+				return fmt.Errorf("invalid or duplicate subtype for capability %q: %q", rec.Capability, sub.Name)
+			}
+			subs[sub.Name] = true
+		}
+	}
+	return nil
 }

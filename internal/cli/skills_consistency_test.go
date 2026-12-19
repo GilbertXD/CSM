@@ -13,10 +13,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/GilbertXD/CSM/internal/executor/audit"
-	"github.com/GilbertXD/CSM/internal/executor/pluginhost"
-	"github.com/GilbertXD/CSM/internal/executor/registry"
 )
 
 func TestInstalledSkillsAreSelfContainedAndListedInREADME(t *testing.T) {
@@ -614,55 +610,7 @@ func TestSkillDriverStagesAndReusesWithoutReplay(t *testing.T) {
 
 	// Now bind complete capability audit evidence to the destination store WITHOUT
 	// replaying live turns -> `discover` must now return complete `reuse`!
-	destStore, err := pluginhost.New(os.Getenv("CSM_PLUGINS_DIR"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	destRec, err := destStore.Inspect(t.Context(), "test-plugin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	destReg := destStore.Registration(destRec)
-	destVerif, err := destStore.LoadVerification(t.Context(), "test-plugin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var policyDigest string
-	if p, pErr := destStore.LatestPolicy(t.Context(), "test-plugin"); pErr == nil && p.Status == "valid" {
-		policyDigest = p.SHA256
-	}
-	var completeCaps []audit.CapabilityRecord
-	for _, item := range audit.DefaultCatalog() {
-		declared, hasBit := audit.AdapterDeclares(destReg, item.ID)
-		if hasBit && !declared {
-			completeCaps = append(completeCaps, audit.CapabilityRecord{
-				Capability:    item.ID,
-				Status:        audit.StatusUnsupported,
-				NativeSupport: audit.NativeUnsupported,
-				NativeEvidence: []audit.EvidenceRef{{
-					TargetVersion: destVerif.CLIVersion.Normalized, Source: "cli_help", Detail: "not supported natively",
-				}},
-			})
-			continue
-		}
-		completeCaps = append(completeCaps, audit.CapabilityRecord{
-			Capability:      item.ID,
-			Status:          audit.StatusVerified,
-			NativeSupport:   audit.NativeSupported,
-			AdapterDeclared: true,
-			PositiveTested:  true,
-			NegativeTested:  true,
-			LiveVerified:    true,
-			HostObserved:    []registry.EvidenceItem{{Name: "probe", Detail: "verified"}},
-		})
-	}
-	ab := pluginhost.NewAuditBinding(destVerif.VerificationBinding, policyDigest, destRec.Manifest.EffectiveSandboxOwner())
-	if err := destStore.SaveAudit(t.Context(), "test-plugin", pluginhost.AuditRecord{
-		AuditBinding: ab,
-		Capabilities: completeCaps,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	bindFixtureAudit(t, os.Getenv("CSM_PLUGINS_DIR"), "test-plugin", "stdio")
 	invoke("discover", "reuse")
 	invoke("discover", "reuse", "--isolation", "configuration")
 	invoke("stage", "reuse", "--package", filepath.Join(work, "absent"))

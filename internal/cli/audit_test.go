@@ -118,7 +118,8 @@ func TestExecutorsAuditReadOnlyAndBriefSummary(t *testing.T) {
 	}
 }
 
-func bindFixtureAudit(t *testing.T, dir, name string) {
+func bindFixtureAudit(t *testing.T, dir, name string, transports ...string) {
+	t.Helper()
 	store, err := pluginhost.New(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +149,22 @@ func bindFixtureAudit(t *testing.T, dir, name string) {
 			})
 			continue
 		}
+		var probes []string
+		switch item.ID {
+		case audit.CapManagedSkills:
+			probes = item.Subtypes
+		case audit.CapManagedMCP:
+			probes = transports
+		}
+		var subtypes []audit.SubtypeRecord
+		for _, probe := range probes {
+			subtypes = append(subtypes, audit.SubtypeRecord{
+				Name: probe, Status: audit.StatusVerified, PositiveTested: true, NegativeTested: true, LiveVerified: true,
+				HostObserved: []registry.EvidenceItem{{Name: probe, Detail: "controlled fixture"}},
+			})
+		}
 		completeCaps = append(completeCaps, audit.CapabilityRecord{
+			Subtypes:        subtypes,
 			Capability:      item.ID,
 			Status:          audit.StatusVerified,
 			NativeSupport:   audit.NativeSupported,
