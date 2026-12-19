@@ -696,3 +696,67 @@ func TestReplayDeltaWithMessageArtifactEntriesAndAncestry(t *testing.T) {
 		t.Fatalf("conflict left dirty worktree: %v", err)
 	}
 }
+
+func TestRecoveryAfterInterruptedCheckpoint(t *testing.T) {
+	for _, stage := range []string{"prepared", "pinned", "installed", "edited", "unexpected-reflog"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			spec, base := fixtureWorktree(t)
+			guard, err := CaptureAttemptState(ctx, spec, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := spec.WorktreePath
+			writeFile(t, path, "tracked.txt", "in flight\n")
+			writeFile(t, path, "additional.txt", "preserve me\n")
+			scene, paths, err := InspectEdits(ctx, spec, base)
+			if err != nil || len(paths) != 2 {
+				t.Fatalf("inspect: %v %v", paths, err)
+			}
+			p, err := PrepareRecovery(ctx, spec, base, "cp-001", scene)
+			if err != nil {
+				t.Fatal(err)
+			}
+			apply := func() error { return ApplyRecovery(ctx, spec, base, guard.Evidence(), nil, *p) }
+			switch stage {
+			case "pinned":
+				_, err = CreateCheckpointRef(ctx, spec, p.Pin.ID, p.Pin.CommitSHA)
+			case "installed", "edited", "unexpected-reflog":
+				err = InstallCheckpoint(ctx, spec, base, nil, *p)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch stage {
+			case "edited":
+				writeFile(t, path, "tracked.txt", "later user edit\n")
+				if err := apply(); err == nil {
+					t.Fatal("discarded a change made after the checkpoint")
+				}
+				assertFile(t, path, "tracked.txt", "later user edit\n")
+				return
+			case "unexpected-reflog":
+				fixtureGit(t, path, "reset", "--mixed", "HEAD")
+				if err := apply(); err == nil {
+					t.Fatal("accepted an unrecorded reset")
+				}
+				assertFile(t, path, "tracked.txt", "in flight\n")
+				return
+			}
+			// A second crash can occur after the reset but before the Run is saved.
+			for attempt := 1; attempt <= 2; attempt++ {
+				if err := apply(); err != nil {
+					t.Fatalf("apply %d: %v", attempt, err)
+				}
+				if err := VerifyExclusiveState(ctx, spec, base, true); err != nil {
+					t.Fatal(err)
+				}
+				assertFile(t, path, "tracked.txt", "base\n")
+				assertAbsent(t, path, "additional.txt")
+				if got := fixtureGit(t, path, "show", p.Pin.Ref+":additional.txt"); got != "preserve me" {
+					t.Fatalf("lost checkpoint content: %q", got)
+				}
+			}
+		})
+	}
+}
