@@ -50,6 +50,7 @@ csm runs recover --run-id "$id" --to-pause
 - `recoveries[].stage` 为 `verified` 表示现场已在基线，为 `restored` 表示程序已复核还原后的基线。基线取该次 Attempt 的 `base`，包括返工前最近确认的提交和跨图导入的提交。`preserved` 只供审计，不参与验证或交付。若 `applied` 为假，结合阶段和失败原因定位尚未完成的操作。
 - 只恢复归属明确、可独占且能完整保存的受管工作树。发现未知 HEAD、暂存冲突、现场再次变化或不支持的文件时，程序停止并保留证据。direct 和普通私有目录不自动还原。工作树外的 API、消息、数据库、计费与私有 Session 均不受 Git 回滚保护。主动关闭继承锁的脱离进程可能无法被探测。
 - `external_effects=unknown` 表示外部影响未确认。即使本地已恢复，也不能凭干净目录、故障类别、插件重试提示或剩余额度重放。只有宿主运行层确认可安全重试、故障类别可重试、现场可核验且额度与截止时间允许时，才在同一轮追加尝试。回滚后使用新 Session。强制续接无法满足时失败。账本保留历史消耗，未知用量保持未知。
+- 用 `csm status --run-id "$id" --brief` 读取当前 `graph_id` 和 `active_attempts`。后者把节点名映射到派发序号。用 `csm cancel --run-id "$id" --graph N --target NODE --attempt A` 请求取消这次派发。宿主收回进程后才会写入终态。过期目标返回 `invalid_cancel`，重复请求可能返回 `cancel_already_requested`。已完成的独立结果仍可读取。
 - Schema 18 删除人工接受半成品、带半成品续做、手工异常回滚和现场专用终止入口。通用 `--abort`、运行中的 `cancel --attempt` 和评审返工的 `--rollback-to` 继续有效。Schema 12–17 仅供查询。旧任务请使用匹配的旧 CLI、插件和原状态副本，不修改版本号或摘要。
 
 ### 离线演练

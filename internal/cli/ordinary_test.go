@@ -110,9 +110,23 @@ func TestCancelOneAttempt(t *testing.T) {
 			for _, a := range v.Attempts {
 				if a.Task == "a" {
 					args := []string{"cancel", "--run-id", "cancel", "--graph", "1", "--attempt", strconv.Itoa(a.ID), "--target"}
-					f.call(1, append(args, "b")...)
+					var brief runResponse
+					var output, diag bytes.Buffer
+					if code := Run(t.Context(), []string{"status", "--brief", "--run-id", "cancel"}, &output, &diag); code != 0 {
+						t.Fatalf("status: %s %.500s", &diag, output.String())
+					}
+					if err := json.Unmarshal(output.Bytes(), &brief); err != nil || brief.GraphID != 1 || brief.ActiveAttempts["a"] != a.ID {
+						t.Fatalf("missing active attempt: %v %v", brief.ActiveAttempts, err)
+					}
+					bad := f.call(1, append(args, "b")...)
+					if bad.Error == nil || bad.Error.Code != "invalid_cancel" {
+						t.Fatalf("wrong target: %+v", bad.Error)
+					}
 					f.call(0, append(args, "a")...)
-					f.call(1, append(args, "a")...)
+					again := f.call(1, append(args, "a")...)
+					if again.Error == nil || !slices.Contains([]string{"invalid_cancel", "cancel_already_requested"}, again.Error.Code) || strings.Contains(again.Error.Message, "cancel-") {
+						t.Fatalf("duplicate cancellation: %+v", again.Error)
+					}
 					select {
 					case end := <-done:
 						if end.Results["b"].Version != 1 || end.Nodes["a"].State != "canceled" || len(end.Attempts) != 2 || len(f.probe.calls) != 2 {

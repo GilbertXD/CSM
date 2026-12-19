@@ -82,6 +82,12 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		if cmd == "resume" {
 			fallback = "invalid_resume"
 		}
+		if errors.Is(err, orchestration.ErrInactiveAttempt) {
+			fallback = "invalid_cancel"
+		}
+		if errors.Is(err, orchestration.ErrCancelPending) {
+			fallback = "cancel_already_requested"
+		}
 
 		var locked *storage.ErrRunLocked
 		if errors.As(err, &locked) || errors.Is(err, storage.ErrRunExists) {
@@ -460,6 +466,7 @@ type runResponse struct {
 	Usage        workflow.ExecutorTokenTotal    `json:"executor_usage"`
 	Limits       []string                       `json:"limitations"`
 
+	ActiveAttempts     map[string]int           `json:"active_attempts,omitempty"`
 	LastDispatchBudget *dispatchbudget.Snapshot `json:"last_dispatch_budget,omitempty"`
 	*planView
 	*orchestration.Resolution
@@ -490,6 +497,14 @@ func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
 		}
 		if !result.Archived && s.Schema == storage.StaticSchema {
 			result.Next = resumeHint(s, f)
+			if s.ActiveLock && s.Status == workflow.StatusRunning {
+				result.ActiveAttempts = make(map[string]int)
+				for _, a := range s.Attempts {
+					if a.Revision == s.Revision && a.Finished.IsZero() && !a.Blocked {
+						result.ActiveAttempts[a.Task] = a.ID
+					}
+				}
+			}
 		}
 		result.States = make(map[string]int)
 		for _, node := range s.Nodes {
