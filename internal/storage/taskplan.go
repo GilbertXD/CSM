@@ -45,13 +45,21 @@ type PlanHeader struct {
 	SHA        string                       `json:"state_sha256"`
 }
 
-func (s *Store) IsPlan(id string) bool {
+// RunPlanSchema returns zero for fixed or incompatible workflows. Missing
+// and unreadable records are errors, never evidence of a legacy workflow.
+func (s *Store) RunPlanSchema(id string) (int, error) {
 	dir, err := s.existingRunPath(id)
 	if err != nil {
-		return false
+		return 0, err
 	}
 	m, err := readMetadata(dir)
-	return err == nil && validPlan(m.StorageSchemaVersion, m.GraphVersion)
+	if err != nil {
+		return 0, err
+	}
+	if !validPlan(m.StorageSchemaVersion, m.GraphVersion) {
+		return 0, nil
+	}
+	return m.StorageSchemaVersion, nil
 }
 
 func (s *Store) SavePlan(h PlanHeader, state any) error {

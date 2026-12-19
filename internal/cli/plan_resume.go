@@ -45,6 +45,32 @@ func (r *planRun) evidence(ctx context.Context, cmd string, f *flag.FlagSet, out
 	return reportJSON(out, stderr, map[string]any{"from": s.Base, "to": res.Commit, "patch": diff.Patch, "diff_stat": workflow.DiffStat(diff.DiffStat)})
 }
 
+// Hints describe the next choice, without making a review decision or
+// suggesting a stale response from an archived graph.
+func resumeHint(s *planState) string {
+	if s.Interrupt == nil {
+		return ""
+	}
+	switch s.Interrupt.Kind {
+	case "graph_complete", "graph_stopped":
+		hint := fmt.Sprintf("resume with --graph %d --interrupt-id <id> --decision next --plan-file <file>", s.Revision)
+		if s.Interrupt.Kind == "graph_complete" && (s.DeliveryMode != "engineering" || s.Delivery != nil) {
+			hint += " or --decision finish"
+		}
+		return hint
+	case "plan_required":
+		if s.Revision == 0 {
+			return "resume with --interrupt-id <id> --plan-file <file>"
+		}
+		return "inspect runs verification before choosing --decision replan with --summary and --plan-file"
+	case "review_required":
+		return "inspect runs diff and runs verification before choosing a review decision"
+	case "task_ready", "recovered", "paused_limit":
+		return "when ready, resume with --interrupt-id <id> --resume-build"
+	}
+	return ""
+}
+
 func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (bool, error) {
 	s := &r.Record
 	if !slices.Contains([]string{"resume", "runs cleanup", "runs recover"}, cmd) {
@@ -92,7 +118,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	}
 	pause := s.Interrupt
 	if pause == nil || pause.ID != flagValue[string](f, "interrupt-id") || s.Status != workflow.StatusInterrupted && s.Status != workflow.StatusPausedLimit {
-		return false, executorVersionError{"invalid_resume", "no matching plan interrupt"}
+		return false, executorVersionError{"invalid_resume", "no matching plan interrupt. Check the current interrupt_id with csm status --brief --run-id " + s.ID}
 	}
 	if flagWasSet(f, "builder-session-action") {
 		return false, executorVersionError{"invalid_resume", "use imports with session on a new graph or the graph repair policy"}

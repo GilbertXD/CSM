@@ -94,7 +94,8 @@ var (
 		workspaceFlag, instancesDirFlag, configFlag, executorConfigFlag, pluginsDirFlag,
 	}, executorPolicyFlags("builder-"))
 	evidenceFlags = []FlagSpec{stateDirFlag, runIDFlag, flagSpec("graph", 0, false, "graph number (default active)")}
-	statusFlags   = []FlagSpec{flagSpec("result", "", false, "read the given node output"), flagSpec("result-version", 0, false, "published version (default current)"), flagSpec("graph", 0, false, "graph number (default active)"), stateDirFlag, runIDFlag,
+	briefRunFlag  = flagSpec("brief", false, false, "summarize run progress, pauses and outcomes (omit for --dry-run, --result and --rates)")
+	statusFlags   = []FlagSpec{briefRunFlag, flagSpec("result", "", false, "read the given node output"), flagSpec("result-version", 0, false, "published version (default current)"), flagSpec("graph", 0, false, "graph number (default active)"), stateDirFlag, runIDFlag,
 		flagSpec("rates", "", false, "optional rate card JSON file for exact decimal cost estimation")}
 
 	basicExitCodes    = []ExitCodeSpec{{0, "Success"}, {1, "Invalid arguments or command failed"}}
@@ -139,6 +140,7 @@ func sessionActionFlag(prefix string) FlagSpec {
 func runFlags() []FlagSpec {
 	limits := workflow.DefaultRunLimits()
 	return slices.Concat([]FlagSpec{
+		briefRunFlag,
 		flagSpec("allow-weak-isolation", "", false, "explicitly accept unconfined writes for one named executor in this run only"),
 		flagSpec("dry-run", false, false, "validate the effective policy, resources and planned workspace without creating a run or executing the task"),
 		flagSpec("start-paused", false, false, "pin a single task and wait for --resume-build"), flagSpec("hold", false, false, "pause between graphs for next or finish"), flagSpec("delivery", "", false, "fixed run delivery requirement: ordinary or engineering"), flagSpec("executor", "", false, "run one ordinary task with this Executor"),
@@ -215,7 +217,7 @@ func commandTree() CommandSpec {
 				Name: "resume", Summary: "Respond to an interrupt or select the next static graph.",
 				Usage: "csm resume --run-id <id> --interrupt-id <id> [options]", ExitCodes: workflowExitCodes,
 				Flags: []FlagSpec{
-					runIDFlag,
+					runIDFlag, briefRunFlag,
 					flagSpec("interrupt-id", "", true, "pending interrupt identifier"),
 					flagSpec("graph", 0, false, "expected active graph number (required with next, stop, finish)"), flagSpec("target", "", false, "node ID for targeted revision or challenge"),
 					flagSpec("challenge-file", "", false, "host-submitted task plan challenge with evidence"),
@@ -245,8 +247,8 @@ func commandTree() CommandSpec {
 			},
 			{
 				Name: "status", Summary: "Read a run's state, trace, interrupt, token usage, and code delivery.",
-				Usage: "csm status --run-id <id> [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
-				Aliases: []string{"runs inspect"}, Examples: []string{"csm status --run-id example"},
+				Usage: "csm status --run-id <id> [--brief] [--state-dir <directory>]", Flags: statusFlags, ExitCodes: basicExitCodes,
+				Aliases: []string{"runs inspect"}, Examples: []string{"csm status --run-id example --brief", "csm status --run-id example --result task"},
 			},
 			{
 				Name: "executors", Summary: "Discover registered executors and check readiness.",

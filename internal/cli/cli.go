@@ -111,53 +111,80 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	}
 	switch command {
 	case "cancel", "run", "resume", "status", "runs recover", "runs cleanup", "runs checkpoints", "runs verification", "runs diff":
-		probe := cmd.newFlagSet()
-		if err := probe.Parse(remaining); err != nil || probe.NArg() != 0 {
-			return commandError(stdout, stderr, "invalid_arguments", fmt.Sprintf("invalid arguments: %v", err))
+		if err := flags.Parse(remaining); err != nil {
+			return commandError(stdout, stderr, "invalid_arguments", err.Error())
+		}
+		if flags.NArg() != 0 {
+			return commandError(stdout, stderr, "invalid_arguments", "unexpected positional arguments. See csm "+command+" --help")
 		}
 		if command == "resume" {
-			switch flagValue[string](probe, "decision") {
+			switch flagValue[string](flags, "decision") {
 			case "accept", "continue", "rollback", "abort":
 				return commandError(stdout, stderr, "invalid_arguments", "manual recovery decisions have been removed. Use runs recover --to-pause for an abandoned run or --abort to terminate a pause")
 			}
 		}
-		store, err := openStore(probe)
+		if flagValue[bool](flags, "brief") && (flagWasSet(flags, "result") || flagWasSet(flags, "rates") || flagValue[bool](flags, "dry-run")) {
+			return commandError(stdout, stderr, "invalid_arguments", "--brief summarizes run progress. Omit it for --dry-run, --result or --rates")
+		}
+		if flagWasSet(flags, "rates") && flagWasSet(flags, "result") {
+			return commandError(stdout, stderr, "invalid_arguments", "use --rates for a run cost report or --result for one node")
+		}
+		id := flagValue[string](flags, "run-id")
+		if command != "run" {
+			if id == "" {
+				return commandError(stdout, stderr, "invalid_arguments", "--run-id is required")
+			}
+			if err := workflow.ValidateRunID(id); err != nil {
+				return commandError(stdout, stderr, "invalid_arguments", err.Error())
+			}
+		}
+		store, err := openStore(flags)
 		if err != nil {
 			return commandError(stdout, stderr, "state_dir", err.Error())
 		}
-		if command == "run" || store.IsPlan(flagValue[string](probe, "run-id")) {
-			if command == "resume" || command == "runs recover" {
-				h, err := store.ReadPlan(flagValue[string](probe, "run-id"))
-				if err == nil && h.Schema == storage.StaticSchema {
-					app.discoverPlugins(ctx, flagValue[string](probe, "plugins-dir"))
-				}
+		if command == "run" {
+			return app.planCommand(ctx, command, flags, store, stdout, stderr)
+		}
+		schema, err := store.RunPlanSchema(id)
+		if errors.Is(err, os.ErrNotExist) {
+			return commandError(stdout, stderr, "run_not_found", fmt.Sprintf("run %q was not found. Check --state-dir or use csm runs list", id))
+		}
+		if err != nil {
+			return commandError(stdout, stderr, "invalid_run_state", err.Error())
+		}
+		if schema != 0 {
+			if schema == storage.StaticSchema && (command == "resume" || command == "runs recover") {
+				app.discoverPlugins(ctx, flagValue[string](flags, "plugins-dir"))
 			}
-			return app.planCommand(ctx, command, probe, store, stdout, stderr)
+			return app.planCommand(ctx, command, flags, store, stdout, stderr)
+		}
+		if flagWasSet(flags, "result") || flagWasSet(flags, "graph") || flagWasSet(flags, "result-version") {
+			if command == "status" || command == "runs verification" || command == "runs diff" || command == "runs checkpoints" {
+				return commandError(stdout, stderr, "invalid_result", "historical workflow has no versioned result")
+			}
 		}
 		switch command {
-		case "resume", "runs recover", "runs cleanup", "cancel":
+		case "status":
+			result := statusWorkflow(ctx, flags, store)
+			var view any = result
+			if flagValue[bool](flags, "brief") {
+				view = result.brief()
+			}
+			if !writeJSON(stdout, stderr, view) || result.Trace == nil {
+				return 1
+			}
+			return 0
+		case "runs verification":
+			return runVerificationReports(store, id, stdout, stderr)
+		case "runs checkpoints", "runs diff":
+			return runWorktreeCommand(ctx, cmd.Name, flags, store, stdout, stderr)
+		default:
 			return commandError(stdout, stderr, "read_only_run", "historical or incompatible run: use its matching CLI, plugins and state root")
 		}
-		if flagWasSet(probe, "result") || flagWasSet(probe, "graph") || flagWasSet(probe, "result-version") {
-			return commandError(stdout, stderr, "invalid_result", "historical workflow has no versioned result")
-		}
-
-	}
-	switch command {
-	case "status":
-		result := statusWorkflow(ctx, flags, remaining)
-		if !writeJSON(stdout, stderr, result) || result.Trace == nil {
-			return 1
-		}
-		return 0
 	case "executors list", "executors inspect", "executors audit", "executors check", "executors verify":
 		return app.runExecutors(ctx, cmd.Name, flags, remaining, stdout, stderr)
-	case "runs verification":
-		return runVerificationReports(flags, remaining, stdout, stderr)
 	case "runs list":
 		return listRuns(flags, remaining, stdout, stderr)
-	case "runs checkpoints", "runs diff":
-		return runWorktreeCommand(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "instances list", "instances create", "instances update", "instances inspect", "instances check", "instances remove":
 		return app.runInstances(ctx, cmd.Name, flags, remaining, stdout, stderr)
 	case "config init", "config show", "config validate":
@@ -299,20 +326,6 @@ func (app application) prepareRunAssembly(store *storage.Store, req *workflow.Ru
 		req.BuilderResources = snapshot
 	}
 	return err
-}
-
-func parseRunFlags(flags *flag.FlagSet, args []string) error {
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected positional arguments %q", flags.Args())
-	}
-	runID := flagValue[string](flags, "run-id")
-	if runID == "" {
-		return errors.New("--run-id is required")
-	}
-	return workflow.ValidateRunID(runID)
 }
 
 func openStore(flags *flag.FlagSet) (*storage.Store, error) {

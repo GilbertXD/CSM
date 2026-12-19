@@ -52,7 +52,7 @@ func TestPlanSchemaVersionsAndIsolation(t *testing.T) {
 			t.Fatal("overwrote historical run using new header")
 		}
 		lock.Close()
-		if !store.IsPlan(tc.id) {
+		if schema, err := store.RunPlanSchema(tc.id); err != nil || schema != tc.schema {
 			t.Fatalf("%s (schema %d) not recognized as plan", tc.id, tc.schema)
 		}
 		got, err := store.ReadPlan(tc.id)

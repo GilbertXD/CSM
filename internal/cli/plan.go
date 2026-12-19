@@ -66,7 +66,7 @@ func readTaskPlan(name string) (workflow.TaskPlan, error) {
 func onlyFlags(flags *flag.FlagSet, names ...string) error {
 	var err error
 	flags.Visit(func(f *flag.Flag) {
-		if err == nil && !slices.Contains(names, f.Name) {
+		if err == nil && f.Name != "brief" && !slices.Contains(names, f.Name) {
 			err = fmt.Errorf("--%s is not applicable to a task plan", f.Name)
 		}
 	})
@@ -385,58 +385,15 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	}
 	s.UpdateCounters()
 	s.Usage = storage.PlanUsage(s.UsageRecords())
-	// Static attempts carry their selected model. An absent value must not
-	// inherit a later graph's binding for a node with the same local ID.
-	var legacyBindings map[string]taskBinding
-	if !storage.IsStaticSchema(s.Schema) {
-		legacyBindings = s.Bindings
-	}
-	unifiedUsage := buildTaskPlanUsageSummary(s.ID, s.Attempts, legacyBindings)
-	costReport, costErr := loadAndEstimateCost(flagValue[string](f, "rates"), unifiedUsage)
-	if costErr != nil {
-		return fail(costErr)
-	}
 	if cmd == "status" {
 		s.ActiveLock, err = store.PlanActive(id)
 		if err != nil {
 			return fail(err)
 		}
 	}
-	mode := "task_plan"
-	if dry {
-		mode = "dry_run"
-	}
-	result := struct {
-		*orchestration.Resolution
-		Executor string `json:"executor,omitempty"`
-		planView
-		Graphs          []orchestration.GraphSummary           `json:"graphs,omitempty"`
-		Mode            string                                 `json:"mode"`
-		OK              bool                                   `json:"ok"`
-		Plan            workflow.TaskPlan                      `json:"plan"`
-		Resources       map[string]taskResources               `json:"task_resources,omitempty"`
-		UsageByTask     map[string]workflow.ExecutorTokenTotal `json:"usage_by_task,omitempty"`
-		UsageByExecutor map[string]workflow.ExecutorTokenTotal `json:"usage_by_executor,omitempty"`
-		UsageSummary    *usage.Summary                         `json:"usage_summary,omitempty"`
-		CostReport      *usage.CostReport                      `json:"cost_report,omitempty"`
-	}{Graphs: s.Graphs(), planView: s.PlanView, Mode: mode, OK: dry || s.Status == workflow.StatusCompleted, Plan: s.Plan,
-		Resources: s.ResourceSummary(), UsageByTask: groupUsage(s.Attempts, func(a taskAttempt) string {
-			if s.Revision > 1 {
-				return fmt.Sprintf("%d/%s", a.Revision, a.Task)
-			}
-			return a.Task
-		}),
-		UsageByExecutor: groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor }),
-		UsageSummary:    &unifiedUsage, CostReport: costReport}
-	if len(s.Plan.Tasks) == 1 {
-		b := s.Bindings[s.Plan.Tasks[0].ID]
-		result.Resolution = b.Resolution
-		result.Executor = b.Executor
-	}
-	// System instructions are private launch data, not review context.
-	result.Plan.Tasks = slices.Clone(result.Plan.Tasks)
-	for i := range result.Plan.Tasks {
-		result.Plan.Tasks[i].Instructions = ""
+	result, err := planResponse(s, f)
+	if err != nil {
+		return fail(err)
 	}
 	if !writeJSON(out, stderr, result) {
 		return 1
@@ -467,6 +424,122 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 	default:
 		return 1
 	}
+}
+
+// Keep the identifying fields ahead of the potentially large trace without
+// changing the marshalled PlanView used for disk records and integrity checks.
+// Direct fields shadow their embedded equivalents in the full JSON response.
+type runResponse struct {
+	ID           string                         `json:"run_id"`
+	Status       workflow.Status                `json:"status"`
+	Revision     *int                           `json:"revision,omitempty"`
+	GraphID      int                            `json:"graph_id,omitempty"`
+	Archived     bool                           `json:"archived,omitempty"`
+	Interrupt    *orchestration.PlanPause       `json:"interrupt"`
+	Error        *workflow.ErrorInfo            `json:"error,omitempty"`
+	Next         string                         `json:"next,omitempty"`
+	Mode         string                         `json:"mode,omitempty"`
+	OK           *bool                          `json:"ok,omitempty"`
+	UsageScope   string                         `json:"executor_usage_scope,omitempty"`
+	Schema       int                            `json:"storage_schema_version"`
+	GraphStatus  string                         `json:"graph_status,omitempty"`
+	ActiveLock   bool                           `json:"active_lock"`
+	DeliveryMode string                         `json:"delivery_mode,omitempty"`
+	WeakExecutor string                         `json:"allow_weak_isolation,omitempty"`
+	RequireLive  bool                           `json:"require_live_verified"`
+	NodeCount    int                            `json:"node_count"`
+	ReworkCount  int                            `json:"rework_count"`
+	States       map[string]int                 `json:"node_states,omitempty"`
+	Simulated    []string                       `json:"simulated_executors,omitempty"`
+	Warnings     map[string][]preferenceWarning `json:"task_warnings,omitempty"`
+	Delivery     *workflow.DeliverySummary      `json:"delivery,omitempty"`
+	Usage        workflow.ExecutorTokenTotal    `json:"executor_usage"`
+	Limits       []string                       `json:"limitations"`
+	*planView
+	*orchestration.Resolution
+	Executor        string                                 `json:"executor,omitempty"`
+	Graphs          []orchestration.GraphSummary           `json:"graphs,omitempty"`
+	Plan            *workflow.TaskPlan                     `json:"plan,omitempty"`
+	Resources       map[string]taskResources               `json:"task_resources,omitempty"`
+	UsageByTask     map[string]workflow.ExecutorTokenTotal `json:"usage_by_task,omitempty"`
+	UsageByExecutor map[string]workflow.ExecutorTokenTotal `json:"usage_by_executor,omitempty"`
+	UsageSummary    *usage.Summary                         `json:"usage_summary,omitempty"`
+	CostReport      *usage.CostReport                      `json:"cost_report,omitempty"`
+}
+
+func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
+	result := runResponse{
+		ID: s.ID, Status: s.Status, Interrupt: s.Interrupt, Error: s.Error,
+		Schema:      s.Schema,
+		GraphStatus: s.GraphStatus, ActiveLock: s.ActiveLock, DeliveryMode: s.DeliveryMode,
+		WeakExecutor: s.WeakExecutor, RequireLive: s.RequireLive, NodeCount: s.NodeCount, ReworkCount: s.ReworkCount,
+		Delivery: s.Delivery, Usage: s.Usage, Limits: s.Limits,
+	}
+	if flagValue[bool](f, "brief") {
+		result.GraphID = s.Revision
+		result.Archived = s.Revision > 0 && s.Revision <= len(s.Archives)
+		result.UsageScope = "run"
+		if f.Lookup("result") != nil && flagWasSet(f, "graph") {
+			result.UsageScope = "graph"
+		}
+		if !result.Archived && s.Schema == storage.StaticSchema {
+			result.Next = resumeHint(s)
+		}
+		result.States = make(map[string]int)
+		for _, node := range s.Nodes {
+			if node != nil {
+				result.States[node.State]++
+			}
+		}
+		result.Warnings = make(map[string][]preferenceWarning)
+		for id, b := range s.Bindings {
+			if b.Simulated && !slices.Contains(result.Simulated, b.Executor) {
+				result.Simulated = append(result.Simulated, b.Executor)
+			}
+			if b.Resolution != nil && len(b.Resolution.Warnings) > 0 {
+				result.Warnings[id] = b.Resolution.Warnings
+			}
+		}
+		slices.Sort(result.Simulated)
+		return result, nil
+	}
+	ok := s.Status == workflow.StatusCompleted
+	result.Mode, result.OK, result.Revision = "task_plan", &ok, &s.Revision
+	if flagValue[bool](f, "dry-run") {
+		result.Mode, ok = "dry_run", true
+	}
+	result.planView = &s.PlanView
+	result.Graphs = s.Graphs()
+	result.Resources = s.ResourceSummary()
+	if len(s.Plan.Tasks) == 1 {
+		b := s.Bindings[s.Plan.Tasks[0].ID]
+		result.Resolution, result.Executor = b.Resolution, b.Executor
+	}
+	// System instructions are private launch data, not review context.
+	plan := s.Plan
+	plan.Tasks = slices.Clone(plan.Tasks)
+	for i := range plan.Tasks {
+		plan.Tasks[i].Instructions = ""
+	}
+	result.Plan = &plan
+	result.UsageByTask = groupUsage(s.Attempts, func(a taskAttempt) string {
+		if s.Revision > 1 {
+			return fmt.Sprintf("%d/%s", a.Revision, a.Task)
+		}
+		return a.Task
+	})
+	result.UsageByExecutor = groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor })
+	// Static attempts carry their selected model. An absent value must not
+	// inherit a later graph's binding for a node with the same local ID.
+	var legacyBindings map[string]taskBinding
+	if !storage.IsStaticSchema(s.Schema) {
+		legacyBindings = s.Bindings
+	}
+	totals := buildTaskPlanUsageSummary(s.ID, s.Attempts, legacyBindings)
+	result.UsageSummary = &totals
+	var err error
+	result.CostReport, err = loadAndEstimateCost(flagValue[string](f, "rates"), totals)
+	return result, err
 }
 
 func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, timeout time.Duration) error {
@@ -579,9 +652,14 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 
 func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet) error {
 	s := &r.Record
-	p, err := readTaskPlan(name)
-	if name == "" && !flagWasSet(f, "plan") {
+	var p workflow.TaskPlan
+	var err error
+	if f.Lookup("plan") != nil && !flagWasSet(f, "plan") {
 		p, err = r.shorthand(f)
+	} else if name == "" {
+		return errors.New("a plan file is required")
+	} else {
+		p, err = readTaskPlan(name)
 	}
 	if err != nil {
 		return err

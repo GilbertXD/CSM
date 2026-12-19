@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/fake"
+	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/storage"
 )
 
@@ -139,5 +141,79 @@ func TestRecoveredNodePanic(t *testing.T) {
 	}
 	if strings.Contains(string(readExecutorFile(t, filepath.Join(os.Getenv("CSM_STATE_DIR"), a.ID, "run.json"))), "private adapter state") {
 		t.Fatal("panic value leaked")
+	}
+}
+
+func TestBriefRunShowsPauseAndPreservesFullStatus(t *testing.T) {
+	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	t.Setenv("CSM_PLUGINS_DIR", t.TempDir())
+	useEmptyCLIConfig(t)
+	call := func(code int, args ...string) map[string]json.RawMessage {
+		t.Helper()
+		var out, diag bytes.Buffer
+		if got := Run(t.Context(), args, &out, &diag); got != code || diag.Len() > 0 {
+			t.Fatalf("%v exited %d, want %d: %s %.700s", args, got, code, &diag, out.String())
+		}
+		data := map[string]json.RawMessage{}
+		if err := json.Unmarshal(out.Bytes(), &data); err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Index(out.Bytes(), []byte(`"interrupt":`)) > 256 {
+			t.Fatal("interrupt is buried in the response")
+		}
+		return data
+	}
+	run := call(10, "run", "--run-id", "short", "--executor", "fake", "--task", "private requirement", "--hold", "--brief")
+	status := call(0, "status", "--run-id", "short")
+	inspect := call(0, "runs", "inspect", "--run-id", "short", "--brief")
+	for _, key := range []string{"run_id", "interrupt", "status", "active_lock", "limitations", "storage_schema_version", "executor_usage"} {
+		if run[key] == nil || !bytes.Equal(run[key], status[key]) || !bytes.Equal(run[key], inspect[key]) {
+			t.Fatalf("inconsistent %s: %s, %s, %s", key, run[key], status[key], inspect[key])
+		}
+	}
+	if !bytes.Equal(run["graph_id"], status["revision"]) || !bytes.Contains(run["next"], []byte("--graph 1")) || run["ok"] != nil || string(run["executor_usage_scope"]) != `"run"` {
+		t.Fatal("brief mode must identify the graph, next action and cumulative usage")
+	}
+	for _, key := range []string{"attempts", "plan", "bindings", "versions", "results", "usage_summary"} {
+		if run[key] != nil || inspect[key] != nil || status[key] == nil {
+			t.Errorf("misplaced detail: %s", key)
+		}
+	}
+	if string(run["simulated_executors"]) != `["fake"]` || string(run["node_states"]) != `{"completed":1}` {
+		t.Fatal("missing simulation or progress summary")
+	}
+	var pause orchestration.PlanPause
+	if err := json.Unmarshal(run["interrupt"], &pause); err != nil || pause.Kind != "graph_complete" || pause.ID == "" {
+		t.Fatalf("pause: %+v %v", pause, err)
+	}
+	done := call(0, "resume", "--run-id", "short", "--interrupt-id", pause.ID, "--decision", "finish", "--graph", "1", "--brief")
+	if string(done["status"]) != `"completed"` || string(done["interrupt"]) != "null" {
+		t.Fatal("finish returned stale status")
+	}
+	call(0, "status", "--run-id", "short", "--result", "task")
+}
+
+func TestRunArgumentDiagnostics(t *testing.T) {
+	t.Setenv("CSM_STATE_DIR", t.TempDir())
+	for _, tc := range []struct {
+		args       []string
+		code, part string
+	}{
+		{[]string{"status", "typo"}, "invalid_arguments", "positional"},
+		{[]string{"status"}, "invalid_arguments", "--run-id"},
+		{[]string{"resume", "--run-id", "bad/path"}, "invalid_arguments", "run ID"},
+		{[]string{"resume", "--run-id", "missing", "--interrupt-id", "stale", "--resume-build"}, "run_not_found", "runs list"},
+		{[]string{"runs", "recover", "--run-id", "absent"}, "run_not_found", "--state-dir"},
+		{[]string{"status", "--run-id", "unknown", "--brief", "--result", "task"}, "invalid_arguments", "--result"},
+		{[]string{"run", "--dry-run", "--brief"}, "invalid_arguments", "--dry-run"},
+	} {
+		var out, diag bytes.Buffer
+		got := Run(t.Context(), tc.args, &out, &diag)
+		var failure struct {
+			Error struct{ Code, Message string }
+		}
+		if err := json.Unmarshal(out.Bytes(), &failure); err != nil || got != 1 || failure.Error.Code != tc.code || !strings.Contains(failure.Error.Message, tc.part) || strings.Contains(failure.Error.Message, "<nil>") {
+			t.Errorf("%v exited %d: %s %s", tc.args, got, &out, &diag)
+		}
 	}
 }

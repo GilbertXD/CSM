@@ -82,18 +82,18 @@ type statusResult struct {
 	Disclaimer           string                          `json:"disclaimer,omitempty"`
 }
 
-func statusWorkflow(ctx context.Context, flags *flag.FlagSet, args []string) statusResult {
-	parseErr := parseRunFlags(flags, args)
+func (r statusResult) brief() any {
+	return map[string]any{
+		"run_id": r.RunID, "status": r.Status, "storage_schema_version": r.StorageSchemaVersion,
+		"active_lock": r.ActiveLock, "interrupt": r.Interrupt, "error": r.Error, "delivery": r.Delivery,
+		"simulated": r.Simulated, "disclaimer": r.Disclaimer,
+	}
+}
+
+func statusWorkflow(ctx context.Context, flags *flag.FlagSet, store *storage.Store) statusResult {
 	runID := flagValue[string](flags, "run-id")
 	failure := func(code string, err error) statusResult {
 		return statusResult{RunID: runID, Status: workflow.StatusFailed, Error: &workflow.ErrorInfo{Code: code, Message: err.Error()}}
-	}
-	if parseErr != nil {
-		return failure("invalid_arguments", parseErr)
-	}
-	store, err := openStore(flags)
-	if err != nil {
-		return failure("state_dir", err)
 	}
 	snapshot, err := store.LoadStatus(runID)
 	if err != nil {
@@ -153,15 +153,8 @@ func requiresWorktreeCheckForInspection(status workflow.Status) bool {
 	}
 }
 
-func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
-	if err := parseRunFlags(flags, args); err != nil {
-		return commandError(stdout, stderr, "invalid_arguments", err.Error())
-	}
+func runWorktreeCommand(ctx context.Context, command string, flags *flag.FlagSet, store *storage.Store, stdout, stderr io.Writer) int {
 	runID := flagValue[string](flags, "run-id")
-	store, err := openStore(flags)
-	if err != nil {
-		return commandError(stdout, stderr, "state_dir", err.Error())
-	}
 	snapshot, err := store.LoadStatus(runID)
 	if err != nil {
 		return commandError(stdout, stderr, "invalid_run_state", err.Error())
@@ -231,15 +224,7 @@ func diffEndpoint(manifest workflow.CodeCheckpointManifest, endpoint, defaultNam
 	return "", fmt.Errorf("unknown diff endpoint %q. Expected %s or a code checkpoint ID", endpoint, defaultName)
 }
 
-func runVerificationReports(flags *flag.FlagSet, args []string, stdout, stderr io.Writer) int {
-	if err := parseRunFlags(flags, args); err != nil {
-		return commandError(stdout, stderr, "invalid_arguments", err.Error())
-	}
-	runID := flagValue[string](flags, "run-id")
-	store, err := openStore(flags)
-	if err != nil {
-		return commandError(stdout, stderr, "state_dir", err.Error())
-	}
+func runVerificationReports(store *storage.Store, runID string, stdout, stderr io.Writer) int {
 	reports, latest, err := store.VerificationReports(runID)
 	if err != nil {
 		return commandError(stdout, stderr, executorErrorCode(err, "invalid_run_state"), err.Error())
