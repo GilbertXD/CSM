@@ -323,7 +323,9 @@ func TestFailedHandshakePreservesPublishedPlugin(t *testing.T) {
 	}{
 		{"mismatch", responseScript(t, oldMeta), "metadata disagrees"},
 		{"duplicate", responseScript(t, oldMeta) + "printf %s " + shellQuote(string(response)) + "\n", "unexpected data"},
-		{"crash", "exit 1\n", "read control response"},
+		// Exit after receiving the request so this case exercises a missing
+		// reply regardless of which process the scheduler runs first.
+		{"crash", "IFS= read -r request\nexit 1\n", "read control response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pkg := filepath.Join(t.TempDir(), "new")
@@ -337,6 +339,17 @@ func TestFailedHandshakePreservesPublishedPlugin(t *testing.T) {
 			}
 			assertCleanStore(t, s)
 		})
+	}
+}
+
+func TestHandshakeClosedInput(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	must(t, err)
+	must(t, reader.Close())
+	// A plugin may also exit before the host writes the request.
+	err = exchangeControl(writer, strings.NewReader(""), []byte("{}\n"), cepp.MethodHandshake, nil)
+	if err == nil || err.Error() != "write plugin control request" {
+		t.Fatalf("closed handshake pipe: %v", err)
 	}
 }
 
