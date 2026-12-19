@@ -129,6 +129,10 @@ export function planDetail(doc) {
       operations.push({task:r.task,mode:r.disposition==="confirmed"?"confirmed":"candidate_retained",start:r.start,end:r.end});
     }
   }
+  const used=new Set(tasks.map(t=>t.executor).filter(Boolean));
+  const executorLimits=Object.entries(doc.plan?.executor_limits ?? {})
+    .filter(([name,limit])=>used.has(name) && number(limit)>0)
+    .sort(([a],[b])=>a.localeCompare(b));
   const totals=summary?.run_total;
   // Approval walks the graph again without doing any work. Exclude that
   // pass and system nodes from the Builder reuse count.
@@ -144,7 +148,7 @@ export function planDetail(doc) {
     confirmed:retentions.filter(r=>r.disposition==="confirmed").length,
     failed:retentions.filter(r=>r.disposition==="failed_revalidation" || r.reason.startsWith("verify_failed_")).length
   };
-  return {tasks, attempts, operations, retentions, stats, verifiedDelivery:doc.delivery?.code_verified===true, pause:id(doc.interrupt?.kind), externalUnknown:resolutions.some(r=>r.external==="unknown"), revision:number(doc.revision), parallel:number(doc.plan?.max_parallel),
+  return {tasks, attempts, operations, retentions, stats, verifiedDelivery:doc.delivery?.code_verified===true, pause:id(doc.interrupt?.kind), externalUnknown:resolutions.some(r=>r.external==="unknown"), revision:number(doc.revision), parallel:number(doc.plan?.max_parallel), executorLimits,
     reworks:number(doc.rework_count) ?? attempts.filter(a=>["verify_repair","review_repair"].includes(a.mode)).length,
     turns:metric(totals?.model_turns),
     // Legacy CLI totals combined incompatible units. Never relabel them as requests.

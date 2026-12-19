@@ -90,7 +90,7 @@ test("unified usage_summary and multi-currency cost_report preserve coverage and
 
 test("dynamic DAG retains actual edges, repeated dispatches and sanitized evidence", () => {
   const commit="1".repeat(40);
-  const doc={run_id:"forum",status:"completed",revision:2,plan:{max_parallel:2,tasks:[
+  const doc={run_id:"forum",status:"completed",revision:2,plan:{max_parallel:2,executor_limits:{pi:1,private:2,"/private":4},tasks:[
     {id:"db",role:"builder",instructions:"private"},{id:"ui",role:"builder"},
     {id:"api",role:"builder",depends_on:["db"]},{id:"merge",kind:"join",depends_on:["api","ui"]},
     {id:"test",role:"verifier",depends_on:["merge"]},{id:"review",role:"reviewer",depends_on:["test"]}
@@ -105,6 +105,7 @@ test("dynamic DAG retains actual edges, repeated dispatches and sanitized eviden
     results:{db:{commit,source:0}},delivery:{final_commit:commit,verified_commit:commit,code_verified:true}};
   const d=detail(doc);
   assert.equal(d.plan.tasks.length,6);
+  assert.deepEqual(d.plan.executorLimits,[["pi",1]]);
   assert.deepEqual(d.plan.tasks[3].deps,["api","ui"]);
   assert.equal(d.plan.tasks[0].reused,true);
   assert.equal(d.plan.tasks[1].reused,false);

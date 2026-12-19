@@ -266,13 +266,14 @@ export function renderPlan(data) {
     renderPlan(data);
     $("revision").querySelector("select")?.focus({preventScroll:true});
   };
-  $("revision").replaceChildren(picker,el("span","并发上限 "+(p.parallel??"—")));
+  $("revision").replaceChildren(picker,el("span","图并发上限 "+(p.parallel??"—")));
   if (p.revision===0) $("revision").textContent="等待提交计划";
   const cost=Object.entries(data.cost??{}).filter(([,c])=>c.estimated_total!=null || c.priced_attempts>0 && c.known_subtotal!=null)
     .map(([unit,c])=>unit+" "+(c.estimated_total ?? (c.known_subtotal+"+"))).join(" / ");
   const stats=p.stats;
   const activity=[
     p.pause && p.revision!==0 && (p===data.plan?"":"历史记录 · ")+title(p.pause),
+    p.executorLimits?.length && "执行器并发上限 "+p.executorLimits.map(([name,n])=>name+" "+n).join("、"),
     p.attempts.some(a=>a.uncertain) && "含未确认派发",
     stats?.retries && "重试 "+stats.retries, stats?.repairs && "返工 "+stats.repairs,
     stats?.replanDispatches && "重新派发 "+stats.replanDispatches,
