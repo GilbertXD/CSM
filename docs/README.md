@@ -1,6 +1,6 @@
 # CSM 文档导航
 
-首次使用从[项目 README](../README.md#quick-start)开始。先跑通离线示例，再根据任务选择固定工作流或实验性任务图。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
+当前为 `m01.5` 兼容分支。可以从[中文快速开始](../README.zh-CN.md)或[英文 README](../README.md#quick-start)开始。先跑通离线示例，再根据任务选择固定工作流或实验性任务图。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
 
 ## 当前实现
 

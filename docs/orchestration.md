@@ -9,7 +9,7 @@
 在 CSM 仓库根目录用同一个临时终端执行两段命令。示例会在评审时返回 10，请使用不会因非零退出码自动结束的交互式 Shell。示例只使用模拟执行器、临时 Git 仓库和本地命令。Fake 不修改文件，因此先在样本库提交期望内容。演练覆盖真实的进程切换、Git 汇合、验证和外部评审。双分支实际写入、冲突和回滚由 Go 测试另行验证。
 
 ```sh
-demo=$(mktemp -d)
+demo=$(mktemp -d "${TMPDIR:-/tmp}/csm.XXXXXXXX")
 fixture="$PWD/internal/cli/testdata/orchestration"
 go build -o "$demo/csm" ./cmd/csm
 export CSM_STATE_DIR="$demo/runs" CSM_PLUGINS_DIR="$demo/plugins"

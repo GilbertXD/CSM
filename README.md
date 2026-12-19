@@ -1,5 +1,9 @@
 # CSM
 
+[简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [CI](.github/workflows/ci.yml)
+
+This checkout uses skill protocol `m01.5`. Keep a paused run on its original CLI, plugins and state root. For new static graphs, see the [`m01.6` branch](https://github.com/GilbertXD/CSM/tree/codex/csm-closeout). Its commands and recovery format differ.
+
 CSM (Cursed Spirit Manipulation) is a Go CLI for coordinating coding agents. It uses Eino to run workflows and records execution attempts, Git checkpoints, verification reports and review decisions on disk. A host such as Codex or Antigravity can supply plans and review the resulting commits across CLI invocations.
 
 | Entry point | Use it for | Execution and delivery |
@@ -14,7 +18,7 @@ From the checkout, use Go 1.27.2 and the dependencies in [go.mod](go.mod). The f
 ```sh
 (
   set -e
-  scratch="$(mktemp -d)"
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/csm.XXXXXXXX")"
   export CSM_CONFIG="$scratch/config.json" CSM_PLUGINS_DIR="$scratch/plugins"
   export CSM_STATE_DIR="$scratch/runs" CSM_RESOURCES_DIR="$scratch/resources"
   printf '%s\n' '{}' > "$CSM_CONFIG"
@@ -181,7 +185,7 @@ Structured commands write a single JSON response to stdout. Workflow diagnostics
 
 ## Test
 
-The default suites use simulated agents, controlled subprocesses and local Git repositories. The SDK is a separate Go module. For race detection add `-race` to the Go test commands. Run Monitor tests as described [above](#optional-csm-monitor).
+[GitHub Actions](.github/workflows/ci.yml) runs Linux checks on pushes and pull requests. A clean checkout builds Monitor before running its tests. The default suites use simulated agents, controlled subprocesses and local Git repositories. The SDK is a separate Go module. For race detection add `-race` to the Go test commands. Run Monitor tests as described [above](#optional-csm-monitor).
 
 ```sh
 go test -count=1 ./...
