@@ -47,6 +47,7 @@ class TestEstimate(unittest.TestCase):
             "known": True, "provider": "synthetic", "model": "m1", "billing_mode": "api_metered",
             "input_tokens": 1000, "uncached_input_tokens": 500, "cached_input_tokens": 400,
             "cache_write_tokens": 100, "output_tokens": 200, "reasoning_tokens": 80, "total_tokens": 1200,
+            "output_includes_reasoning": True,
         }
         status = {"run_id": "r1", "usage_summary": {"attempts": [attempt, attempt]}}
         res = estimate(status, card)
@@ -57,3 +58,44 @@ class TestEstimate(unittest.TestCase):
         res2 = estimate(status, card)
         self.assertEqual(res2["by_currency"]["TEST"]["known_subtotal"], "2.5")
         self.assertIsNone(res2["by_currency"]["TEST"]["estimated_total"])
+
+    def test_normalized_counters_take_priority_over_legacy_receipts(self):
+        card = {"currency": "TEST", "per_million": {
+            "demo": {"uncached_input": 2, "cached_input": 1, "output": 4}}}
+        attempt = dict(known=True, executor="demo", input_tokens=100, uncached_input_tokens=80,
+                       cached_input_tokens=20, output_tokens=5, dispatch_id="d1")
+        status = dict(graph_version="csm-static-v1", run_id="demo",
+                      attempts=[dict(task_id="api", attempt_id=2, mode="build",
+                                     usage=dict(known=True, input_tokens=250, output_tokens=15))],
+                      usage_summary={"attempts": [attempt]})
+        self.assertEqual(estimate(status, card)["estimated_total"], "0.0002")
+        for billing in ("subscription", "local", "included", "free", "unknown", "flat_rate"):
+            status["usage_summary"]["attempts"] = [dict(attempt, billing_mode=billing)]
+            self.assertIsNone(estimate(status, card)["estimated_total"])
+
+    def test_no_silent_guess_about_prices_or_usage(self):
+        rule = dict(executor="demo", currency="TEST", unit_tokens=1000,
+                    uncached_input="2", cached_input="0.5", output="4", reasoning_output="10")
+        att = dict(known=True, executor="demo", input_tokens=100, uncached_input_tokens=80,
+                   cached_input_tokens=20, output_tokens=5, reasoning_tokens=2, dispatch_id="d1")
+
+        def price(*rows, **fields):
+            return estimate({"usage_summary": {"attempts": [dict(att, **fields)]}},
+                            {"rules": rows or [rule]})["attempts"][0]
+
+        self.assertEqual(price()["reason"], "ambiguous_reasoning_accounting")
+        self.assertEqual(price(output_includes_reasoning=True)["estimate"], "0.202")
+        self.assertEqual(price(output_includes_reasoning=False)["estimate"], "0.21")
+        self.assertEqual(price(rule, rule)["reason"], "ambiguous_rate_rule")
+        self.assertEqual(price(cached_input_tokens=None)["reason"], "unknown_cached_input_usage")
+        self.assertEqual(price(dict(rule, cache_write="2"))["reason"], "cache_write_unknown")
+        self.assertEqual(price(output_tokens=-1)["reason"], "inconsistent_usage")
+        for bad in ("1/2", "0x11", "1_000", "1e999999", "NaN", "-1"):
+            with self.assertRaises((ValueError, ArithmeticError)):
+                price(dict(rule, output=bad))
+        with self.assertRaisesRegex(ValueError, "csm status --rates"):
+            price(dict(rule, effective_from="2099-01-01"))
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            estimate({"usage_summary": {"attempts": [att, dict(att, output_tokens=42)]}}, {"rules": [rule]})
+        report = {"completeness": "partial", "attempts": []}
+        self.assertEqual(estimate({"cost_report": report}, {}), report)

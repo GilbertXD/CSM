@@ -175,4 +175,4 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 csm status --run-id "$id" | python3 skills/csm/scripts/estimate.py prices.json
 ```
 
-缓存命中数已包含在输入中，推理数已包含在输出中，均只计费一次。脚本按派发输出估算值。缺少费率、计数未知或不一致时仅列可计价小计 `estimated_subtotal`，总额 `estimated_total` 为 null。估算不含外部 Planner、Reviewer、MCP 服务费用或供应商未报告的请求。
+脚本优先读取已有的 `cost_report`。离线重算时，旧价目表和无生效日期的单一匹配规则共用 `usage_summary.attempts` 的逐次派发计数。只有旧数据没有规范化记录时，才按旧约定处理已包含在输入中的缓存命中和已包含在输出中的推理。缺少费率、计数未知或不一致时，旧价目表只列可计价小计 `estimated_subtotal`，总额 `estimated_total` 为 null。遇到生效日期、重叠费率或部分计价时用 `csm status --rates` 核对覆盖范围。估算不含外部 Planner、Reviewer、MCP 服务费用或供应商未报告的请求。

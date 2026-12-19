@@ -140,7 +140,7 @@ Only schema 18 is writable. For a paused Run in schemas 12–17, retain the orig
 - `--budget-ledger FILE` shares cumulative limits among processes and Runs. The lower positive limit wins. A reservation is charged before launch and stays charged after uncertain outcomes. Only a confirmed pre-launch failure releases it. Keep the ledger and lock file intact.
 - `last_dispatch_budget` is the last recorded observation. Its `scope` is `ledger` for a shared file, so it can include other Runs. `executor_usage.total_steps` counts executor steps in the indicated Run or graph. A Run rejected before its first dispatch can show zero steps beside a full ledger.
 - `max_steps_exceeded` with `error.code` equal to `request_budget_exhausted` is terminal. Check earlier work before starting another Run. In `runs list`, `error_code` describes an execution failure and `error` describes a problem reading the record. `finished_at` records the first terminal save for new Runs.
-- A single dispatch can contain several provider requests. Check completeness and rate coverage before using `status --rates FILE`. External planning and review are outside the executor totals.
+- A single dispatch can contain several provider requests. Use `status --rates FILE` for dated or overlapping rules. Check completeness, currency and rate coverage on the resulting `cost_report`. The offline `estimate.py` helper uses normalized dispatch counters with simple tables, or returns an existing report unchanged. External planning and review are outside the executor totals.
 
 ## Check the execution boundary
 

@@ -1,161 +1,164 @@
-"""Estimate token charges from CSM status JSON using supplied rate cards.
+"""Read an existing CSM cost report or estimate simple offline price tables.
 
-Supports both CSM's unified `usage_summary` / `cost_report` output and legacy
-task-plan `attempts` + `per_million` price tables. When CSM already produced
-`cost_report`, prefer its exact result directly; otherwise apply the same
-fixed-point Decimal rules without double-counting or fabricating totals.
+The host owns dated pricing and overlapping rule selection. Offline estimates
+use the normalized per-dispatch counters when available, even for per_million.
 """
 
 import json
+import re
 import sys
 from decimal import Decimal
 
-FIELDS = ("uncached_input", "cached_input", "output")
+RATE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?")
+COUNTS = ("input_tokens", "uncached_input_tokens", "output_tokens",
+          "cached_input_tokens", "cache_write_tokens", "reasoning_tokens")
+SELECTORS = ("provider", "model", "executor", "billing_mode")
 
 
 def _dec(value):
-    d = Decimal(str(value))
-    if not d.is_finite() or d < 0:
-        raise ValueError("rates must be finite and nonnegative")
-    return d
+    text = str(value).strip()
+    if not RATE.fullmatch(text) or Decimal(text) < 0:
+        raise ValueError("rates must be finite nonnegative decimals")
+    return Decimal(text)
 
 
 def _fmt(value):
-    s = format(value.normalize(), "f")
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return s or "0"
+    return format(value.normalize(), "f") if value else "0"
 
 
-def _estimate_rate_card(status, prices):
-    summary = status.get("usage_summary")
-    attempts = (summary or {}).get("attempts") or []
-    rules = prices.get("rules") or []
-    seen = set()
-    by_currency = {}
-    details = []
-    unpriced = 0
-    for att in attempts:
-        did = att.get("dispatch_id")
-        if did and did in seen:
-            continue
-        if did:
-            seen.add(did)
-        item = dict(
-            dispatch_id=did,
-            task_id=att.get("task_id"),
-            executor=att.get("executor"),
-            model=att.get("model"),
-            estimate=None,
-        )
-        if att.get("inconsistent"):
-            item["reason"] = "inconsistent_usage"
-            unpriced += 1
-        elif not att.get("known"):
-            item["reason"] = "unknown_usage"
-            unpriced += 1
-        elif att.get("billing_mode") in ("subscription", "local"):
-            item["reason"] = "subscription_plan" if att["billing_mode"] == "subscription" else "local_model"
-            unpriced += 1
-        elif att.get("uncached_input_tokens") is None or att.get("output_tokens") is None:
-            item["reason"] = "ambiguous_cache_accounting"
-            unpriced += 1
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return obj
+
+
+def _rules(prices, legacy):
+    if legacy:
+        rows = [dict(row, executor=name, currency=prices["currency"], unit_tokens=1_000_000)
+                for name, row in prices["per_million"].items()]
+    else:
+        rows = prices["rules"]
+    if not rows:
+        raise ValueError("missing rates")
+    for row in rows:
+        if not any(row.get(key) for key in ("model", "provider", "executor")):
+            raise ValueError("missing rate selector")
+        if not row["currency"].strip() or type(row["unit_tokens"]) is not int or row["unit_tokens"] <= 0:
+            raise ValueError("missing currency or invalid unit_tokens")
+        if row.get("effective_from"):
+            raise ValueError("use csm status --rates for effective dates")
+        for field in ("uncached_input", "output", "cached_input", "cache_write", "reasoning_output"):
+            if field in ("uncached_input", "output") or field in row:
+                _dec(row[field])
+    return rows
+
+
+def _legacy_attempt(raw):
+    u = raw.get("usage") or {}
+    a = dict(u, executor=raw.get("executor"), task_id=raw["task_id"])
+    if u.get("known") is True:
+        if u.get("detail"):
+            raise ValueError("use csm status --rates for extended usage without usage_summary")
+        inp, cached, out, total = (u.get(k) for k in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens"))
+        if (any(type(n) is not int or n < 0 for n in (inp, cached, out, total))
+                or cached > inp or inp + out != total):
+            a["inconsistent"] = True
         else:
-            rule = None
-            for r in rules:
-                if r.get("model") and r["model"] == att.get("model") and (not r.get("provider") or r["provider"] == att.get("provider")):
-                    rule = r
-                    break
-            if rule is None:
-                for r in rules:
-                    if not r.get("model") and r.get("executor") and r["executor"] == att.get("executor"):
-                        rule = r
-                        break
-            if rule is None:
-                item["reason"] = "missing_rate"
-                unpriced += 1
-            else:
-                unit = _dec(rule["unit_tokens"])
-                if unit <= 0:
-                    raise ValueError("unit_tokens must be positive")
-                amount = Decimal(att["uncached_input_tokens"]) * _dec(rule["uncached_input"])
-                cached = att.get("cached_input_tokens") or 0
-                if cached:
-                    amount += Decimal(cached) * _dec(rule["cached_input"])
-                cw = att.get("cache_write_tokens") or 0
-                if cw:
-                    amount += Decimal(cw) * _dec(rule["cache_write"])
-                amount += Decimal(att["output_tokens"]) * _dec(rule["output"])
-                amount /= unit
-                cur = rule["currency"]
-                item["currency"] = cur
-                item["estimate"] = _fmt(amount)
-                bucket = by_currency.setdefault(cur, {"subtotal": Decimal(0), "priced": 0})
-                bucket["subtotal"] += amount
-                bucket["priced"] += 1
-        details.append(item)
-    out_cur = {}
-    for cur, bucket in by_currency.items():
-        sub = _fmt(bucket["subtotal"])
-        total = sub if unpriced == 0 and len(by_currency) == 1 and bucket["priced"] == len(details) and details else None
-        out_cur[cur] = dict(currency=cur, priced_attempts=bucket["priced"], known_subtotal=sub, estimated_total=total)
-    return dict(
-        run_id=status.get("run_id"),
-        rate_card_version=prices.get("version", ""),
-        scope="executor_only",
-        priced_steps=len(details) - unpriced,
-        total_steps=len(details),
-        by_currency=out_cur,
-        attempts=details,
-    )
+            a.update(uncached_input_tokens=inp - cached, output_includes_reasoning=True)
+    return a
+
+
+def _price(a, rules):
+    if a.get("inconsistent") or any(a.get(k) is not None and (type(a[k]) is not int or a[k] < 0) for k in COUNTS):
+        return None, None, "inconsistent_usage"
+    if a.get("known") is not True:
+        return None, None, "unknown_usage"
+    mode = (a.get("billing_mode") or "").strip().lower()
+    if mode not in ("", "api_metered", "metered"):
+        reason = {"subscription": "subscription_plan", "local": "local_model"}.get(mode, "non_metered_or_unknown")
+        return None, None, reason
+    if any(a.get(k) is None for k in COUNTS[:3]):
+        return None, None, "missing_token_fields"
+    matches = [r for r in rules if all(not r.get(k) or r[k] == a.get(k) for k in SELECTORS)]
+    if len(matches) != 1:
+        return None, None, "ambiguous_rate_rule" if matches else "missing_rate"
+    rule = matches[0]
+    cached, written, reasoning = (a.get(k) for k in COUNTS[3:])
+    uncached_rate, out_rate = _dec(rule["uncached_input"]), _dec(rule["output"])
+    if (cached is None and a["input_tokens"] and a.get("input_includes_cached") is not False
+            and _dec(rule.get("cached_input", uncached_rate)) != uncached_rate):
+        return None, None, "unknown_cached_input_usage"
+    if written is None and _dec(rule.get("cache_write", 0)):
+        return None, None, "cache_write_unknown"
+    amount = a["uncached_input_tokens"] * uncached_rate
+    for count, key in ((cached, "cached_input"), (written, "cache_write")):
+        if count:
+            if key not in rule:
+                return None, None, "missing_" + key + "_rate"
+            amount += count * _dec(rule[key])
+    output = a["output_tokens"]
+    reasoning_rate = _dec(rule.get("reasoning_output", out_rate))
+    if reasoning is None and output and reasoning_rate != out_rate:
+        return None, None, "reasoning_tokens_unknown"
+    if reasoning:
+        if type(a.get("output_includes_reasoning")) is not bool:
+            return None, None, "ambiguous_reasoning_accounting"
+        if a["output_includes_reasoning"]:
+            if reasoning > output:
+                return None, None, "inconsistent_usage"
+            output -= reasoning
+        amount += reasoning * reasoning_rate
+    return (amount + output * out_rate) / rule["unit_tokens"], rule["currency"], None
 
 
 def estimate(status, prices):
-    if "cost_report" in status and status["cost_report"] is not None:
+    if status.get("cost_report") is not None:
         return status["cost_report"]
-    if "rules" in prices and "usage_summary" in status:
-        return _estimate_rate_card(status, prices)
-    if status.get("graph_version") not in ("csm-task-plan-v1", "csm-static-v1"):
-        raise ValueError("expected task plan status or unified usage_summary")
-    currency = prices["currency"]
-    if not isinstance(currency, str) or not currency.strip():
-        raise ValueError("missing currency")
-    rates = {}
-    for name, row in prices["per_million"].items():
-        rates[name] = tuple(_dec(row[key]) for key in FIELDS)
-
-    subtotal = Decimal(0)
-    details = []
-    for attempt in status["attempts"] or []:
-        if attempt.get("not_dispatched"):
+    legacy = "per_million" in prices
+    if legacy and "rules" in prices:
+        raise ValueError("choose one price table format")
+    rules = _rules(prices, legacy)
+    raw = [a for a in status.get("attempts") or [] if not a.get("not_dispatched")]
+    attempts = (status.get("usage_summary") or {}).get("attempts")
+    if attempts is None:
+        if not legacy or status.get("graph_version") not in ("csm-task-plan-v1", "csm-static-v1") or "attempts" not in status:
+            raise ValueError("expected full status with usage_summary or legacy attempts")
+        attempts = [_legacy_attempt(a) for a in raw]
+    seen, totals, details = {}, {}, []
+    for index, a in enumerate(attempts):
+        did = a.get("dispatch_id")
+        if did and did in seen:
+            if seen[did] != a:
+                raise ValueError("conflicting observations of one dispatch")
             continue
-        aid = attempt.get("attempt_id")
-        task = attempt["task_id"]
-        executor = attempt.get("executor")
-        usage = attempt.get("usage")
-        item = dict(attempt_id=aid, task_id=task, executor=executor,
-                    mode=attempt["mode"], estimate=None)
-        if not usage or usage.get("known") is not True:
-            item["reason"] = "unknown_usage"
-        elif executor not in rates:
-            item["reason"] = "missing_rate"
+        if did:
+            seen[did] = a
+        item = {k: a.get(k) for k in ("dispatch_id", "task_id", "executor", "model")}
+        if legacy and len(raw) == len(attempts):
+            item.update(attempt_id=raw[index].get("attempt_id"), mode=raw[index].get("mode"))
+        amount, cur, reason = _price(a, rules)
+        item["estimate"] = None if reason else _fmt(amount)
+        if reason:
+            item["reason"] = reason
         else:
-            counts = [usage[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens")]
-            inp, cached, out, total = counts
-            if (any(type(n) is not int or n < 0 for n in counts)
-                    or cached > inp or inp + out != total):
-                item["reason"] = "inconsistent_usage"
-            else:
-                amount = sum(n * price for n, price in zip((inp - cached, cached, out), rates[executor])) / 1_000_000
-                item["estimate"] = format(amount, "f")
-                subtotal += amount
+            item["currency"] = cur
+            totals.setdefault(cur, []).append(amount)
         details.append(item)
-    priced = sum(item["estimate"] is not None for item in details)
-    return dict(run_id=status["run_id"], scope="executor_only", currency=currency,
-                priced_steps=priced, total_steps=len(details),
-                estimated_subtotal=format(subtotal, "f") if priced else None,
-                estimated_total=format(subtotal, "f") if priced and priced == len(details) else None,
-                attempts=details)
+    priced = sum(map(len, totals.values()))
+    result = dict(run_id=status.get("run_id"), scope="executor_only", priced_steps=priced,
+                  total_steps=len(details), attempts=details)
+    complete = bool(priced) and priced == len(details) and len(totals) == 1
+    if legacy:
+        cur = prices["currency"]
+        subtotal = _fmt(sum(totals[cur])) if priced else None
+        return dict(result, currency=cur, estimated_subtotal=subtotal, estimated_total=subtotal if complete else None)
+    by_currency = {}
+    for cur, amounts in totals.items():
+        subtotal = _fmt(sum(amounts))
+        by_currency[cur] = dict(currency=cur, priced_attempts=len(amounts), known_subtotal=subtotal,
+                                estimated_total=subtotal if complete else None)
+    return dict(result, by_currency=by_currency, rate_card_version=prices.get("version", ""))
 
 
 if __name__ == "__main__":
@@ -163,7 +166,7 @@ if __name__ == "__main__":
         sys.exit("usage: estimate.py PRICES.json < status.json")
     try:
         with open(sys.argv[1], encoding="utf-8") as source:
-            prices = json.load(source, parse_float=Decimal)
-        print(json.dumps(estimate(json.load(sys.stdin), prices), indent=2))
+            prices = json.load(source, parse_float=Decimal, object_pairs_hook=_unique)
+        print(json.dumps(estimate(json.load(sys.stdin, object_pairs_hook=_unique), prices), indent=2))
     except (OSError, KeyError, ValueError, ArithmeticError, TypeError, AttributeError) as error:
         sys.exit(f"Cannot estimate charges: {error}")
