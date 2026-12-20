@@ -29,11 +29,24 @@ func PrivateExecutable(path string, info os.FileInfo) bool {
 }
 
 func checkACL(path string, expected os.FileInfo, private bool) bool {
-	f, err := OpenFile(path, os.O_RDONLY, 0)
+	name, err := nativePath(path)
 	if err != nil {
 		return false
 	}
+	// Only request metadata access. A data reader can conflict with
+	// concurrent os.SameFile identity checks and atomic login publication.
+	h, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return false
+	}
+	f := os.NewFile(uintptr(h), path)
 	defer f.Close()
+	data, err := fileInfo(f)
+	if err != nil || data.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false
+	}
 	info, err := f.Stat()
 	return err == nil && os.SameFile(expected, info) && safeACL(f, private)
 }
@@ -111,7 +124,7 @@ func Mkdir(path string, mode os.FileMode) error {
 	}
 	sa := windows.SecurityAttributes{SecurityDescriptor: sd}
 	sa.Length = uint32(unsafe.Sizeof(sa))
-	name, err := windows.UTF16PtrFromString(path)
+	name, err := nativePath(path)
 	if err != nil {
 		return err
 	}

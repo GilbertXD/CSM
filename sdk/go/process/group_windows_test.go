@@ -1,7 +1,7 @@
 package process_test
 
 import (
-	"fmt"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,6 +116,9 @@ func TestWindowsJobLifetime(t *testing.T) {
 			}
 			if mode == "close" {
 				err = group.Close()
+				if !errors.Is(group.Kill(), os.ErrClosed) || !errors.Is(group.Close(), os.ErrClosed) {
+					t.Fatal("closed job handle can be reused")
+				}
 				group = nil
 			} else {
 				err = group.Kill()
@@ -138,9 +141,21 @@ func TestWindowsJobLifetime(t *testing.T) {
 
 func TestWindowsJobRejectedLaunch(t *testing.T) {
 	cmd := exec.Command(os.Args[0], helperArg)
-	reject := fmt.Errorf("binding changed")
+	reject := errors.New("binding changed")
 	group, err := process.StartWith(cmd, nil, true, func() error { return reject })
 	if group != nil || err != reject || cmd.Process != nil {
 		t.Fatalf("rejection started a process: %v %v", group, err)
+	}
+}
+func TestWindowsLockRequiresInheritance(t *testing.T) {
+	lock, err := os.CreateTemp(t.TempDir(), "exec-lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	cmd := exec.Command(os.Args[0], helperArg)
+	cmd.SysProcAttr = &syscall.SysProcAttr{NoInheritHandles: true}
+	if _, err := process.Start(cmd, lock, true); err == nil || cmd.Process != nil {
+		t.Fatal("child without execution lock was allowed to start")
 	}
 }

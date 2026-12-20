@@ -12,12 +12,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func metadata(name, version string) cepp.PluginMetadata {
@@ -394,7 +394,7 @@ func TestSharedLaunchLockAndCrashRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	root, lock, err := s.lockRoot(t.Context(), syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(t.Context(), hostfs.Exclusive)
 	must(t, err)
 	defer root.Close()
 	defer lock.Close()
@@ -554,7 +554,7 @@ func TestVerificationRecordLifecycleAndBinding(t *testing.T) {
 		}
 		must(t, store.SaveVerification(ctx, name, record))
 	})
-	storeRoot, lock, err := store.lockRoot(ctx, syscall.LOCK_EX)
+	storeRoot, lock, err := store.lockRoot(ctx, hostfs.Exclusive)
 	must(t, err)
 	deadline, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
 	defer cancel()

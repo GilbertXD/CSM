@@ -27,12 +27,27 @@ import (
 	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
+// ValidRelativePath checks a slash-separated declaration before converting
+// it to a host path. Win32 silently trims trailing dots and spaces in names.
+func ValidRelativePath(path string) bool {
+	if !fs.ValidPath(path) || !filepath.IsLocal(path) || path == "." || strings.ContainsAny(path, "\\\x00\r\n") {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		for name := range strings.SplitSeq(path, "/") {
+			if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") || strings.ContainsAny(name, `<>"|?*`) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ExpandProtectedHostPath validates a declaration and expands it against the
 // provided home. Callers can use either the real home or a synthetic home.
 func ExpandProtectedHostPath(homeDir, entry string) (string, error) {
 	relative, ok := strings.CutPrefix(entry, "~/")
-	if !ok || !fs.ValidPath(relative) || !filepath.IsLocal(relative) || relative == "." ||
-		strings.EqualFold(relative, ".csm") || strings.ContainsAny(relative, "\\\x00\r\n") {
+	if !ok || !ValidRelativePath(relative) || strings.EqualFold(relative, ".csm") {
 		return "", fmt.Errorf("invalid protected host path %q", entry)
 	}
 	if !filepath.IsAbs(homeDir) {

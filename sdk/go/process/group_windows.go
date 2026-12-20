@@ -17,11 +17,14 @@ import (
 // Group owns a non-inheritable kill-on-close Job Object. Its handle, not the
 // process ID, identifies the lifetime boundary even after cmd.Wait returns.
 type Group struct {
-	job  windows.Handle
-	kill func() error
+	mu  sync.Mutex
+	job windows.Handle
 }
 
 func forwardLock(cmd *exec.Cmd, lock *os.File) (uintptr, func(), error) {
+	if attr := cmd.SysProcAttr; attr != nil && (attr.NoInheritHandles || attr.ParentProcess != 0) {
+		return 0, nil, errors.New("execution lock requires direct handle inheritance")
+	}
 	parent := windows.CurrentProcess()
 	var dup windows.Handle
 	err := windows.DuplicateHandle(parent, windows.Handle(lock.Fd()), parent, &dup, 0, true, windows.DUPLICATE_SAME_ACCESS)
@@ -67,9 +70,7 @@ func start(cmd *exec.Cmd, _ bool, launch func() error) (*Group, error) {
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("start contained process: %w", err)
 	}
-	g := &Group{job: job}
-	g.kill = sync.OnceValue(g.terminate)
-	return g, nil
+	return &Group{job: job}, nil
 }
 
 var processIDOfThread = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIdOfThread")
@@ -126,6 +127,9 @@ type accounting struct {
 }
 
 func (g *Group) drained() (bool, error) {
+	if g.job == 0 {
+		return false, os.ErrClosed
+	}
 	var a accounting
 	err := windows.QueryInformationJobObject(g.job, windows.JobObjectBasicAccountingInformation,
 		uintptr(unsafe.Pointer(&a)), uint32(unsafe.Sizeof(a)), nil)
@@ -134,12 +138,24 @@ func (g *Group) drained() (bool, error) {
 
 // Drained reports whether all descendants have exited.
 func (g *Group) Drained() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	empty, err := g.drained()
 	return err == nil && empty
 }
 
-func (g *Group) terminate() error {
-	if g.Drained() {
+// Interrupt cancels the job. Console signals require a shared console and may
+// reach unrelated processes, so use the dedicated job for GUI hosts as well.
+func (g *Group) Interrupt() error { return g.Kill() }
+
+// Kill terminates the job, including descendants that outlived their leader.
+func (g *Group) Kill() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.job == 0 {
+		return os.ErrClosed
+	}
+	if empty, err := g.drained(); err == nil && empty {
 		return nil
 	}
 	if err := windows.TerminateJobObject(g.job, 1); err != nil {
@@ -160,13 +176,15 @@ func (g *Group) terminate() error {
 	}
 }
 
-// Interrupt cancels the job. Console signals require a shared console and may
-// reach unrelated processes, so use the dedicated job for GUI hosts as well.
-func (g *Group) Interrupt() error { return g.kill() }
-
-// Kill terminates the job, including descendants that outlived their leader.
-func (g *Group) Kill() error { return g.kill() }
-
-// Close releases the job handle and kills any remaining members. Call after
-// the last concurrent cancellation handler has completed.
-func (g *Group) Close() error { return windows.CloseHandle(g.job) }
+// Close releases the job handle and kills any remaining members. A later
+// operation must never act on a handle value recycled by Windows.
+func (g *Group) Close() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.job == 0 {
+		return os.ErrClosed
+	}
+	err := windows.CloseHandle(g.job)
+	g.job = 0
+	return err
+}

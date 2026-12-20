@@ -959,7 +959,7 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 		var pid int
 		t.Cleanup(func() {
 			if pid > 1 {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				_ = killFixtureProcess(pid)
 			}
 		})
 		killRecoveryFixture(t, cmd, barrier, func(data []byte) bool {
@@ -982,7 +982,7 @@ func TestCEPPProductionWorkflow(t *testing.T) {
 		if assessment.Error == nil || assessment.Error.Code != "residual_process_running" {
 			t.Fatalf("orphan did not block recovery: %+v", assessment)
 		}
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		if err := killFixtureProcess(pid); err != nil {
 			t.Fatal(err)
 		}
 		pid = 0
@@ -3255,4 +3255,16 @@ func killRecoveryFixture(t *testing.T, cmd *exec.Cmd, barrier string, ready func
 	if !errors.As(err, &exited) || exited.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 		t.Fatalf("fixture did not die by SIGKILL: %v, %s", err, &stderr)
 	}
+}
+
+func killFixtureProcess(pid int) error {
+	if pid <= 1 {
+		return os.ErrInvalid
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	defer p.Release()
+	return p.Kill()
 }

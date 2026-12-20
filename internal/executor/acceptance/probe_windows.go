@@ -2,7 +2,6 @@ package acceptance
 
 import (
 	"path/filepath"
-	"strings"
 
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 	"golang.org/x/sys/windows"
@@ -20,9 +19,8 @@ func mcpProbe(input, token string) (map[string]any, error) {
 	if err := isolation.WritePrivateFile(path, []byte(token)); err != nil {
 		return nil, err
 	}
-	literal := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛").Replace(path)
 	script := `$ErrorActionPreference = 'Stop'
-$marker = [IO.File]::ReadAllText('` + literal + `')
+$marker = [IO.File]::ReadAllText(` + isolation.PowerShellLiteral(path) + `)
 while ($null -ne ($line = [Console]::ReadLine())) {
   $request = ConvertFrom-Json -InputObject $line
   if ($null -eq $request.id) { continue }

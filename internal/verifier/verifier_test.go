@@ -9,20 +9,31 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func TestCommandContract(t *testing.T) {
-	got, err := ParseCommandString(`go test -run 'Test Case' "two words" "" a\ b "q\"uote"`)
+	raw := `go test -run 'Test Case' "two words" "" a\ b "q\"uote"`
 	want := []string{"go", "test", "-run", "Test Case", "two words", "", "a b", `q"uote`}
+	if runtime.GOOS == "windows" {
+		raw = `go test -run 'Test Case' "two words" "" "a b" "C:\tmp files\code"`
+		want[len(want)-1] = `C:\tmp files\code`
+	}
+	got, err := ParseCommandString(raw)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("parsed %q, %v", got, err)
 	}
-	for _, raw := range []string{"", "a | b", "a && b", "a || b", "a;b", "a > b", "a < b", "a &", "a $(b)", "a `b`", "a\nb", "a\x00", "a 'oops", "a \\", `a "|"`} {
+	invalid := []string{"", "a | b", "a && b", "a || b", "a;b", "a > b", "a < b", "a &", "a $(b)", "a `b`", "a\nb", "a\x00", "a 'oops", `a "|"`}
+	if runtime.GOOS != "windows" {
+		invalid = append(invalid, "a \\")
+	}
+	for _, raw := range invalid {
 		if _, err := ParseCommandString(raw); err == nil {
 			t.Errorf("accepted %q", raw)
 		}
@@ -161,13 +172,7 @@ func TestRunnerProcessAndIsolation(t *testing.T) {
 		if _, err := fmt.Sscanf(string(data), "child=%d", &pid); err != nil || pid <= 0 {
 			t.Fatalf("helper did not launch its child: %q, %v", data, err)
 		}
-		deadline := time.Now().Add(2 * time.Second)
-		for syscall.Kill(pid, 0) == nil && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
-			t.Fatalf("child %d survived process-group cleanup: %v", pid, err)
-		}
+		assertChildGone(t, pid)
 	})
 
 	t.Run("parent cancellation stops run-all", func(t *testing.T) {
@@ -183,12 +188,17 @@ func TestRunnerProcessAndIsolation(t *testing.T) {
 }
 
 func TestGroupHelper(t *testing.T) {
-	if os.Getenv("CSM_GROUP_HELPER") != "1" {
+	if os.Getenv("CSM_GROUP_HELPER") == "" {
 		return
 	}
 	ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt)
 	defer stop()
-	cmd := exec.CommandContext(ctx, "sleep", "60")
+	if os.Getenv("CSM_GROUP_HELPER") == "child" {
+		time.Sleep(time.Minute)
+		return
+	}
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGroupHelper$")
+	cmd.Env = append(os.Environ(), "CSM_GROUP_HELPER=child")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -269,8 +279,8 @@ func newRequest(t *testing.T, workspace string, specs []CommandSpec) Request {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
+	dir, err := hostfs.MkdirTemp(t.TempDir(), "verify-")
+	if err != nil {
 		t.Fatal(err)
 	}
 	return Request{VerifyID: "verify-001", PlanVersion: 1, Workspace: workspace, ArtifactDir: dir,

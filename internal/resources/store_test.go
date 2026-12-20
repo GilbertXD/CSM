@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/resources"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func writeSkillDir(t *testing.T, dir, body string) string {
@@ -477,7 +477,7 @@ func TestResourceReadsRespectLockCancellationAndIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := hostfs.Lock(lock, hostfs.Exclusive); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)

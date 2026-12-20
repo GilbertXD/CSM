@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -147,7 +148,15 @@ func RunCLI(ctx context.Context, opts RunCLIOptions) (result RunCLIResult, err e
 	done := make(chan error, 3)
 	go func() { done <- stdout.consume(started, &lastActivity) }()
 	go func() { done <- stderr.consume(started, &lastActivity) }()
-	go func() { done <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		if runtime.GOOS == "windows" {
+			// A descendant can retain the output pipes after the CLI exits.
+			// Finish its private job before waiting for both readers to see EOF.
+			err = errors.Join(err, group.Kill())
+		}
+		done <- err
+	}()
 	err = waitCLI(ctx, group, started, &lastActivity, opts, done, func() {
 		_ = stdout.pipe.read.Close()
 		_ = stderr.pipe.read.Close()

@@ -65,8 +65,9 @@ func TestSDKExternalConsumerLocalReplace(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
+	goCmd("mod", "tidy")
 	modules := strings.Split(goCmd("list", "-m", "all"), "\n")
-	if !slices.Equal(modules, []string{consumerModule, sdkModule + " v0.0.0 => " + sdkPath}) {
+	if !slices.Equal(modules, []string{consumerModule, sdkModule + " v0.0.0 => " + sdkPath, "golang.org/x/sys v0.29.0"}) {
 		t.Fatalf("unexpected consumer dependencies: %q", modules)
 	}
 	for _, dep := range strings.Fields(goCmd("list", "-deps", ".")) {

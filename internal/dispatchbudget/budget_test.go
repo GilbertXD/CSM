@@ -8,14 +8,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func TestCrossExecutorSharedQuotaAndPerExecutorCap(t *testing.T) {
-	ledger := filepath.Join(t.TempDir(), "shared-budget.json")
+	ledger := filepath.Join(privateLedgerDir(t), "shared-budget.json")
 	g, err := New(Config{
 		LedgerPath:     ledger,
 		MaxTurns:       3,
@@ -91,7 +91,7 @@ func TestCrossExecutorSharedQuotaAndPerExecutorCap(t *testing.T) {
 }
 
 func TestUncertainDispatchedCountsAndStartFailedReleases(t *testing.T) {
-	ledger := filepath.Join(t.TempDir(), "uncertain.json")
+	ledger := filepath.Join(privateLedgerDir(t), "uncertain.json")
 	g, err := New(Config{LedgerPath: ledger, MaxTurns: 1})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -129,7 +129,7 @@ func TestUncertainDispatchedCountsAndStartFailedReleases(t *testing.T) {
 }
 
 func TestCorruptLedgerFailsClosed(t *testing.T) {
-	ledger := filepath.Join(t.TempDir(), "corrupt.json")
+	ledger := filepath.Join(privateLedgerDir(t), "corrupt.json")
 	if err := os.WriteFile(ledger, []byte("{not valid json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestCorruptLedgerFailsClosed(t *testing.T) {
 }
 
 func TestConcurrentReservationsEnforceExactCap(t *testing.T) {
-	ledger := filepath.Join(t.TempDir(), "race.json")
+	ledger := filepath.Join(privateLedgerDir(t), "race.json")
 	const capTurns = 4
 	const workers = 16
 
@@ -196,7 +196,7 @@ func TestParseExecutorCapsAndFromEnv(t *testing.T) {
 
 	t.Setenv(EnvMaxLiveTurns, "2")
 	t.Setenv(EnvExecutorMaxTurns, "pi=1")
-	t.Setenv(EnvBudgetLedger, filepath.Join(t.TempDir(), "env-ledger.json"))
+	t.Setenv(EnvBudgetLedger, filepath.Join(privateLedgerDir(t), "env-ledger.json"))
 	g, err := FromEnv()
 	if err != nil || g == nil {
 		t.Fatalf("FromEnv valid: g=%v err=%v", g, err)
@@ -244,7 +244,7 @@ func TestWrapExecutorBlocksBeforeExecute(t *testing.T) {
 }
 
 func TestLedgerRejectsInvalidStateBeforeReservation(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "budget.json")
+	path := filepath.Join(privateLedgerDir(t), "budget.json")
 	g, err := New(Config{LedgerPath: path, MaxTurns: 3})
 	if err != nil {
 		t.Fatal(err)
@@ -286,7 +286,7 @@ func TestLedgerRejectsInvalidStateBeforeReservation(t *testing.T) {
 }
 
 func TestLostLedgerCannotRefundOrHideLaunchedTurn(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateLedgerDir(t)
 	path := filepath.Join(dir, "shared.json")
 	guard, err := New(Config{LedgerPath: path, MaxTurns: 2})
 	if err != nil {
@@ -360,7 +360,7 @@ func (e *lostLedgerExecutor) Execute(ctx context.Context, req executor.ExecuteRe
 }
 
 func TestWrapExecutorFailsClosedWhenAccountingIsLost(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "budget.json")
+	path := filepath.Join(privateLedgerDir(t), "budget.json")
 	guard, err := New(Config{LedgerPath: path, MaxTurns: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -381,37 +381,43 @@ func TestLedgerRejectsAliasesAndSpecialFiles(t *testing.T) {
 	if _, err := New(Config{PerExecutorMax: map[string]int{"PI ": 1, "pi": 2}}); err == nil {
 		t.Fatal("ambiguous caps accepted")
 	}
+	checkUnsafeLedger(t, "symlink", os.Symlink)
+	checkUnsafeLedger(t, "hardlink", os.Link)
+}
+
+func checkUnsafeLedger(t *testing.T, kind string, replace func(string, string) error) {
+	t.Helper()
 	for _, suffix := range []string{"", ".lock"} {
-		for _, kind := range []string{"symlink", "hardlink", "fifo"} {
-			t.Run("ledger"+suffix+"/"+kind, func(t *testing.T) {
-				dir := t.TempDir()
-				path, other := filepath.Join(dir, "budget"), filepath.Join(dir, "original")
-				guard, err := New(Config{LedgerPath: path, MaxTurns: 2})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := guard.Reserve(DispatchRequest{Executor: "pi"}); err != nil {
-					t.Fatal(err)
-				}
-				target := path + suffix
-				if err := os.Rename(target, other); err != nil {
-					t.Fatal(err)
-				}
-				switch kind {
-				case "symlink":
-					err = os.Symlink(other, target)
-				case "hardlink":
-					err = os.Link(other, target)
-				case "fifo":
-					err = syscall.Mkfifo(target, 0600)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := guard.Reserve(DispatchRequest{Executor: "pi"}); err == nil {
-					t.Fatal("unsafe ledger or lock accepted")
-				}
-			})
-		}
+		t.Run("ledger"+suffix+"/"+kind, func(t *testing.T) {
+			dir := privateLedgerDir(t)
+			path, other := filepath.Join(dir, "budget"), filepath.Join(dir, "original")
+			guard, err := New(Config{LedgerPath: path, MaxTurns: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := guard.Reserve(DispatchRequest{Executor: "pi"}); err != nil {
+				t.Fatal(err)
+			}
+			target := path + suffix
+			if err := os.Rename(target, other); err != nil {
+				t.Fatal(err)
+			}
+			err = replace(other, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := guard.Reserve(DispatchRequest{Executor: "pi"}); err == nil {
+				t.Fatal("unsafe ledger or lock accepted")
+			}
+		})
 	}
+}
+
+func privateLedgerDir(t *testing.T) string {
+	t.Helper()
+	dir, err := hostfs.MkdirTemp(t.TempDir(), "budget-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

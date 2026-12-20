@@ -78,7 +78,7 @@ func ParseCommandString(raw string) ([]string, error) {
 		case escaped:
 			token.WriteRune(c)
 			escaped = false
-		case c == '\\' && quote != '\'':
+		case c == '\\' && quote != '\'' && runtime.GOOS != "windows":
 			started, escaped = true, true
 		case quote != 0:
 			if c == quote {
@@ -141,7 +141,9 @@ func goExecutable(path string) bool {
 func forbiddenEnv(name string) bool {
 	name = strings.ToUpper(name)
 	switch name {
-	case "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PATHEXT", "HOMEDRIVE", "HOMEPATH", "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LC_ALL", "TERM", "BASH_ENV", "ENV", "ZDOTDIR",
+	case "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PATHEXT", "HOMEDRIVE", "HOMEPATH":
+		return runtime.GOOS == "windows"
+	case "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LC_ALL", "TERM", "BASH_ENV", "ENV", "ZDOTDIR",
 		"PYTHONSTARTUP", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "GIT_SSH_COMMAND", "GIT_EDITOR",
 		"GOFLAGS", "GOENV", "GOTOOLDIR", "GOROOT", "GOTOOLCHAIN", "GOCACHEPROG", "GOTMPDIR", "CC", "CXX", "FC", "GCCGO", "PKG_CONFIG",
 		"GIT_CONFIG", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS",
@@ -190,6 +192,14 @@ func ValidateCommandSpec(spec CommandSpec) error {
 	switch strings.TrimSuffix(strings.ToLower(base), ".exe") {
 	case "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "cmd", "powershell", "pwsh":
 		return errors.New("shell interpreter entrypoints are forbidden")
+	}
+	if runtime.GOOS == "windows" {
+		path := spec.Argv[0]
+		ext := filepath.Ext(path)
+		if (ext != "" && !strings.EqualFold(ext, ".exe")) || (!filepath.IsAbs(path) && !filepath.IsLocal(path)) ||
+			strings.Contains(path[len(filepath.VolumeName(path)):], ":") {
+			return errors.New("use a native Windows executable for verification")
+		}
 	}
 	if goExecutable(spec.Argv[0]) {
 		for i, arg := range spec.Argv[1:] {

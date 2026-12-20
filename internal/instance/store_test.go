@@ -18,6 +18,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/builtins"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/executor/teststub"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -525,7 +526,7 @@ func TestRemoveChecksActiveLockedRunAndPreservesHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := hostfs.Lock(lock, hostfs.Exclusive); err != nil {
 		t.Fatal(err)
 	}
 	active := func(name string) (string, bool) {
@@ -537,7 +538,7 @@ func TestRemoveChecksActiveLockedRunAndPreservesHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = hostfs.Lock(f, hostfs.Exclusive|hostfs.Nonblock)
 		switch {
 		case err == nil:
 			return "", false
@@ -581,20 +582,17 @@ func TestOpenedInstanceHoldsSharedStoreLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer active.Close()
-	dir, err := os.Open(store.Dir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dir.Close()
-	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+	if _, err := hostfs.LockDirectory(store.Dir(), hostfs.Exclusive|hostfs.Nonblock); !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Fatalf("opened instance did not block exclusive store lock: %v", err)
 	}
 	if err := active.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	dir, err := hostfs.LockDirectory(store.Dir(), hostfs.Exclusive|hostfs.Nonblock)
+	if err != nil {
 		t.Fatalf("closing instance did not release shared store lock: %v", err)
 	}
+	dir.Close()
 }
 
 func TestRunAssemblyProvenanceAndSnapshotIntegrity(t *testing.T) {

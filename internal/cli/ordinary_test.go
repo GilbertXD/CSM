@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/fake"
 	"github.com/GilbertXD/CSM/internal/orchestration"
 	"github.com/GilbertXD/CSM/internal/storage"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func TestOrdinaryShorthandAndGraph(t *testing.T) {
@@ -148,7 +148,7 @@ func TestCancelOneAttempt(t *testing.T) {
 							!strings.Contains(final.Next, "cannot resume") || !strings.Contains(final.Next, "csm status --run-id cancel --graph 1 --result NODE") {
 							t.Fatalf("missing terminal cancellation guidance: %s %.800s", &diag, output.String())
 						}
-						if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+						if err := hostfs.Lock(file, hostfs.Exclusive|hostfs.Nonblock); err != nil {
 							t.Fatal("surviving child", err)
 						}
 					case <-time.After(10 * time.Second):

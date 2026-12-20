@@ -52,11 +52,17 @@ Register every credential the target can echo, including values read from staged
 
 `plugin.RunCLI` redacts stdout and stderr before sending bytes to private log files, callbacks, or returned tails. `EventEmitter` redacts message fields and serializes events with the final result. Use `auth.Redactor.AgentOutput` for handler-generated text and structured output. A process killed with `SIGKILL` cannot flush its tail.
 
-## Process groups and the execution lock
+## Process lifetime and the execution lock
 
-By default `RunCLI` leaves the CLI in the plugin's process group. A Host group kill reaches both the plugin and CLI. During normal cancellation the runner signals the CLI leader while the Host supervises the group. To manage an independent CLI group, set `SeparateProcessGroup`. On cancellation or timeout, the runner sends `SIGINT` to that group and escalates to `SIGKILL` after the grace period if it is still active.
+Use `plugin.RunCLI` to launch the target CLI. Keep the inherited execution lock open for the lifetime of the process tree. `plugin.InheritedLockFD()` returns a caller-owned duplicate. Closing that duplicate leaves the original open.
 
-The Host passes its execution lock on the descriptor named by `CSM_EXEC_LOCK_FD`, normally FD 3. `RunCLI` forwards the descriptor as child FD 3. If the Host kills the plugin while a separate-group or detached descendant still holds FD 3, the Host can detect the live lock and block recovery. Descendants must preserve the descriptor for that check to work. Process groups and the lock manage lifetime. Filesystem and network restrictions require OS enforcement.
+On Unix, `CSM_EXEC_LOCK_FD` normally identifies FD 3. By default the CLI remains in the plugin's process group. During cancellation the runner signals the CLI leader and the Host supervises the group. With `SeparateProcessGroup`, the runner sends the group `SIGINT` and escalates to `SIGKILL` after the grace period. A surviving descendant that still holds the lock blocks recovery.
+
+On Windows, `CSM_EXEC_LOCK_FD` contains a decimal Windows handle value. Each launch passes a fresh inherited handle to the selected child. The Host checks for live write handles using Windows sharing rules. It starts the child suspended, assigns it to a kill-on-close Job Object, and then resumes it. Launch fails if job assignment fails. The SDK always uses a nested job for the target CLI, including when `SeparateProcessGroup` is false. Cancellation terminates that job and its descendants without requiring a console.
+
+Process supervision only manages lifetime. Filesystem and network restrictions require separate OS enforcement.
+
+For offline tests, `plugintest.FakeCLI.Build` writes a POSIX shell script on Unix. On Windows it uses the local Go compiler with module downloads disabled to build a standalone `fake-cli.exe`.
 
 ## Module versions and developer checks
 

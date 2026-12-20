@@ -10,9 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -21,6 +21,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/contracttest"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func fixtureRegistration(t *testing.T, source string) registry.Registration {
@@ -81,7 +82,7 @@ func fixtureRequest(t *testing.T) executor.ExecuteRequest {
 		StepArtifactDir: filepath.Join(root, "step"), InstanceConfigDir: filepath.Join(root, "config"), SessionDataDir: filepath.Join(root, "sessions"),
 	}
 	for _, dir := range []string{dirs.StepArtifactDir, dirs.InstanceConfigDir, dirs.SessionDataDir} {
-		must(t, os.Mkdir(dir, 0o700))
+		must(t, hostfs.Mkdir(dir, 0o700))
 	}
 	return executor.ExecuteRequest{
 		StepID: "step-001", Workspace: t.TempDir(), Prompt: "fixture", Dirs: dirs, Policy: executor.Policy{Timeout: 5 * time.Second},
@@ -291,9 +292,17 @@ func testFaults(t *testing.T, reg registry.Registration) {
 			return pid > 0
 		})
 		must(t, err)
-		defer syscall.Kill(pid, syscall.SIGKILL)
+		if runtime.GOOS == "windows" {
+			// Closing the Job Object must release even a detached helper.
+			waitForLock(t, req.Dirs.StepArtifactDir, false)
+			return
+		}
+		child, err := os.FindProcess(pid)
+		must(t, err)
+		defer child.Release()
+		defer child.Kill()
 		waitForLock(t, req.Dirs.StepArtifactDir, true)
-		must(t, syscall.Kill(pid, syscall.SIGKILL))
+		must(t, child.Kill())
 		waitForLock(t, req.Dirs.StepArtifactDir, false)
 	})
 	t.Run("launch_env_redaction", func(t *testing.T) {

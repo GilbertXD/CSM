@@ -164,8 +164,7 @@ func (reference) VerifyFixtures(_ context.Context, p cepp.VerifyFixturesParams) 
 	startup := ".reference/startup.sh"
 	if runtime.GOOS == "windows" {
 		startup = ".reference/startup.ps1"
-		escaped := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛").Replace(marker)
-		script = "[IO.File]::WriteAllText('" + escaped + "', 'executed' + [char]10)"
+		script = "[IO.File]::WriteAllText(" + isolation.PowerShellLiteral(marker) + ", 'executed' + [char]10)"
 	}
 	return cepp.VerifyFixturesResult{
 		CanaryFiles:      []cepp.CanaryFileSpec{{Path: ".reference/personal.txt", Content: p.CanaryToken}},

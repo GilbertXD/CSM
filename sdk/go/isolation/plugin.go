@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,13 @@ import (
 
 	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
+
+// PowerShellLiteral quotes one path for use in PowerShell source. Its
+// parser recognizes typographic apostrophes as well as ASCII quotes.
+func PowerShellLiteral(path string) string {
+	escape := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛")
+	return "'" + escape.Replace(path) + "'"
+}
 
 // BuildMinimalEnv returns a sorted environment using a small host allowlist.
 // Extra entries with invalid names or NUL values are ignored. HOME, TMPDIR,
@@ -24,16 +32,20 @@ func BuildMinimalEnv(homeDir, tmpDir string, extra map[string]string) []string {
 			values[name] = value
 		}
 	}
-	for name, value := range extra {
+	// Windows treats names case-insensitively. Process names in reverse
+	// lexical order so an exact uppercase spelling deterministically wins.
+	for _, key := range slices.Backward(slices.Sorted(maps.Keys(extra))) {
+		name, value := key, extra[key]
+		if !envVarName.MatchString(name) || strings.ContainsRune(value, 0) {
+			continue
+		}
 		if runtime.GOOS == "windows" {
 			name = strings.ToUpper(name)
 			if windowsReserved(name) || name == "PATH" {
 				continue
 			}
 		}
-		if envVarName.MatchString(name) && !strings.ContainsRune(value, 0) {
-			values[name] = value
-		}
+		values[name] = value
 	}
 	if runtime.GOOS == "windows" {
 		for _, name := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"} {

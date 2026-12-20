@@ -45,6 +45,26 @@ func SingleAt(root *os.Root, name string, info os.FileInfo) bool {
 	return err == nil && os.SameFile(current, info) && SingleFile(f, current)
 }
 
+// Match os.OpenFile's support for extended-length paths when calling
+// Win32 APIs directly. The directory creation limit starts at 248.
+func nativePath(path string) (*uint16, error) {
+	if path == "" || strings.Contains(path[len(filepath.VolumeName(path)):], ":") {
+		return nil, os.ErrInvalid
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(abs) >= 248 && !strings.HasPrefix(abs, `\\?\`) && !strings.HasPrefix(abs, `\\.\`) {
+		if unc, ok := strings.CutPrefix(abs, `\\`); ok {
+			abs = `\\?\UNC\` + unc
+		} else {
+			abs = `\\?\` + abs
+		}
+	}
+	return windows.UTF16PtrFromString(abs)
+}
+
 // Open the final component itself. Reject every reparse tag, not only those
 // that os.FileInfo presents as symlinks. A colon after the volume name would
 // select an alternate data stream instead of the named file.

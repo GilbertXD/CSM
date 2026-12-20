@@ -41,7 +41,7 @@ func RenderIsolatedLoginCommand(template, authHome string) string {
 		for i, word := range words {
 			switch word {
 			case "{{auth_home}}", "<auth_home>", `"{{auth_home}}"`, `"<auth_home>"`, "'{{auth_home}}'", "'<auth_home>'":
-				words[i] = "'" + strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛").Replace(authHome) + "'"
+				words[i] = isolation.PowerShellLiteral(authHome)
 				found = true
 			default:
 				if strings.ContainsAny(word, "'\"&|;<>$`{}()") {

@@ -111,7 +111,7 @@ func BuildManifest(meta PluginMetadata, entryRelPath, entryBinaryPath string) (M
 }
 
 func validateEntryPath(path string) error {
-	if !strings.HasPrefix(path, "bin/") || !fs.ValidPath(path) || !filepath.IsLocal(path) || strings.ContainsAny(path, "\\\x00\r\n") {
+	if !strings.HasPrefix(path, "bin/") || !isolation.ValidRelativePath(path) {
 		return errors.New("plugin entry must be a relative bin/ path with safe components")
 	}
 	return nil
