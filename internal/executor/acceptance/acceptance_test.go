@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -340,7 +341,7 @@ func TestSessionScanRejectsInFlightChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			scan := treeScanner{options: defaultTreeScanOptions(), needle: []byte("canary"), buf: make([]byte, 64<<10)}
-			changed := false
+			changed, renameBlocked := false, false
 			scan.ctx = scanContext{Context: t.Context(), duringScan: func() {
 				if changed || scan.stats.ScannedBytes == 0 {
 					return
@@ -365,6 +366,12 @@ func TestSessionScanRejectsInFlightChanges(t *testing.T) {
 					}
 				case "replace directory":
 					if err := os.Rename(child, filepath.Join(base, "old-directory")); err != nil {
+						// Windows denies renaming a directory containing an open
+						// file. Prove that the denial lasts only for the scan.
+						if runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) {
+							renameBlocked = true
+							return
+						}
 						t.Fatal(err)
 					}
 					if err := os.Mkdir(child, 0o700); err != nil {
@@ -373,6 +380,16 @@ func TestSessionScanRejectsInFlightChanges(t *testing.T) {
 				}
 			}}
 			found, err := scan.walkDir(root, ".", info)
+			if renameBlocked {
+				after, statErr := os.Lstat(path)
+				if found || err != nil || statErr != nil || !os.SameFile(before, after) || scan.stats.ScannedBytes != before.Size() {
+					t.Fatalf("directory was locked but the original was not scanned intact: found=%t err=%v stat=%v", found, err, statErr)
+				}
+				if err := os.Rename(child, filepath.Join(base, "old-directory")); err != nil {
+					t.Fatalf("directory remained locked after scan: %v", err)
+				}
+				return
+			}
 			if !changed || found || err == nil || !strings.Contains(err.Error(), "changed during scan") {
 				t.Fatalf("in-flight change: changed=%t found=%t err=%v", changed, found, err)
 			}

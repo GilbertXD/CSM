@@ -20,6 +20,7 @@ func mcpProbe(input, token string) (map[string]any, error) {
 		return nil, err
 	}
 	script := `$ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 $marker = [IO.File]::ReadAllText(` + isolation.PowerShellLiteral(path) + `)
 while ($null -ne ($line = [Console]::ReadLine())) {
   $request = ConvertFrom-Json -InputObject $line

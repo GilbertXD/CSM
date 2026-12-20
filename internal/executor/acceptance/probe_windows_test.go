@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/sdk/go/hostfs"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 func TestWindowsMCPProbe(t *testing.T) {
@@ -28,6 +29,7 @@ func TestWindowsMCPProbe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, server["command"].(string), args...)
+	cmd.Env = isolation.BuildMinimalEnv(dir, dir, nil)
 	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":"tools","method":"tools/list"}

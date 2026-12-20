@@ -55,7 +55,7 @@ func readSkills(source, dest *os.Root, private bool, selected ...string) (skillT
 		}
 		if entry.IsDir() {
 			if private {
-				info, err := entry.Info()
+				info, err := source.Lstat(name)
 				if err != nil {
 					return err
 				}

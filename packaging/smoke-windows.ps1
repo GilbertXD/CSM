@@ -13,14 +13,14 @@ function Assert-Rejected([scriptblock]$Operation) {
 }
 function Assert-Calls([string[]]$Expected) {
     $actual = [IO.File]::ReadAllLines($env:CSM_TEST_LOG)
-    if (($actual -join "`n") -cne ($Expected -join "`n")) { throw "Unexpected host invocations: $actual" }
+    if (($actual -join "`n") -cne ($Expected -join "`n")) { throw "Expected $Expected but received $actual" }
     [IO.File]::WriteAllText($env:CSM_TEST_LOG, '')
 }
 
 $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
 $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 # Python 3.13+ gives mkdtemp() an explicit private Windows ACL.
-$root = & $python -c "import tempfile; print(tempfile.mkdtemp(prefix='CSM test '))"
+$root = & $python -c "import tempfile; import os; print(os.path.realpath(tempfile.mkdtemp(prefix='CSM test ')))"
 Assert-Success 'Create temporary directory'
 $original = @{}
 foreach ($name in @('PATH','USERPROFILE','LOCALAPPDATA','HOME','CSM_CONFIG','CSM_PLUGINS_DIR','CSM_STATE_DIR',
@@ -126,7 +126,11 @@ for (const skill of skills) {
     $env:CSM_INSTALL_DIR = ''
     & $installer antigravity -Monitor
     $default = Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'CSM/packages') -Directory -Filter "antigravity-$($meta.version).*"
-    $plugin = Join-Path $default.FullName 'plugins/csm'
+    if (@($default).Count -ne 1) { throw 'Expected one package under LOCALAPPDATA' }
+    # Get-ChildItem can expand an 8.3 alias in TEMP. Use the installer's
+    # spelling for the argv comparison and open the same directory below.
+    $package = Join-Path (Join-Path $env:LOCALAPPDATA 'CSM/packages') $default.Name
+    $plugin = Join-Path $package 'plugins/csm'
     Assert-Calls @("agy|plugin|validate|$plugin|--strict", "agy|plugin|install|$plugin")
     $mcp = Get-Content -LiteralPath (Join-Path $plugin 'mcp_config.json') -Raw | ConvertFrom-Json
     if ($mcp.mcpServers.'csm-monitor'.args[0] -cne '${PLUGIN_ROOT}/monitor/start.mjs') { throw 'Invalid placeholder' }

@@ -65,7 +65,7 @@ func readRules(source, dest *os.Root, private bool) (map[string]string, error) {
 				return err
 			}
 			if private {
-				info, err := entry.Info()
+				info, err := source.Lstat(name)
 				if err != nil || !hostfs.PrivateDir(filepath.Join(source.Name(), name), info) {
 					return errors.New("managed rule directories must have mode 0700")
 				}

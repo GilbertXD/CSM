@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -205,13 +206,22 @@ func probeManagedTool(server resources.MCPServer) (string, error) {
 			extra[name] = value
 		}
 	}
+	timeout := 3 * time.Second
+	if runtime.GOOS == "windows" {
+		// The inbox PowerShell probe has to initialize the .NET runtime
+		// and JSON module in a fresh profile. The host still caps the turn.
+		timeout = 10 * time.Second
+	}
 	result, err := plugin.RunCLI(context.Background(), plugin.RunCLIOptions{
 		Path: server.Command, Args: server.Args, Stdin: strings.NewReader(request),
 		Env:     isolation.BuildMinimalEnv(os.Getenv("HOME"), os.Getenv("TMPDIR"), extra),
-		Timeout: 3 * time.Second,
+		Timeout: timeout,
 	})
 	if err != nil {
-		return "", errors.New("reference MCP probe failed")
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", errors.New("reference MCP probe timed out")
+		}
+		return "", fmt.Errorf("reference MCP probe failed (exit %d, stderr bytes %d)", result.ExitCode, result.StderrBytes)
 	}
 	for line := range strings.SplitSeq(result.StdoutTail, "\n") {
 		var response struct {
