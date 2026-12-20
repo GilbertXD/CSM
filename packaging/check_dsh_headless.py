@@ -111,7 +111,10 @@ def model_step(s, payload):
               "skill did not advertise the correct native Core")
         args = "version"
     else:
-        result = json.loads(text)
+        try:
+            result = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"{SHELL} step {s.turn} returned non-JSON output: {text[:1000]}") from error
         if s.turn == 2:
             check(result["name"] == "CSM" and result["version"] == s.version, "wrong CSM version")
             check(Path(result["default_state_dir"]) == s.home / ".csm/runs", "unexpected CSM home")
@@ -170,7 +173,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(400)
 
 
-def verify(root, cli, pnpm, tarball, slash, server):
+def verify(root, cli, pnpm, tarball, slash, server, mode):
     env = environment(root, cli, pnpm, server.server_port)
     server.error, server.home = None, root / "home"
 
@@ -199,18 +202,22 @@ def verify(root, cli, pnpm, tarball, slash, server):
         {"id": "llm-deepseek", "config": {"baseURL": env["DEEPSEEK_BASE_URL"], "apiKeyEnv": "CSM_OFFLINE_TEST_TOKEN"}},
     ]), encoding="utf-8")
     env["CSM_OFFLINE_TEST_TOKEN"] = "dummy-local-only"
-    for name in [None, *SKILLS] if slash else [None]:
+    # The private home is the only extra writable location requested in the default mode.
+    permissions = ["--permission-mode", mode]
+    if mode == "workspace-write":
+        permissions.extend(["--add-dir", server.home])
+    for name in [*SKILLS, None] if slash else [None]:
         server.slash, server.turn = name, 0
         prompt = f"/{name} Explain this skill." if name else "Use CSM to run an offline fake executor test."
         lines = run("headless", "--patch", patch, "--json", "--approval-policy", "never",
-                    "--add-dir", server.home, prompt)
+                    *permissions, prompt)
         trace = [json.loads(line) for line in lines.splitlines() if line.strip()]
         expected = [] if name else ["skill", SHELL, SHELL, SHELL]
         check([e["tool"] for e in trace if e["type"] == "tool_call"] == expected, "unexpected tool sequence")
         final = trace[-1]
         check(server.turn == len(expected) + 1 and final["type"] == "final" and final["reason"]["kind"] == "completed"
               and final["text"] == SUCCESS, "headless run did not complete")
-        print(f"DSH {version} passed", f"/{name}" if name else f"skill(csm), {SHELL} version/run/status")
+        print(f"DSH {version} ({mode}) passed", f"/{name}" if name else f"skill(csm), {SHELL} version/run/status")
     run("plugin", "--profile", "headless", "remove", "dsh-plugin-csm", "--offline", "--ignore-scripts")
     check("csm-skills" not in run("headless", "--dump-default-config"), "CSM still mounted")
 
@@ -221,15 +228,21 @@ def main():
     parser.add_argument("--dsh", default="dsh")
     parser.add_argument("--pnpm", default="pnpm", help="standalone pnpm executable or local pnpm JS entry")
     parser.add_argument("--slash", action="store_true", help="also invoke all three / commands")
+    parser.add_argument("--permission-mode", choices=("workspace-write", "danger-full-access"),
+                        default="workspace-write", help="DSH preset for a trusted disposable test host")
     args = parser.parse_args()
     cli = executable(args.dsh)
     pnpm = (Path(args.pnpm).resolve(strict=True) if args.pnpm.endswith((".js", ".mjs", ".cjs"))
             else executable(args.pnpm))
-    with tempfile.TemporaryDirectory(prefix="csm-dsh-") as tmp, HTTPServer(("127.0.0.1", 0), Fixture) as server:
+    # Linux bubblewrap mounts a fresh /tmp. Use the runner's dedicated scratch space
+    # so that the installed bundle remains readable from a sandboxed tool call.
+    with (tempfile.TemporaryDirectory(prefix="csm-dsh-", dir=os.getenv("RUNNER_TEMP")) as tmp,
+          HTTPServer(("127.0.0.1", 0), Fixture) as server):
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            verify(Path(tmp).resolve(), cli, pnpm, args.tarball.resolve(strict=True), args.slash, server)
+            verify(Path(tmp).resolve(), cli, pnpm, args.tarball.resolve(strict=True), args.slash, server,
+                   args.permission_mode)
         finally:
             server.shutdown()
             worker.join()

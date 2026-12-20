@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -105,7 +106,9 @@ def verify(dsh, root, registry, name, version):
     def run(*args):
         result = subprocess.run([dsh, *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-        print(result.stdout.decode("utf-8", errors="replace"), end="", flush=True)
+        # DSH emits UTF-8 even when Windows redirects the log to a cp1252 pipe.
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
         result.check_returncode()
         return result.stdout
 

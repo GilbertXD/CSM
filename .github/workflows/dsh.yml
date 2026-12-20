@@ -31,6 +31,8 @@ jobs:
       matrix:
         runner: [ubuntu-latest, windows-2025, windows-11-arm]
     timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
     defaults:
       run:
         shell: pwsh
@@ -68,5 +70,8 @@ jobs:
           pnpm --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B packaging/check_dsh_market.py dist/dsh/preview/index.json (Get-Item dist/dsh/*.tgz).FullName
-      - name: Run bundled Core through DSH with a loopback model fixture
+      - name: Exercise the fixed offline task with explicit write access on the disposable runner
+        run: python -B packaging/check_dsh_headless.py --permission-mode danger-full-access --slash (Get-Item dist/dsh/*.tgz).FullName
+      - name: Run bundled Core through DSH with default workspace permissions
+        if: ${{ !cancelled() }}
         run: python -B packaging/check_dsh_headless.py --slash (Get-Item dist/dsh/*.tgz).FullName
