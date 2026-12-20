@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"errors"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -69,3 +70,5 @@ func denyFileRead(t *testing.T, path string) error {
 	})
 	return nil
 }
+
+func scanWriteDenied(err error) bool { return errors.Is(err, windows.ERROR_SHARING_VIOLATION) }

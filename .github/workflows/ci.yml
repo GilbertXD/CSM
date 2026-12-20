@@ -115,6 +115,12 @@ jobs:
       - name: Exercise executor, workflow and budget behavior
         if: ${{ !cancelled() }}
         run: go test -count=1 -timeout=8m ./internal/executor ./internal/executor/fake ./internal/dispatchbudget ./internal/permission ./internal/workflow ./internal/executor/acceptance
+      - name: Repeat scan and credential checks under concurrent launches
+        if: ${{ !cancelled() }}
+        run: |
+          go test -count=20 ./internal/executor/acceptance -run '^TestSessionScan(Limits|RejectsInFlightChanges)$'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -count=5 -timeout=5m ./internal/executor/fake -run '^TestFakeExecutorContract$/./^credential_redaction$'
       - name: Verify SDK host acceptance and forced termination recovery
         if: ${{ !cancelled() }}
         run: go test -v -count=1 -timeout=5m ./internal/executor/pluginhost -run '^TestSDKReferenceHostAcceptanceAndRecovery$'

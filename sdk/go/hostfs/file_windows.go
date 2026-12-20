@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -145,4 +146,44 @@ func SyncDir(dir *os.File) error {
 		return os.ErrInvalid
 	}
 	return nil
+}
+
+// OpenScanFile opens one session entry relative to its parent, denying
+// concurrent writers during the scan. NTFS timestamps can be identical for
+// multiple writes within a single clock tick, even after a content change.
+func OpenScanFile(root *os.Root, name string) (*os.File, error) {
+	if !ValidComponent(name) {
+		return nil, os.ErrInvalid
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	entry, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return nil, err
+	}
+	attr := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(dir.Fd()), ObjectName: entry, Attributes: windows.OBJ_DONT_REPARSE | windows.OBJ_CASE_INSENSITIVE}
+	attr.Length = uint32(unsafe.Sizeof(attr))
+	var h windows.Handle
+	err = windows.NtCreateFile(&h, windows.GENERIC_READ|windows.SYNCHRONIZE, &attr, &windows.IO_STATUS_BLOCK{}, nil, 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
+		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	if err != nil {
+		if status, ok := err.(windows.NTStatus); ok {
+			err = status.Errno()
+		}
+		return nil, &os.PathError{Op: "open scan file", Path: name, Err: err}
+	}
+	file := os.NewFile(uintptr(h), filepath.Join(root.Name(), name))
+	data, err := fileInfo(file)
+	if err == nil && data.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		err = errors.New("cannot scan a reparse point")
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
 }

@@ -215,3 +215,5 @@ func relaunchPermissionTest(t *testing.T) bool {
 	runPermissionTestAsNonRoot(t)
 	return true
 }
+
+func scanWriteDenied(error) bool { return false }

@@ -59,3 +59,11 @@ func Mkdir(path string, mode os.FileMode) error { return os.Mkdir(path, mode) }
 func MkdirAll(path string, mode os.FileMode) error { return os.MkdirAll(path, mode) }
 
 func MkdirTemp(dir, pattern string) (string, error) { return os.MkdirTemp(dir, pattern) }
+
+// OpenScanFile opens one session entry for the scanner's before/after checks.
+func OpenScanFile(root *os.Root, name string) (*os.File, error) {
+	if !ValidComponent(name) {
+		return nil, os.ErrInvalid
+	}
+	return OpenAt(root, name, os.O_RDONLY, 0)
+}

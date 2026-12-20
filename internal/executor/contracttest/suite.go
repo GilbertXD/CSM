@@ -485,8 +485,11 @@ func testCredentials(t *testing.T, cfg SuiteConfig) {
 	got, err := ex.Execute(t.Context(), req)
 	requireFailure(t, got, err, "", executor.FailureEnvError, executor.FailureExecutionError)
 	for _, message := range []string{err.Error(), got.FailureMessage} {
-		if strings.Contains(message, credential) || !strings.Contains(message, "[REDACTED]") {
-			t.Fatal("execution error did not redact the credential")
+		if strings.Contains(message, credential) {
+			t.Fatal("execution error exposed the synthetic credential")
+		}
+		if !strings.Contains(message, "[REDACTED]") {
+			t.Fatalf("missing redaction marker: kind=%s exit=%d stderr bytes=%d", got.FailureKind, got.Observed.ExitCode, got.Observed.StderrBytes)
 		}
 	}
 }

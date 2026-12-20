@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
@@ -197,26 +198,32 @@ func TestSessionScanLargeFileAndChunkBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { file.Close() })
 	const size = 16<<20 + 1
-	if err := file.Truncate(size); err != nil {
+	if err := errors.Join(file.Truncate(size), file.Close()); err != nil {
 		t.Fatal(err)
+	}
+	update := func(data []byte, offset int) {
+		t.Helper()
+		writer, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = writer.WriteAt(data, int64(offset))
+		if err := errors.Join(err, writer.Close()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	found, stats, err := scanSessionTree(t.Context(), dir, token, opts)
 	if err != nil || found || stats != (treeScanStats{ScannedFiles: 1, ScannedBytes: size}) {
 		t.Fatalf("clean large file: found=%t stats=%+v err=%v", found, stats, err)
 	}
 	for _, offset := range []int{size - len(token), opts.ChunkSize - len(token) + 1, opts.ChunkSize - 1, opts.ChunkSize - len(token)/2} {
-		if _, err := file.WriteAt([]byte(token), int64(offset)); err != nil {
-			t.Fatal(err)
-		}
+		update([]byte(token), offset)
 		found, stats, err := scanSessionTree(t.Context(), dir, token, opts)
 		if err != nil || !found || stats.ScannedFiles != 1 || stats.ScannedBytes < int64(offset+len(token)) {
 			t.Fatalf("token at offset %d: found=%t stats=%+v err=%v", offset, found, stats, err)
 		}
-		if _, err := file.WriteAt(make([]byte, len(token)), int64(offset)); err != nil {
-			t.Fatal(err)
-		}
+		update(make([]byte, len(token)), offset)
 	}
 }
 
@@ -263,10 +270,21 @@ func TestSessionScanLimits(t *testing.T) {
 		stats.ScannedBytes != 0 || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("pending timeout: %t %+v %v", found, stats, err)
 	}
-	opts.Timeout = time.Nanosecond
-	if found, _, err := scanSessionTree(t.Context(), dir, "canary", opts); found || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("scan deadline: %t %v", found, err)
-	}
+	// Advance a synthetic clock during the scan, independent of the
+	// runner's timer resolution or the speed of its filesystem.
+	synctest.Test(t, func(t *testing.T) {
+		opts.Timeout = time.Second
+		checks := 0
+		parent := scanContext{Context: t.Context(), duringScan: func() {
+			checks++
+			if checks == 2 {
+				time.Sleep(2 * time.Second)
+			}
+		}}
+		if found, _, err := scanSessionTree(parent, dir, "canary", opts); found || !errors.Is(err, context.DeadlineExceeded) || checks != 2 {
+			t.Fatalf("scan deadline: %t %v checks=%d", found, err, checks)
+		}
+	})
 
 	readErr := errors.New("fixture read failed")
 	scan := treeScanner{ctx: t.Context(), options: defaultTreeScanOptions(), needle: []byte("canary"), buf: make([]byte, 64<<10)}
@@ -352,7 +370,7 @@ func TestSessionScanRejectsInFlightChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			scan := treeScanner{options: defaultTreeScanOptions(), needle: []byte("canary"), buf: make([]byte, 64<<10)}
-			changed, renameBlocked := false, false
+			changed, renameBlocked, writeBlocked := false, false, false
 			scan.ctx = scanContext{Context: t.Context(), duringScan: func() {
 				if changed || scan.stats.ScannedBytes == 0 {
 					return
@@ -363,6 +381,10 @@ func TestSessionScanRejectsInFlightChanges(t *testing.T) {
 					data := make([]byte, before.Size())
 					data[0] = 'x'
 					if err := os.WriteFile(path, data, 0o600); err != nil {
+						if scanWriteDenied(err) {
+							writeBlocked = true
+							return
+						}
 						t.Fatal(err)
 					}
 					if err := os.Chtimes(path, before.ModTime(), before.ModTime()); err != nil {
@@ -391,10 +413,16 @@ func TestSessionScanRejectsInFlightChanges(t *testing.T) {
 				}
 			}}
 			found, err := scan.walkDir(root, ".", info)
-			if renameBlocked {
+			if renameBlocked || writeBlocked {
 				after, statErr := os.Lstat(path)
 				if found || err != nil || statErr != nil || !os.SameFile(before, after) || scan.stats.ScannedBytes != before.Size() {
-					t.Fatalf("directory was locked but the original was not scanned intact: found=%t err=%v stat=%v", found, err, statErr)
+					t.Fatalf("entry was locked but the original was not scanned intact: found=%t err=%v stat=%v", found, err, statErr)
+				}
+				if writeBlocked {
+					if err := os.WriteFile(path, []byte("after scan"), 0600); err != nil {
+						t.Fatalf("file remained locked after scan: %v", err)
+					}
+					return
 				}
 				if err := os.Rename(child, filepath.Join(base, "old-directory")); err != nil {
 					t.Fatalf("directory remained locked after scan: %v", err)

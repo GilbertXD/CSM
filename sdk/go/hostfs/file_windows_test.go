@@ -131,3 +131,37 @@ func TestWindowsFileBoundary(t *testing.T) {
 		t.Fatalf("original was modified: %q, %v", data, err)
 	}
 }
+
+func TestScanFileDeniesConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	writer, err := root.Create("session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file, err := OpenScanFile(root, "session"); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		if file != nil {
+			file.Close()
+		}
+		writer.Close()
+		t.Fatalf("scan while writer is active: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file, err := OpenScanFile(root, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if w, err := root.OpenFile("session", os.O_WRONLY, 0); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		if w != nil {
+			w.Close()
+		}
+		t.Fatalf("write while scanner is active: %v", err)
+	}
+}

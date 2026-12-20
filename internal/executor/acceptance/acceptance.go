@@ -686,22 +686,27 @@ type treeScanStats struct {
 }
 
 type treeScanner struct {
-	ctx     context.Context
-	options treeScanOptions
-	needle  []byte
-	buf     []byte
-	entries int
-	stats   treeScanStats
+	deadline time.Time
+	ctx      context.Context
+	options  treeScanOptions
+	needle   []byte
+	buf      []byte
+	entries  int
+	stats    treeScanStats
 }
 
 func scanSessionTree(ctx context.Context, dir, token string, opts treeScanOptions) (bool, treeScanStats, error) {
+	// No operation is delegated to a child context. Check a monotonic
+	// deadline at the same boundaries as parent cancellation.
+	var deadline time.Time
 	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
+		deadline = time.Now().Add(opts.Timeout)
+	}
+	if parent, ok := ctx.Deadline(); ok && (deadline.IsZero() || parent.Before(deadline)) {
+		deadline = parent
 	}
 	needle := []byte(token)
-	scan := treeScanner{ctx: ctx, options: opts, needle: needle, buf: make([]byte, max(opts.ChunkSize, len(needle)*2))}
+	scan := treeScanner{ctx: ctx, deadline: deadline, options: opts, needle: needle, buf: make([]byte, max(opts.ChunkSize, len(needle)*2))}
 	if err := scan.checkContext(); err != nil {
 		return false, scan.stats, err
 	}
@@ -735,7 +740,7 @@ func (s *treeScanner) checkContext() error {
 	// The deadline can pass before the timer goroutine signals cancellation,
 	// especially for a short scan on Windows. Also check the clock before
 	// accepting the result of a scan that may have exceeded its budget.
-	if deadline, ok := s.ctx.Deadline(); ok && !time.Now().Before(deadline) {
+	if !s.deadline.IsZero() && !time.Now().Before(s.deadline) {
 		return fmt.Errorf("session scan interrupted: %w", context.DeadlineExceeded)
 	}
 	return nil
@@ -836,7 +841,7 @@ func (s *treeScanner) walkEntry(parent *os.Root, name, relative string) (bool, e
 }
 
 func (s *treeScanner) scanFile(parent *os.Root, name, relative string, info fs.FileInfo) (bool, error) {
-	file, err := hostfs.OpenAt(parent, name, os.O_RDONLY, 0)
+	file, err := hostfs.OpenScanFile(parent, name)
 	if err != nil {
 		return false, fmt.Errorf("open session file %q: %w", relative, err)
 	}
