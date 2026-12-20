@@ -145,7 +145,7 @@ func InspectPrerequisites(sel cepp.AuthSelector, opts InspectOptions) cepp.AuthP
 		result.AuthHomePath = sel.AuthHome
 		info, err := os.Lstat(sel.AuthHome)
 		result.AuthHomeReady = err == nil && hostfs.PrivateDir(sel.AuthHome, info)
-		if result.AuthHomeReady && filepath.IsLocal(opts.AuthStateFile) && opts.AuthStateFile != "." {
+		if result.AuthHomeReady && isolation.ValidRelativePath(filepath.ToSlash(opts.AuthStateFile)) {
 			root, err := os.OpenRoot(sel.AuthHome)
 			if err == nil {
 				state, err := root.Lstat(opts.AuthStateFile)

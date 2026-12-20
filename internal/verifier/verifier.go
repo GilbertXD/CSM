@@ -344,7 +344,7 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 	}
 	dir, err := containedDir(workspace, filepath.Join(workspace, spec.Workdir))
 	if err != nil {
-		return fail(EnvError, err)
+		return fail(EnvError, fmt.Errorf("verification workdir: %w", err))
 	}
 	if goTest {
 		if chdir, end := leadingChdir(effective); end > 2 {
@@ -358,9 +358,9 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 		return fail(EnvError, err)
 	}
 	// Reject shell aliases reached through filesystem symlinks as well.
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, err := canonicalExecutable(path)
 	if err != nil {
-		return fail(EnvError, err)
+		return fail(EnvError, fmt.Errorf("resolve verification executable %q: %w", path, err))
 	}
 	target := CommandSpec{ID: spec.ID, Kind: spec.Kind, Argv: append([]string{resolved}, effective[1:]...)}
 	if err := ValidateCommandSpec(target); err != nil {

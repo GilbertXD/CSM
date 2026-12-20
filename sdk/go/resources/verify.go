@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/GilbertXD/CSM/sdk/go/hostfs"
@@ -137,5 +136,5 @@ func verifyEntry(root *os.Root, entry fs.DirEntry, path string, expected map[str
 }
 
 func cleanRelative(path string) bool {
-	return fs.ValidPath(path) && path != "." && filepath.IsLocal(path)
+	return isolation.ValidRelativePath(path)
 }

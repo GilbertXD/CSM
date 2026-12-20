@@ -519,8 +519,8 @@ func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) ([]string
 			path = relative
 		}
 		path = filepath.ToSlash(path)
-		if path == "." || !fs.ValidPath(path) || strings.ContainsAny(path, "\\\x00\r\n") ||
-			path == "side-effects" || strings.HasPrefix(path, "side-effects/") {
+		top, _, _ := strings.Cut(path, "/")
+		if !isolation.ValidRelativePath(path) || strings.EqualFold(top, "side-effects") {
 			return "", errors.New("verification fixture escaped its synthetic home")
 		}
 		parent := "."
@@ -842,13 +842,22 @@ func (s *treeScanner) scanFile(parent *os.Root, name, relative string, info fs.F
 	if !hostfs.SingleFile(file, opened) {
 		return false, fmt.Errorf("session entry %q must be a single-link regular file", relative)
 	}
+	recheck, err := isolation.FileChangeCheck(file, opened)
+	if err != nil {
+		return false, fmt.Errorf("inspect session file %q: %w", relative, err)
+	}
 	s.stats.ScannedFiles++
 	found, err := s.scanFileContents(file)
 	if err != nil {
 		return false, fmt.Errorf("scan session file %q: %w", relative, err)
 	}
-	current, err := file.Stat()
-	return found, checkSessionEntry(info, current, err, relative)
+	if err := recheck(); err != nil {
+		if errors.Is(err, isolation.ErrSnapshotConcurrentMutation) {
+			return false, fmt.Errorf("session entry %q changed during scan", relative)
+		}
+		return false, fmt.Errorf("recheck session entry %q: %w", relative, err)
+	}
+	return found, nil
 }
 
 func (s *treeScanner) scanFileContents(file io.Reader) (bool, error) {

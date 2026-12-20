@@ -79,11 +79,11 @@ go mod edit -require=github.com/GilbertXD/CSM/sdk/go@v0.0.0 "-replace=github.com
 go list -m -f '{{.Dir}}' github.com/GilbertXD/CSM/sdk/go
 ```
 
-Confirm the printed path and inspect `examples/refplugin` for protocol mechanics only.
+In PowerShell set `$env:GOWORK = 'off'`, `$env:GOTOOLCHAIN = 'local'` and `$env:GOPROXY = 'off'` in the build process, then use the same two Go commands. Confirm the printed path and inspect `examples/refplugin` for protocol mechanics only. After adding the SDK imports, run `go mod tidy` in the adapter module. If a cached dependency is missing, report the prerequisite before fetching it.
 
 - Implement `plugin.Handler` and `plugin.FixtureProvider` with `plugin.Serve`, `plugin.ProbeBinaryVersion` and `plugin.RunCLI`. Optionally implement `plugin.PolicyDescriber`, `plugin.CapabilitiesDescriber`, and `plugin.UsageDetailReader` for local policy, MCP transport, and step-bound extended usage metadata without altering `cepp/v2` execution frames. Use `auth.InspectPrerequisites` and `auth.RedactingWriter` for credential handling.
 - For declared resources, use `resources.LoadSnapshot`, `resources.StageToSession` and `resources.WriteStable`. Test repeated staging into the same `SessionDataDir`.
-- Use `plugintest.Harness`, `plugintest.FakeCLI` and `plugintest.CheckBasics` for contract tests. Run `go vet ./...` and `go test -race -count=1 ./...`. Package with `cepp.StagePackage`.
+- Use `plugintest.Harness`, `plugintest.FakeCLI` and `plugintest.CheckBasics` for contract tests. Run `go vet ./...` and `go test -count=1 ./...`. Include `-race` when supported by the target and compiler. Package with `cepp.StagePackage`.
 
 ## Cost and recovery
 

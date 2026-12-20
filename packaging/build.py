@@ -186,7 +186,8 @@ def stage(directory, target, version, monitor):
     installer = "install.ps1" if system == "windows" else "install.sh"
     script = (ROOT / "packaging" / installer).read_text(encoding="utf-8")
     install = directory / installer
-    install.write_text(script.replace("@TARGET@", target).replace("@VERSION@", version), encoding="utf-8")
+    # Windows builders must preserve the LF shebang in Unix archives.
+    install.write_bytes(script.replace("@TARGET@", target).replace("@VERSION@", version).encode("utf-8"))
     install.chmod(0o755)
 
 
@@ -260,7 +261,7 @@ def main():
                 digest = archive(directory, output, prefix)
             checksums.append(f"{digest}  {output.name}\n")
             print(checksums[-1], end="", flush=True)
-    (out / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")
+    (out / "SHA256SUMS").write_bytes("".join(checksums).encode("ascii"))
 
 
 if __name__ == "__main__":

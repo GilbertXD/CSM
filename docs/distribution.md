@@ -4,6 +4,57 @@
 
 本版通过 GitHub Releases 分发，尚未上架公共插件市场。下载与你的电脑匹配的平台包和同一版本的 [SHA256SUMS](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/SHA256SUMS)。页面上的 Source code 压缩包只含源码。平台包已包含可执行程序，无需检出仓库、安装 Go 或编译 CSM。
 
+## Windows
+
+**Windows x64 / ARM64 原生预览版**。Core、执行器和 Git 在同一 Windows 环境运行，无需 WSL。这里的 ZIP 沿用源码版本号 `0.4.0`，单独构建，请使用与 ZIP 同批生成的校验清单。现有 GitHub Release 只提供 macOS 和 Linux 下载。
+
+The Windows preview runs directly in PowerShell. Use the ZIP for your CPU and the checksum file from the same build. The published v0.4.0 release predates Windows support. Start with the offline demo below. Local host registration is optional.
+
+### 校验并运行 / Verify and run
+
+将 ZIP 和同一构建的 `SHA256SUMS` 放在空目录中。在该目录打开 PowerShell，使用 x64 电脑时保留 `amd64`，ARM64 电脑改用 `arm64`。包未签名，请核实来源并遵守系统的脚本执行策略。校验和可检测文件损坏。
+
+```powershell
+$arch = 'amd64'
+$folder = "csm-0.4.0-windows-$arch"
+$zip = "$folder.zip"
+$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash
+if ((Get-Content -LiteralPath .\SHA256SUMS -ErrorAction Stop) -notcontains "$hash  $zip") {
+    throw 'Missing or mismatched SHA-256'
+}
+Expand-Archive -LiteralPath $zip -DestinationPath . -ErrorAction Stop
+Set-Location -LiteralPath $folder -ErrorAction Stop
+.\payload\bin\csm.exe version
+$id = "demo-$([guid]::NewGuid().ToString('N'))"
+.\payload\bin\csm.exe run --run-id $id --task "Offline check" --executor fake --brief
+.\payload\bin\csm.exe status --run-id $id --result task
+```
+
+看到 `completed` 和任务结果即可。Fake 无需账号或模型。默认状态目录位于 `%USERPROFILE%\.csm`，请使用本机 NTFS 用户目录。需要 Git 工作树时，请在 PATH 中提供 Git for Windows。遇到第三方工具路径长度限制时，缩短工作目录路径。
+
+### 可选的本地注册 / Optional local installation
+
+确认宿主 CLI 可用后，在解压目录中选择一条命令。DSH 的 `web` 换成已有 profile。
+
+| Host | PowerShell |
+| --- | --- |
+| DeepSeek Harness | `.\install.ps1 dsh web` |
+| Codex | `.\install.ps1 codex` |
+| Antigravity | `.\install.ps1 antigravity` |
+
+安装器把插件复制到 `%LOCALAPPDATA%\CSM\packages` 下的独立目录，保留已有 PATH。Codex 和 Antigravity 可追加 `-Monitor`，需要 Node.js 20+。DSH 只注册三份 Skill。安装后保留脚本输出的目录，卸载时使用下文对应宿主的命令。CI 使用模拟宿主命令检查注册参数。具体宿主版本和真实执行器仍需在使用环境中验收。
+
+执行器插件和验证命令需要原生 `.exe`。验证命令可以省略扩展名，不能直接使用 `.cmd`、`.bat` 或 `.ps1`。含空格的路径请加引号，复杂参数建议用 `--verify-spec` 的 JSON 参数数组。Windows 使用 Job Object 管理子进程，文件系统和网络隔离能力取决于执行器及其运行环境。
+
+### 从分支构建 / Build from a Git checkout
+
+已有 ZIP 可跳过。构建环境使用 Go 1.27.2、Python 3.13、Git 和 Node.js 20+。在本分支仓库根目录运行，确保 `dist` 不存在或为空。省略 Monitor 时可跳过第一行并给第二行追加 `--no-monitor`。
+
+```powershell
+npm.cmd --prefix monitor ci --no-audit --no-fund
+python -B packaging/build.py --target windows/amd64 --target windows/arm64 --out dist
+```
+
 ## Quick install in English
 
 1. Download **one archive** from the table and **SHA256SUMS** from the [v0.4.0 release](https://github.com/GilbertXD/CSM/releases/tag/v0.4.0). Put both in an empty directory. CSM is distributed through GitHub Releases. There is no public plugin marketplace listing.

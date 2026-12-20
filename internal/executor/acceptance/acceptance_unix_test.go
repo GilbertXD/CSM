@@ -206,7 +206,7 @@ func createAcceptanceIPC(t *testing.T, path, kind string) {
 
 const deniedMessage = "permission denied"
 
-func denyFileRead(path string) error { return os.Chmod(path, 0) }
+func denyFileRead(_ *testing.T, path string) error { return os.Chmod(path, 0) }
 
 func relaunchPermissionTest(t *testing.T) bool {
 	if os.Geteuid() != 0 {

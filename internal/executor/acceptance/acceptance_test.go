@@ -281,7 +281,7 @@ func TestPersonalConfigIncompleteScanFailsClosed(t *testing.T) {
 					if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
 						return err
 					}
-					return denyFileRead(path)
+					return denyFileRead(t, path)
 				case "hardlink":
 					source := filepath.Join(req.Workspace, "source")
 					if err := os.WriteFile(source, nil, 0o600); err != nil {
@@ -495,7 +495,7 @@ func TestLiveIntegrityCoversOversizedFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.name == "unreadable entry" {
-				if err := denyFileRead(oversized); err != nil {
+				if err := denyFileRead(t, oversized); err != nil {
 					t.Fatal(err)
 				}
 			}

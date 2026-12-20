@@ -5,8 +5,13 @@ package hostfs
 
 import (
 	"os"
+	"strings"
 	"syscall"
 )
+
+func ValidComponent(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\x00")
+}
 
 func PrivateDir(_ string, info os.FileInfo) bool {
 	return info.Mode() == os.ModeDir|0700

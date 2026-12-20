@@ -23,7 +23,7 @@ $node = (Get-Command node -CommandType Application | Select-Object -First 1).Sou
 $root = & $python -c "import tempfile; print(tempfile.mkdtemp(prefix='CSM test '))"
 Assert-Success 'Create temporary directory'
 $original = @{}
-foreach ($name in @('PATH','USERPROFILE','HOME','CSM_CONFIG','CSM_PLUGINS_DIR','CSM_STATE_DIR',
+foreach ($name in @('PATH','USERPROFILE','LOCALAPPDATA','HOME','CSM_CONFIG','CSM_PLUGINS_DIR','CSM_STATE_DIR',
     'CSM_INSTANCES_DIR','CSM_RESOURCES_DIR','CSM_INSTALL_DIR','CSM_TEST_LOG','CSM_TEST_NODE','CSM_TEST_FAIL')) {
     $original[$name] = [Environment]::GetEnvironmentVariable($name)
 }
@@ -35,6 +35,7 @@ try {
     $env:CSM_CONFIG = Join-Path $root 'config.json'
     [IO.File]::WriteAllText($env:CSM_CONFIG, '{}')
     $env:USERPROFILE = $root
+    $env:LOCALAPPDATA = Join-Path $root 'AppData/Local'
     $env:HOME = $root
     $env:CSM_STATE_DIR = Join-Path $root 'runs'
     $env:CSM_PLUGINS_DIR = Join-Path $root 'plugins'
@@ -77,6 +78,27 @@ if (process.env.CSM_TEST_FAIL) process.exit(42);
     foreach ($file in 'package.json','index.js','skills.json','cordis.patch.yml','sdk/go/go.sum','THIRD_PARTY_NOTICES.txt') {
         if (-not (Test-Path -LiteralPath (Join-Path $plugin $file))) { throw "Missing $file" }
     }
+    $checkProvider = @'
+import {strict as assert} from 'node:assert';
+import {realpathSync} from 'node:fs';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+const root = realpathSync.native(process.argv[2]);
+const {apply} = await import(pathToFileURL(join(root, 'index.js')));
+let provider;
+apply({skills: {registerProvider(create) { provider = create(); }}});
+const skills = await provider.list();
+assert.deepEqual(skills.map(skill => skill.name).sort(), ['csm', 'csm-expand', 'csm-maintain']);
+for (const skill of skills) {
+    const loaded = await provider.get(skill);
+    assert.equal(realpathSync.native(loaded.path), join(root, 'skills', skill.name, 'SKILL.md'));
+    assert.ok(loaded.content.length > 0 && !loaded.content.startsWith('---'));
+}
+'@
+    $check = Join-Path $root 'check-provider.mjs'
+    [IO.File]::WriteAllText($check, $checkProvider)
+    & $node $check $plugin
+    Assert-Success 'Load bundled DSH skills'
     $driver = Join-Path $plugin 'skills/csm-expand/scripts/onboard.py'
     $work = Join-Path $root 'private work'
     [void][IO.Directory]::CreateDirectory($work)
@@ -101,9 +123,10 @@ if (process.env.CSM_TEST_FAIL) process.exit(42);
     Assert-Success 'Offline monitor'
     if (($html -join '') -notmatch 'id="snapshot"') { throw 'Missing snapshot' }
 
-    $env:CSM_INSTALL_DIR = Join-Path $root 'Antigravity'
+    $env:CSM_INSTALL_DIR = ''
     & $installer antigravity -Monitor
-    $plugin = Join-Path $env:CSM_INSTALL_DIR 'plugins/csm'
+    $default = Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'CSM/packages') -Directory -Filter "antigravity-$($meta.version).*"
+    $plugin = Join-Path $default.FullName 'plugins/csm'
     Assert-Calls @("agy|plugin|validate|$plugin|--strict", "agy|plugin|install|$plugin")
     $mcp = Get-Content -LiteralPath (Join-Path $plugin 'mcp_config.json') -Raw | ConvertFrom-Json
     if ($mcp.mcpServers.'csm-monitor'.args[0] -cne '${PLUGIN_ROOT}/monitor/start.mjs') { throw 'Invalid placeholder' }

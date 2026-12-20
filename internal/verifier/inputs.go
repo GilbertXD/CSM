@@ -75,7 +75,7 @@ func PinInputs(root string, commands []CommandSpec) error {
 			mode := os.FileMode(0400)
 			if j == 0 {
 				st, err := os.Stat(path)
-				if err != nil || st.Mode()&0111 == 0 {
+				if err != nil || !hostfs.Executable(st) {
 					return fmt.Errorf("script is not executable: %s", path)
 				}
 				mode = 0500

@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"unsafe"
@@ -12,15 +11,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Child names are resolved relative to the already-open directory. Refuse
-// device names, alternate streams and Win32 trailing-space/dot aliases.
-func exportComponent(name string) bool {
-	return filepath.IsLocal(name) && !strings.ContainsAny(name, "/\\:") &&
-		!strings.HasSuffix(name, ".") && !strings.HasSuffix(name, " ")
-}
-
 func openExportChild(parent windows.Handle, name string, access, kind uint32) (windows.Handle, error) {
-	if !exportComponent(name) {
+	if !hostfs.ValidComponent(name) {
 		return 0, os.ErrInvalid
 	}
 	n, err := windows.NewNTUnicodeString(name)
@@ -86,7 +78,7 @@ func openDeliverable(root *os.File, name string) (*os.File, error) {
 // FILE_RENAME_INFORMATION with ReplaceIfExists=FALSE gives atomic
 // no-replace publication, even if a target appears after the preview.
 func publishDirectory(parent int, staged, target string) error {
-	if !exportComponent(target) {
+	if !hostfs.ValidComponent(target) {
 		return os.ErrInvalid
 	}
 	root := windows.Handle(parent)

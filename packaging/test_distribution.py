@@ -21,6 +21,19 @@ TARGET = platform.system().lower() + "/" + {"x86_64": "amd64", "aarch64": "arm64
 
 
 class WindowsDistributionTests(unittest.TestCase):
+    def test_cross_build_preserves_unix_installer_line_endings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            binary = directory / "payload/bin/csm"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"core")
+            with patch("subprocess.run"), patch.dict(
+                    build["stage"].__globals__, third_party_notices=lambda *_: "notices"):
+                build["stage"](directory, "linux/amd64", build["package_version"](), False)
+            installer = (directory / "install.sh").read_bytes()
+            self.assertTrue(installer.startswith(b"#!/bin/sh\n"))
+            self.assertNotIn(b"\r", installer)
+
     def test_windows_zip_is_reproducible_and_self_contained(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

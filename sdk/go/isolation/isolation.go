@@ -33,11 +33,9 @@ func ValidRelativePath(path string) bool {
 	if !fs.ValidPath(path) || !filepath.IsLocal(path) || path == "." || strings.ContainsAny(path, "\\\x00\r\n") {
 		return false
 	}
-	if runtime.GOOS == "windows" {
-		for name := range strings.SplitSeq(path, "/") {
-			if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") || strings.ContainsAny(name, `<>"|?*`) {
-				return false
-			}
+	for name := range strings.SplitSeq(path, "/") {
+		if !hostfs.ValidComponent(name) {
+			return false
 		}
 	}
 	return true
@@ -883,6 +881,18 @@ func checkSnapshotFile(file *os.File, path string, info fs.FileInfo, before stat
 	return nil
 }
 
+// FileChangeCheck captures the metadata of an open file before a bounded
+// read. Call the returned function before closing the file. It checks the
+// same handle including the link count and change time, which Windows
+// omits from os.FileInfo. Callers must separately recheck the path.
+func FileChangeCheck(file *os.File, info fs.FileInfo) (func() error, error) {
+	before, err := snapshotHandle(file, info)
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return checkSnapshotFile(file, file.Name(), info, before) }, nil
+}
+
 func (w *snapshotWalker) hashFile(parent *os.Root, name, path string, info fs.FileInfo) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
 	file, err := openSnapshotFile(parent, name, path, info)
@@ -969,8 +979,8 @@ func (w *snapshotWalker) walkDir(parent *os.Root, name, path string, info fs.Fil
 	return checkSnapshotPath(parent, name, path, "directory", info)
 }
 
-// SameSnapshotFile compares identity, mode, size, link count, modification time,
-// and POSIX change time for two observations of a filesystem entry.
+// SameSnapshotFile compares identity, mode, size and available timestamps.
+// For a Windows file that remains open, also use FileChangeCheck.
 func SameSnapshotFile(before, after fs.FileInfo) bool {
 	return os.SameFile(before, after) && before.Mode() == after.Mode() && snapshotStat(before) == snapshotStat(after)
 }

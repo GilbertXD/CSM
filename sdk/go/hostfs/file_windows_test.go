@@ -9,6 +9,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestWindowsComponent(t *testing.T) {
+	for _, name := range []string{"", ".", "..", "NUL", "AUX.txt", "prn .log", "conin$.cfg", "COM1.ext", "LPT².md",
+		"alias.", "alias ", "a:b", `a\b`, "a/b", "a?", "*", "x\x01", "x|y", "<tool>"} {
+		if ValidComponent(name) {
+			t.Errorf("accepted unsafe filename %q", name)
+		}
+	}
+	for _, name := range []string{"项目 文件.md", ".csm", "example.EXE", "command", "COM10.txt", "auxiliary.txt"} {
+		if !ValidComponent(name) {
+			t.Errorf("rejected valid filename %q", name)
+		}
+	}
+}
+
 func TestWindowsAccessControl(t *testing.T) {
 	dir, err := MkdirTemp(t.TempDir(), "任务 *")
 	if err != nil {

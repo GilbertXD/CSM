@@ -6,9 +6,34 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 )
+
+// ValidComponent accepts a single Win32 filename, excluding stream names,
+// devices and spellings that Win32 can silently normalize.
+func ValidComponent(name string) bool {
+	if name == "" || !utf8.ValidString(name) || strings.ContainsAny(name, `<>:"/\|?*`) ||
+		strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") ||
+		strings.IndexFunc(name, func(r rune) bool { return r < 32 }) >= 0 {
+		return false
+	}
+	// Windows 11 can accept AUX.txt where older versions resolve AUX.
+	// Check the device name itself to make the rule version-independent.
+	base, _, _ := strings.Cut(name, ".")
+	base = strings.TrimRight(base, " ")
+	return base == "" || filepath.IsLocal(base) && !strings.EqualFold(base, "CLOCK$")
+}
+
+func validPathNames(path string) bool {
+	for name := range strings.SplitSeq(filepath.ToSlash(path[len(filepath.VolumeName(path)):]), "/") {
+		if name != "" && name != "." && name != ".." && !ValidComponent(name) {
+			return false
+		}
+	}
+	return true
+}
 
 // Executable is limited to native programs. Batch files require a shell and
 // should not silently replace a pinned executable.
@@ -48,7 +73,7 @@ func SingleAt(root *os.Root, name string, info os.FileInfo) bool {
 // Match os.OpenFile's support for extended-length paths when calling
 // Win32 APIs directly. The directory creation limit starts at 248.
 func nativePath(path string) (*uint16, error) {
-	if path == "" || strings.Contains(path[len(filepath.VolumeName(path)):], ":") {
+	if path == "" || !validPathNames(path) {
 		return nil, os.ErrInvalid
 	}
 	abs, err := filepath.Abs(path)
@@ -69,14 +94,14 @@ func nativePath(path string) (*uint16, error) {
 // that os.FileInfo presents as symlinks. A colon after the volume name would
 // select an alternate data stream instead of the named file.
 func OpenFile(path string, flags int, mode os.FileMode) (*os.File, error) {
-	if strings.Contains(path[len(filepath.VolumeName(path)):], ":") {
+	if !validPathNames(path) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrInvalid}
 	}
 	return openChecked(os.OpenFile, path, flags, mode)
 }
 
 func OpenAt(root *os.Root, name string, flags int, mode os.FileMode) (*os.File, error) {
-	if !filepath.IsLocal(name) {
+	if !filepath.IsLocal(name) || !validPathNames(name) {
 		return nil, &os.PathError{Op: "openat", Path: name, Err: os.ErrInvalid}
 	}
 	return openChecked(root.OpenFile, name, flags, mode)

@@ -6,6 +6,8 @@ CSM（Cursed Spirit Manipulation）是运行在 Codex、Antigravity 和 DeepSeek
 
 ## 在宿主里使用
 
+**Windows x64 和 ARM64** 可直接在 PowerShell 里运行[原生预览版](docs/distribution.md#windows)，无需 WSL。现有 v0.4.0 Release 只包含下表的 macOS 和 Linux 包。
+
 按系统和处理器选择 [CSM v0.4.0](https://github.com/GilbertXD/CSM/releases/tag/v0.4.0) 安装包。包内已包含 CLI，无需安装 Go 或自行编译。
 
 | 系统 | Apple 芯片或 ARM64 | Intel 或 AMD 64 位 |
@@ -155,7 +157,7 @@ Monitor 从最近更新的 30 个 Run 中筛选可读、兼容的记录。切换
 
 ## 测试与 CI
 
-[GitHub Actions](.github/workflows/ci.yml) 对推送与拉取请求运行 Linux 验证，检查 Go 格式、依赖、两套模块的 vet 与竞态测试、Python 打包和 Monitor。默认套件使用本地 Git、受控子进程和模拟数据，无需真实账户。下列命令在仓库根目录运行，面板按上节执行。
+[GitHub Actions](.github/workflows/ci.yml) 对推送与拉取请求运行 Linux 验证，检查 Go 格式、依赖、两套模块的 vet 与竞态测试、Python 打包和 Monitor。Windows x64 和 ARM64 作业在对应架构上运行 SDK、部分 Core 测试、Git 交付、文件导出和 PowerShell 安装测试。默认套件使用本地 Git、受控子进程和模拟数据，无需真实账户。下列命令在仓库根目录运行，面板按上节执行。
 
 ```sh
 go vet ./...

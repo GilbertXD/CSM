@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
 // BasicCheckConfig supplies a ready execution with a synthetic credential and
@@ -91,7 +91,7 @@ func CheckBasics(t *testing.T, h *Harness, cfg BasicCheckConfig) {
 		t.Fatal("expected stdout and stderr log artifacts")
 	}
 	for _, name := range []string{artifacts.StdoutLog, artifacts.StderrLog} {
-		if !filepath.IsLocal(name) || name == "." {
+		if !isolation.ValidRelativePath(filepath.ToSlash(name)) {
 			t.Fatal("unsafe log path")
 		}
 		content, err := os.ReadFile(filepath.Join(cfg.Run.Dirs.StepArtifactDir, name))
@@ -159,7 +159,7 @@ func checkFixtures(t *testing.T, ctx context.Context, h *Harness, meta cepp.Plug
 			}
 		}
 		path = filepath.ToSlash(path)
-		if path == "." || !fs.ValidPath(path) || strings.ContainsAny(path, "\\\x00\r\n") || pathCovers("side-effects", path) {
+		if !isolation.ValidRelativePath(path) || pathCovers("side-effects", path) {
 			t.Fatalf("fixture path %q is outside the allowed synthetic home scope", path)
 		}
 		for _, other := range paths {

@@ -48,4 +48,4 @@ Linux 如无 `shasum`，最后一行改用 `(cd dist && sha256sum -c SHA256SUMS)
 
 [打包脚本](../packaging/build.py)从 `plugin.json` 读取版本，核对 Codex 和 Monitor 清单，生成 DSH 清单并将版本写入 Core。不同工具链和依赖内容可能影响输出，复核构建时应记录源码提交和各工具版本。
 
-[手动构建工作流](../.github/workflows/release.yml)在 Linux 构建四个目标，核对校验和，在 Linux amd64 上运行离线 Fake 任务并生成 Monitor 快照。工作流把构件保留七天。创建标签和发布 GitHub Release 是单独的操作。交叉编译成功不能证明每个平台上的宿主注册、模型接入和任务恢复都已通过实机验证。
+本分支的[手动构建工作流](../.github/workflows/release.yml)在 Linux 构建六个目标，新增的 [Windows 预览包](distribution.md#windows)沿用源码中的版本号，未加入已发布的 v0.4.0。工作流会构建压缩包，核对校验和，在 Linux amd64 上运行离线 Fake 任务并生成 Monitor 快照。工作流把构件保留七天。创建标签和发布 GitHub Release 是单独的操作。交叉编译成功不能证明每个平台上的宿主注册、模型接入和任务恢复都已通过实机验证。

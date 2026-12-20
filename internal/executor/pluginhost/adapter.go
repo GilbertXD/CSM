@@ -284,17 +284,26 @@ func (e *pluginExecutor) verifyFixtures(ctx context.Context, params cepp.VerifyF
 		return cepp.VerifyFixturesResult{}, err
 	}
 	paths := make(map[string]bool, len(result.CanaryFiles)+len(result.SideEffectProbes))
+	// Windows may address a single entry with several case spellings.
+	key := func(path string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(path)
+		}
+		return path
+	}
+	sideEffect = key(sideEffect)
 	validate := func(path *string) error {
 		relative, err := fixturePath(root, *path)
 		if err != nil {
 			return err
 		}
-		if paths[relative] || (sideEffect != "" && (relative == sideEffect ||
-			strings.HasPrefix(relative, sideEffect+string(filepath.Separator)) ||
-			strings.HasPrefix(sideEffect, relative+string(filepath.Separator)))) {
+		id := key(relative)
+		if paths[id] || (sideEffect != "" && (id == sideEffect ||
+			strings.HasPrefix(id, sideEffect+string(filepath.Separator)) ||
+			strings.HasPrefix(sideEffect, id+string(filepath.Separator)))) {
 			return errors.New("verification fixture collides with another fixture or the side-effect directory")
 		}
-		paths[relative] = true
+		paths[id] = true
 		*path = filepath.Join(root.Name(), relative)
 		return nil
 	}
@@ -352,8 +361,9 @@ func fixtureOutputDir(params cepp.VerifyFixturesParams, home string, protected [
 
 func fixturePath(root *os.Root, path string) (string, error) {
 	const invalid = "verification fixture must use a confined path inside the synthetic home"
+	path = filepath.FromSlash(path)
 	relative := path
-	if filepath.Clean(path) != path || strings.ContainsAny(path, "\\\x00\r\n") {
+	if filepath.Clean(path) != path || strings.ContainsAny(filepath.ToSlash(path), "\\\x00\r\n") {
 		return "", errors.New(invalid)
 	}
 	if filepath.IsAbs(path) {
@@ -363,7 +373,7 @@ func fixturePath(root *os.Root, path string) (string, error) {
 			return "", errors.New(invalid)
 		}
 	}
-	if relative == "." || !fs.ValidPath(filepath.ToSlash(relative)) {
+	if !isolation.ValidRelativePath(filepath.ToSlash(relative)) {
 		return "", errors.New(invalid)
 	}
 	components := strings.Split(relative, string(filepath.Separator))

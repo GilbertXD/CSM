@@ -1,14 +1,14 @@
 package storage
 
 import (
-	"github.com/GilbertXD/CSM/sdk/go/hostfs"
-
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const lockFile = "run.lock"

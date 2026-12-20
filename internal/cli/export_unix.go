@@ -4,9 +4,10 @@ package cli
 
 import (
 	"errors"
-	"golang.org/x/sys/unix"
 	"os"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // Walk directory descriptors one level at a time. An adapter must not be

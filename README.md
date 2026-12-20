@@ -6,6 +6,8 @@ CSM (Cursed Spirit Manipulation) is a local orchestration plugin for Codex, Anti
 
 ## Use CSM in a host
 
+**Windows x64 and ARM64** · [Build or try the native preview](docs/distribution.md#windows) in PowerShell. The Windows ZIPs are separate from the published v0.4.0 archives. No WSL is needed.
+
 Download [CSM v0.4.0](https://github.com/GilbertXD/CSM/releases/tag/v0.4.0) for your platform. The archive includes the CLI. You can install it without compiling Go.
 
 | Platform | Apple silicon or ARM64 | Intel or AMD x86-64 |
@@ -233,7 +235,7 @@ Structured commands write a single JSON response to stdout. Read the JSON even w
 
 ## Test
 
-[GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests on Linux. It checks Go formatting and modules, builds the CLI, runs vet and race tests in both Go modules, and tests packaging and Monitor. CI uses controlled local fixtures. No account credentials are required.
+[GitHub Actions](.github/workflows/ci.yml) checks pushes and pull requests on Linux. It checks Go formatting and modules, builds the CLI, runs vet and race tests in both Go modules, and tests packaging and Monitor. Native Windows x64 and ARM64 jobs test the SDK, selected Core suites, Git delivery, file export and PowerShell installation. CI uses controlled local fixtures. No account credentials are required.
 
 The default suites use simulated agents, controlled subprocesses and local Git repositories. The SDK is a separate Go module. For race detection add `-race` to the Go test commands. Run Monitor tests as described [above](#optional-csm-monitor).
 
