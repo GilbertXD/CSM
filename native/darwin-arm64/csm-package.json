@@ -1,0 +1,10 @@
+{
+  "version": "0.4.0",
+  "target": "darwin/arm64",
+  "monitor": false,
+  "skill_protocol_version": "m01.6",
+  "graph_version": "csm-static-v1",
+  "storage_schema_version": 18,
+  "plugin_protocol_version": "cepp/v2",
+  "core_sha256": "dc1905389a60cfeff7a01c38db715a3f58cc0f6f13908175c98c7e97638ad0ee"
+}

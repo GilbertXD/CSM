@@ -1,0 +1,5 @@
+{
+  "csm": "Use only for an explicit request to use CSM or /csm. Coordinate tasks through CLI executors, review results and deliver work. Do not activate for ordinary coding, research or planning requests.",
+  "csm-expand": "Only when explicitly asked to connect a CLI to CSM, assess a CSM executor or inventory CSM candidates. Reuse or build an independent CEPP adapter for the selected CLI.",
+  "csm-maintain": "Only when explicitly asked to diagnose or repair an installed CSM CLI executor adapter. Start with read-only diagnosis and require authorization for upgrades."
+}

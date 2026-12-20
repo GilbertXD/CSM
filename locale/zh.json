@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "CSM · CLI 任务编排",
+    "description": "在 DSH 中调用本地 CLI 智能体，分配任务、检查结果并恢复进度。内含 Windows、macOS 和 Linux 原生 CSM Core。",
+    "detail": "locale/zh.md"
+  }
+}

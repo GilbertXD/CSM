@@ -1,0 +1,10 @@
+{
+  "version": "0.4.0",
+  "target": "linux/amd64",
+  "monitor": false,
+  "skill_protocol_version": "m01.6",
+  "graph_version": "csm-static-v1",
+  "storage_schema_version": 18,
+  "plugin_protocol_version": "cepp/v2",
+  "core_sha256": "876c0c198e764c2197805c3bf4c0797a1fb42650ad58254f55a202ff289f48f0"
+}
