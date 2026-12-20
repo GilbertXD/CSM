@@ -220,6 +220,13 @@ func TestSessionScanLargeFileAndChunkBoundaries(t *testing.T) {
 	}
 }
 
+// Model the interval between the deadline and delivery of the timer event.
+type pendingScanTimeout struct{ context.Context }
+
+func (pendingScanTimeout) Deadline() (time.Time, bool) {
+	return time.Now().Add(-time.Second), true
+}
+
 func TestSessionScanLimits(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"a", "b"} {
@@ -251,6 +258,10 @@ func TestSessionScanLimits(t *testing.T) {
 	defer cancel()
 	if found, _, err := scanSessionTree(parent, dir, "canary", opts); found || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("parent deadline: %t %v", found, err)
+	}
+	if found, stats, err := scanSessionTree(pendingScanTimeout{t.Context()}, dir, "canary", opts); found ||
+		stats.ScannedBytes != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pending timeout: %t %+v %v", found, stats, err)
 	}
 	opts.Timeout = time.Nanosecond
 	if found, _, err := scanSessionTree(t.Context(), dir, "canary", opts); found || !errors.Is(err, context.DeadlineExceeded) {

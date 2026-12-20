@@ -732,6 +732,12 @@ func (s *treeScanner) checkContext() error {
 	if err := s.ctx.Err(); err != nil {
 		return fmt.Errorf("session scan interrupted: %w", err)
 	}
+	// The deadline can pass before the timer goroutine signals cancellation,
+	// especially for a short scan on Windows. Also check the clock before
+	// accepting the result of a scan that may have exceeded its budget.
+	if deadline, ok := s.ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return fmt.Errorf("session scan interrupted: %w", context.DeadlineExceeded)
+	}
 	return nil
 }
 
