@@ -102,7 +102,7 @@ git status --short
 ## 4. 新会话开发提示词
 
 ```text
-请在 /Users/hiya/CSM 的 codex/static-graphs 分支实施 docs/orchestration-closeout-plan.md，完成本轮编排重构最后一个阶段 P9。先核对实际 HEAD、工作区和原验收报告。59e07f2 是行为基线，保留后续已有改动。不要重做 P0–P8，也不要再输出一份计划。
+请在 $HOME/CSM 的 codex/static-graphs 分支实施 docs/orchestration-closeout-plan.md，完成本轮编排重构最后一个阶段 P9。先核对实际 HEAD、工作区和原验收报告。59e07f2 是行为基线，保留后续已有改动。不要重做 P0–P8，也不要再输出一份计划。
 
 按 P9.1–P9.3 连续实现。复用 run.json 原子发布和现有 Git、锁、账本能力。已发布且完整就复用，未发布则在安全条件下自动回到本次尝试基线。回滚与允许重试分别判断，不能证明安全就让节点明确失败。撤下新 Run 的人工异常处置流程，保留正常业务暂停、审批与跨图保护。不要让一个节点的决定解除另一个节点的限制。
 

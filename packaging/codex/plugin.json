@@ -1,11 +1,11 @@
 {
   "name": "csm",
   "version": "0.4.0-dev.0",
-  "description": "Run CSM workflows, onboard new CLI executors and diagnose installed plugins.",
+  "description": "On request, coordinate CLI executors with CSM, connect a new CLI or diagnose its adapter.",
   "skills": "./skills/",
   "interface": {
     "displayName": "CSM",
-    "shortDescription": "Orchestrate coding agents through the local CSM CLI.",
+    "shortDescription": "Coordinate coding agents with CSM on request.",
     "category": "Developer Tools"
   }
 }

@@ -1,17 +1,21 @@
 ---
 name: csm-expand
-description: Connect an installed agent CLI to CSM as an executor. Use for discovering available local agents, reusing existing logins, assessing compatibility, and building, verifying or publishing a standalone CEPP adapter.
+description: Only when explicitly asked to connect a CLI to CSM, assess a CSM executor or inventory CSM candidates. Reuse or build an independent CEPP adapter for the selected CLI.
 ---
 
 # Connect an installed CLI
 
-Use one workflow for every target. CSM handles identity, verification and publication. The host resolves only missing facts about the selected CLI and implements its translation to CEPP. Keep vendor decisions in the standalone adapter. Never edit Core, the target installation, personal configuration or login state during onboarding.
+Wait for an explicit request such as “给 CSM 接入 Pi”. Never run this skill at installation, on startup or inside a CSM worker. A desktop host may connect its own CLI counterpart. Only CLI programs can serve as executors. Do not automate desktop apps, connect a provider API directly or create a worker that invokes CSM again.
+
+The host builds or reuses a separate adapter for the selected CLI. CSM ships no vendor adapters. CSM handles identity, verification and publication. Never edit Core, the target installation, personal configuration or login state during onboarding.
 
 ## 1. Discover or reuse
 
-Start with the requested CLI and required outcomes. For inventory only, combine `csm plugins list`, `csm instances list` and executable names on the host PATH. Use installed package metadata to shortlist plausible agents. Never execute every binary, open credential stores or start paid probes to produce a list. Stop after inventory for a discovery-only request.
+Start with the requested CLI and required outcomes. If the target is unclear, ask which CLI to connect. Only on an explicit inventory request, combine `csm plugins list`, `csm instances list` and executable names on PATH. Never launch candidates, open credential stores or start paid probes to produce a list. Stop after inventory for a discovery-only request.
 
-Use [onboard.py](scripts/onboard.py) with Python 3. Set `driver` to its absolute path under this installed skill, `name` to the CEPP name, and `cli` to the actual executable name or path. Use a separate private work directory per candidate and keep its path for recovery. Run phases individually.
+Resolve the release root two levels above this skill's directory (`skills/csm-expand`). Use its absolute `bin/csm` for every CSM command. The driver uses that binary when `csm-package.json` is present. If it is missing or incompatible, restore the matching package. Source and skill-only installs use a matching CLI on PATH.
+
+Use [onboard.py](scripts/onboard.py) with Python 3. If Python is unavailable, follow the [direct CLI sequence](references/sdk-and-research-guide.md#cost-and-recovery). Set `driver` to the script's absolute path under this installed skill, `name` to the CEPP name, and `cli` to the actual executable name or path. Use a separate private work directory per candidate and keep its path for recovery. Run phases individually.
 
 ```sh
 umask 077
@@ -26,7 +30,9 @@ The driver checks CSM compatibility (cepp/v2, m01.6, schema 18, csm-static-v1), 
 | `reuse` | Check the intended instance if applicable. Report the verified binding and complete audit summary without live calls. |
 | `needs_audit` | Existing binding is basic-usable (`basic_usable=true`) but completeness failed (`completeness_ok=false`). Investigate missing/unimplemented capabilities, add evidence or route adapter upgrade to `csm-maintain` without repeating already-confirmed paid probes. |
 | `research` | Investigate the full default capability catalog against the target CLI version and submit an evidence-backed gap list before adapting. |
-| `blocked` | Report the failed prerequisite and remedy. Route repairs of existing plugins to `csm-maintain`. Preserve the installation. |
+| `blocked` | Explain the missing prerequisite and the smallest next step from `reason` and `next` when provided. Route repairs of existing plugins to `csm-maintain`. Preserve the installation. |
+
+For a missing CLI, ask for its local executable path or offer installation with permission. For missing authentication, point to the CLI's local login or configuration step. Never ask for a secret in chat. Resume only when the selected prerequisite is satisfied.
 
 ## 2. Investigate the full capability catalog
 
@@ -45,6 +51,8 @@ Use the [isolation decision table](references/sdk-and-research-guide.md#sandbox-
 Set `environment_contract.sandbox_owner` in the adapter. Pin the decision by adding `--isolation native`, `--isolation host` or `--isolation configuration` to the driver commands. Check existing bindings with the same flag when a particular mode is required. A mismatch stops onboarding. Run a local write and network control before paid acceptance. Never retry by automatically switching owners.
 
 ## 3. Assemble and stage offline
+
+Only when building a new Go adapter, repeat `discover` with `--toolchain go`. Use `toolchain.sdk` for the [Go SDK setup](references/sdk-and-research-guide.md#go-sdk-shortcuts). If blocked, explain the required version and offer a compatible Go installation with permission or another CEPP implementation. Reusing an installed adapter or reviewing a compiled package needs no Go check.
 
 Review any supplied source, package and provenance before executing plugin code, including its handshake. Use the [adapter recipe and controls](references/sdk-and-research-guide.md#assembly-and-controls) for a new adapter. Implement the smallest supported contract. Run its local tests and stage a private CEPP package at `pkg`. Use zero external model calls through this phase.
 
@@ -72,7 +80,7 @@ Require `accepted`. Inspect the scopes and limitations in `live.json`. If the ac
 python3 "$driver" publish "$name" "$cli" --work "$work"
 ```
 
-`published` includes a destination readiness and binding check. Create requested instances only now. An interrupted invocation can reuse a completed binding. Keep failed attempts private for diagnosis. Never force an upgrade, replay an uncertain billable attempt, or use an unverified override for onboarding.
+`published` includes a destination readiness and binding check. Use per-task settings by default. An instance saves a named configuration for reuse. Create one only if the user explicitly asks to save it. An interrupted invocation can reuse a completed binding. Keep failed attempts private for diagnosis. Never force an upgrade, replay an uncertain billable attempt, or use an unverified override for onboarding.
 
 Report the outcome, target and version, authentication source type, active capabilities, accepted risks, verification scope and cost, source and evidence paths, and any precise blocker. Distinguish a local fixture from a real provider. Avoid repeating the research log.
 

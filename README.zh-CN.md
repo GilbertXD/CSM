@@ -2,13 +2,39 @@
 
 [English](README.md) · [任务编排](docs/orchestration.md) · [运行时与恢复](docs/runtime.md) · [文档导航](docs/README.md)
 
-CSM（Cursed Spirit Manipulation）是用 Go 编写的本地多执行器编排工具。你可以把需求拆成有依赖关系的任务，限制并发和调用次数，查看每次执行的证据，再从另一个终端继续。Codex、Antigravity 等宿主可以提交计划、处理暂停和评审结果。
+CSM（Cursed Spirit Manipulation）是运行在 Codex、Antigravity 和 DeepSeek Harness 里的本地编排插件。你告诉宿主要完成什么、让谁做、能花多少。宿主理解项目、安排任务、处理评审，CSM 负责按依赖执行、限制调用、保存结果和验证记录。
 
-一个 Run 同一时间只执行一张静态图。普通任务可直接返回文本或结构化结果。工程交付还需要 Git 提交、可信检查和外部评审，最终交付的提交必须与通过验证的提交一致。
+## 在宿主里使用
 
-**升级前请检查暂停中的任务。** `main` 使用 Skill 协议 `m01.6`，新 Run 写入 Schema 18。Schema 12–17 只能查询。替换 CLI 或插件前，请先[核对版本与兼容性](#版本与兼容性)。
+当前提供开发测试包。选取匹配操作系统和处理器的可信压缩包，校验 SHA-256 后解压。在解压目录里按宿主选一条命令。
+
+| 宿主 | 安装命令 |
+| --- | --- |
+| Codex 桌面端或 CLI | `./install.sh codex` |
+| Antigravity | `./install.sh antigravity` |
+| DeepSeek Harness | `./install.sh dsh web`，将 `web` 换成使用中的配置名 |
+
+安装器通过指定宿主的 CLI 注册插件。包内有独立的 Core、三项技能和适配器 SDK，保留已有全局 `csm`。Codex 和 Antigravity 可追加 `--monitor` 启用只读面板。详见[安装、升级和卸载](docs/distribution.md)。
+
+在新会话里，可以这样逐步使用。
+
+> 给 CSM 接入 Pi。如果缺少 CLI 或登录，告诉我缺什么。真实调用前先问我。
+>
+> 用 CSM 让 Pi 分析这个仓库的库存预占逻辑，只给结论，不修改文件。
+>
+> 用 CSM 修复扣库存时的并发问题，运行项目测试。先看差异，等我确认后再合入 main。
+
+明确要求使用 CSM 或在支持的宿主中输入 `/csm` 才启用。安装时不会扫描执行器。桌面端可以当宿主，执行器只接 CLI，例如 Codex 桌面端可以委派给 Codex CLI。**CSM 不预装真实执行器适配器。** 每个 CLI 都需要自己的运行环境。宿主按需使用 `csm-expand` 接入，使用 `csm-maintain` 单独诊断和更新适配器。明确要求保存配置时才新建实例。[查看首次接入示例](docs/onboarding.md)
+
+一次开发对应一个 Run，可以分多张静态图完成。换宿主或会话后，默认从当前项目重新开始。需要继续特定任务时再指定 Run。宿主前台调用 CSM，遇到暂停会保存状态并交回控制。意外退出、休眠或重启后先[检查恢复状态](docs/runtime.md#异常恢复)。
+
+普通任务直接读结果，也可以[导出指定文件](docs/storage.md)。工程任务在独立 Git 工作树里开发，验收通过后保留交付分支。明确要求后才能[快进合入原项目](docs/landing.md)。需要释放空间时，先[预览占用和可清理项](docs/storage.md)。
+
+**升级前请检查暂停中的任务。** 本版本使用 Skill 协议 `m01.6`，新 Run 写入 Schema 18。Schema 12–17 只能查询。替换 CLI 或插件前，请先[核对版本与兼容性](#版本与兼容性)。
 
 ## 快速开始
+
+以下是从源码运行离线演示的步骤。直接安装插件请看[在宿主里使用](#在宿主里使用)。
 
 在仓库根目录使用 Go 1.27.2，首次构建需要获取 [go.mod](go.mod) 中的依赖。这个示例在临时目录里运行内置 Fake 子进程，无需插件、Git 仓库或模型账户。
 
@@ -72,6 +98,8 @@ csm run --dry-run --builder-executor "$name" --workspace "$PWD" --task "$task" \
 
 ## 安装和升级
 
+[预编译包使用说明](docs/distribution.md)覆盖三种宿主。以下是从源码构建 CLI 和安装开发副本的流程。
+
 在要安装的提交上构建，确保启动宿主的环境也能找到该二进制。
 
 ```sh
@@ -86,7 +114,7 @@ csm executors inspect fake
 
 | 宿主 | 安装方式 |
 | --- | --- |
-| Antigravity | 按[共用安装命令](README.md#antigravity)同步 `plugin.json`、三份 Skill、脚本和参考资料。默认示例使用 `~/.gemini/config/plugins/csm`，实际路径以你的配置为准。新建会话后验证 |
+| Antigravity | 按[共用安装命令](README.md#antigravity)同步 `plugin.json`、三份 Skill、脚本和参考资料，包括[工程示例](skills/csm/references/engineering.md)。默认示例使用 `~/.gemini/config/plugins/csm`，实际路径以你的配置为准。新建会话后验证 |
 | Codex 桌面端和 CLI | 在仓库根目录执行 `./packaging/codex/install.sh "$HOME/csm-marketplace"`，选择尚不存在的目录。再用 `codex plugin list --marketplace csm-local --json` 确认。保留安装目录，[升级与卸载](README.md#codex-desktop-and-cli)前先核对已注册的市场 |
 
 `csm` 用于运行任务，`csm-expand` 用于接入外部执行器，`csm-maintain` 用于诊断。宿主插件与执行器插件有不同用途，执行器凭据需要另行配置。应从同一版本安装 CLI 和 Skill，再用 `csm version` 对照提交和协议。
@@ -103,7 +131,7 @@ node monitor/dist/server.mjs --snapshot RUN_ID > monitor-snapshot.html
 
 Monitor 从最近更新的 30 个 Run 中筛选可读、兼容的记录。切换图后可查看节点依赖、等待原因、尝试、资源、权限和交付依据。窄面板可通过节点选择器和上下游链接导航。面板可见时每 5 秒刷新，回放时暂停刷新。设置 `CSM_MONITOR_RATES` 可加载可信费率表。快照含任务标识和权限等元数据，请在本地保管。
 
-[接入宿主面板](README.md#optional-csm-monitor)时，Codex 安装器支持 `--monitor`，Antigravity 需要复制构建产物并配置 MCP。服务与终端要使用相同的状态根。
+[接入宿主面板](README.md#optional-csm-monitor)时，Codex 安装器支持 `--monitor`，从源码手工安装 Antigravity 插件时需要复制构建产物并配置 MCP。服务与终端要使用相同的状态根。
 
 ## 输出和退出码
 

@@ -6,13 +6,13 @@
 
 **目标是让上游返工后仍可用的下游代码得到保留，同时让新提交重新接受验证和评审。** 首个验收案例为 test5。数据库修复后，尝试保留首版后端，在新的集成提交上验证。通过时无需再次派发 Codex，失败时依据证据定向处理。
 
-> 开发基线为 `/Users/hiya/CSM` 当前工作区。编写本计划时 HEAD 为 `7f0efe6`，依赖就绪调度、权限快照和动态 Monitor 等改动尚未全部提交，包含未跟踪文件。先核对 `git status --short`，尤其是 `internal/cli/plan_scheduler.go`、`internal/permission/`、`monitor/plan.mjs` 和 `monitor/plan-ui.js`。仅从 HEAD 新建的副本会缺少这些实现。保留已有改动。
+> 开发基线为 `$HOME/CSM` 当前工作区。编写本计划时 HEAD 为 `7f0efe6`，依赖就绪调度、权限快照和动态 Monitor 等改动尚未全部提交，包含未跟踪文件。先核对 `git status --short`，尤其是 `internal/cli/plan_scheduler.go`、`internal/permission/`、`monitor/plan.mjs` 和 `monitor/plan-ui.js`。仅从 HEAD 新建的副本会缺少这些实现。保留已有改动。
 
 ## 1. 开发背景与证据
 
 ### 1.1 test5 发生了什么
 
-项目位于 `/Users/hiya/csm-test5`，原始 Run 为 `forum-csm-test5-20261214`。可用 `csm status --run-id forum-csm-test5-20261214` 只读核对。项目内的 `CONTRACT.md`、`checks.json` 和 `EXECUTION_REPORT.md` 是本次调查的依据。
+项目位于 `$HOME/csm-test5`，原始 Run 为 `forum-csm-test5-20261214`。可用 `csm status --run-id forum-csm-test5-20261214` 只读核对。项目内的 `CONTRACT.md`、`checks.json` 和 `EXECUTION_REPORT.md` 是本次调查的依据。
 
 ```text
 database (Hermes) ──→ backend (Codex) ──┐
@@ -43,7 +43,7 @@ frontend (Pi) ──────────────────────
 
 ### 1.3 借鉴 CodexDev 的边界
 
-参考 `/Users/hiya/CodexDev` 的 `aa1bf2d`。已运行其 `tests/test_orchestrator.py` 中分层回滚、评审返工新会话、增量复验与最终完整验收三项测试，均通过。
+参考 `$HOME/CodexDev` 的 `aa1bf2d`。已运行其 `tests/test_orchestrator.py` 中分层回滚、评审返工新会话、增量复验与最终完整验收三项测试，均通过。
 
 | 经验 | 参考位置 | 对 CSM 的启示 |
 |---|---|---|

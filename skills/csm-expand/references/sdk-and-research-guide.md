@@ -69,7 +69,15 @@ Use the second route only when research supports configuration-only startup. An 
 
 ### Go SDK shortcuts
 
-Use Go 1.27.2 or newer with `GOWORK=off` and a matching `github.com/GilbertXD/CSM/sdk/go` module. For local development use `replace github.com/GilbertXD/CSM/sdk/go => /absolute/path/to/CSM/sdk/go`. Find examples with `go list -m -f '{{.Dir}}' github.com/GilbertXD/CSM/sdk/go`. Inspect `examples/refplugin` for protocol mechanics only.
+Use Go 1.27.2 or newer for this SDK. Set `sdk` to the absolute `toolchain.sdk` returned by `discover --toolchain go`, or locate `sdk/go` under the release root. For a skill-only install, obtain the matching SDK before building in Go. Keep a private copy of that version with the adapter source if the host replaces its plugin cache on update. In the adapter's own module, use the local SDK and disable automatic downloads.
+
+```sh
+export GOWORK=off GOTOOLCHAIN=local GOPROXY=off
+go mod edit -require=github.com/GilbertXD/CSM/sdk/go@v0.0.0 "-replace=github.com/GilbertXD/CSM/sdk/go=$sdk"
+go list -m -f '{{.Dir}}' github.com/GilbertXD/CSM/sdk/go
+```
+
+Confirm the printed path and inspect `examples/refplugin` for protocol mechanics only.
 
 - Implement `plugin.Handler` and `plugin.FixtureProvider` with `plugin.Serve`, `plugin.ProbeBinaryVersion` and `plugin.RunCLI`. Optionally implement `plugin.PolicyDescriber`, `plugin.CapabilitiesDescriber`, and `plugin.UsageDetailReader` for local policy, MCP transport, and step-bound extended usage metadata without altering `cepp/v2` execution frames. Use `auth.InspectPrerequisites` and `auth.RedactingWriter` for credential handling.
 - For declared resources, use `resources.LoadSnapshot`, `resources.StageToSession` and `resources.WriteStable`. Test repeated staging into the same `SessionDataDir`.

@@ -4,7 +4,7 @@
 
 > 2026-12-19 更新。P0–P8 已实施，见[验收记录](orchestration-refactor-report.md)。[P9 收尾计划](orchestration-closeout-plan.md)已实施，见[恢复与发布验收](orchestration-refactor-report.md#p9-程序恢复与发布边界)。下文保留当期设计和验收口径，P8 的异常处置流程已由 P9 替换。
 
-方案依据 `e642227` 编写。工程整理提交 `b8e9e5485477a89222e471880ba2428cb31419fb` 是重构前的行为对照基线，仅调整文档和忽略规则。开发时核对 `/Users/hiya/CSM` 的实际 HEAD、后续差异与工作区，记录起点并保留用户改动。文末附新会话开发提示词。
+方案依据 `e642227` 编写。工程整理提交 `b8e9e5485477a89222e471880ba2428cb31419fb` 是重构前的行为对照基线，仅调整文档和忽略规则。开发时核对 `$HOME/CSM` 的实际 HEAD、后续差异与工作区，记录起点并保留用户改动。文末附新会话开发提示词。
 
 **开发顺序**　P0 固定基线 → P1 提取运行能力 → P2 隔离新旧状态 → P3 打通普通图 → P4 迁移工程图 → P5 串行多图 → P6 切换宿主接口 → P7 删除旧引擎。各阶段范围与验收见第 3 节，端到端场景见第 4 节，验证与回退见第 5 节。
 
@@ -324,7 +324,7 @@ git status --short
 可选的历史 test5 回放要求本机存在对应 Git 对象，且使用只读来源和隔离副本。运行前核对 [test5 测试](../internal/cli/plan_test5_comparison_test.go) 的构建标签及依赖。
 
 ```sh
-CSM_TEST5_REPO=/Users/hiya/csm-test5 go test -tags=test5 -count=1 -v ./internal/cli -run '^TestTest5HistoricalComparison$'
+CSM_TEST5_REPO=$HOME/csm-test5 go test -tags=test5 -count=1 -v ./internal/cli -run '^TestTest5HistoricalComparison$'
 ```
 
 在该固定样本上，对照组预期 5 次派发，启用候选保留后 4 次。两组均须完成独立验证和审批。只比较实际派发、文件树、检查及证据，不把历史 Token 推算写成新版本实测节约。缺少历史仓库时用 A08 自包含夹具验证并注明未做历史回放。
@@ -347,7 +347,7 @@ CSM_TEST5_REPO=/Users/hiya/csm-test5 go test -tags=test5 -count=1 -v ./internal/
 ## 6. 新会话开发提示词
 
 ```text
-请在 /Users/hiya/CSM 实施 docs/orchestration-refactor-plan.md 中已确认的精简重构方案。先完整阅读该文档，核对当前 HEAD、工作区和已有开发报告，保留用户改动。直接从 P0 或首个未通过的阶段开始开发，按 P0–P7 逐项实现并验收，完成一个阶段后继续，不要只输出另一份计划。
+请在 $HOME/CSM 实施 docs/orchestration-refactor-plan.md 中已确认的精简重构方案。先完整阅读该文档，核对当前 HEAD、工作区和已有开发报告，保留用户改动。直接从 P0 或首个未通过的阶段开始开发，按 P0–P7 逐项实现并验收，完成一个阶段后继续，不要只输出另一份计划。
 
 目标是让宿主通过统一静态图控制一个或多个 Executor。Run 内串行多图，Node 身份稳定，Round 仅记编号和原因，Attempt 和结果按历史追加。复用现有执行器、隔离、权限、预算、Git 与验收机制。Eino 负责图执行，CSM 保管副作用与交付事实。先验证替代能力，再移除固定工作流，旧 Run 保留只读查询。
 

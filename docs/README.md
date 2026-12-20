@@ -4,6 +4,9 @@
 
 | 目标 · Goal | 中文 | English |
 | --- | --- | --- |
+| 安装 · Install | [安装、升级和卸载](distribution.md)与[公开发行准备](release.md) | [Host plugin](../README.md#use-csm-in-a-host) |
+| 首次接入 · Connect | [接入自己的 CLI](onboarding.md) | [Connect a CLI](../skills/csm-expand/SKILL.md) |
+| 交付与清理 · Handoff | [合入原项目](landing.md)与[文件导出和清理](storage.md) | [Local delivery](landing.md) and [cleanup](storage.md) |
 | 首次运行 · First run | [离线示例](../README.zh-CN.md#快速开始) | [Fake subprocess](../README.md#quick-start) |
 | 升级与旧任务 · Upgrades | [版本与兼容性](../README.zh-CN.md#版本与兼容性) | [Run compatibility](../README.md#documentation-and-compatibility) |
 | 图编排 · Graphs | [普通任务和连续多图](orchestration.md#普通任务和连续多图) | [Versioned imports](operations.md#pass-results-between-graphs) |
@@ -12,7 +15,7 @@
 | 执行器 · Executors | [权限与能力证据](runtime.md#执行环境和协作契约) | [Verification](architecture.md#executor-environment-verification) and [SDK](../sdk/go/README.md) |
 | 可视化 · Monitor | [只读面板](../README.zh-CN.md#可选的只读-monitor) | [Install and inspect](../README.md#optional-csm-monitor) |
 
-首次使用从[中文首页](../README.zh-CN.md#快速开始)开始。先跑通离线示例，再根据任务选择普通节点或工程图。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
+首次使用可以直接[在宿主里接入 CLI](../README.zh-CN.md#在宿主里使用)，也可以先从源码运行离线示例。使用已安装的 CLI 时，先用 `csm version` 和 `csm help --json` 核对版本、命令和参数。
 
 ## 当前实现
 

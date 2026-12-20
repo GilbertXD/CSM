@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -11,6 +12,10 @@ import shutil
 import subprocess
 import sys
 import uuid
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[3]  # skills/csm-expand/scripts/onboard.py
+PACKAGE = PLUGIN_ROOT / "csm-package.json"
+GO_MODULE = "github.com/GilbertXD/CSM/sdk/go"
 
 DEFAULT_CAPABILITY_CATALOG = (
     "core_execution",
@@ -34,14 +39,90 @@ DEFAULT_CAPABILITY_CATALOG = (
 
 
 def stop(reason, **detail):
+    remedies = {
+        "csm_not_found": "Use a CSM package or put the matching developer CLI on PATH.",
+        "bundled_csm_unavailable": "Restore this host's CSM package for the current platform.",
+        "bundled_csm_mismatch": "Restore the matching CSM package. The installed binary failed its checksum.",
+        "incompatible_csm": "Use Core and skills from the same CSM release.",
+        "nested_execution": "Return to the host. Only the host may connect CSM executors.",
+        "cli_not_found": "Provide the target CLI path or ask before installing it.",
+        "sdk_unavailable": "Use the matching CSM package with sdk/go, or select another CEPP implementation.",
+        "go_not_found": "Provide a compatible Go toolchain or ask before installing one.",
+        "go_probe_failed": "Check the selected Go executable with automatic toolchain downloads disabled.",
+        "go_too_old": "Use a Go toolchain that satisfies the SDK's go.mod, or select another CEPP implementation.",
+        "prerequisites_missing": "Check the selected CLI's login, endpoint and configuration locally. Keep secrets out of chat.",
+        "target_mismatch": "Check the target CLI path and version. Use csm-maintain for an installed adapter.",
+        "policy_unavailable": "Check the target CLI and its login prerequisites before refreshing the policy.",
+        "plugin_install": "Check candidate integrity, private file permissions and the destination store.",
+        "stage_required_or_selection_changed": "Resume with the original CSM build and settings, or stage again in a fresh private directory.",
+        "existing_binding_needs_maintenance": "Use csm-maintain to diagnose the existing adapter before replacing it.",
+    }
+    if reason in remedies:
+        detail["next"] = remedies[reason]
     print(json.dumps(dict(state="blocked", reason=reason, **detail)))
     raise SystemExit(1)
+
+
+@lru_cache(maxsize=1)
+def resolve_core():
+    # Source checkouts and legacy skill-only installs rely on PATH. An incomplete
+    # release must never fall back to an unrelated global CSM installation.
+    if PACKAGE.exists() or PACKAGE.is_symlink():
+        binary = PLUGIN_ROOT / "bin" / "csm"
+        if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+            stop("bundled_csm_unavailable")
+        try:
+            package = json.loads(PACKAGE.read_bytes())
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            stop("bundled_csm_unavailable")
+        if not isinstance(package, dict) or digest != package.get("core_sha256"):
+            stop("bundled_csm_mismatch")
+        return str(binary), digest
+    binary = shutil.which("csm")
+    if not binary:
+        stop("csm_not_found")
+    return binary, None
+
+
+def go_toolchain(work):
+    """Inspect the selected compiler and the SDK shipped with this skill, offline."""
+    sdk = PLUGIN_ROOT / "sdk" / "go"
+    mod = sdk / "go.mod"
+    if not mod.is_file() or not (sdk / "cepp").is_dir() or not (sdk / "plugin").is_dir():
+        stop("sdk_unavailable")
+    text = mod.read_text(encoding="utf-8")
+    required = re.search(r"^go (\d+\.\d+\.\d+)$", text, re.MULTILINE)
+    if not required or "module " + GO_MODULE not in text.splitlines():
+        stop("sdk_unavailable")
+    minimum = required[1]
+    compiler = shutil.which("go")
+    if not compiler:
+        stop("go_not_found", minimum=minimum)
+    compiler = os.path.abspath(compiler)
+    env = dict(PATH=os.environ.get("PATH", ""), HOME=str(work), GOENV="off",
+               GOTOOLCHAIN="local", GOPROXY="off", GOWORK="off")
+    try:
+        result = subprocess.run([compiler, "env", "GOVERSION"], cwd=work, env=env, timeout=10,
+                                stdin=subprocess.DEVNULL, capture_output=True, check=True)
+        version = result.stdout.decode("ascii").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        stop("go_probe_failed", minimum=minimum)
+    if not re.fullmatch(r"go\d+\.\d+(?:\.\d+)?", version):
+        stop("go_probe_failed", minimum=minimum)
+    if tuple(map(int, version[2:].split("."))) < tuple(map(int, minimum.split("."))):
+        stop("go_too_old", found=version, minimum=minimum)
+    return dict(name="go", executable=compiler, version=version, minimum=minimum, sdk=str(sdk))
 
 
 def csm(*args, report=None, offline=False, allow_error=False):
     # CSM owns credential handling and produces redacted JSON. Do not echo
     # raw stdout, stderr, auth sources or executor settings in the transcript.
-    proc = subprocess.run(["csm", *args], stdin=subprocess.DEVNULL, capture_output=True)
+    command, _ = resolve_core()
+    try:
+        proc = subprocess.run([command, *args], stdin=subprocess.DEVNULL, capture_output=True)
+    except OSError:
+        stop("bundled_csm_unavailable" if PACKAGE.exists() else "csm_not_found")
     try:
         data = json.loads(proc.stdout)
     except ValueError:
@@ -54,8 +135,14 @@ def csm(*args, report=None, offline=False, allow_error=False):
         if allow_error:
             data["_returncode"] = proc.returncode
             return data
-        failures = [c["name"] for c in data.get("checks", []) if not c["ok"] and not c["skipped"]]
-        stop(data.get("error", {}).get("code", "csm_failed"), command=args[:2],
+        failures = [c["name"] for c in data.get("checks") or [] if not c["ok"] and not c["skipped"]]
+        reason = (data.get("error") or {}).get("code", "csm_failed")
+        if args[:2] == ("executors", "check") and reason == "csm_failed":
+            if "auth_prerequisites" in failures:
+                reason = "prerequisites_missing"
+            elif "cli_version" in failures or "binary" in failures:
+                reason = "target_mismatch"
+        stop(reason, command=args[:2],
              checks=failures,
              failed=data.get("summary", {}).get("failed_gates", []))
     return data
@@ -227,6 +314,8 @@ def main():
     parser.add_argument("name", help="CEPP plugin name")
     parser.add_argument("cli", help="installed executable name or absolute path")
     parser.add_argument("--work", type=Path, required=True, help="private directory for this attempt")
+    parser.add_argument("--toolchain", choices=["go"],
+                        help="discover only: check Go and the local SDK if a new Go adapter is planned")
     parser.add_argument("--package", type=Path, help="new package for stage only")
     parser.add_argument("--audit-evidence", type=Path, help="optional capability audit evidence JSON to bind during verify")
     parser.add_argument("--max-live-turns", type=int, default=int(os.getenv("CSM_ONBOARD_MAX_LIVE_TURNS", "0") or "0"),
@@ -241,6 +330,10 @@ def main():
     for option in selectors:
         parser.add_argument("--" + option)
     args = parser.parse_args()
+    if os.environ.get("CSM_EXEC_LOCK_FD"):
+        stop("nested_execution")
+    if args.toolchain and args.phase != "discover":
+        parser.error("supply --toolchain only with discover")
     if args.max_live_turns < 0:
         parser.error("--max-live-turns must be non-negative")
     if (args.phase == "stage") != bool(args.package):
@@ -271,15 +364,18 @@ def main():
         evidence_sha = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
 
     version = csm("version")
-    if (version["plugin_protocol_version"], version["skill_protocol_version"],
-        version["storage_schema_version"], version["graph_version"]) != (
-            "cepp/v2", "m01.6", 18, "csm-static-v1"):
+    expected = dict(plugin_protocol_version="cepp/v2", skill_protocol_version="m01.6",
+                    storage_schema_version=18, graph_version="csm-static-v1")
+    if not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items()):
         stop("incompatible_csm")
     config_path = Path(os.getenv("CSM_CONFIG") or version["default_config_path"])
     target = shutil.which(args.cli)
     if not target:
         stop("cli_not_found")
     binary = Path(target).resolve(strict=True)
+    core, core_sha = resolve_core()
+    if binary.samefile(core):
+        stop("nested_execution")
     destination = csm("plugins", "list")
     store = work / "plugins"
     if store.resolve() == Path(destination["plugins_dir"]).resolve() or store.is_symlink():
@@ -369,6 +465,8 @@ def main():
             return dict(info, state="needs_audit")
         return dict(info, state="reuse")
     if args.phase == "discover":
+        if args.toolchain == "go":
+            info["toolchain"] = go_toolchain(work)
         info["capability_matrix"] = blank_capability_matrix()
         return dict(info, state="research")
 
@@ -416,6 +514,10 @@ def main():
     selection = [str(binary), info["sha256"], info["version"], package["manifest_sha256"],
                  destination["plugins_dir"], opts, global_config, policy, args.isolation,
                  sorted(args.require), evidence_sha, version.get("commit")]
+    if core_sha:
+        # Two hosts can have different CSM releases and share a plugin store.
+        # A different build must re-stage even if both use the same protocol.
+        selection.append(core_sha)
     if args.executor_config and not args.executor_config.lstrip().startswith("{"):
         selection.append(hashlib.sha256(Path(args.executor_config.strip()).read_bytes()).hexdigest())
     key = hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()

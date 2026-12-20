@@ -25,7 +25,7 @@ import (
 func TestTest5HistoricalComparison(t *testing.T) {
 	srcRepo := os.Getenv("CSM_TEST5_REPO")
 	if srcRepo == "" {
-		t.Fatal("set CSM_TEST5_REPO=/Users/hiya/csm-test5 when running with -tags=test5")
+		t.Fatal("set CSM_TEST5_REPO=$HOME/csm-test5 when running with -tags=test5")
 	}
 
 	gitShow := func(revPath string) []byte {

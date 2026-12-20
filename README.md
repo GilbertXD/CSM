@@ -2,13 +2,39 @@
 
 [简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Architecture](docs/architecture.md) · [Documentation index](docs/README.md)
 
-CSM (Cursed Spirit Manipulation) coordinates coding agents from the command line. You can split a task across executors, inspect what ran and resume from another process. A host such as Codex or Antigravity supplies plans and reviews the resulting commits. Go and Eino run the graph. CSM keeps attempts, Git checkpoints, reports and decisions on disk.
+CSM (Cursed Spirit Manipulation) is a local orchestration plugin for Codex, Antigravity and DeepSeek Harness. Ask your host to delegate work to one or more CLI tools. The host plans the tasks, sets limits, reviews results and handles decisions. CSM runs the graph and keeps the evidence on disk.
 
-A Run executes one static graph at a time. An ordinary task can return text or structured data without Git or external review. An engineering delivery needs a verified Git commit and host approval. The [operator guide](docs/operations.md) covers parallel work, handoff and recovery.
+## Use CSM in a host
 
-**Upgrading with paused work?** The CLI on `main` uses skill protocol `m01.6` and writes schema 18. Runs saved with schemas 12–17 are read-only. [Check compatibility](#documentation-and-compatibility) before replacing your CLI or plugins.
+This is a development build. Use a trusted archive for your OS and CPU. After checking its SHA-256, extract it and run **one** installer command from the extracted directory.
+
+| Host | Install |
+| --- | --- |
+| Codex desktop or CLI | `./install.sh codex` |
+| Antigravity | `./install.sh antigravity` |
+| DeepSeek Harness | `./install.sh dsh web` (replace `web` with your profile) |
+
+The package includes Core, three skills and the adapter SDK. Registration uses the chosen host's CLI and leaves your global `csm` alone. For Codex or Antigravity add `--monitor` for the optional read-only panel. See [installation, upgrades and removal](docs/distribution.md).
+
+In a fresh chat, try these requests in order.
+
+> Connect Pi to CSM. Tell me if its CLI or login is missing. Ask before a live test.
+>
+> Use CSM to have Pi review how this project handles stock reservations. Give me the findings without editing files.
+>
+> Use CSM to fix the race and run the project's tests. Show the diff before landing on main.
+
+CSM waits for an explicit request or `/csm` where supported. Installation does not inventory executors. A desktop host can delegate to its CLI counterpart. Each real CLI needs its own environment and compatible executor plugin. **No real executor ships in the package.** The host uses `csm-expand` to connect a CLI and `csm-maintain` to diagnose or repair that adapter independently. A named instance saves preferences only when you ask. [First-use guide](docs/onboarding.md)
+
+One engagement owns a Run, which can execute a series of static graphs. In a new chat, start from current project files unless you identify a Run to resume. CSM uses foreground CLI processes. A pause saves state and returns control to the host. If execution stops unexpectedly, [inspect recovery](docs/operations.md#recover-without-replaying-work) before retrying.
+
+Ordinary tasks can return text or [export selected files](docs/storage.md). Engineering tasks use managed Git worktrees. An approved commit stays on its delivery branch until you request [local integration](docs/landing.md). You can [inspect and reclaim disk space](docs/storage.md) without removing results.
+
+**Upgrading with paused work?** This CLI uses skill protocol `m01.6` and writes schema 18. Runs saved with schemas 12–17 are read-only. [Check compatibility](#documentation-and-compatibility) before replacing your CLI or plugins.
 
 ## Quick start
+
+For an offline demonstration from source, use the steps below. For a host install, follow [Use CSM in a host](#use-csm-in-a-host).
 
 From the checkout, use Go 1.27.2 and the dependencies in [go.mod](go.mod). The following example builds a temporary CLI, runs one ordinary task and reads the saved result. It needs no executor plugin or model account.
 
@@ -51,7 +77,7 @@ csm run --dry-run --builder-executor "$name" --workspace "$PWD" --task "$task" \
 Review the selected model, permissions, warnings and budgets before removing `--dry-run`. Real plugins can incur charges. Worktree mode starts from committed HEAD and leaves uncommitted source edits behind. Worktrees share Git data. Check the [write and network boundaries](docs/operations.md#check-the-execution-boundary) before using an executor. Only use `--allow-weak-isolation NAME` with explicit authorization for that executor and Run.
 
 - Use `--builder-instance` in place of `--builder-executor` to select a saved preset. Configure defaults with `csm config init` and inspect their sources with `csm config show`.
-- For a task graph, preview with `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`. See the [Plan v2 example](skills/csm/SKILL.md#engineering-graphs) for task bindings, trusted checks and budgets.
+- For a task graph, preview with `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`. See the [Plan v2 example](skills/csm/references/engineering.md#engineering-graphs) for task bindings, trusted checks and budgets.
 - On exit 10, inspect `csm status --run-id "$id" --brief`. Respond with the current interrupt ID. See [review decisions](docs/operations.md#respond-to-a-pause).
 - After a crash, inspect `csm runs recover --run-id "$id"`. For abandoned work, add `--to-pause` to verify publications and restore eligible managed worktrees without dispatch. Resume a `recovered` interrupt with `--resume-build`. Stop on failure even if Git was restored. See [recovery and external effects](docs/operations.md#recover-without-replaying-work).
 - Keep the same state root across commands (`--state-dir`, `CSM_STATE_DIR` or the default `~/.csm/runs`). Use `csm runs list` to find runs, `csm runs verification --run-id "$id"` for reports and `csm status --run-id "$id" --rates rates.json` for cost estimates. Check usage coverage before quoting totals.
@@ -83,6 +109,8 @@ Run `csm version` in the host environment. Expect `skill_protocol_version` to be
 
 ## Install or update
 
+The instructions below cover developer builds. For a prebuilt host package see [installation and updates](docs/distribution.md).
+
 Use Go 1.27.2 or later. For an offline build, populate the local Go module cache with the dependencies in `go.mod` before building.
 
 From the intended checkout, build the CLI into a directory on the host’s `PATH`.
@@ -99,11 +127,12 @@ Sync the Antigravity plugin manifest and all three skills from the same checkout
 
 ```sh
 csm_plugin_dir="$HOME/.gemini/config/plugins/csm"
-mkdir -p "$csm_plugin_dir/skills/csm/scripts" "$csm_plugin_dir/skills/csm-expand/references" \
+mkdir -p "$csm_plugin_dir/skills/csm/references" "$csm_plugin_dir/skills/csm/scripts" "$csm_plugin_dir/skills/csm-expand/references" \
   "$csm_plugin_dir/skills/csm-expand/scripts" \
   "$csm_plugin_dir/skills/csm-maintain/references"
 install -m 0644 plugin.json "$csm_plugin_dir/plugin.json"
 install -m 0644 skills/csm/SKILL.md "$csm_plugin_dir/skills/csm/SKILL.md"
+install -m 0644 skills/csm/references/engineering.md "$csm_plugin_dir/skills/csm/references/engineering.md"
 install -m 0644 skills/csm/scripts/estimate.py "$csm_plugin_dir/skills/csm/scripts/estimate.py"
 install -m 0644 skills/csm-expand/SKILL.md "$csm_plugin_dir/skills/csm-expand/SKILL.md"
 install -m 0644 skills/csm-expand/scripts/onboard.py "$csm_plugin_dir/skills/csm-expand/scripts/onboard.py"
@@ -125,13 +154,11 @@ csm help --json
 csm executors inspect fake
 ```
 
-Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.6"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `resources`, `config`, and `runs`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
+Confirm that `command -v` resolves the installed binary. Match `skill_protocol_version: "m01.6"` to the installed `csm` skill, and verify that help exposes `plugins`, `executors`, `instances`, `resources`, `config`, `runs` and `storage`. Check the executor's capabilities before requesting sandbox or session features. For a local Git build, compare `commit` with `git rev-parse HEAD` in the checkout used for installation. Sync the CLI, skills, and references from the intended revision if they differ.
 
 ### Codex desktop and CLI
 
-Use the same `csm` binary on the host PATH. With a Codex CLI that supports local
-plugin marketplaces, run from the checkout with a new directory under an
-existing parent. The installer copies the three shared skills, guides and onboarding script.
+The developer installer uses Python 3 and Go to build a host package from this checkout. Choose a new directory under an existing parent. The host uses the bundled Core.
 Keep the directory available while the marketplace is registered.
 
 ```sh
@@ -141,7 +168,7 @@ codex plugin list --marketplace csm-local --json
 
 Start a new desktop chat and ask CSM to list executors. The host handles any
 external planning or review. Use separate `CSM_CONFIG`, `CSM_PLUGINS_DIR`,
-`CSM_STATE_DIR`, `CSM_RESOURCES_DIR` and `--instances-dir` paths for isolated tests. The default package distributes the skills. You can include the [Monitor](#optional-csm-monitor) during installation. Configure executor instances and credentials separately.
+`CSM_STATE_DIR`, `CSM_RESOURCES_DIR` and `--instances-dir` paths for isolated tests. The default registration enables the three skills. You can include the [Monitor](#optional-csm-monitor) during installation. Configure executor instances and credentials separately.
 
 To uninstall or before staging an updated copy, run `codex plugin remove csm@csm-local`
 and `codex plugin marketplace remove csm-local`. These commands leave CSM run

@@ -109,6 +109,8 @@ The revision targets `api`, so `client` should have one attempt and `api` two. N
 
 For real work, bind trusted commands separately through `--verify-spec`. Review the exact diff and corresponding reports before approving. An ambiguous failure needs a new plan. A change with a unique owner may be repaired locally within its budget. A retained downstream patch is a candidate until the required checks pass on the new integration commit.
 
+After approval, a user can request [local fast-forward integration](landing.md) and [selective cleanup](storage.md). For ordinary private task files, use [file export](storage.md#export-and-cleanup).
+
 ## Respond to a pause
 
 In a completed single-task graph, `--brief` includes a `next` command to read the published result. It names both the graph and the task. During a pause the same field describes the available decisions. Treat it as guidance, especially if it contains placeholders or alternatives. For a multi-task graph, use `status --graph N --result ID` with the node ID from the plan.

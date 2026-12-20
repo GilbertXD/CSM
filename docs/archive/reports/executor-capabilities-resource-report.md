@@ -13,7 +13,7 @@
 All stages **A0–A8** of [`docs/archive/plans/executor-capabilities-resource-plan.md`](../plans/executor-capabilities-resource-plan.md) plus the **A9 Closure Stage (P0 + P1)** addressing all 5 post-A8 findings have been completed and verified:
 
 1. **Daily `PATH` CLI & Installed Skills Upgraded (Finding #1 / P0)**:
-   - Upgraded `/Users/hiya/go/bin/csm` via `go install ./cmd/csm` (`resources_schema_version: 1`, `task_plan_storage_schema_version: 14`, `skill_protocol_version: m01.5`). Bare `csm resources list` and `csm executors audit` now work directly from `PATH`.
+   - Upgraded `$HOME/go/bin/csm` via `go install ./cmd/csm` (`resources_schema_version: 1`, `task_plan_storage_schema_version: 14`, `skill_protocol_version: m01.5`). Bare `csm resources list` and `csm executors audit` now work directly from `PATH`.
    - Synced all three skills (`csm`, `csm-expand`, `csm-maintain`) and `monitor/dist` to `~/.gemini/config/plugins/csm/` (`diff -rq` empty against repo).
 2. **Default Configuration & Default Verified Instances Delivered (Finding #2 / P0)**:
    - Added verified non-secret default executor configs for `pi` and `hermes` (`provider: deepseek`, `default_model: deepseek-flash`) to `~/.csm/config.json` (no secrets).
@@ -76,7 +76,7 @@ Notice how `csm-expand`'s anti-forgery design works as intended: all three execu
 
 ## 4. T10 Independent-Host Blind Test Record (Verbatim Verification Evidence)
 
-Executed from a fresh scratch host (`$A9/t10-blind`) using **only bare `PATH` `csm` (`/Users/hiya/go/bin/csm`)**, default `~/.csm/plugins`, default `~/.csm/instances`, and a brand-new empty resource store (`$T10/resources`):
+Executed from a fresh scratch host (`$A9/t10-blind`) using **only bare `PATH` `csm` (`$HOME/go/bin/csm`)**, default `~/.csm/plugins`, default `~/.csm/instances`, and a brand-new empty resource store (`$T10/resources`):
 
 1. **Blind Discovery & Empty Resource Store**:
    - `csm version` → `resources_schema_version: 1`, `executors: ["codex", "fake", "hermes", "pi"]`.
