@@ -42,7 +42,11 @@ class DistributionTests(unittest.TestCase):
         core.parent.mkdir()
         core.write_text('#!/bin/sh\necho core >> "$HOME/invocations"\n')
         core.chmod(0o755)
-        with patch("subprocess.run"):
+        runtime = self.home / "go"
+        runtime.mkdir()
+        (runtime / "LICENSE").write_text("Go license text")
+        with patch("subprocess.run"), patch("subprocess.check_output", side_effect=[
+                f"{runtime}\ngo1.27.2\n", f"runtime\nexample/csm\t\t{ROOT}\n"]):
             build["stage"](self.package, TARGET, self.version, False)
 
     def install(self, *args, success=True):
@@ -64,6 +68,21 @@ class DistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             build["archive"](self.package, self.home / "linked.tgz", "csm")
 
+    def test_notices_preserve_upstream_terms_and_reject_missing_license(self):
+        dependency = self.home / "module"
+        (dependency / "licenses").mkdir(parents=True)
+        (dependency / "NOTICE").write_text("Required attribution")
+        with self.assertRaisesRegex(ValueError, "missing license"):
+            build["license_text"]("example", dependency)
+        (dependency / "COPYING").write_text("Main terms")
+        (dependency / "licenses/LICENSE-extra").write_text("Other terms")
+        args = [f"{self.home / 'go'}\ngo1.27.2\n", f"example/lib\tv1.2.3\t{dependency}\n" * 2]
+        with patch("subprocess.check_output", side_effect=args):
+            text = build["third_party_notices"]({}, False)
+        for phrase in ("example/lib v1.2.3", "Main terms", "Other terms", "Required attribution"):
+            self.assertEqual(text.count(phrase), 1)
+        self.assertNotIn(str(self.home), text)
+
     def test_codex_installs_one_local_marketplace(self):
         self.install("codex")
         self.assertEqual(self.log.read_text().splitlines(), [
@@ -72,6 +91,10 @@ class DistributionTests(unittest.TestCase):
         metadata = json.loads((self.plugin / "csm-package.json").read_bytes())
         core = (self.plugin / "bin/csm").read_bytes()
         self.assertEqual(metadata["core_sha256"], hashlib.sha256(core).hexdigest())
+        self.assertEqual((self.plugin / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
+        notices = (self.plugin / "THIRD_PARTY_NOTICES.txt").read_text()
+        self.assertIn("Go license text", notices)
+        self.assertNotIn("Monitor npm", notices)
         self.assertFalse(metadata["monitor"])
         self.assertFalse((self.plugin / ".mcp.json").exists())
         self.assertFalse((self.plugin / "plugin.json").exists())

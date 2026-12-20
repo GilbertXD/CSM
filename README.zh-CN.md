@@ -1,12 +1,19 @@
 # CSM
 
-[English](README.md) · [任务编排](docs/orchestration.md) · [运行时与恢复](docs/runtime.md) · [文档导航](docs/README.md)
+[English](README.md) · [任务编排](docs/orchestration.md) · [运行时与恢复](docs/runtime.md) · [文档导航](docs/README.md) · [MIT 许可证](LICENSE)
 
 CSM（Cursed Spirit Manipulation）是运行在 Codex、Antigravity 和 DeepSeek Harness 里的本地编排插件。你告诉宿主要完成什么、让谁做、能花多少。宿主理解项目、安排任务、处理评审，CSM 负责按依赖执行、限制调用、保存结果和验证记录。
 
 ## 在宿主里使用
 
-当前提供开发测试包。选取匹配操作系统和处理器的可信压缩包，校验 SHA-256 后解压。在解压目录里按宿主选一条命令。
+按系统和处理器选择 [CSM v0.4.0](https://github.com/GilbertXD/CSM/releases/tag/v0.4.0) 安装包。包内已包含 CLI，无需安装 Go 或自行编译。
+
+| 系统 | Apple 芯片或 ARM64 | Intel 或 AMD 64 位 |
+| --- | --- | --- |
+| macOS | [arm64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-darwin-arm64.tar.gz) | [amd64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-darwin-amd64.tar.gz) |
+| Linux | [arm64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-linux-arm64.tar.gz) | [amd64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-linux-amd64.tar.gz) |
+
+对照 [SHA256SUMS](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/SHA256SUMS) 校验后解压，确认终端能调用宿主的 CLI，再到解压目录里按宿主选一条命令。如果已经安装 CSM，请先看[升级说明](docs/distribution.md)。
 
 | 宿主 | 安装命令 |
 | --- | --- |

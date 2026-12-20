@@ -1,12 +1,19 @@
 # CSM
 
-[简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Architecture](docs/architecture.md) · [Documentation index](docs/README.md)
+[简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Architecture](docs/architecture.md) · [Documentation index](docs/README.md) · [MIT license](LICENSE)
 
 CSM (Cursed Spirit Manipulation) is a local orchestration plugin for Codex, Antigravity and DeepSeek Harness. Ask your host to delegate work to one or more CLI tools. The host plans the tasks, sets limits, reviews results and handles decisions. CSM runs the graph and keeps the evidence on disk.
 
 ## Use CSM in a host
 
-This is a development build. Use a trusted archive for your OS and CPU. After checking its SHA-256, extract it and run **one** installer command from the extracted directory.
+Download [CSM v0.4.0](https://github.com/GilbertXD/CSM/releases/tag/v0.4.0) for your platform. The archive includes the CLI. You can install it without compiling Go.
+
+| Platform | Apple silicon or ARM64 | Intel or AMD x86-64 |
+| --- | --- | --- |
+| macOS | [arm64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-darwin-arm64.tar.gz) | [amd64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-darwin-amd64.tar.gz) |
+| Linux | [arm64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-linux-arm64.tar.gz) | [amd64](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/csm-0.4.0-linux-amd64.tar.gz) |
+
+Check the archive against [SHA256SUMS](https://github.com/GilbertXD/CSM/releases/download/v0.4.0/SHA256SUMS), extract it and run **one** command from the extracted directory. Use a terminal with the host's CLI available. If CSM is already installed, [check the upgrade instructions first](docs/distribution.md).
 
 | Host | Install |
 | --- | --- |

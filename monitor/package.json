@@ -1,7 +1,8 @@
 {
   "name": "csm-monitor",
-  "version": "0.4.0-dev.0",
+  "version": "0.4.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "engines": { "node": ">=20" },
   "scripts": { "build": "node build.mjs", "pretest": "npm run build", "test": "node --test monitor.test.mjs" },

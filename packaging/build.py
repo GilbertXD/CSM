@@ -53,6 +53,67 @@ def copy_release_file(name, destination):
     shutil.copyfile(src, destination)
 
 
+def license_text(component, directory, extra=()):
+    """Keep upstream license, patent and attribution files together."""
+    files = [*directory.iterdir(), *extra]
+    if (directory / "licenses").is_dir():
+        files.extend((directory / "licenses").iterdir())
+    sections = []
+    has_license = False
+    for path in sorted(files, key=lambda p: (p.parent.name == "licenses", p.name)):
+        match = re.match(r"^(licen[cs]e|copying|notice|patents|copyright)(?:$|[._-])", path.name, re.I)
+        if not match or not path.is_file():
+            continue
+        content = path.read_text(encoding="utf-8")
+        if not content.strip():
+            raise ValueError(f"empty {path.name} for {component}")
+        has_license |= match[1].lower() in ("license", "licence", "copying")
+        label = "licenses/" + path.name if path.parent.name == "licenses" else path.name
+        sections.append(f"--- {label} ---\n{content}")
+    if not has_license:
+        raise ValueError(f"missing license text for {component}")
+    return f"=== {component} ===\n" + "\n".join(sections)
+
+
+def third_party_notices(env, monitor):
+    """Use the same target and build constraints as Core, excluding test dependencies."""
+    def go(*args):
+        return subprocess.check_output(["go", *args], cwd=ROOT, env=env, text=True)
+
+    goroot, version = go("env", "GOROOT", "GOVERSION").splitlines()
+    goroot = Path(goroot)
+    # Homebrew places Go's LICENSE one level above libexec.
+    extra = [goroot.parent / "LICENSE"] if goroot.name == "libexec" and not (goroot / "LICENSE").exists() else []
+    sections = [license_text(f"Go runtime and standard library {version}", goroot, extra)]
+    template = ('{{if .Module}}{{.Module.Path}}\t{{.Module.Version}}\t{{.Module.Dir}}'
+                '{{else if .Standard}}{{.ImportPath}}{{end}}')
+    packages = go("list", "-mod=readonly", "-deps", "-f", template, "./cmd/csm")
+    dependencies = {}
+    for entry in sorted(set(packages.splitlines())):
+        if "\t" in entry:
+            name, release, directory = entry.split("\t", 2)
+            if Path(directory) not in (ROOT, ROOT / "sdk/go"):
+                dependencies[f"Go module {name} {release}"] = Path(directory)
+        elif entry.startswith("vendor/"):
+            # Vendored standard-library dependencies have their own upstream notices.
+            directory = goroot / "src" / entry
+            while directory != goroot / "src/vendor" and not (directory / "LICENSE").is_file():
+                directory = directory.parent
+            dependencies[f"Go {version} {directory.relative_to(goroot / 'src')}"] = directory
+    if monitor:
+        packages = load_json("monitor/dist/packages.json")
+        if not packages:
+            raise ValueError("missing Monitor bundle dependencies")
+        for name in packages:
+            if not name.startswith("node_modules/") or ".." in Path(name).parts:
+                raise ValueError(f"invalid Monitor package path: {name}")
+            directory = ROOT / "monitor" / name
+            info = load_json(directory / "package.json")
+            dependencies[f"Monitor npm {info['name']} {info['version']}"] = directory
+    sections.extend(license_text(key, path) for key, path in sorted(dependencies.items()))
+    return "CSM third-party notices\n\n" + "\n\n".join(sections) + "\n"
+
+
 def prepare(directory, version, monitor):
     """Host manifests stay separate so hosts never select another host's entry."""
     payload = directory / "payload"
@@ -98,22 +159,22 @@ def prepare(directory, version, monitor):
         "dsh": {"bundle": {"patch": "./cordis.patch.yml"}},
     })
     copy_release_file("docs/distribution.md", directory / "README.md")
-    for name in ("LICENSE", "NOTICE"):
-        if (ROOT / name).is_file():
-            copy_release_file(name, payload / name)
+    copy_release_file("LICENSE", payload / "LICENSE")
 
 
 def stage(directory, target, version, monitor):
     system, cpu = target.split("/")
+    env = dict(os.environ, GOOS=system, GOARCH=cpu, CGO_ENABLED="0", GOWORK="off")
     binary = directory / "payload/bin/csm"
     binary.parent.mkdir(exist_ok=True)
     subprocess.run(
         ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=true",
          f"-ldflags=-s -w -X github.com/GilbertXD/CSM/internal/cli.packageVersion={version}",
          "-o", str(binary), "./cmd/csm"],
-        check=True, cwd=ROOT,
-        env=dict(os.environ, GOOS=system, GOARCH=cpu, CGO_ENABLED="0", GOWORK="off"),
+        check=True, cwd=ROOT, env=env,
     )
+    notices = third_party_notices(env, monitor)
+    (directory / "payload/THIRD_PARTY_NOTICES.txt").write_text(notices, encoding="utf-8")
     write_json(directory / "payload/csm-package.json", {
         "version": version, "target": target, "monitor": monitor,
         "skill_protocol_version": "m01.6", "graph_version": "csm-static-v1",
