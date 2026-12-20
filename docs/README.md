@@ -5,6 +5,7 @@
 | 目标 · Goal | 中文 | English |
 | --- | --- | --- |
 | 首次运行 · First run | [离线示例](../README.zh-CN.md#快速开始) | [Fake subprocess](../README.md#quick-start) |
+| 升级与旧任务 · Upgrades | [版本与兼容性](../README.zh-CN.md#版本与兼容性) | [Run compatibility](../README.md#documentation-and-compatibility) |
 | 图编排 · Graphs | [普通任务和连续多图](orchestration.md#普通任务和连续多图) | [Versioned imports](operations.md#pass-results-between-graphs) |
 | 工程交付 · Delivery | [空库演练](orchestration.md#从空库进行本地演练) | [Git rehearsal](operations.md#review-a-git-delivery) |
 | 中断与用量 · Recovery and usage | [异常恢复](runtime.md#异常恢复)与[计量](runtime.md#只读-monitor-和计量) | [Recovery](operations.md#recover-without-replaying-work) and [dispatch limits](operations.md#read-the-budget) |
@@ -22,7 +23,7 @@
 | 3 | [运行时调度与权限](runtime.md) | 依赖何时就绪，哪些产物能复用，如何核对写入边界、验收输入和用量 |
 | 4 | [CEPP v2](cepp-v2.md) 与 [Go SDK](../sdk/go/README.md) | 外部执行器如何与 Host 通信，如何声明隔离、认证与资源能力 |
 
-新 Run 统一写入 Schema 18。Plan 1 和 2 保持工程验收语义。Plan 3 支持普通节点及工程图。Schema 12–17 仅供查询，继续旧任务需要原版本。
+`main` 使用 Skill 协议 `m01.6`，新 Run 统一写入 Schema 18。Plan 1 和 2 保持工程验收语义。Plan 3 支持普通节点及工程图。Schema 12–17 仅供查询。Schema 17 和 18 的图版本都是 `csm-static-v1`，恢复前请核对 Run 的 `storage_schema_version`。
 
 宿主操作可直接查阅 [csm](../skills/csm/SKILL.md)、[csm-expand](../skills/csm-expand/SKILL.md) 与 [csm-maintain](../skills/csm-maintain/SKILL.md)，分别用于运行任务、接入执行器和诊断兼容性。查看任务图和历史记录见[只读 Monitor](../README.md#optional-csm-monitor)。
 

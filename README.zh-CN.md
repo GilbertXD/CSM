@@ -2,11 +2,11 @@
 
 [English](README.md) · [任务编排](docs/orchestration.md) · [运行时与恢复](docs/runtime.md) · [文档导航](docs/README.md)
 
-本分支使用 `m01.6` 技能协议，新静态图的存储版本为 18。恢复旧任务时请沿用当时的 CLI、插件和状态目录。旧版说明见 [main 分支的 `m01.5` 指南](https://github.com/GilbertXD/CSM/blob/main/README.zh-CN.md)。
-
 CSM（Cursed Spirit Manipulation）是用 Go 编写的本地多执行器编排工具。你可以把需求拆成有依赖关系的任务，限制并发和调用次数，查看每次执行的证据，再从另一个终端继续。Codex、Antigravity 等宿主可以提交计划、处理暂停和评审结果。
 
 一个 Run 同一时间只执行一张静态图。普通任务可直接返回文本或结构化结果。工程交付还需要 Git 提交、可信检查和外部评审，最终交付的提交必须与通过验证的提交一致。
+
+**升级前请检查暂停中的任务。** `main` 使用 Skill 协议 `m01.6`，新 Run 写入 Schema 18。Schema 12–17 只能查询。替换 CLI 或插件前，请先[核对版本与兼容性](#版本与兼容性)。
 
 ## 快速开始
 
@@ -55,6 +55,21 @@ csm run --dry-run --builder-executor "$name" --workspace "$PWD" --task "$task" \
 4. 多节点场景可用 `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`。工程图的验收命令由宿主控制。评审前核对差异、报告及提交号。
 5. 多次调用沿用同一状态根，优先级为 `--state-dir`、`CSM_STATE_DIR`、`~/.csm/runs`。异常退出后先读恢复评估。确认原进程和遗留进程已停止，再用 `--to-pause` 核对证据。无法确定外部副作用时停止重放。
 
+## 版本与兼容性
+
+在宿主环境执行 `csm version`，核对 `skill_protocol_version` 为 `m01.6`、`plugin_protocol_version` 为 `cepp/v2`、`storage_schema_version` 为 `18`。实例使用 Schema 3。要确认已有 Run 的存储版本，请查看 `csm status --run-id "$id"` 完整输出中的 `storage_schema_version`。
+
+| 存储版本 | 图版本 | 当前 CLI 可执行的操作 |
+| --- | --- | --- |
+| 18 | `csm-static-v1` | 可读写。所有新 Run 都采用此格式，包括用 Plan 1 或 2 提交的工程图 |
+| 17 | `csm-static-v1` | 只读 |
+| 14–16 | `csm-task-plan-v1` | 只读 |
+| 12–13 | `csm-m01.4-v1` | 只读 |
+
+**继续旧任务。** 恢复或清理旧 Run 时，沿用创建它的 CLI、插件和原状态目录。新版不做原地迁移，请勿修改版本号或摘要。原默认版本的操作说明可查阅 [`m01.5` 中文指南（`c55fe27`）](https://github.com/GilbertXD/CSM/blob/c55fe270904d3beb735f4d39916d419e2607676e/README.zh-CN.md)。
+
+**新建任务。** Plan 1 和 2 保留工程验收语义，Plan 3 支持普通节点和工程图。需要宿主规划时，用 `--plan external --task "需求"` 启动，收到 `plan_required` 后用 `resume --plan-file` 提交完整图。冻结单任务配置可用 `--start-paused`。详见[架构说明](docs/architecture.md)和[执行器协议](docs/cepp-v2.md)。
+
 ## 安装和升级
 
 在要安装的提交上构建，确保启动宿主的环境也能找到该二进制。
@@ -75,14 +90,6 @@ csm executors inspect fake
 | Codex 桌面端和 CLI | 在仓库根目录执行 `./packaging/codex/install.sh "$HOME/csm-marketplace"`，选择尚不存在的目录。再用 `codex plugin list --marketplace csm-local --json` 确认。保留安装目录，[升级与卸载](README.md#codex-desktop-and-cli)前先核对已注册的市场 |
 
 `csm` 用于运行任务，`csm-expand` 用于接入外部执行器，`csm-maintain` 用于诊断。宿主插件与执行器插件有不同用途，执行器凭据需要另行配置。应从同一版本安装 CLI 和 Skill，再用 `csm version` 对照提交和协议。
-
-| 项目 | 当前约定 |
-| --- | --- |
-| Skill、执行器协议、实例格式 | `m01.6`、`cepp/v2`、Instance Schema 3 |
-| 新 Run | `csm-static-v1`，存储 Schema 18。Plan 1 和 2 继续使用工程验收语义，Plan 3 支持普通节点和工程图 |
-| 历史 Run | Schema 12–17 可查询，继续旧任务需匹配的旧 CLI、插件和原状态根。请保留原始记录，不要直接改写版本号或摘要 |
-
-旧的固定规划入口改为 `--plan external --task "需求"` 和完整图文件。冻结单任务配置可用 `--start-paused`。需要离线模拟时使用内置 Fake。详见[架构说明](docs/architecture.md)和[执行器协议](docs/cepp-v2.md)。
 
 ## 可选的只读 Monitor
 

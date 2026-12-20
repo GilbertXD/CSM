@@ -2,11 +2,11 @@
 
 [简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Architecture](docs/architecture.md) · [Documentation index](docs/README.md)
 
-This branch uses skill protocol `m01.6` and writes static graphs with storage schema 18. To resume older work, use the original CLI, plugins and state directory. See [the `m01.5` guide on main](https://github.com/GilbertXD/CSM/tree/main).
-
 CSM (Cursed Spirit Manipulation) coordinates coding agents from the command line. You can split a task across executors, inspect what ran and resume from another process. A host such as Codex or Antigravity supplies plans and reviews the resulting commits. Go and Eino run the graph. CSM keeps attempts, Git checkpoints, reports and decisions on disk.
 
 A Run executes one static graph at a time. An ordinary task can return text or structured data without Git or external review. An engineering delivery needs a verified Git commit and host approval. The [operator guide](docs/operations.md) covers parallel work, handoff and recovery.
+
+**Upgrading with paused work?** The CLI on `main` uses skill protocol `m01.6` and writes schema 18. Runs saved with schemas 12–17 are read-only. [Check compatibility](#documentation-and-compatibility) before replacing your CLI or plugins.
 
 ## Quick start
 
@@ -68,14 +68,18 @@ Start with the [documentation index](docs/README.md) for English and Chinese gui
 | [Connect an executor](skills/csm-expand/SKILL.md) and [diagnose an installation](skills/csm-maintain/SKILL.md) | Stage an adapter, check readiness and review verification evidence. Live verification requires authorization. |
 | [CEPP v2](docs/cepp-v2.md) and [Go SDK](sdk/go/README.md) | Implementing a standalone executor plugin |
 
-Check `csm version` against the installed skills. The skill protocol is `m01.6`, the executor protocol is `cepp/v2` and the Instance schema is `3`.
+Run `csm version` in the host environment. Expect `skill_protocol_version` to be `m01.6`, `plugin_protocol_version` to be `cepp/v2` and `storage_schema_version` to be `18`. The Instance schema is `3`. To check a saved Run, read `storage_schema_version` in the full output of `csm status --run-id "$id"`.
 
-| Run format | Graph | Storage schema |
+| Storage schema | Graph | Access from this CLI |
 | --- | --- | --- |
-| Static graphs | `csm-static-v1` | 18 for all new runs, including engineering Plan 1 and 2 inputs |
-| Historical | `csm-m01.4-v1`, `csm-task-plan-v1`, `csm-static-v1` | 12–13, 14–16, 17, read only |
+| 18 | `csm-static-v1` | Read and write. All new Runs use this format, including those submitted with Plan 1 or 2 |
+| 17 | `csm-static-v1` | Read only |
+| 14–16 | `csm-task-plan-v1` | Read only |
+| 12–13 | `csm-m01.4-v1` | Read only |
 
-For an existing pause, use the matching CLI, plugins and state root. Keep the original run intact. Start a new run for new work. Replace fixed planner flags with `--plan external --task "requirement"` and a full graph file. Use `--start-paused` to freeze a single selection. Replace mock scripts with Fake Executor scenarios. Use `--verify-cmd` or `--verify-spec` for engineering delivery. The former single Builder flags remain available for selecting a configured executor.
+**Existing Runs.** Keep the original CLI, plugins and state directory to resume or clean up older Runs. There is no in-place migration. The [`m01.5` guide at `c55fe27`](https://github.com/GilbertXD/CSM/blob/c55fe270904d3beb735f4d39916d419e2607676e/README.md) documents the former default CLI. Use the version that created your Run.
+
+**New Runs.** For host planning, start with `--plan external --task "requirement"` and supply a complete graph using `resume --plan-file` at the `plan_required` pause. Use `--start-paused` to freeze a single selection. Use Fake Executor scenarios for offline simulation and `--verify-cmd` or `--verify-spec` for engineering delivery. The single Builder flags still select a configured executor.
 
 ## Install or update
 
