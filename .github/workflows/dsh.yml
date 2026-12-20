@@ -53,9 +53,14 @@ jobs:
       - name: Install test tools outside the checkout
         run: |
           $tools = Join-Path $env:RUNNER_TEMP 'dsh-tools'
-          npm install --prefix $tools --no-audit --no-fund --ignore-scripts '@deepseek-ai/dsh@0.3.0-rc.4' pnpm@12.4.2
+          # DSH launches pnpm without a shell. Install its native binary directly.
+          $target = node -p "process.platform + '-' + process.arch"
+          npm install --prefix $tools --no-audit --no-fund --ignore-scripts '@deepseek-ai/dsh@0.3.0-rc.4' "@pnpm/exe.$target@12.4.2"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $native = Join-Path $tools "node_modules/@pnpm/exe.$target"
+          if (-not (Test-Path $native -PathType Container)) { throw "Missing native pnpm for $target" }
           Join-Path $tools 'node_modules/.bin' | Out-File -FilePath $env:GITHUB_PATH -Append
+          $native | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Search, install, read localized details and uninstall via DSH
         run: |
           dsh --version
