@@ -6,6 +6,8 @@ CSM (Cursed Spirit Manipulation) is a local orchestration plugin for Codex, Anti
 
 ## Use CSM in a host
 
+**DeepSeek Harness** · [Try the Discover preview](docs/dsh.md) with the local index or the standalone npm tarball. Public distribution is pending.
+
 **Windows x64 and ARM64** · [Build or try the native preview](docs/distribution.md#windows) in PowerShell. The Windows ZIPs are separate from the published v0.4.0 archives. No WSL is needed.
 
 Download [CSM v0.4.0](https://github.com/GilbertXD/CSM/releases/tag/v0.4.0) for your platform. The archive includes the CLI. You can install it without compiling Go.

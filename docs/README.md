@@ -5,6 +5,7 @@
 | 目标 · Goal | 中文 | English |
 | --- | --- | --- |
 | 安装 · Install | [安装、升级和卸载](distribution.md)与[发行与构建](release.md) | [Host plugin](../README.md#use-csm-in-a-host) |
+| DSH 插件 · Discover | [市场预览、联调与上架](dsh.md) | [DSH bundle](../packaging/dsh/README.md) |
 | 首次接入 · Connect | [接入自己的 CLI](onboarding.md) | [Connect a CLI](../skills/csm-expand/SKILL.md) |
 | 交付与清理 · Handoff | [合入原项目](landing.md)与[文件导出和清理](storage.md) | [Local delivery](landing.md) and [cleanup](storage.md) |
 | 首次运行 · First run | [离线示例](../README.zh-CN.md#快速开始) | [Fake subprocess](../README.md#quick-start) |

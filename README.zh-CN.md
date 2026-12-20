@@ -6,6 +6,8 @@ CSM（Cursed Spirit Manipulation）是运行在 Codex、Antigravity 和 DeepSeek
 
 ## 在宿主里使用
 
+**DeepSeek Harness** 可从[“发现”页预览安装](docs/dsh.md)，也可直接安装本地 npm 包。当前尚未公开上架。
+
 **Windows x64 和 ARM64** 可直接在 PowerShell 里运行[原生预览版](docs/distribution.md#windows)，无需 WSL。现有 v0.4.0 Release 只包含下表的 macOS 和 Linux 包。
 
 按系统和处理器选择 [CSM v0.4.0](https://github.com/GilbertXD/CSM/releases/tag/v0.4.0) 安装包。包内已包含 CLI，无需安装 Go 或自行编译。

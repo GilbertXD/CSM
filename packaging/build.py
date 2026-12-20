@@ -191,7 +191,7 @@ def stage(directory, target, version, monitor):
     install.chmod(0o755)
 
 
-def archive(directory, output, prefix):
+def archive(directory, output, prefix, executables=("install.sh", "payload/bin/csm")):
     """Sorted regular files only. Normalize ownership, modes and timestamps."""
     with output.open("xb") as file, gzip.GzipFile(filename="", fileobj=file, mode="wb", mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w") as tar:
@@ -203,7 +203,7 @@ def archive(directory, output, prefix):
                 relative = src.relative_to(directory).as_posix()
                 info = tarfile.TarInfo(prefix + "/" + relative)
                 info.size = src.stat().st_size
-                info.mode = 0o755 if relative in ("install.sh", "payload/bin/csm") else 0o644
+                info.mode = 0o755 if relative in executables else 0o644
                 with src.open("rb") as content:
                     tar.addfile(info, content)
     return hashlib.sha256(output.read_bytes()).hexdigest()

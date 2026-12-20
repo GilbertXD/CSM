@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "CSM · CLI task orchestration",
+    "description": "Run tasks with local CLI agents, review their results and resume work in DSH. Includes native CSM Core for Windows, macOS and Linux.",
+    "detail": "locale/en.md"
+  }
+}
