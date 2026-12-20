@@ -10,7 +10,7 @@
 2. In that directory, set `file` to the exact archive name and run the verification block below. Stop on any error. Check for version `0.4.0`. The checksum detects corruption. It cannot authenticate the publisher if both downloads are compromised. The archives have no publisher signature or macOS notarization.
 3. Run **one** command from the host table. The host's plugin CLI must be available in your terminal. Replace `web` with your DeepSeek Harness profile. To enable the optional Monitor on Codex or Antigravity, append `--monitor` at install time. It needs Node.js 20+ and a compatible host. Keep the printed `CSM package directory`.
 4. Reload the host and ask “Use CSM for an offline demo with Fake.” To add an executor, ask “Connect Pi to CSM. Check local prerequisites first and make no model calls.” Each real executor needs a CLI. CSM ships without vendor adapters and checks the selected executor only on request.
-5. To upgrade, finish active work and retain the old package, adapter environment and Run data. Use the removal table below for the chosen host, then install the new archive. To roll back, reinstall the retained version. Uninstalling the host plugin preserves `~/.csm`. Keep the matching CLI for older or paused Runs.
+5. To upgrade, finish active work and retain the old package, adapter environment and Run data. Use the removal table below for the chosen host, then install the new archive. Remove the Codex marketplace only if it belongs exclusively to CSM. To roll back, reinstall the retained version. Uninstalling the host plugin preserves `~/.csm`. Keep the matching CLI for older or paused Runs.
 
 ## 下载和校验 / Download and verify
 
