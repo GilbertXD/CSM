@@ -1,0 +1,63 @@
+{
+  "format": 1,
+  "title": {
+    "en": "CSM for DeepSeek Harness",
+    "zh": "CSM · DeepSeek Harness 插件"
+  },
+  "metadata": {
+    "categories": {
+      "development": {
+        "title": {
+          "en": "Development",
+          "zh": "开发"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-plugin-csm",
+      "title": {
+        "en": "CSM · CLI task orchestration",
+        "zh": "CSM · CLI 任务编排"
+      },
+      "description": {
+        "en": "Run tasks with local CLI agents, review their results and resume work in DSH. Includes native CSM Core for Windows, macOS and Linux.",
+        "zh": "在 DSH 中调用本地 CLI 智能体，分配任务、检查结果并恢复进度。内含 Windows、macOS 和 Linux 原生 CSM Core。"
+      },
+      "author": "GilbertXD",
+      "homepage": "https://github.com/GilbertXD/CSM/releases/tag/dsh-v0.4.0",
+      "repository": {
+        "url": "https://github.com/GilbertXD/CSM",
+        "directory": "packaging/dsh"
+      },
+      "metadata": {
+        "category": "development",
+        "keywords": [
+          "dsh-plugin",
+          "deepseek-harness",
+          "csm",
+          "cli",
+          "orchestration",
+          "多智能体",
+          "任务编排"
+        ]
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiIgd2lkdGg9Ijk2IiBoZWlnaHQ9Ijk2IiBmaWxsPSJub25lIj4KICA8cmVjdCB3aWR0aD0iOTYiIGhlaWdodD0iOTYiIHJ4PSIyMiIgZmlsbD0iIzExMjQzQiIvPgogIDxnIHN0cm9rZS13aWR0aD0iNyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj4KICAgIDxwYXRoIGQ9Ik02OSAyNUg0MWEyMyAyMyAwIDAgMCAwIDQ2aDI4IiBzdHJva2U9IiNGMkY4RkYiLz4KICAgIDxwYXRoIGQ9Im0zOSAzOSAxMCA5LTEwIDltMTktMWgxMiIgc3Ryb2tlPSIjNjBGMENCIi8+CiAgPC9nPgogIDxjaXJjbGUgY3g9IjY5IiBjeT0iMjUiIHI9IjgiIGZpbGw9IiM2MEYwQ0IiLz4KICA8Y2lyY2xlIGN4PSI2OSIgY3k9IjcxIiByPSI4IiBmaWxsPSIjNjBGMENCIi8+Cjwvc3ZnPgo=",
+      "versions": [
+        {
+          "version": "0.4.0",
+          "engines": {
+            "dsh": "0.2.2-rc.5 || 0.3.0-rc.4"
+          },
+          "publishTimestamp": 1797772428,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/GilbertXD/CSM",
+            "commit": "73d928b937f9a1780c29db8ec3e20c11e7e188f1"
+          }
+        }
+      ]
+    }
+  ]
+}
