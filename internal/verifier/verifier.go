@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
 const (
@@ -187,7 +189,7 @@ func (Runner) Run(ctx context.Context, req Request) (Report, error) {
 		return stop(EnvError, err)
 	}
 	info, err := os.Lstat(artifact)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !hostfs.PrivateDir(artifact, info) {
 		return stop(EnvError, errors.New("verification artifact directory must be a private directory"))
 	}
 	env, err := isolatedEnv(artifact)
@@ -239,10 +241,17 @@ func isolatedEnv(artifact string) (map[string]string, error) {
 	}
 	for key, name := range map[string]string{"HOME": "home", "TMPDIR": "tmp"} {
 		dir := filepath.Join(artifact, name)
-		if err := os.Mkdir(dir, 0700); err != nil {
+		if err := hostfs.Mkdir(dir, 0700); err != nil {
 			return nil, fmt.Errorf("create private %s: %w", key, err)
 		}
 		env[key] = dir
+	}
+	if runtime.GOOS == "windows" {
+		env["USERPROFILE"], env["TEMP"], env["TMP"] = env["HOME"], env["TMPDIR"], env["TMPDIR"]
+		env["LOCALAPPDATA"] = filepath.Join(env["HOME"], "AppData", "Local")
+		env["APPDATA"] = filepath.Join(env["HOME"], "AppData", "Roaming")
+		env["SYSTEMROOT"] = os.Getenv("SYSTEMROOT")
+		env["PATHEXT"] = ".EXE"
 	}
 	return env, nil
 }
@@ -289,7 +298,16 @@ func resolveWithin(root, target string) (string, error) {
 func resolveExecutable(root, dir, path, program string) (string, error) {
 	executable := func(path string) bool {
 		info, err := os.Stat(path)
-		return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
+		return err == nil && hostfs.Executable(info)
+	}
+	if runtime.GOOS == "windows" {
+		program = filepath.FromSlash(program)
+		if filepath.Ext(program) == "" {
+			program += ".exe"
+		}
+		if !filepath.IsAbs(program) && !filepath.IsLocal(program) {
+			return "", errors.New("unsafe Windows executable path")
+		}
 	}
 	if strings.ContainsRune(program, filepath.Separator) {
 		target := program
@@ -348,7 +366,7 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 	if err := ValidateCommandSpec(target); err != nil {
 		return fail(EnvError, err)
 	}
-	if filepath.Base(resolved) == "go" && filepath.Base(effective[0]) != "go" {
+	if goExecutable(resolved) && !goExecutable(effective[0]) {
 		return fail(EnvError, errors.New("invoke the Go tool using its go entrypoint"))
 	}
 
@@ -378,7 +396,6 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 		cmd.Env = append(cmd.Env, name+"="+value)
 	}
 	slices.Sort(cmd.Env)
-	executor.ConfigureProcessGroup(cmd)
 	cmd.WaitDelay = 250 * time.Millisecond
 
 	stdoutName := fmt.Sprintf("check-%03d-stdout.log", seq)
@@ -406,9 +423,11 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 		return fail(Canceled, ctx.Err())
 	}
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	group, err := process.Start(cmd, nil, true)
+	if err != nil {
 		return fail(EnvError, err)
 	}
+	defer group.Close()
 	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
 	defer timer.Stop()
 	done := make(chan error, 1)
@@ -421,7 +440,7 @@ func runCommand(ctx context.Context, workspace, artifact string, base map[string
 	case <-timer.C:
 		result.TimedOut = true
 	}
-	cleanupErr := executor.TerminateProcessGroup(cmd.Process.Pid)
+	cleanupErr := executor.TerminateProcessGroup(group)
 	if !waited {
 		err = <-done
 	}

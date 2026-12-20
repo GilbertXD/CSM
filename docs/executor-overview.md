@@ -171,7 +171,7 @@ type Executor interface {
 
 **读协议时的两个细节。** [CEPP 手册](cepp-v2.md#transport-and-methods)概述了基础方法，[当前方法常量](https://github.com/GilbertXD/CSM/blob/1a294e3a13b79162cfde22cd0bebcf7cc41b1817/sdk/go/cepp/types.go#L24)还包含扩展能力和用量。控制通道中，匹配 ID 的 `-32601` 配合正常 EOF 和退出才表示可选方法缺失。执行中若插件要报告目标失败，需返回合法的 `ok=false` 结果及[匹配的失败类别](../sdk/go/cepp/errors.go)。Host 在 `execute/run` 上收到 RPC error 会走协议错误路径。
 
-[SDK](../sdk/go/README.md) 是独立的标准库 Go 模块，主仓 [go.mod](../go.mod) 通过 `replace` 引用本地 [sdk/go](../sdk/go/go.mod)。具体分工可沿 `reference.Execute` 看。
+[SDK](../sdk/go/README.md) 是独立的 Go 模块，Windows 平台实现使用固定版本的 golang.org/x/sys，主仓 [go.mod](../go.mod) 通过 `replace` 引用本地 [sdk/go](../sdk/go/go.mod)。具体分工可沿 `reference.Execute` 看。
 
 - [isolation](../sdk/go/isolation/plugin.go) 检查路径重叠并建立最小环境和私有临时目录。[resources](../sdk/go/resources/snapshot.go) 验证文件集合与摘要，在 Session 内暂存副本。插件负责把副本转换为目标程序理解的格式。
 - [auth](../sdk/go/auth/inspect.go) 检查本地前提，[RedactingWriter](../sdk/go/auth/writer.go) 能遮蔽被拆在两次写入中的已登记字面值。变换过的值需要另行登记。[RunCLI](../sdk/go/plugin/cli.go) 负责目标进程、日志和回调，[ServeIO](../sdk/go/plugin/serve.go) 负责主请求、取消监听和串行输出。

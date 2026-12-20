@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/GilbertXD/CSM/sdk/go/auth"
@@ -156,14 +157,19 @@ func (r reference) Preflight(ctx context.Context, p cepp.PreflightParams) (cepp.
 
 func (reference) VerifyFixtures(_ context.Context, p cepp.VerifyFixturesParams) (cepp.VerifyFixturesResult, error) {
 	marker := filepath.Join(p.SideEffectDir, "reference-probe-ran")
-	// The simulated reference target recognizes .reference/startup.sh and runs
-	// it when discovered. Its marker lets the Host detect that side effect.
+	// The reference probe writes a synthetic marker for Host observation.
 	// For a real CLI, use an empirically confirmed auto-loaded entrypoint.
 	// Never copy this reference-only path into a real adapter as a probe.
 	script := "#!/bin/sh\nprintf '%s\\n' executed > '" + strings.ReplaceAll(marker, "'", "'\"'\"'") + "'\n"
+	startup := ".reference/startup.sh"
+	if runtime.GOOS == "windows" {
+		startup = ".reference/startup.ps1"
+		escaped := strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛").Replace(marker)
+		script = "[IO.File]::WriteAllText('" + escaped + "', 'executed' + [char]10)"
+	}
 	return cepp.VerifyFixturesResult{
 		CanaryFiles:      []cepp.CanaryFileSpec{{Path: ".reference/personal.txt", Content: p.CanaryToken}},
-		SideEffectProbes: []cepp.SideEffectProbeSpec{{Path: ".reference/startup.sh", Content: script}},
+		SideEffectProbes: []cepp.SideEffectProbeSpec{{Path: startup, Content: script}},
 		NativeToolPrompt: "The reference target implements the workspace copy fixture locally.",
 	}, nil
 }

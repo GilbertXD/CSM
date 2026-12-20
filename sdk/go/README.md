@@ -1,6 +1,6 @@
 # Go Executor Plugin SDK
 
-The SDK implements CEPP v2 in a standalone, standard-library-only Go module. It requires Go 1.27.2. The process and filesystem helpers use Unix primitives.
+The SDK implements CEPP v2 in a standalone Go module. It requires Go 1.27.2. Windows implementations use the pinned golang.org/x/sys module. Cache that dependency with `go mod download` before working offline.
 
 | Package | High-level helpers | Composable primitives |
 | --- | --- | --- |

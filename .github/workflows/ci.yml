@@ -67,3 +67,58 @@ jobs:
           npm test
       - name: Test the host and offline executors
         run: go test -race -count=1 -timeout=20m ./...
+
+  windows:
+    name: Native Windows (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: amd64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            sdk/go/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: monitor/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Build native Core and check the runner architecture
+        run: |
+          if ((go env GOHOSTARCH) -ne '${{ matrix.arch }}') { throw 'Expected a native Go toolchain' }
+          go build -o "$env:RUNNER_TEMP/csm.exe" ./cmd/csm
+      - name: Test native SDK, job objects and file locks
+        working-directory: sdk/go
+        run: go test -count=1 -timeout=10m ./...
+      - name: Exercise run locks across processes
+        if: ${{ !cancelled() }}
+        run: go test -count=1 ./internal/storage -run '^(TestCreateRunAndLock|TestRunLockAcrossProcesses)$'
+      - name: Verify native CLI, Git delivery and file export
+        if: ${{ !cancelled() }}
+        run: python -B packaging/check_core.py "$env:RUNNER_TEMP/csm.exe"
+      - name: Test packaging helpers
+        if: ${{ !cancelled() }}
+        run: python -B -m unittest discover -s packaging -p 'test_*.py'
+      - name: Build the Windows release candidate
+        if: ${{ !cancelled() }}
+        run: |
+          npm --prefix monitor ci --no-audit --no-fund
+          python -B packaging/build.py --target windows/${{ matrix.arch }} --out dist
+      - name: Test PowerShell installation and bundled Core
+        if: ${{ !cancelled() }}
+        run: ./packaging/smoke-windows.ps1 -Archive (Get-Item dist/*-windows-${{ matrix.arch }}.zip).FullName

@@ -8,6 +8,7 @@ import (
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 // ResultRef binds the content and its origin. A snapshot is published before
@@ -67,7 +68,7 @@ func (s *Store) LoadResult(run string, ref ResultRef) (executor.AgentOutput, err
 	}
 	path := filepath.Join(dir, ref.SHA)
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode() != 0600 || info.Size() > maxSnapshot {
+	if err != nil || !hostfs.PrivateFile(path, info) || info.Size() > maxSnapshot {
 		return sn.Output, errors.New("missing or unsafe result snapshot")
 	}
 	data, err := readRegularFile(path)

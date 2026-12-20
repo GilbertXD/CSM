@@ -12,8 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -47,14 +47,11 @@ func StagePackage(pkgDir string, meta PluginMetadata, entryBinaryPath string) (M
 	pkgDir = filepath.Clean(pkgDir)
 	// Serialize publication so two callers cannot both stage different entries
 	// into the same package and overwrite each other's manifest.
-	lock, err := os.OpenFile(pkgDir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	lock, err := hostfs.LockDirectory(pkgDir, hostfs.Exclusive)
 	if err != nil {
 		return Manifest{}, err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return Manifest{}, fmt.Errorf("lock plugin package: %w", err)
-	}
 	binDir := filepath.Join(pkgDir, "bin")
 	if err := isolation.EnsurePrivateDir(binDir); err != nil {
 		return Manifest{}, err
@@ -100,7 +97,7 @@ func BuildManifest(meta PluginMetadata, entryRelPath, entryBinaryPath string) (M
 	if err != nil {
 		return Manifest{}, err
 	}
-	if mode := info.Mode(); mode&0o100 == 0 || mode&0o022 != 0 {
+	if !hostfs.PrivateExecutable(entryBinaryPath, info) {
 		return Manifest{}, errors.New("plugin entry must be owner-executable and prohibit group and other writes")
 	}
 	hash := sha256.New()
@@ -114,7 +111,7 @@ func BuildManifest(meta PluginMetadata, entryRelPath, entryBinaryPath string) (M
 }
 
 func validateEntryPath(path string) error {
-	if !strings.HasPrefix(path, "bin/") || !fs.ValidPath(path) || strings.ContainsAny(path, "\\\x00\r\n") {
+	if !strings.HasPrefix(path, "bin/") || !fs.ValidPath(path) || !filepath.IsLocal(path) || strings.ContainsAny(path, "\\\x00\r\n") {
 		return errors.New("plugin entry must be a relative bin/ path with safe components")
 	}
 	return nil

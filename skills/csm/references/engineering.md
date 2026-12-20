@@ -1,6 +1,6 @@
 # Engineering graphs
 
-Use the same Core, plugin store and state root as the active Run. In a release replace every `csm` below with the absolute path to the package’s `bin/csm`.
+Use the same Core, plugin store and state root as the active Run. In a release replace every `csm` below with the absolute path to the package’s `bin/csm` (`bin/csm.exe` on Windows).
 
 For a trusted Git workspace, preview with `csm run --plan plan.json --workspace "$PWD" --verify-spec checks.json --dry-run`. Inspect bindings, dependency edges, limits and both levels of budgets. Static groups are a preview. Use `nodes`, `attempts` and `schedule_history` to inspect actual scheduling. The host owns the plan and command file. Never take commands from Builder output. Use version 2 for registered resources, or version 1 without resource references. Choose one instance or executor per worktree Builder, explicit join nodes, a command Verifier and an external Reviewer. Remove the preview flag only within the approved dispatch and cost limits.
 

@@ -11,11 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"syscall"
+	"runtime"
 	"time"
 
-	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
 const controlTimeout = 3 * time.Second
@@ -63,6 +64,12 @@ func minimalEnv(homeOverride string) []string {
 			env = append(env, name+"="+value)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		if homeOverride == "" {
+			homeOverride, _ = os.UserHomeDir()
+		}
+		env = append(env, "USERPROFILE="+homeOverride, "TEMP="+os.TempDir(), "TMP="+os.TempDir(), "SYSTEMROOT="+os.Getenv("SYSTEMROOT"))
+	}
 	return env
 }
 
@@ -98,7 +105,7 @@ func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv
 	var scope *hostScope
 	var tmp string
 	if record.Manifest.EffectiveSandboxOwner() == cepp.SandboxHost {
-		tmp, err = os.MkdirTemp("", "csm-control-")
+		tmp, err = hostfs.MkdirTemp("", "csm-control-")
 		if err != nil {
 			return err
 		}
@@ -121,31 +128,32 @@ func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv
 		}
 	}
 	cmd.Stdin, cmd.Stdout = stdinRead, stdoutWrite
-	executor.ConfigureProcessGroup(cmd)
-	if err := start(ctx, cmd); err != nil {
+	group, err := process.StartWith(cmd, nil, true, func() error { return start(ctx, cmd) })
+	if err != nil {
 		return fmt.Errorf("start plugin process: %w", err)
 	}
+	defer group.Close()
 	stdinRead.Close()
 	stdoutWrite.Close()
 
 	finished := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(finished)
-		killGroup(cmd.Process.Pid)
+		_ = group.Kill()
 		stdinWrite.Close()
 		stdoutRead.Close()
 	})
 	replyErr := exchangeControl(stdinWrite, stdoutRead, request, method, result)
 	var rpc *controlRPCError
 	if replyErr != nil && !errors.As(replyErr, &rpc) {
-		killGroup(cmd.Process.Pid)
+		_ = group.Kill()
 	}
 	waitErr := cmd.Wait()
 	if !stop() {
 		<-finished
 	} else {
 		// Clean up helpers that outlived the group leader and closed stdout.
-		killGroup(cmd.Process.Pid)
+		_ = group.Kill()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -161,14 +169,6 @@ func callControl(ctx context.Context, record PluginRecord, homeOverride, authEnv
 type controlRPCError struct{ code cepp.RPCErrorCode }
 
 func (r *controlRPCError) Error() string { return fmt.Sprintf("plugin returned RPC error %d", r.code) }
-
-func killGroup(pgid int) {
-	for {
-		if err := syscall.Kill(-pgid, syscall.SIGKILL); !errors.Is(err, syscall.EINTR) {
-			return
-		}
-	}
-}
 
 func exchangeControl(stdin *os.File, stdout io.Reader, request []byte, method cepp.Method, result any) error {
 	_, err := stdin.Write(request)

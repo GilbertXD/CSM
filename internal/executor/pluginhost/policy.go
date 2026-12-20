@@ -12,10 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const policyDir = ".policies"
@@ -85,7 +85,7 @@ func openPolicyIndex(root *os.Root, name string, create bool) (*os.Root, error) 
 }
 
 func readPolicy(index *os.Root, key string) (registry.PolicyStatus, error) {
-	f, err := openRegular(index, key+".json", privateFile)
+	f, err := openRegular(index, key+".json", hostfs.PrivateFile)
 	if err != nil {
 		return invalidPolicy(), err
 	}
@@ -116,7 +116,7 @@ func (s *Store) LatestPolicy(ctx context.Context, name string) (registry.PolicyS
 	if err := s.checkName(name); err != nil {
 		return invalidPolicy(), err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if err != nil {
 		return invalidPolicy(), err
 	}
@@ -141,9 +141,9 @@ func (s *Store) LatestPolicy(ctx context.Context, name string) (registry.PolicyS
 }
 
 func (e *pluginExecutor) policyDescription(ctx context.Context, config json.RawMessage, auth registry.AuthSelector, cli registry.CLIVersionReport, refresh bool) (registry.PolicyStatus, error) {
-	mode := syscall.LOCK_SH
+	mode := hostfs.Shared
 	if refresh {
-		mode = syscall.LOCK_EX
+		mode = hostfs.Exclusive
 	}
 	root, lock, err := e.store.lockRoot(ctx, mode)
 	if err != nil {

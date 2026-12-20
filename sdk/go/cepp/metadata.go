@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -252,7 +253,7 @@ func RequireMembers(fields map[string]json.RawMessage, required []string) error 
 // ValidateSessionAuthFiles permits only individual session-relative files.
 func ValidateSessionAuthFiles(files []string) error {
 	for _, path := range files {
-		if !fs.ValidPath(path) || path == "." || strings.ContainsAny(path, "\\\x00\r\n") {
+		if !fs.ValidPath(path) || !filepath.IsLocal(path) || path == "." || strings.ContainsAny(path, "\\\x00\r\n") {
 			return errors.New("invalid session authentication file path")
 		}
 	}

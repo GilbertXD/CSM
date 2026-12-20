@@ -10,13 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
 const (
@@ -118,7 +119,7 @@ func (r probeReader) Read(p []byte) (int, error) {
 }
 
 func hashExecutable(ctx context.Context, path string) (string, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	file, err := hostfs.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return "", err
 	}
@@ -127,7 +128,7 @@ func hashExecutable(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if !hostfs.Executable(info) {
 		return "", errors.New("expected a regular executable file")
 	}
 	hash := sha256.New()
@@ -148,11 +149,10 @@ func runVersionProbe(ctx context.Context, path string, args []string, dir string
 	cmd.Stdout = writer
 	cmd.Dir = dir
 	cmd.Env = isolation.BuildMinimalEnv(dir, filepath.Join(dir, "tmp"), nil)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Own cancellation through both process exit and output collection.
 	// A descendant can hold stdout open after the group leader exits.
 	cmd.Cancel = nil
-	err = cmd.Start()
+	group, err := process.Start(cmd, nil, true)
 	writer.Close()
 	if ctx.Err() != nil && err != nil {
 		return nil, probeContextReason(ctx.Err())
@@ -160,7 +160,8 @@ func runVersionProbe(ctx context.Context, path string, args []string, dir string
 	if err != nil {
 		return nil, "CLI version probe could not start the executable."
 	}
-	killGroup := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	defer group.Close()
+	killGroup := func() { _ = group.Kill() }
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)

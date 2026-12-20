@@ -9,10 +9,10 @@ import (
 	"io"
 	"os/exec"
 	"sync"
-	"syscall"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
 	"github.com/GilbertXD/CSM/sdk/go/plugin"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
 type connection struct {
@@ -55,8 +55,7 @@ func NewInProcess(handler plugin.Handler) *Harness {
 func NewSubprocess(binaryPath string) *Harness {
 	return &Harness{start: func(ctx context.Context) (connection, error) {
 		cmd := exec.CommandContext(ctx, binaryPath)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.Cancel = nil
 		in, err := cmd.StdinPipe()
 		if err != nil {
 			return connection{}, err
@@ -66,12 +65,24 @@ func NewSubprocess(binaryPath string) *Harness {
 			in.Close()
 			return connection{}, err
 		}
-		if err := cmd.Start(); err != nil {
+		group, err := process.Start(cmd, nil, true)
+		if err != nil {
 			in.Close()
 			out.Close()
 			return connection{}, err
 		}
-		return connection{in: in, out: out, wait: cmd.Wait}, nil
+		finished := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(finished)
+			_ = group.Kill()
+		})
+		return connection{in: in, out: out, wait: func() error {
+			err := cmd.Wait()
+			if !stop() {
+				<-finished
+			}
+			return errors.Join(err, group.Close())
+		}}, nil
 	}}
 }
 

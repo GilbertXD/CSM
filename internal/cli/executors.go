@@ -22,6 +22,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func (app application) selectedRegistration(name string) (registry.Registration, error) {
@@ -622,7 +623,7 @@ func (app application) verificationAssembly(_ context.Context, req acceptance.As
 	}
 	defer baseline.Close()
 	configDir := filepath.Join(req.Root, "executors", name, "config")
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
+	if err := hostfs.MkdirAll(configDir, 0o700); err != nil {
 		return acceptance.Assembly{}, err
 	}
 	snapshot, err := instance.AssembleRun(configDir, baseline, instance.RunAssemblyInput{

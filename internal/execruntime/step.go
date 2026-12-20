@@ -18,6 +18,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -146,7 +147,7 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 		return fail("env_error", err)
 	}
 	artifactRoot, err := os.Lstat(dirs.StepArtifactDir)
-	if err != nil || artifactRoot.Mode() != os.ModeDir|0o700 {
+	if err != nil || !hostfs.PrivateDir(dirs.StepArtifactDir, artifactRoot) {
 		diagnostics.ArtifactDir = ""
 		return fail("env_error", errors.New("step artifact directory must remain a private directory"))
 	}
@@ -269,7 +270,7 @@ func validateAllocation(workspace string, step workflow.StepAllocation, dirs exe
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || info.Mode() != 0o600 || info.Size() > 64<<10 {
+	if err != nil || !hostfs.PrivateFile(file.Name(), info) || info.Size() > 64<<10 {
 		return errors.New("pre-launch step intent must be a private 0600 file")
 	}
 	var intent struct {

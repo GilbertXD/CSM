@@ -7,8 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -63,7 +66,7 @@ func readRules(source, dest *os.Root, private bool) (map[string]string, error) {
 			}
 			if private {
 				info, err := entry.Info()
-				if err != nil || info.Mode() != os.ModeDir|0o700 {
+				if err != nil || !hostfs.PrivateDir(filepath.Join(source.Name(), name), info) {
 					return errors.New("managed rule directories must have mode 0700")
 				}
 				empty[name] = true

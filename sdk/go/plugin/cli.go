@@ -6,15 +6,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"slices"
-	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/GilbertXD/CSM/sdk/go/auth"
-	"github.com/GilbertXD/CSM/sdk/go/cepp"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
 var ErrIdleTimeout = errors.New("target CLI idle timeout")
@@ -64,11 +61,9 @@ func newCLIPipe() (cliPipe, error) {
 	return cliPipe{r, w}, err
 }
 
-// RunCLI forwards the inherited CEPP lock to child FD 3. By default the CLI
-// stays in the plugin's process group, so the Host can kill the entire group.
-// With SeparateProcessGroup the runner signals the CLI group on cancellation.
-// In the default mode the runner signals the CLI leader, leaving group cleanup
-// to the Host. Descendants that escape either group can retain the inherited lock.
+// RunCLI forwards the inherited CEPP lock as Unix FD 3 or a Windows handle.
+// On Unix the default leaves group cleanup to the host. SeparateProcessGroup
+// gives the CLI a dedicated group. On Windows the CLI gets a nested job.
 func RunCLI(ctx context.Context, opts RunCLIOptions) (result RunCLIResult, err error) {
 	result.ExitCode = -1
 	if opts.Timeout > 0 {
@@ -110,17 +105,10 @@ func RunCLI(ctx context.Context, opts RunCLIOptions) (result RunCLIResult, err e
 
 	cmd := exec.Command(opts.Path, opts.Args...)
 	cmd.Dir, cmd.Env = opts.Dir, opts.Env
-	if opts.SeparateProcessGroup {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	}
 	cmd.Stdout, cmd.Stderr = stdout.pipe.write, stderr.pipe.write
-	if lock, ok := InheritedLockFD(); ok {
+	lock, ok := InheritedLockFD()
+	if ok {
 		defer lock.Close()
-		cmd.ExtraFiles = []*os.File{lock}
-		cmd.Env = slices.DeleteFunc(slices.Clone(cmd.Environ()), func(entry string) bool {
-			return strings.HasPrefix(entry, cepp.ExecLockEnv+"=")
-		})
-		cmd.Env = append(cmd.Env, cepp.ExecLockEnv+"=3")
 	}
 	var input cliPipe
 	switch stdin := opts.Stdin.(type) {
@@ -140,9 +128,11 @@ func RunCLI(ctx context.Context, opts RunCLIOptions) (result RunCLIResult, err e
 	if ctx.Err() != nil {
 		return result, context.Cause(ctx)
 	}
-	if err := cmd.Start(); err != nil {
+	group, err := process.Start(cmd, lock, opts.SeparateProcessGroup)
+	if err != nil {
 		return result, err
 	}
+	defer group.Close()
 	_ = stdout.pipe.write.Close()
 	_ = stderr.pipe.write.Close()
 	if input.read != nil {
@@ -158,7 +148,7 @@ func RunCLI(ctx context.Context, opts RunCLIOptions) (result RunCLIResult, err e
 	go func() { done <- stdout.consume(started, &lastActivity) }()
 	go func() { done <- stderr.consume(started, &lastActivity) }()
 	go func() { done <- cmd.Wait() }()
-	err = waitCLI(ctx, cmd.Process, started, &lastActivity, opts, done, func() {
+	err = waitCLI(ctx, group, started, &lastActivity, opts, done, func() {
 		_ = stdout.pipe.read.Close()
 		_ = stderr.pipe.read.Close()
 	})
@@ -172,21 +162,13 @@ func RunCLI(ctx context.Context, opts RunCLIOptions) (result RunCLIResult, err e
 	return result, err
 }
 
-func waitCLI(ctx context.Context, process *os.Process, started time.Time, lastActivity *atomic.Int64, opts RunCLIOptions, done <-chan error, closeOutput func()) error {
+func waitCLI(ctx context.Context, group *process.Group, started time.Time, lastActivity *atomic.Int64, opts RunCLIOptions, done <-chan error, closeOutput func()) error {
 	var idle, grace *time.Timer
 	var idleC, graceC <-chan time.Time
 	if opts.IdleTimeout > 0 {
 		idle = time.NewTimer(opts.IdleTimeout)
 		defer idle.Stop()
 		idleC = idle.C
-	}
-	target := -process.Pid
-	signal := func(sig syscall.Signal) {
-		if opts.SeparateProcessGroup {
-			_ = syscall.Kill(target, sig)
-		} else {
-			_ = process.Signal(sig)
-		}
 	}
 	var runErr, stopErr error
 	ctxDone := ctx.Done()
@@ -196,7 +178,7 @@ func waitCLI(ctx context.Context, process *os.Process, started time.Time, lastAc
 		}
 		stopErr = err
 		ctxDone, idleC = nil, nil
-		signal(syscall.SIGINT)
+		_ = group.Interrupt()
 		grace = time.NewTimer(opts.GracePeriod)
 		graceC = grace.C
 	}
@@ -206,7 +188,7 @@ func waitCLI(ctx context.Context, process *os.Process, started time.Time, lastAc
 		}
 	}()
 	for remaining := 3; remaining > 0 || graceC != nil; {
-		if remaining == 0 && (!opts.SeparateProcessGroup || syscall.Kill(target, 0) == syscall.ESRCH) {
+		if remaining == 0 && group.Drained() {
 			break
 		}
 		select {
@@ -228,7 +210,7 @@ func waitCLI(ctx context.Context, process *os.Process, started time.Time, lastAc
 			}
 		case <-graceC:
 			graceC = nil
-			signal(syscall.SIGKILL)
+			_ = group.Kill()
 			closeOutput()
 		}
 	}

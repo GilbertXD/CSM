@@ -10,11 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -24,7 +24,7 @@ func (s *Store) DescribeCapabilities(ctx context.Context, name string, params ce
 	if err := params.Validate(); err != nil {
 		return nil, false, err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if err != nil {
 		return nil, false, err
 	}

@@ -10,6 +10,7 @@ import (
 	"math"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -126,16 +127,21 @@ func ValidateTimeoutMs(ms int64) error {
 }
 
 func relativePath(path string) bool {
-	if filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+	if !filepath.IsLocal(path) || strings.ContainsRune(path, 0) {
 		return false
 	}
-	return !slices.Contains(strings.Split(path, string(filepath.Separator)), "..")
+	return !slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..")
+}
+
+func goExecutable(path string) bool {
+	name := filepath.Base(path)
+	return name == "go" || runtime.GOOS == "windows" && (strings.EqualFold(name, "go.exe") || strings.EqualFold(name, "go"))
 }
 
 func forbiddenEnv(name string) bool {
 	name = strings.ToUpper(name)
 	switch name {
-	case "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LC_ALL", "TERM", "BASH_ENV", "ENV", "ZDOTDIR",
+	case "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PATHEXT", "HOMEDRIVE", "HOMEPATH", "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LC_ALL", "TERM", "BASH_ENV", "ENV", "ZDOTDIR",
 		"PYTHONSTARTUP", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "GIT_SSH_COMMAND", "GIT_EDITOR",
 		"GOFLAGS", "GOENV", "GOTOOLDIR", "GOROOT", "GOTOOLCHAIN", "GOCACHEPROG", "GOTMPDIR", "CC", "CXX", "FC", "GCCGO", "PKG_CONFIG",
 		"GIT_CONFIG", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS",
@@ -185,7 +191,7 @@ func ValidateCommandSpec(spec CommandSpec) error {
 	case "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "cmd", "powershell", "pwsh":
 		return errors.New("shell interpreter entrypoints are forbidden")
 	}
-	if filepath.Base(spec.Argv[0]) == "go" {
+	if goExecutable(spec.Argv[0]) {
 		for i, arg := range spec.Argv[1:] {
 			if arg == "--" || arg == "-args" {
 				break
@@ -208,7 +214,7 @@ func ValidateCommandSpec(spec CommandSpec) error {
 			}
 		}
 	}
-	if spec.Workdir != "" && (!relativePath(spec.Workdir) || filepath.Clean(spec.Workdir) != spec.Workdir) {
+	if spec.Workdir != "" && (!relativePath(spec.Workdir) || filepath.Clean(spec.Workdir) != filepath.FromSlash(spec.Workdir)) {
 		return errors.New("verification workdir must be a clean relative path")
 	}
 	if err := ValidateTimeoutMs(spec.TimeoutMs); err != nil {
@@ -265,7 +271,7 @@ func commandSetDigest(commands []CommandSpec) (string, error) {
 }
 
 func isGoTest(argv []string) bool {
-	return len(argv) >= 2 && filepath.Base(argv[0]) == "go" && argv[1] == "test"
+	return len(argv) >= 2 && goExecutable(argv[0]) && argv[1] == "test"
 }
 
 func goFlag(arg string) string {

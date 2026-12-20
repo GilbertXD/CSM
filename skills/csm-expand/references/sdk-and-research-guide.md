@@ -51,10 +51,12 @@ Keep the owner and policy fixed across continuations. A different owner requires
 Keep standalone source outside the CSM checkout, normally `~/.csm/plugin-src/<name>`. Record a custom absolute source path in a private one-line `~/.csm/plugin-src/<name>.source` file (0600 under 0700). Keep paths and credentials out of the package manifest. Work with the installed CEPP v2 contract. The Go SDK is optional.
 
 1. Map local identity, config validation, auth prerequisites and version evidence. Declare only demonstrated capabilities. For real plugins, include tested SemVer in `VersionSupport.VerifiedVersions`. Return `CLIVersion` from readiness.
-2. Launch by argv under a minimal environment with isolated HOME, config, session and temp paths. Preserve the workspace, target tools, process cancellation and FD 3 lock. Do not inherit personal rules, extensions or daemon connections. Private directories limit accidental configuration sharing. They do not prevent arbitrary tool writes. Respect host-enforced read-only paths. If a required sandbox conflicts, report the failed boundary without weakening it.
+2. Launch by argv under a minimal environment with isolated HOME, config, session and temp paths. Preserve the workspace, target tools, process cancellation and execution lock (Unix FD 3 or the inherited Windows handle identified by `CSM_EXEC_LOCK_FD`). Do not inherit personal rules, extensions or daemon connections. Private directories limit accidental configuration sharing. They do not prevent arbitrary tool writes. Respect host-enforced read-only paths. If a required sandbox conflicts, report the failed boundary without weakening it.
 3. Translate completion, output, usage and typed errors. If `streaming_events` is false, send only the final CEPP result. Printing progress or logs to the protocol stream will invalidate it. Test cancellation, redaction and failures with synthetic inputs. Support only requested and verified resources. Stage them from the supplied snapshot. Verify same-directory continuation only when enabled.
 4. Test discovery of actual personal configuration in a disposable environment. Build `VerifyFixtures` with token-bearing canaries for every `protected_host_paths` entry. Choose the applicable control below. Save the commands and observed results. A fabricated path proves nothing.
 5. Build a private package with 0700 directories and entry, 0600 manifest. Run local tests before handing it to the driver. Never relabel a simulated executor as a real one.
+
+On Windows, build the adapter as a native `.exe`. Use a private NTFS DACL for the package and work directory. Use `plugin.RunCLI` to preserve the inherited handle and contain child processes in a Windows Job Object. This provides process cleanup only. Check workspace isolation separately, and keep macOS host sandbox selection disabled. Direct Windows host CLI execution requires a runnable binary. Do not use a shell shim to bypass a failed target probe.
 
 ### Startup controls
 
@@ -69,7 +71,7 @@ Use the second route only when research supports configuration-only startup. An 
 
 ### Go SDK shortcuts
 
-Use Go 1.27.2 or newer for this SDK. Set `sdk` to the absolute `toolchain.sdk` returned by `discover --toolchain go`, or locate `sdk/go` under the release root. For a skill-only install, obtain the matching SDK before building in Go. Keep a private copy of that version with the adapter source if the host replaces its plugin cache on update. In the adapter's own module, use the local SDK and disable automatic downloads.
+Use Go 1.27.2 or newer for this SDK. Set `sdk` to the absolute `toolchain.sdk` returned by `discover --toolchain go`, or locate `sdk/go` under the release root. For a skill-only install, obtain the matching SDK before building in Go. Make sure the pinned `golang.org/x/sys` dependency is available in the local Go module cache. Keep a private copy of that version with the adapter source if the host replaces its plugin cache on update. In the adapter's own module, use the local SDK and disable automatic downloads.
 
 ```sh
 export GOWORK=off GOTOOLCHAIN=local GOPROXY=off

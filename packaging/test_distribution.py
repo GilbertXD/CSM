@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 build = run_path(str(Path(__file__).with_name("build.py")))
@@ -19,7 +20,45 @@ TARGET = platform.system().lower() + "/" + {"x86_64": "amd64", "aarch64": "arm64
 )
 
 
-@unittest.skipUnless(TARGET in build["TARGETS"], "requires a supported CSM platform")
+class WindowsDistributionTests(unittest.TestCase):
+    def test_windows_zip_is_reproducible_and_self_contained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            release = directory / "release"
+            version = build["package_version"]()
+            build["prepare"](release, version, False)
+
+            def build_exe(argv, *, env, **kwargs):
+                self.assertEqual(env["GOOS"], "windows")
+                self.assertEqual(env["GOARCH"], arch)
+                self.assertEqual(env["CGO_ENABLED"], "0")
+                path = Path(argv[argv.index("-o") + 1])
+                self.assertEqual(path.name, "csm.exe")
+                path.write_bytes(arch.encode())
+
+            for arch in ("amd64", "arm64"):
+                with self.subTest(arch=arch), patch("subprocess.run", side_effect=build_exe), patch.dict(
+                        build["stage"].__globals__, third_party_notices=lambda *_: "notices"):
+                    build["stage"](release, "windows/" + arch, version, False)
+                    first = directory / (arch + ".zip")
+                    digest = build["windows_archive"](release, first, "csm")
+                    self.assertEqual(digest, build["windows_archive"](release, first.with_suffix(".copy"), "csm"))
+                    with zipfile.ZipFile(first) as package:
+                        self.assertIsNone(package.testzip())
+                        self.assertNotIn("csm/install.sh", package.namelist())
+                        self.assertNotIn("csm/payload/bin/csm", package.namelist())
+                        self.assertIn("csm/payload/sdk/go/go.sum", package.namelist())
+                        self.assertIn("csm/payload/sdk/go/hostfs/acl_windows.go", package.namelist())
+                        metadata = json.loads(package.read("csm/payload/csm-package.json"))
+                        self.assertEqual(metadata["target"], "windows/" + arch)
+                        self.assertEqual(metadata["core_sha256"], hashlib.sha256(arch.encode()).hexdigest())
+                        installer = package.read("csm/install.ps1").decode()
+                        self.assertIn("windows/" + arch, installer)
+                        self.assertNotIn("@VERSION@", installer)
+                        self.assertNotIn("@TARGET@", installer)
+
+
+@unittest.skipUnless(os.name == "posix" and TARGET in build["TARGETS"], "requires a POSIX CSM platform")
 class DistributionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

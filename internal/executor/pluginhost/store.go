@@ -11,10 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/storelock"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -84,7 +84,7 @@ func (s *Store) Dir() string { return s.dir }
 
 func (s *Store) Discover(ctx context.Context) ([]PluginRecord, []Diagnostic, error) {
 	plugins, diagnostics := []PluginRecord{}, []Diagnostic{}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if errors.Is(err, fs.ErrNotExist) {
 		return plugins, diagnostics, nil
 	}
@@ -119,7 +119,7 @@ func (s *Store) Discover(ctx context.Context) ([]PluginRecord, []Diagnostic, err
 }
 
 func (s *Store) Inspect(ctx context.Context, name string) (PluginRecord, error) {
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if err != nil {
 		return PluginRecord{}, err
 	}
@@ -129,7 +129,7 @@ func (s *Store) Inspect(ctx context.Context, name string) (PluginRecord, error) 
 }
 
 func (s *Store) Verify(ctx context.Context, name string) (PluginRecord, error) {
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if err != nil {
 		return PluginRecord{}, err
 	}
@@ -162,7 +162,7 @@ func (s *Store) inspect(ctx context.Context, root *os.Root, name string) (Plugin
 // start verifies both pinned digests while holding the store lock through
 // process startup. startProcess must return once the OS has launched the entry.
 func (s *Store) start(ctx context.Context, pinned PluginRecord, startProcess func(path string) error) error {
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if err != nil {
 		return err
 	}
@@ -246,10 +246,10 @@ func (s *Store) install(ctx context.Context, from string, upgrade bool, active A
 		return PluginRecord{}, fmt.Errorf("open plugin source: %w", err)
 	}
 	defer sourceDir.Close()
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := hostfs.MkdirAll(s.dir, 0o700); err != nil {
 		return PluginRecord{}, err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(ctx, hostfs.Exclusive)
 	if err != nil {
 		return PluginRecord{}, err
 	}
@@ -367,7 +367,7 @@ func (s *Store) stagePlugin(ctx context.Context, root *os.Root, name string, sou
 }
 
 func writeFile(root *os.Root, name string, data io.Reader, mode fs.FileMode) error {
-	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	file, err := hostfs.OpenAt(root, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
@@ -376,11 +376,11 @@ func writeFile(root *os.Root, name string, data io.Reader, mode fs.FileMode) err
 }
 
 func syncDir(root *os.Root, name string) error {
-	dir, err := root.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	dir, err := hostfs.OpenAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	return errors.Join(dir.Sync(), dir.Close())
+	return errors.Join(hostfs.SyncDir(dir), dir.Close())
 }
 
 func publish(root *os.Root, stage, name string, previous os.FileInfo) error {
@@ -437,7 +437,7 @@ func (s *Store) Remove(ctx context.Context, name string, active ActiveRunCheck) 
 	if active == nil {
 		return errors.New("active run check is required for plugin removal")
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(ctx, hostfs.Exclusive)
 	if err != nil {
 		return err
 	}

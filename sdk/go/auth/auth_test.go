@@ -6,7 +6,6 @@ import (
 	"io"
 	"math/rand"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -213,7 +212,10 @@ func TestLaunchRedactorProxyExemptionsAndJSONOptions(t *testing.T) {
 }
 
 func TestAgentOutputAndAuthFiles(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "auth")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
 	source := filepath.Join(dir, "auth.json")
 	write := func(path, data string) {
 		t.Helper()
@@ -284,8 +286,8 @@ func TestAgentOutputAndAuthFiles(t *testing.T) {
 }
 
 func TestInspectPrerequisites(t *testing.T) {
-	home := t.TempDir()
-	if err := os.Chmod(home, 0o700); err != nil {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := isolation.EnsurePrivateDir(home); err != nil {
 		t.Fatal(err)
 	}
 	state := filepath.Join(home, "session.json")
@@ -310,21 +312,6 @@ func TestInspectPrerequisites(t *testing.T) {
 	p := auth.InspectPrerequisites(cepp.AuthSelector{Mode: cepp.AuthIsolatedLogin, AuthHome: home}, opts)
 	if !p.LoginRequired || p.LocalPrerequisitesMet || p.LoginHint != "example login --home '"+home+"'" {
 		t.Fatalf("login hint: %+v", p)
-	}
-}
-
-func TestIsolatedLoginHintQuotesLiteralPath(t *testing.T) {
-	const home = "/tmp/home $(unexpected) ' `example`"
-	for _, template := range []string{
-		"printf '%s' <auth_home>",
-		"printf '%s' \"{{auth_home}}\"",
-		"printf '%s' '<auth_home>'",
-	} {
-		hint := auth.RenderIsolatedLoginCommand(template, home)
-		out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", hint).CombinedOutput()
-		if err != nil || string(out) != home {
-			t.Fatalf("template %q: rendered %q, output %q, error %v", template, hint, out, err)
-		}
 	}
 }
 

@@ -15,6 +15,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
 const (
@@ -101,33 +104,35 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 		defer pipe.write.Close()
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write
-	ConfigureProcessGroup(cmd)
 	if ctx.Err() != nil {
 		return observed, contextFailure(ctx.Err())
 	}
 	start := time.Now()
 	defer func() { observed.DurationMs = time.Since(start).Milliseconds() }()
+	var lock *os.File
 	if req.ProcessLockPath != "" {
 		if req.ProcessLockPath != filepath.Join(req.Dirs.StepArtifactDir, "exec.lock") {
 			return observed, environmentError("process lock must be inside the step artifact directory")
 		}
-		lock, err := CreateStepProcessLock(req.ProcessLockPath)
+		lock, err = CreateStepProcessLock(req.ProcessLockPath)
 		if err != nil {
 			return observed, &ExecutionError{Outcome: OutcomeFailed, Kind: FailureLockConflict, Message: err.Error()}
 		}
-		cmd.ExtraFiles = []*os.File{lock}
-		startErr := cmd.Start()
+	}
+	group, startErr := process.Start(cmd, lock, true)
+	if lock != nil {
 		lock.Close()
-		if startErr != nil {
-			return observed, startFailure(startErr)
-		}
+	}
+	if startErr != nil {
+		return observed, startFailure(startErr)
+	}
+	defer group.Close()
+	if lock != nil {
 		if err := RecordProcess(req.Dirs.StepArtifactDir, cmd.Process.Pid, start); err != nil {
-			_ = TerminateProcessGroup(cmd.Process.Pid)
+			_ = TerminateProcessGroup(group)
 			_ = cmd.Wait()
 			return observed, environmentError(fmt.Sprintf("record subprocess identity: %v", err))
 		}
-	} else if err := cmd.Start(); err != nil {
-		return observed, startFailure(err)
 	}
 	stdin.read.Close()
 	stdout.write.Close()
@@ -175,7 +180,7 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
 
-	out, diag, failure, waitErr := awaitProcess(ctx, cmd, req.Policy, start, &lastProgress, waitDone, stdoutDone, stderrDone, stdin.write, stdout.read, stderr.read)
+	out, diag, failure, waitErr := awaitProcess(ctx, group, req.Policy, start, &lastProgress, waitDone, stdoutDone, stderrDone, stdin.write, stdout.read, stderr.read)
 	<-stdinDone
 	observed.ExitCode = cmd.ProcessState.ExitCode()
 	observed.EffectiveProgressCount = out.progressCount
@@ -193,7 +198,7 @@ func RunProcess(ctx context.Context, req ProcessRequest) (observed ObservedExecu
 	return observed, nil
 }
 
-// RecordProcess writes the identity of a dedicated process group leader.
+// RecordProcess records the launch PID. Only a Unix process group uses it for cleanup.
 func RecordProcess(dir string, pid int, started time.Time) error {
 	file, err := os.OpenFile(filepath.Join(dir, "process.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -242,7 +247,7 @@ func recordTermination(observed *ObservedExecution, failure *ExecutionError) {
 }
 
 func openProcessLogs(dir string) (artifacts Artifacts, stdout, stderr *os.File, err error) {
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := hostfs.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return artifacts, nil, nil, fmt.Errorf("create step artifact directory: %w", err)
 	}
 	root, err := os.OpenRoot(dir)
@@ -261,7 +266,7 @@ func openProcessLogs(dir string) (artifacts Artifacts, stdout, stderr *os.File, 
 	if err != nil {
 		return artifacts, nil, nil, fmt.Errorf("inspect opened step artifact directory: %w", err)
 	}
-	if !pathInfo.IsDir() || !os.SameFile(pathInfo, rootInfo) || rootInfo.Mode().Perm() != 0o700 {
+	if !pathInfo.IsDir() || !os.SameFile(pathInfo, rootInfo) || !hostfs.PrivateDir(dir, rootInfo) {
 		return artifacts, nil, nil, errors.New("step artifact directory must be a private 0700 directory")
 	}
 	artifacts.Dir = dir
@@ -279,7 +284,7 @@ func openProcessLogs(dir string) (artifacts Artifacts, stdout, stderr *os.File, 
 	return artifacts, stdout, stderr, nil
 }
 
-func awaitProcess(ctx context.Context, cmd *exec.Cmd, policy Policy, start time.Time, lastProgress *atomic.Int64,
+func awaitProcess(ctx context.Context, group *process.Group, policy Policy, start time.Time, lastProgress *atomic.Int64,
 	waitDone <-chan error, stdoutDone <-chan stdoutCapture, stderrDone <-chan stderrCapture, stdin, stdout, stderr *os.File,
 ) (out stdoutCapture, diag stderrCapture, failure *ExecutionError, waitErr error) {
 	timeout, stopTimeout := processTimer(start, policy.Timeout)
@@ -314,7 +319,7 @@ func awaitProcess(ctx context.Context, cmd *exec.Cmd, policy Policy, start time.
 
 	stdin.Close()
 	// Also tear down descendants when the group leader exits normally.
-	teardownErr := TerminateProcessGroup(cmd.Process.Pid)
+	teardownErr := TerminateProcessGroup(group)
 	if waitDone != nil {
 		waitErr = <-waitDone
 	}

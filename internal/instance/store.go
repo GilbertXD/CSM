@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -91,10 +92,10 @@ func (s *Store) Create(def Definition, opts CreateOptions) error {
 		return err
 	}
 
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := hostfs.MkdirAll(s.dir, 0o700); err != nil {
 		return err
 	}
-	root, lock, err := s.lockRoot(syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(hostfs.Exclusive)
 	if err != nil {
 		return err
 	}
@@ -127,7 +128,7 @@ func (s *Store) Create(def Definition, opts CreateOptions) error {
 		}
 		return fmt.Errorf("publish instance: %w", err)
 	}
-	return lock.Sync()
+	return syncDirectory(root, ".")
 }
 
 func writeDefinition(stage *os.Root, def Definition, opts CreateOptions, decl mcpDeclaration, prompt string) error {
@@ -191,7 +192,7 @@ func readCreateMCP(file string) (mcpDeclaration, error) {
 // reported alongside valid instances.
 func (s *Store) List() ([]ListItem, error) {
 	items := []ListItem{}
-	root, lock, err := s.lockRoot(syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(hostfs.Shared)
 	if errors.Is(err, fs.ErrNotExist) {
 		return items, nil
 	}
@@ -236,7 +237,7 @@ func (s *Store) inspectNamed(name string, local bool) (Inspection, error) {
 	if err := s.validateName(name); err != nil {
 		return Inspection{}, err
 	}
-	root, lock, err := s.lockRoot(syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(hostfs.Shared)
 	if err != nil {
 		return Inspection{}, err
 	}
@@ -342,7 +343,7 @@ func (s *Store) Open(name string) (*Instance, error) {
 	if err := s.validateName(name); err != nil {
 		return nil, err
 	}
-	root, lock, err := s.lockRoot(syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(hostfs.Shared)
 	if err != nil {
 		return nil, err
 	}
@@ -406,7 +407,7 @@ func (s *Store) Remove(name string, activeRun ActiveRunLookup) error {
 	if activeRun == nil {
 		return errors.New("active run lookup is required for instance removal")
 	}
-	root, lock, err := s.lockRoot(syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(hostfs.Exclusive)
 	if err != nil {
 		return err
 	}
@@ -446,7 +447,7 @@ func (s *Store) Remove(name string, activeRun ActiveRunLookup) error {
 	if err := root.Rename(name, removed); err != nil {
 		return err
 	}
-	if err := lock.Sync(); err != nil {
+	if err := syncDirectory(root, "."); err != nil {
 		return err
 	}
 	return stage.RemoveAll("removed")
@@ -487,18 +488,7 @@ func (s *Store) lockRoot(mode int) (*os.Root, *os.File, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	lock, err := root.Open(".")
-	if err == nil {
-		for {
-			err = syscall.Flock(int(lock.Fd()), mode)
-			if !errors.Is(err, syscall.EINTR) {
-				break
-			}
-		}
-		if err != nil {
-			lock.Close()
-		}
-	}
+	lock, err := hostfs.LockRoot(root, mode)
 	if err != nil {
 		root.Close()
 		return nil, nil, err
@@ -515,7 +505,11 @@ func openDirectory(parent *os.Root, name string, private bool) (*os.Root, error)
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || (private && info.Mode() != os.ModeDir|0o700) {
+	path := name
+	if parent != nil {
+		path = filepath.Join(parent.Name(), name)
+	}
+	if !info.IsDir() || (private && !hostfs.PrivateDir(path, info)) {
 		if private {
 			return nil, fmt.Errorf("%q must be a private 0700 directory without symlinks", name)
 		}
@@ -537,23 +531,19 @@ func openRegularFile(root *os.Root, name string, private bool) (*os.File, error)
 	if err != nil {
 		return nil, err
 	}
-	if !validRegularFile(info, private) {
+	path := filepath.Join(root.Name(), name)
+	if !info.Mode().IsRegular() || (private && !hostfs.PrivateFile(path, info)) {
 		return nil, fmt.Errorf("%q must be a single-link regular file without symlinks%s", name, privateFileMode(private))
 	}
-	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := hostfs.OpenAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
-	if opened, err := file.Stat(); err != nil || !validRegularFile(opened, private) || !os.SameFile(info, opened) {
+	if opened, err := file.Stat(); err != nil || !hostfs.SingleFile(file, opened) || (private && !hostfs.PrivateFile(path, opened)) || !os.SameFile(info, opened) {
 		file.Close()
 		return nil, fmt.Errorf("file %q changed while opening", name)
 	}
 	return file, nil
-}
-
-func validRegularFile(info fs.FileInfo, private bool) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return info.Mode().IsRegular() && ok && stat.Nlink == 1 && (!private || info.Mode() == 0o600)
 }
 
 func privateFileMode(private bool) string {
@@ -607,7 +597,7 @@ func requireMissing(root *os.Root, name string) error {
 }
 
 func stagingDir(parent *os.Root) (*os.Root, func(), error) {
-	dir, err := os.MkdirTemp(parent.Name(), ".csm-stage-")
+	dir, err := hostfs.MkdirTemp(parent.Name(), ".csm-stage-")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -629,7 +619,7 @@ func syncDirectory(root *os.Root, name string) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return hostfs.SyncDir(dir)
 }
 
 // Update serializes read-modify-write with snapshot readers. The executor,
@@ -638,7 +628,7 @@ func (s *Store) Update(name string, edit func(*Policy, *string) error) error {
 	if err := s.validateName(name); err != nil {
 		return err
 	}
-	root, lock, err := s.lockRoot(syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(hostfs.Exclusive)
 	if err != nil {
 		return err
 	}

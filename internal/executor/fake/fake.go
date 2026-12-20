@@ -24,6 +24,9 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
+	"github.com/GilbertXD/CSM/sdk/go/plugin"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
 const (
@@ -784,14 +787,14 @@ func validSessionID(id string) bool {
 }
 
 func ensurePrivateDir(path string) error {
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := hostfs.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+	if !hostfs.PrivateDir(path, info) {
 		return fmt.Errorf("%q must be a private 0700 directory", path)
 	}
 	return nil
@@ -815,7 +818,7 @@ func writePrivateFile(path string, data []byte) error {
 }
 
 func readPrivateFile(path string, maxBytes int64) ([]byte, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := hostfs.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -824,7 +827,7 @@ func readPrivateFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if !hostfs.PrivateFile(file.Name(), info) {
 		return nil, fmt.Errorf("%q must be a private 0600 regular file", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
@@ -859,7 +862,7 @@ func runGrandchild(path string, stdout, stderr io.Writer) int {
 		return exitEnvironment
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := hostfs.Lock(lock, hostfs.Exclusive); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitEnvironment
 	}
@@ -867,35 +870,6 @@ func runGrandchild(path string, stdout, stderr io.Writer) int {
 	for {
 		time.Sleep(time.Second)
 	}
-}
-
-func watchParent(parentPID int) func() {
-	check := func() {
-		if os.Getppid() == parentPID {
-			return
-		}
-		// RunProcess makes the worker a group leader. Guard the group kill
-		// so manual execution cannot signal a shared process group.
-		if group, err := syscall.Getpgid(0); err == nil && group == os.Getpid() {
-			_ = syscall.Kill(-group, syscall.SIGKILL)
-		}
-		os.Exit(exitEnvironment)
-	}
-	check()
-	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				check()
-			case <-done:
-				return
-			}
-		}
-	}()
-	return func() { close(done) }
 }
 
 func spawnOrphan(dir string, stderr io.Writer) int {
@@ -906,13 +880,20 @@ func spawnOrphan(dir string, stderr io.Writer) int {
 	}
 	cmd := exec.Command(binary, os.Args[1:]...)
 	cmd.Env = append(os.Environ(), grandchildEnv+"=orphan:"+dir)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	lock := os.NewFile(3, "inherited exec.lock")
-	cmd.ExtraFiles = []*os.File{lock}
+	lock, ok := plugin.InheritedLockFD()
+	if !ok {
+		fmt.Fprintln(stderr, "missing inherited execution lock")
+		return exitEnvironment
+	}
 	defer lock.Close()
-	if err := cmd.Run(); err != nil {
+	group, err := process.Start(cmd, lock, true)
+	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitEnvironment
+	}
+	defer group.Close()
+	if err := cmd.Wait(); err != nil {
+		fmt.Fprintln(stderr, err)
 	}
 	return exitEnvironment
 }

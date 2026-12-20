@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/resources"
 )
 
@@ -81,6 +82,7 @@ func TestVerifyFileAndTree(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
+	defer os.Remove(link)
 	if err := resources.VerifyTree(link, expected); err == nil {
 		t.Fatal("symlinked tree accepted")
 	}
@@ -105,8 +107,8 @@ func TestDecodeMCP(t *testing.T) {
 }
 
 func TestLoadAndStageSnapshot(t *testing.T) {
-	config, session, workspace := t.TempDir(), t.TempDir(), t.TempDir()
-	if err := os.Chmod(session, 0o700); err != nil {
+	config, session, workspace := t.TempDir(), filepath.Join(t.TempDir(), "session"), t.TempDir()
+	if err := hostfs.Mkdir(session, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	instruction := filepath.Join(config, "instructions.md")
@@ -157,11 +159,11 @@ func TestLoadAndStageSnapshot(t *testing.T) {
 		if _, err := resources.VerifyFile(path, digest); err != nil {
 			t.Fatal(err)
 		}
-		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		if info, err := os.Stat(path); err != nil || !hostfs.PrivateFile(path, info) {
 			t.Fatalf("non-private output %s: %v", path, err)
 		}
 	}
-	for _, boundary := range []string{workspace, config, filepath.Dir(session)} {
+	for _, boundary := range []string{workspace, config, filepath.Dir(workspace)} {
 		if _, err := resources.StageToSession(snapshot, boundary, workspace, config, resources.StageLayout{}); err == nil {
 			t.Fatalf("boundary accepted: %s", boundary)
 		}

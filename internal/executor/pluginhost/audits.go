@@ -11,12 +11,12 @@ import (
 	"os"
 	"runtime"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor/audit"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -141,7 +141,7 @@ func (s *Store) SaveAudit(ctx context.Context, name string, record AuditRecord) 
 	if err := record.validate(); err != nil {
 		return err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(ctx, hostfs.Exclusive)
 	if err != nil {
 		return err
 	}
@@ -206,7 +206,7 @@ func (s *Store) loadAudit(ctx context.Context, name string, binding *AuditBindin
 	if err := s.checkName(name); err != nil {
 		return AuditRecord{}, err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if err != nil {
 		return AuditRecord{}, err
 	}
@@ -233,7 +233,7 @@ func (s *Store) loadAudit(ctx context.Context, name string, binding *AuditBindin
 }
 
 func readAudit(dir *os.Root, path string) (AuditRecord, error) {
-	file, err := openRegular(dir, path, privateFile)
+	file, err := openRegular(dir, path, hostfs.PrivateFile)
 	if err != nil {
 		return AuditRecord{}, err
 	}

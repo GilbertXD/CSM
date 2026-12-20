@@ -16,6 +16,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/permission"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -431,7 +432,7 @@ func initializeConfig(path string, cfg runtimeConfig) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := hostfs.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(dir, ".csm-config-")
@@ -455,5 +456,5 @@ func initializeConfig(path string, cfg runtimeConfig) error {
 		return err
 	}
 	defer parent.Close()
-	return parent.Sync()
+	return hostfs.SyncDir(parent)
 }

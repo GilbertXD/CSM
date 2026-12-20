@@ -8,11 +8,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/plugintest"
 )
 
 func TestFakeCLIContract(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := hostfs.MkdirTemp(t.TempDir(), "private-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	fixture := plugintest.FakeCLI{
 		Version: "v1's $(printf wrong)",
 		Lines:   []string{"--option %s", "", "引号 ' $HOME", "$(printf wrong)"},
@@ -21,7 +25,7 @@ func TestFakeCLIContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0700 {
+	if info, err := os.Stat(path); err != nil || !hostfs.PrivateExecutable(path, info) {
 		t.Fatalf("expected private executable: %v %v", info, err)
 	}
 	if _, err := fixture.Build(dir); err == nil {
@@ -53,10 +57,13 @@ func TestFakeCLIContract(t *testing.T) {
 }
 
 func TestFakeCLIRejectsNUL(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := hostfs.MkdirTemp(t.TempDir(), "private-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, fixture := range []plugintest.FakeCLI{{Version: "v\x00"}, {Lines: []string{"bad\x00line"}}} {
 		if _, err := fixture.Build(dir); err == nil {
-			t.Fatal("accepted a NUL in a shell fixture")
+			t.Fatal("accepted a NUL in a fixture")
 		}
 	}
 	if _, err := (plugintest.FakeCLI{}).Build(dir); err != nil {

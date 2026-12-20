@@ -17,10 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -515,7 +515,7 @@ func (g *Guard) withLockedState(write bool, fn func(state *LedgerState) error) e
 	}
 	dir := filepath.Dir(g.ledgerPath)
 	if write {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := hostfs.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create budget ledger directory: %w", err)
 		}
 	} else if !g.seenLedger {
@@ -530,16 +530,11 @@ func (g *Guard) withLockedState(write bool, fn func(state *LedgerState) error) e
 		return fmt.Errorf("open budget ledger lock: %w", err)
 	}
 	defer lockFile.Close()
-	for {
-		err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
+	err = hostfs.Lock(lockFile, hostfs.Exclusive)
 	if err != nil {
 		return fmt.Errorf("lock budget ledger: %w", err)
 	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+	defer hostfs.Lock(lockFile, hostfs.Unlock)
 
 	state, err := readLedgerFile(g.ledgerPath)
 	switch {
@@ -564,7 +559,7 @@ func (g *Guard) withLockedState(write bool, fn func(state *LedgerState) error) e
 }
 
 func openLedgerFile(path string, flags int) (*os.File, error) {
-	file, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	file, err := hostfs.OpenFile(path, flags, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -573,8 +568,7 @@ func openLedgerFile(path string, flags int) (*os.File, error) {
 		file.Close()
 		return nil, err
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 {
+	if !hostfs.SingleFile(file, info) {
 		file.Close()
 		return nil, errors.New("budget ledger and lock must be single-link regular files")
 	}
@@ -705,7 +699,7 @@ func writeLedgerFileAtomic(path string, state LedgerState) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return hostfs.SyncDir(dir)
 }
 
 func newEntryID() string {

@@ -1,4 +1,7 @@
 import importlib.util
+import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -25,6 +28,30 @@ class TestOnboardBudgetGuard(unittest.TestCase):
                     onboard.main()
                 cli.assert_called_once_with("version")
                 stop.assert_called_once_with(reason)
+
+    def test_exclusive_budget_across_processes(self):
+        script = """
+from runpy import run_path
+import sys
+driver = run_path(sys.argv[1])
+attempt, used = driver['reserve_live_budget'](sys.argv[2], 'ex', 1, 1, 'work')
+print('reserved' if attempt else 'blocked')
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "budget.json"
+            procs = [subprocess.Popen([sys.executable, "-B", "-c", script, SCRIPT_PATH, ledger],
+                                      stdout=subprocess.PIPE, text=True) for _ in range(5)]
+            results = [p.communicate(timeout=20)[0].strip() for p in procs]
+            self.assertEqual([p.returncode for p in procs], [0] * len(procs))
+            self.assertCountEqual(results, ["reserved", "blocked", "blocked", "blocked", "blocked"])
+
+    @unittest.skipUnless(os.name == "nt", "requires a Windows ACL")
+    def test_private_directory_rejects_world_readable_acl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.assertTrue(onboard.private_work_directory(path))
+            subprocess.run(["icacls.exe", tmp, "/grant", "*S-1-1-0:(R)"], stdout=subprocess.PIPE, check=True)
+            self.assertFalse(onboard.private_work_directory(path))
 
     def test_shared_dispatch_ledger_and_tighter_env_limit_are_preserved(self):
         with patch.dict("os.environ", {"CSM_BUDGET_LEDGER": "/private/shared.json"}, clear=True):

@@ -4,10 +4,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -35,6 +37,16 @@ func TestBuildMinimalEnv(t *testing.T) {
 			want[name] = value
 		}
 	}
+	if runtime.GOOS == "windows" {
+		want["USERPROFILE"], want["TEMP"], want["TMP"] = "/test/home", "/test/tmp", "/test/tmp"
+		want["APPDATA"] = filepath.Join("/test/home", "AppData", "Roaming")
+		want["LOCALAPPDATA"] = filepath.Join("/test/home", "AppData", "Local")
+		for _, name := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"} {
+			if v, ok := os.LookupEnv(name); ok {
+				want[name] = v
+			}
+		}
+	}
 	for _, entry := range env {
 		name, value, _ := strings.Cut(entry, "=")
 		if expected, ok := want[name]; !ok || value != expected {
@@ -60,7 +72,7 @@ func TestStepTempDir(t *testing.T) {
 			t.Fatalf("step temp dir: %q (%v)", dir, err)
 		}
 		info, err := os.Lstat(dir)
-		if err != nil || info.Mode() != os.ModeDir|0o700 {
+		if err != nil || !hostfs.PrivateDir(dir, info) {
 			t.Fatalf("step temp dir info: %v (%v)", info, err)
 		}
 		previous = dir
@@ -75,7 +87,11 @@ func TestStepTempDir(t *testing.T) {
 }
 
 func TestWritePrivateFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "private")
+	dir := filepath.Join(t.TempDir(), "auth")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "private")
 	if err := isolation.WritePrivateFile(path, []byte("secret")); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +104,7 @@ func TestWritePrivateFile(t *testing.T) {
 		t.Fatalf("write through symlink: %v", err)
 	}
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode() != 0o600 {
+	if err != nil || !hostfs.PrivateFile(path, info) {
 		t.Fatalf("private file info: %v (%v)", info, err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "secret" {

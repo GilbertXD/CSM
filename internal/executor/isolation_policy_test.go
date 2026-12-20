@@ -4,7 +4,6 @@ import (
 	"errors"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -27,10 +26,7 @@ func TestIsolatedExecutionDirsAndPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	public := filepath.Join(base, "public")
-	if err := os.Mkdir(public, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(public, 0o755); err != nil {
+	if err := makePublicDirectory(public); err != nil {
 		t.Fatal(err)
 	}
 	for _, invalid := range []executor.ExecutionDirs{

@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: Build four platform archives
+      - name: Build six platform archives
         run: |
           npm --prefix monitor ci --no-audit --no-fund
           python3 -B -m unittest discover -s packaging -p 'test_*.py'

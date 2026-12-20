@@ -17,6 +17,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -166,10 +167,10 @@ func (s *Store) CreateRun(runID string) (*RunLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(s.root, 0o700); err != nil {
+	if err := hostfs.MkdirAll(s.root, 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory: %w", err)
 	}
-	if err := os.Mkdir(dir, 0o700); errors.Is(err, os.ErrExist) {
+	if err := hostfs.Mkdir(dir, 0o700); errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("%w: %q", ErrRunExists, runID)
 	} else if err != nil {
 		return nil, fmt.Errorf("create run directory: %w", err)
@@ -367,17 +368,17 @@ func reserveStep(dir string, run RunMetadata, mode workflow.ExecutionMode, actio
 			}
 		}
 	}()
-	if err := os.Mkdir(allocation.StepArtifactDir, 0o700); err != nil {
+	if err := hostfs.Mkdir(allocation.StepArtifactDir, 0o700); err != nil {
 		return StepAllocation{}, fmt.Errorf("reserve step artifact directory: %w", err)
 	}
 	created = append(created, allocation.StepArtifactDir)
 	if newSession {
-		if err := os.Mkdir(allocation.SessionDataDir, 0o700); err != nil {
+		if err := hostfs.Mkdir(allocation.SessionDataDir, 0o700); err != nil {
 			return StepAllocation{}, fmt.Errorf("reserve session environment: %w", err)
 		}
 		created = append(created, allocation.SessionDataDir)
 	}
-	if err := os.Mkdir(filepath.Join(allocation.StepArtifactDir, "tmp"), 0o700); err != nil {
+	if err := hostfs.Mkdir(filepath.Join(allocation.StepArtifactDir, "tmp"), 0o700); err != nil {
 		return StepAllocation{}, err
 	}
 	now := time.Now().UTC()
@@ -428,7 +429,7 @@ func (s *Store) existingRunPath(runID string) (string, error) {
 }
 
 func ensurePrivateDir(path string) error {
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := hostfs.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("create private directory: %w", err)
 	}
 	return checkPrivateDir(path)
@@ -439,7 +440,7 @@ func checkPrivateDir(path string) error {
 	if err != nil {
 		return fmt.Errorf("inspect private directory: %w", err)
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+	if !hostfs.PrivateDir(path, info) {
 		return fmt.Errorf("%q must be a private 0700 directory", path)
 	}
 	return nil
@@ -807,5 +808,5 @@ func syncDirectory(path string) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return hostfs.SyncDir(dir)
 }

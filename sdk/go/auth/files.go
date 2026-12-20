@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/rand"
 	"errors"
 	"io"
 	"maps"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -43,7 +45,7 @@ func StageAuthFileIfMissing(srcPath, dstPath string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		if !hostfs.PrivateFile(dstPath, info) {
 			return false, errors.New("existing auth file must be a private 0600 regular file")
 		}
 		return true, nil
@@ -55,7 +57,7 @@ func StageAuthFileIfMissing(srcPath, dstPath string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".auth-*")
+	tmp, err := hostfs.OpenFile(filepath.Join(filepath.Dir(dstPath), ".auth-"+rand.Text()), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return false, err
 	}
@@ -66,7 +68,7 @@ func StageAuthFileIfMissing(srcPath, dstPath string) (bool, error) {
 	if err := errors.Join(err, tmp.Close()); err != nil {
 		return false, err
 	}
-	if err := os.Link(tmp.Name(), dstPath); err != nil {
+	if err := publishAuth(tmp.Name(), dstPath); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			_, err = exists()
 		}

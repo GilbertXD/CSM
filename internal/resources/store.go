@@ -17,12 +17,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/instance"
 	"github.com/GilbertXD/CSM/internal/storelock"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -442,10 +442,10 @@ func (s *Store) commitAddOrUpdate(
 	ifVersion int,
 	isUpdate bool,
 ) (AddResult, error) {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := hostfs.MkdirAll(s.dir, 0o700); err != nil {
 		return AddResult{}, err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(ctx, hostfs.Exclusive)
 	if err != nil {
 		return AddResult{}, err
 	}
@@ -569,7 +569,7 @@ func (s *Store) ReadFiles(ctx context.Context, id string, version int) (Entry, V
 		return Entry{}, Version{}, nil, err
 	}
 	missing := codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Entry{}, Version{}, nil, missing
 	}
@@ -603,7 +603,7 @@ func (s *Store) Inspect(ctx context.Context, id string, version int, instancesDi
 	if _, _, err := ParseID(id); err != nil {
 		return InspectResult{}, err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if errors.Is(err, fs.ErrNotExist) {
 		return InspectResult{}, codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
 	}
@@ -655,9 +655,9 @@ func (s *Store) Remove(ctx context.Context, id string, apply bool, ifVersion int
 	if ifVersion < 0 {
 		return RemoveResult{}, errors.New("--if-version must be positive when set")
 	}
-	mode := syscall.LOCK_SH
+	mode := hostfs.Shared
 	if apply {
-		mode = syscall.LOCK_EX
+		mode = hostfs.Exclusive
 	}
 	root, lock, err := s.lockRoot(ctx, mode)
 	missing := codedError{"resource_not_found", fmt.Errorf("%w: %s", ErrNotFound, id)}
@@ -722,9 +722,9 @@ func incompleteScan(scope ScanScope) error {
 // removed resources. Active resources, shared objects, staging imports, and
 // objects with uncertain references are always protected.
 func (s *Store) Prune(ctx context.Context, apply bool, expectedPreviewDigest, instancesDir, stateDir string) (PruneResult, error) {
-	mode := syscall.LOCK_SH
+	mode := hostfs.Shared
 	if apply {
-		mode = syscall.LOCK_EX
+		mode = hostfs.Exclusive
 	}
 	root, lock, err := s.lockRoot(ctx, mode)
 	var idx storeIndex
@@ -1248,7 +1248,7 @@ func (s *Store) readIndexReadOnly(ctx context.Context) (storeIndex, bool, error)
 	if _, err := os.Lstat(s.dir); errors.Is(err, fs.ErrNotExist) {
 		return storeIndex{}, false, nil
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if errors.Is(err, fs.ErrNotExist) {
 		return storeIndex{}, false, nil
 	}
@@ -1308,8 +1308,8 @@ func (s *Store) lockRoot(ctx context.Context, mode int) (*os.Root, *os.File, err
 	if err != nil {
 		return nil, nil, err
 	}
-	lock, err := storelock.Acquire(ctx, root, lockFileName, mode, mode == syscall.LOCK_EX)
-	if errors.Is(err, fs.ErrNotExist) && mode == syscall.LOCK_SH {
+	lock, err := storelock.Acquire(ctx, root, lockFileName, mode, mode == hostfs.Exclusive)
+	if errors.Is(err, fs.ErrNotExist) && mode == hostfs.Shared {
 		// Never read an existing index without its lock. An empty directory
 		// should remain untouched by discovery.
 		if _, statErr := root.Lstat(indexFileName); !errors.Is(statErr, fs.ErrNotExist) {
@@ -1337,7 +1337,11 @@ func openDir(parent *os.Root, name string, requirePrivate bool) (*os.Root, error
 	if !info.IsDir() {
 		return nil, errors.New("path must be a directory without symlinks")
 	}
-	if requirePrivate && info.Mode().Perm()&0o077 != 0 {
+	fullPath := name
+	if parent != nil {
+		fullPath = filepath.Join(parent.Name(), name)
+	}
+	if requirePrivate && !hostfs.PrivateDir(fullPath, info) {
 		return nil, fmt.Errorf("directory %q must be private (0700)", name)
 	}
 	if parent == nil {
@@ -1347,7 +1351,7 @@ func openDir(parent *os.Root, name string, requirePrivate bool) (*os.Root, error
 }
 
 func writePrivateFile(root *os.Root, path string, data []byte, mode fs.FileMode) error {
-	f, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+	f, err := hostfs.OpenAt(root, path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
@@ -1356,11 +1360,11 @@ func writePrivateFile(root *os.Root, path string, data []byte, mode fs.FileMode)
 }
 
 func syncDir(root *os.Root, name string) error {
-	d, err := root.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	d, err := hostfs.OpenAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return errors.Join(hostfs.SyncDir(d), d.Close())
 }
 
 func cleanupStaleStaging(root *os.Root) {

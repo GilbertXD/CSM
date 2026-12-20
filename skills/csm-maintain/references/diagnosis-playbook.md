@@ -39,7 +39,7 @@ For a real executor, full live acceptance shares one turn across independent can
 
 ## Rollback and rebinding checklist
 
-1. Stage candidates with `cepp.StagePackage` for a `0700` package directory, `bin` directory, and entry binary, and a `0600` manifest. Before formal upgrade, preserve the current clean package in private scratch storage.
+1. Stage candidates with `cepp.StagePackage` for a `0700` package directory, `bin` directory, and entry binary, and a `0600` manifest. On Windows, use the native `.exe` and the SDK’s private NTFS permissions. Before formal upgrade, preserve the current clean package in private scratch storage.
 2. If acceptance fails after upgrade, first save the redacted JSON report in private storage. Restore through `csm plugins install --from "$backup_pkg" --upgrade`. Never remove the existing plugin as part of a failed upgrade.
 3. Run `csm plugins verify <name>`, then `csm executors inspect <name>` and `csm executors check <name>`.
 4. The latest attempt is separate from prior bound approvals. Inspect the restored binding and reverify only when necessary. Never copy verification files manually.

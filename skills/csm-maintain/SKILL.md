@@ -9,7 +9,7 @@ See [the diagnosis playbook](references/diagnosis-playbook.md) for symptom-to-ev
 
 Check only the requested executor. Never run at installation, on startup or inside a CSM worker. Its CEPP v2 adapter is a separate installation. Keep the CSM host plugin, Core and other adapters unchanged. Never read credential plaintext or secret environment values into model context.
 
-Use the absolute `bin/csm` under the release root two levels above this skill's directory (`skills/csm-maintain`) for every command. If that binary is unavailable, restore the matching package. Use a matching CLI on PATH for source or skill-only installs.
+Use the absolute `bin/csm` (`bin/csm.exe` on Windows) under the release root two levels above this skill's directory (`skills/csm-maintain`) for every command. If that binary is unavailable, restore the matching package. Use a matching CLI on PATH for source or skill-only installs.
 
 For an interrupted Run, read `csm runs recover --run-id "$id"` before diagnosing plugin issues. Preserve the current binding, worktrees, receipt, budget ledger and private session. Only the task host should request `--to-pause` for abandoned work. Distinguish verified or restored baselines from unconfirmed external effects. A failed node stays failed. A plugin upgrade or another diagnostic execution cannot resolve an unknown external effect.
 

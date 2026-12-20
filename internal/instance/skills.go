@@ -11,10 +11,12 @@ import (
 	"maps"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -57,7 +59,7 @@ func readSkills(source, dest *os.Root, private bool, selected ...string) (skillT
 				if err != nil {
 					return err
 				}
-				if info.Mode() != os.ModeDir|0o700 {
+				if !hostfs.PrivateDir(filepath.Join(source.Name(), name), info) {
 					return fmt.Errorf("skill directory %q requires 0700 permissions", name)
 				}
 				emptyDirs[name] = true

@@ -22,7 +22,7 @@ func TestStandaloneModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("go list -m all: %v\n%s", err, output)
 	}
-	if modules := strings.Fields(string(output)); !slices.Equal(modules, []string{module}) {
+	if modules := strings.Fields(string(output)); !slices.Equal(modules, []string{module, "golang.org/x/sys", "v0.29.0"}) {
 		t.Fatalf("unexpected SDK module dependencies: %q", modules)
 	}
 }

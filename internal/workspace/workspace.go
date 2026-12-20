@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -744,7 +745,7 @@ func registeredWorktreeHEAD(ctx context.Context, spec WorktreeSpec) (string, err
 	for _, record := range records[1:] {
 		fields := strings.Split(record, "\x00")
 		path, ok := strings.CutPrefix(fields[0], "worktree ")
-		if !ok || path != spec.WorktreePath {
+		if !ok || filepath.FromSlash(path) != spec.WorktreePath {
 			continue
 		}
 		var head, branch string
@@ -869,6 +870,12 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 		"-c", "log.showSignature=false",
 		"-c", "maintenance.auto=false",
 	}
+	if runtime.GOOS == "windows" {
+		// Git for Windows uses /dev/null in its own configuration. "NUL"
+		// is also a relative repository path to Git's hooks subsystem.
+		config[1] = "core.hooksPath=/dev/null"
+		config = append(config, "-c", "core.longpaths=true")
+	}
 	cmd := exec.CommandContext(ctx, "git", append(config, args...)...)
 	cmd.Dir = dir
 	cmd.Env = []string{
@@ -877,6 +884,9 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 		"GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1",
 		"GIT_AUTHOR_NAME=CSM Checkpoint", "GIT_AUTHOR_EMAIL=csm@local",
 		"GIT_COMMITTER_NAME=CSM Checkpoint", "GIT_COMMITTER_EMAIL=csm@local",
+	}
+	if runtime.GOOS == "windows" {
+		cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "TEMP="+os.TempDir(), "TMP="+os.TempDir())
 	}
 	return cmd
 }

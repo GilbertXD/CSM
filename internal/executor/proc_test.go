@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func processRequest(t *testing.T, scenario string) ProcessRequest {
@@ -91,7 +93,7 @@ func TestProcessHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer lock.Close()
-		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		if err := hostfs.Lock(lock, hostfs.Exclusive); err != nil {
 			t.Fatal(err)
 		}
 		fmt.Println("grandchild ready")
@@ -145,7 +147,7 @@ func TestProcessStreamsRedactionAndExclusiveArtifacts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != mode {
+		if mode == 0700 && !hostfs.PrivateDir(path, info) || mode == 0600 && !hostfs.PrivateFile(path, info) {
 			t.Errorf("%s permissions: got %o, want %o", path, info.Mode().Perm(), mode)
 		}
 	}
@@ -298,7 +300,7 @@ func assertGrandchildReleasedLock(t *testing.T, workspace string) {
 	defer lock.Close()
 	deadline := time.Now().Add(time.Second)
 	for {
-		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = hostfs.Lock(lock, hostfs.Exclusive|hostfs.Nonblock)
 		if err == nil {
 			return
 		}
@@ -408,6 +410,7 @@ func TestExecutionDirectoryValidation(t *testing.T) {
 	if err := os.Symlink(req.Dirs.SessionDataDir, req.Dirs.StepArtifactDir); err != nil {
 		t.Fatal(err)
 	}
+	defer os.Remove(req.Dirs.StepArtifactDir)
 	assertProcessFailure(t, ValidateExecutionDirs(req.Workspace, req.Dirs), OutcomeFailed, FailureEnvError, nil)
 }
 
@@ -478,10 +481,15 @@ func TestRunProcessRecordsAndReleasesInheritedLock(t *testing.T) {
 	metaPath := filepath.Join(req.Dirs.StepArtifactDir, "process.json")
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		if info, err := os.Stat(metaPath); err == nil && info.Size() > 0 {
-			if info.Mode().Perm() != 0o600 {
+			if !hostfs.PrivateFile(metaPath, info) {
 				t.Fatalf("process.json permissions = %v", info.Mode())
 			}
 			break
+		}
+		select {
+		case e := <-done:
+			t.Fatalf("run exited before reporting process.json: %v", e)
+		default:
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("process.json was not recorded")
@@ -503,43 +511,5 @@ func TestRunProcessRecordsAndReleasesInheritedLock(t *testing.T) {
 	}
 	if _, err := ProbeStepProcessLock(req.Dirs.StepArtifactDir); err == nil {
 		t.Fatal("missing lock with recorded process passed the probe")
-	}
-}
-
-func TestProcessGroupSignalResults(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		results []error
-		want    error
-	}{
-		{"gone", []error{syscall.ESRCH}, nil},
-		{"exiting", []error{syscall.EPERM, syscall.ESRCH}, nil},
-		{"retry", []error{syscall.EINTR, nil, syscall.EINTR, syscall.ESRCH}, nil},
-		{"denied", []error{syscall.EPERM, syscall.EPERM}, syscall.EPERM},
-		{"force-denied", []error{nil, syscall.EPERM}, syscall.EPERM},
-		{"other-failure", []error{syscall.EIO, syscall.ESRCH}, syscall.EIO},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			wantSig := syscall.SIGINT
-			kill := func(pid int, sig syscall.Signal) error {
-				if pid != -42 || sig != wantSig || len(tc.results) == 0 {
-					t.Fatalf("unexpected signal %v to %d", sig, pid)
-				}
-				result := tc.results[0]
-				tc.results = tc.results[1:]
-				if result != syscall.EINTR {
-					wantSig = syscall.SIGKILL
-				}
-				return result
-			}
-			if got := terminateProcessGroup(42, kill, 0); !errors.Is(got, tc.want) || len(tc.results) != 0 {
-				t.Fatalf("cleanup error %v, want %v, unconsumed signals %d", got, tc.want, len(tc.results))
-			}
-		})
-	}
-	for _, pgid := range []int{-2, 0, 1} {
-		if !errors.Is(terminateProcessGroup(pgid, nil, 0), syscall.EINVAL) {
-			t.Fatalf("invalid pgid %d accepted", pgid)
-		}
 	}
 }

@@ -7,16 +7,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/isolation"
 	"github.com/GilbertXD/CSM/sdk/go/plugintest"
 )
 
 func TestReferencePlugin(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "refplugin")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".")
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -54,7 +59,7 @@ func TestReferencePlugin(t *testing.T) {
 		if out, err := exec.CommandContext(t.Context(), bin, "--stage-package", pkg).CombinedOutput(); err != nil {
 			t.Fatalf("stage package: %v\n%s", err, out)
 		}
-		meta, err := plugintest.NewSubprocess(filepath.Join(pkg, "bin", "refplugin")).Handshake(t.Context())
+		meta, err := plugintest.NewSubprocess(filepath.Join(pkg, "bin", filepath.Base(bin))).Handshake(t.Context())
 		if err != nil || meta.Name != "refplugin" {
 			t.Fatalf("staged entry handshake: %+v, %v", meta, err)
 		}
@@ -62,6 +67,7 @@ func TestReferencePlugin(t *testing.T) {
 	t.Run("file and ambient authentication", func(t *testing.T) {
 		hostHome := referenceDir(t)
 		t.Setenv("HOME", hostHome)
+		t.Setenv("USERPROFILE", hostHome)
 		personal := filepath.Join(hostHome, ".reference")
 		if err := os.Mkdir(personal, 0o700); err != nil {
 			t.Fatal(err)
@@ -137,7 +143,11 @@ func TestReferenceSideEffectProbe(t *testing.T) {
 	if err := os.WriteFile(path, []byte(probe.Content), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.CommandContext(t.Context(), path).CombinedOutput(); err != nil {
+	cmd := exec.CommandContext(t.Context(), path)
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(t.Context(), "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", probe.Content)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("execute fixture: %v\n%s", err, out)
 	}
 	if data, err := os.ReadFile(filepath.Join(effects, "reference-probe-ran")); err != nil || string(data) != "executed\n" {
@@ -147,8 +157,8 @@ func TestReferenceSideEffectProbe(t *testing.T) {
 
 func referenceDir(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
 		t.Fatal(err)
 	}
 	return dir

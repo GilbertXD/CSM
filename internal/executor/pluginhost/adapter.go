@@ -17,13 +17,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -417,13 +417,13 @@ func targetIdentity(ctx context.Context, path string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	file, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	file, err := hostfs.OpenFile(resolved, os.O_RDONLY, 0)
 	if err != nil {
 		return "", "", err
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if err != nil || !hostfs.Executable(info) {
 		return "", "", errors.New("expected a regular executable target")
 	}
 	hash := sha256.New()

@@ -7,10 +7,10 @@ import (
 	"os"
 	"slices"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/GilbertXD/CSM/sdk/go/auth"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 type cliStream struct {
@@ -42,16 +42,13 @@ func openCLIStream(path string, kind Stream, opts RunCLIOptions) (*cliStream, er
 }
 
 func openCLILog(path string) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	file, err := hostfs.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	info, err := file.Stat()
-	if err == nil {
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || !info.Mode().IsRegular() || stat.Nlink != 1 {
-			err = errors.New("CLI log must be a single-link regular file")
-		}
+	if err == nil && !hostfs.SingleFile(file, info) {
+		err = errors.New("CLI log must be a single-link regular file")
 	}
 	if err == nil {
 		err = file.Chmod(0o600)

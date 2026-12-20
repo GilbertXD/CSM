@@ -7,9 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
-	"syscall"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 // BuildMinimalEnv returns a sorted environment using a small host allowlist.
@@ -23,9 +25,26 @@ func BuildMinimalEnv(homeDir, tmpDir string, extra map[string]string) []string {
 		}
 	}
 	for name, value := range extra {
+		if runtime.GOOS == "windows" {
+			name = strings.ToUpper(name)
+			if windowsReserved(name) || name == "PATH" {
+				continue
+			}
+		}
 		if envVarName.MatchString(name) && !strings.ContainsRune(value, 0) {
 			values[name] = value
 		}
+	}
+	if runtime.GOOS == "windows" {
+		for _, name := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"} {
+			if value, ok := os.LookupEnv(name); ok {
+				values[name] = value
+			}
+		}
+		values["USERPROFILE"] = homeDir
+		values["APPDATA"] = filepath.Join(homeDir, "AppData", "Roaming")
+		values["LOCALAPPDATA"] = filepath.Join(homeDir, "AppData", "Local")
+		values["TEMP"], values["TMP"] = tmpDir, tmpDir
 	}
 	values["HOME"] = homeDir
 	values["TMPDIR"] = tmpDir
@@ -36,6 +55,16 @@ func BuildMinimalEnv(homeDir, tmpDir string, extra map[string]string) []string {
 	}
 	slices.Sort(env)
 	return env
+}
+
+func windowsReserved(upper string) bool {
+	if runtime.GOOS == "windows" {
+		switch upper {
+		case "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE":
+			return true
+		}
+	}
+	return false
 }
 
 // StepTempDir creates a private 0700 temporary directory beneath an existing
@@ -52,7 +81,7 @@ func StepTempDir(stepArtifactDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if info.Mode() != os.ModeDir|0o700 {
+	if !hostfs.PrivateDir(path, info) {
 		return "", errors.New("step artifact directory must be a private 0700 directory")
 	}
 	root, err := os.OpenRoot(path)
@@ -64,7 +93,7 @@ func StepTempDir(stepArtifactDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !os.SameFile(info, opened) || opened.Mode() != os.ModeDir|0o700 {
+	if !os.SameFile(info, opened) || !hostfs.PrivateDir(path, opened) {
 		return "", errors.New("step artifact directory changed while opening")
 	}
 	name := "tmp-" + rand.Text()
@@ -72,7 +101,7 @@ func StepTempDir(stepArtifactDir string) (string, error) {
 		return "", err
 	}
 	child, err := root.Lstat(name)
-	if err != nil || child.Mode() != os.ModeDir|0o700 {
+	if err != nil || !hostfs.PrivateDir(filepath.Join(path, name), child) {
 		if err == nil {
 			err = errors.New("step temporary directory must be a private 0700 directory")
 		}
@@ -83,7 +112,7 @@ func StepTempDir(stepArtifactDir string) (string, error) {
 
 // WritePrivateFile creates a new 0600 file. An existing destination is rejected.
 func WritePrivateFile(path string, content []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	file, err := hostfs.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}

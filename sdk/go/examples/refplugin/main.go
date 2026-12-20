@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 	"github.com/GilbertXD/CSM/sdk/go/plugin"
 )
@@ -53,7 +54,7 @@ func runMain(args []string) error {
 		}
 		return cepp.WriteManifest(manifestPath, manifest)
 	case len(args) == 2 && args[0] == "--login":
-		if err := os.MkdirAll(args[1], 0o700); err != nil {
+		if err := hostfs.MkdirAll(args[1], 0o700); err != nil {
 			return err
 		}
 		if err := isolation.EnsurePrivateDir(args[1]); err != nil {

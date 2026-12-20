@@ -5,17 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/GilbertXD/CSM/sdk/go/auth"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/plugin"
 	"github.com/GilbertXD/CSM/sdk/go/plugintest"
 )
@@ -90,12 +89,16 @@ func TestServerFramingCancelPanicAndConcurrentEmit(t *testing.T) {
 
 func TestRunCLIPrivateLogsTimeoutAndIdleTimeout(t *testing.T) {
 	const secret = "token_12345"
-	dir := t.TempDir()
+	dir, err := hostfs.MkdirTemp(t.TempDir(), "private-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	stdout, stderr := filepath.Join(dir, "stdout.log"), filepath.Join(dir, "stderr.log")
 	var callbackMu sync.Mutex
 	var stdoutChunks, stderrChunks strings.Builder
 	cli, err := plugin.RunCLI(t.Context(), plugin.RunCLIOptions{
-		Path: "/bin/sh", Args: []string{"-c", "printf token_; printf token_ >&2; sleep .05; printf '12345 tail'; printf '12345 diagnostic' >&2"},
+		Path: os.Args[0], Args: []string{"-test.run=^TestCLIOutputHelper$"},
+		Env:           append(os.Environ(), "CSM_CLI_OUTPUT_HELPER=split", "GORACE=atexit_sleep_ms=0"),
 		StdoutLogPath: stdout, StderrLogPath: stderr,
 		Redactor: auth.NewRedactorForValues([]string{"tok", "token", secret}),
 		OnChunk: func(kind plugin.Stream, chunk []byte) {
@@ -116,7 +119,7 @@ func TestRunCLIPrivateLogsTimeoutAndIdleTimeout(t *testing.T) {
 	} {
 		data, err := os.ReadFile(log.path)
 		info, statErr := os.Stat(log.path)
-		if err != nil || statErr != nil || info.Mode().Perm() != 0o600 || string(data) != log.want || log.callbacks != log.want {
+		if err != nil || statErr != nil || !hostfs.PrivateFile(log.path, info) || string(data) != log.want || log.callbacks != log.want {
 			t.Fatalf("%s: %q %v %v callbacks=%q", log.path, data, err, statErr, log.callbacks)
 		}
 	}
@@ -124,10 +127,11 @@ func TestRunCLIPrivateLogsTimeoutAndIdleTimeout(t *testing.T) {
 		name          string
 		timeout, idle time.Duration
 		want          error
-	}{{"timeout", 150 * time.Millisecond, 0, context.DeadlineExceeded}, {"idle", 0, 150 * time.Millisecond, plugin.ErrIdleTimeout}} {
+	}{{"timeout", 500 * time.Millisecond, 0, context.DeadlineExceeded}, {"idle", 0, 500 * time.Millisecond, plugin.ErrIdleTimeout}} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := plugin.RunCLI(t.Context(), plugin.RunCLIOptions{
-				Path: "/bin/sh", Args: []string{"-c", "trap '' INT; printf tail; exec /bin/sleep 30"},
+				Path: os.Args[0], Args: []string{"-test.run=^TestCLIOutputHelper$"},
+				Env:     append(os.Environ(), "CSM_CLI_OUTPUT_HELPER=sleep", "GORACE=atexit_sleep_ms=0"),
 				Timeout: tc.timeout, IdleTimeout: tc.idle, GracePeriod: 30 * time.Millisecond, SeparateProcessGroup: true,
 				Redactor: auth.NewRedactorForValues([]string{"very-long-secret"}), StdoutLogPath: stdout,
 			})
@@ -142,106 +146,20 @@ func TestRunCLIPrivateLogsTimeoutAndIdleTimeout(t *testing.T) {
 	}
 }
 
-func TestLockPluginHelper(t *testing.T) {
-	mode := os.Getenv("SDK_LOCK_HELPER")
-	if mode == "" {
+func TestCLIOutputHelper(t *testing.T) {
+	switch os.Getenv("CSM_CLI_OUTPUT_HELPER") {
+	case "split":
+		fmt.Fprint(os.Stdout, "token_")
+		fmt.Fprint(os.Stderr, "token_")
+		time.Sleep(50 * time.Millisecond)
+		fmt.Fprint(os.Stdout, "12345 tail")
+		fmt.Fprint(os.Stderr, "12345 diagnostic")
+	case "sleep":
+		signal.Ignore(os.Interrupt)
+		fmt.Print("tail")
+		time.Sleep(30 * time.Second)
+	default:
 		return
 	}
-	lock, ok := plugin.InheritedLockFD()
-	if !ok {
-		t.Fatal("missing inherited execution lock")
-	}
-	_ = lock.Close() // The runner must still be able to forward the original FD.
-	_, err := plugin.RunCLI(t.Context(), plugin.RunCLIOptions{
-		Path: "/bin/sh", Args: []string{"-c", `printf '%s\n' "$$" > "$1"; exec /bin/sleep 30`, "sh", os.Getenv("SDK_CHILD_PID")},
-		SeparateProcessGroup: mode == "separate",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestRunCLIHostGroupKillAndInheritedLock(t *testing.T) {
-	for _, mode := range []string{"same", "separate"} {
-		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, "exec.lock")
-			lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o600)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer lock.Close()
-			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-				t.Fatal(err)
-			}
-			marker := filepath.Join(dir, "pid")
-			cmd := exec.Command(os.Args[0], "-test.run=^TestLockPluginHelper$")
-			cmd.Env = append(os.Environ(), "SDK_LOCK_HELPER="+mode, "SDK_CHILD_PID="+marker, cepp.ExecLockEnv+"=3")
-			cmd.ExtraFiles = []*os.File{lock}
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			cmd.Stderr = os.Stderr
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				if cmd.ProcessState == nil {
-					_ = cmd.Wait()
-				}
-			}()
-			_ = lock.Close()
-			var child int
-			eventually(t, func() bool {
-				raw, _ := os.ReadFile(marker)
-				child, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
-				return child > 1
-			})
-			if mode == "separate" {
-				defer syscall.Kill(-child, syscall.SIGKILL)
-			}
-			if !locked(t, path) {
-				t.Fatal("running plugin should hold its execution lock")
-			}
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Wait(); err == nil {
-				t.Fatal("plugin survived group kill")
-			}
-			if mode == "separate" {
-				if err := syscall.Kill(child, 0); err != nil || !locked(t, path) {
-					t.Fatalf("surviving child did not retain the lock: %v", err)
-				}
-				if err := syscall.Kill(-child, syscall.SIGKILL); err != nil {
-					t.Fatal(err)
-				}
-			}
-			eventually(t, func() bool { return !locked(t, path) })
-		})
-	}
-}
-
-func locked(t *testing.T, path string) bool {
-	t.Helper()
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if err != nil && !errors.Is(err, syscall.EWOULDBLOCK) {
-		t.Fatal(err)
-	}
-	return err != nil
-}
-
-func eventually(t *testing.T, ready func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !ready() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition did not become true")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	os.Exit(0)
 }

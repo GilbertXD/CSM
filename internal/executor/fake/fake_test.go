@@ -16,6 +16,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/contracttest"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func TestFakeWorker(t *testing.T) {
@@ -104,7 +105,7 @@ func configureContractFixture(t *testing.T, scenario contracttest.Scenario, req 
 	inherited := make(map[string]string)
 	for _, entry := range os.Environ() {
 		name, _, ok := strings.Cut(entry, "=")
-		if ok {
+		if ok && name != "" {
 			inherited[name] = ""
 		}
 	}
@@ -176,7 +177,7 @@ func configureContractFixture(t *testing.T, scenario contracttest.Scenario, req 
 func requirePrivateFile(t *testing.T, path string) {
 	t.Helper()
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if err != nil || !hostfs.PrivateFile(path, info) {
 		t.Fatalf("expected a private regular file at %s: %v %v", path, info, err)
 	}
 }
@@ -190,7 +191,7 @@ func checkReleasedLock(t *testing.T, path string) {
 	defer file.Close()
 	deadline := time.Now().Add(time.Second)
 	for {
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := hostfs.Lock(file, hostfs.Exclusive|hostfs.Nonblock)
 		if err == nil {
 			return
 		}

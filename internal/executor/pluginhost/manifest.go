@@ -14,10 +14,10 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -121,7 +121,7 @@ func validSHA256(value string) bool {
 }
 
 func (s *Store) checkPlugin(ctx context.Context, dir *os.Root, name string) (checkedPlugin, error) {
-	file, err := openRegular(dir, manifestFile, privateFile)
+	file, err := openRegular(dir, manifestFile, hostfs.PrivateFile)
 	if err != nil {
 		return checkedPlugin{}, fmt.Errorf("open plugin manifest: %w", err)
 	}
@@ -173,18 +173,21 @@ func openEntry(root *os.Root, entry string) (*os.File, error) {
 		dir = next
 	}
 	defer dir.Close()
-	return openRegular(dir, path.Base(entry), executableFile)
+	return openRegular(dir, path.Base(entry), hostfs.PrivateExecutable)
 }
 
 // openDir compares a no-follow directory descriptor with the rooted handle.
 func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
 	path := name
 	lstat := os.Lstat
-	openFile, openRoot := os.OpenFile, os.OpenRoot
+	openFile, openRoot := hostfs.OpenFile, os.OpenRoot
 	if parent != nil {
 		path = filepath.Join(parent.Name(), name)
 		lstat = parent.Lstat
-		openFile, openRoot = parent.OpenFile, parent.OpenRoot
+		openFile = func(name string, flags int, mode os.FileMode) (*os.File, error) {
+			return hostfs.OpenAt(parent, name, flags, mode)
+		}
+		openRoot = parent.OpenRoot
 	}
 	expected, err := lstat(name)
 	if err != nil {
@@ -193,7 +196,7 @@ func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
 	if !expected.IsDir() {
 		return nil, fmt.Errorf("plugin directory %q has mode %04o and must be a directory without symlinks", path, directoryMode(expected))
 	}
-	f, err := openFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	f, err := openFile(name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -202,13 +205,13 @@ func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(expected, info) {
+	if !info.IsDir() || !os.SameFile(expected, info) {
 		return nil, errors.New("plugin directory changed while opening")
 	}
-	if private && info.Mode() != os.ModeDir|0o700 {
+	if private && !hostfs.PrivateDir(path, info) {
 		return nil, fmt.Errorf("plugin directory %q has mode %04o and must be private 0700", path, directoryMode(info))
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if !hostfs.SafeDir(path, info) {
 		return nil, fmt.Errorf("plugins directory %q has mode %04o and must prohibit group and other writes", path, directoryMode(info))
 	}
 	root, err := openRoot(name)
@@ -224,42 +227,29 @@ func openDir(parent *os.Root, name string, private bool) (*os.Root, error) {
 }
 
 func directoryMode(info os.FileInfo) uint32 {
-	return uint32(info.Sys().(*syscall.Stat_t).Mode) & 0o7777
+	return uint32(info.Mode().Perm())
 }
 
-func openRegular(root *os.Root, name string, valid func(os.FileInfo) bool) (*os.File, error) {
+func openRegular(root *os.Root, name string, valid func(string, os.FileInfo) bool) (*os.File, error) {
 	const invalid = "plugin file must be a regular file with one link and safe permissions"
 	expected, err := root.Lstat(name)
 	if err != nil {
 		return nil, err
 	}
-	if !valid(expected) {
+	path := filepath.Join(root.Name(), name)
+	if !valid(path, expected) {
 		return nil, errors.New(invalid)
 	}
-	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := hostfs.OpenAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
 	info, err := file.Stat()
-	if err != nil || !valid(info) || !os.SameFile(expected, info) {
+	if err != nil || !valid(path, info) || !hostfs.SingleFile(file, info) || !os.SameFile(expected, info) {
 		file.Close()
 		return nil, errors.New(invalid)
 	}
 	return file, nil
-}
-
-func singleLink(info os.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Nlink == 1
-}
-
-func privateFile(info os.FileInfo) bool {
-	return info.Mode() == 0o600 && singleLink(info)
-}
-
-func executableFile(info os.FileInfo) bool {
-	mode := info.Mode()
-	return mode.IsRegular() && mode&0o100 != 0 && mode&0o022 == 0 && singleLink(info)
 }
 
 type contextReader struct {

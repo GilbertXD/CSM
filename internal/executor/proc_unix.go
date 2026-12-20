@@ -6,20 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/GilbertXD/CSM/sdk/go/process"
 )
 
-// ConfigureProcessGroup gives the child a process group for lifecycle cleanup.
-func ConfigureProcessGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-}
-
 // TerminateProcessGroup is lifecycle cleanup, not an OS security sandbox.
-func TerminateProcessGroup(pgid int) error {
-	return terminateProcessGroup(pgid, syscall.Kill, 100*time.Millisecond)
+func TerminateProcessGroup(group *process.Group) error {
+	return terminateProcessGroup(group.PID(), syscall.Kill, 100*time.Millisecond)
 }
 
 func terminateProcessGroup(pgid int, kill func(int, syscall.Signal) error, grace time.Duration) error {

@@ -10,8 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -116,16 +116,16 @@ func verifyEntry(root *os.Root, entry fs.DirEntry, path string, expected map[str
 		return verifyDirectory(child, info, path+"/", expected, visit)
 	}
 	digest, ok := expected[path]
-	if !ok || !entry.Type().IsRegular() || !singleLink(info) {
+	if !ok || !entry.Type().IsRegular() || !info.Mode().IsRegular() {
 		return fmt.Errorf("unexpected managed resource entry %q", path)
 	}
-	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := hostfs.OpenAt(root, name, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 	opened, err := file.Stat()
-	if err != nil || !singleLink(opened) || !os.SameFile(info, opened) {
+	if err != nil || !hostfs.SingleFile(file, opened) || !os.SameFile(info, opened) {
 		return errors.New("managed resource changed while opening")
 	}
 	data, err := verifiedBytes(file, digest)
@@ -134,11 +134,6 @@ func verifyEntry(root *os.Root, entry fs.DirEntry, path string, expected map[str
 	}
 	visit(path, data)
 	return nil
-}
-
-func singleLink(info os.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && info.Mode().IsRegular() && stat.Nlink == 1
 }
 
 func cleanRelative(path string) bool {

@@ -31,6 +31,7 @@ def executable(path, script):
     path.chmod(0o700)
 
 
+@unittest.skipIf(sys.platform == "win32", "POSIX shell fixtures. Windows exercises packaged Core in smoke-windows.ps1")
 class TestOnboardPreflight(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

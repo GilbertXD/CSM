@@ -14,7 +14,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 type exportedFile struct {
@@ -32,49 +32,8 @@ type fileDelivery struct {
 	Files  []exportedFile `json:"files"`
 }
 
-// Walk directory descriptors one level at a time. An adapter must not be
-// able to make a private workspace export a symlink, hard link, pipe or device.
-func openDeliverable(root *os.File, name string) (*os.File, error) {
-	if !fs.ValidPath(name) || strings.ContainsAny(name, "\\\r\n\x00") {
-		return nil, errors.New("invalid relative file name")
-	}
-	parent := root
-	defer func() {
-		if parent != root {
-			parent.Close()
-		}
-	}()
-	for part, rest, more := strings.Cut(name, "/"); ; part, rest, more = strings.Cut(rest, "/") {
-		if strings.HasPrefix(part, ".") {
-			return nil, errors.New("hidden paths cannot be exported")
-		}
-		flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
-		if more {
-			flags |= unix.O_DIRECTORY
-		} else {
-			var info unix.Stat_t
-			if err := unix.Fstatat(int(parent.Fd()), part, &info, unix.AT_SYMLINK_NOFOLLOW); err != nil || info.Mode&unix.S_IFMT != unix.S_IFREG || info.Nlink != 1 {
-				return nil, errors.New("export requires a regular file with one link")
-			}
-		}
-		fd, err := unix.Openat(int(parent.Fd()), part, flags, 0)
-		if err != nil {
-			return nil, err
-		}
-		child := os.NewFile(uintptr(fd), part)
-		if !more {
-			var info unix.Stat_t
-			if err := unix.Fstat(fd, &info); err != nil || info.Mode&unix.S_IFMT != unix.S_IFREG || info.Nlink != 1 {
-				child.Close()
-				return nil, errors.New("source changed while opening file")
-			}
-			return child, nil
-		}
-		if parent != root {
-			parent.Close()
-		}
-		parent = child
-	}
+func validDeliverable(name string) bool {
+	return fs.ValidPath(name) && !strings.ContainsAny(name, "\\\r\n\x00")
 }
 
 func copyDeliverable(root *os.File, name, staging string) (exportedFile, error) {
@@ -89,7 +48,7 @@ func copyDeliverable(root *os.File, name, staging string) (exportedFile, error) 
 	var f *os.File
 	if staging != "" {
 		path := filepath.Join(staging, name)
-		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		if err = hostfs.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return item, err
 		}
 		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -166,7 +125,7 @@ func (r *planRun) exportFiles(ctx context.Context, f *flag.FlagSet, out, stderr 
 	defer target.Close()
 	staging := ""
 	if apply {
-		staging, err = os.MkdirTemp(parent, ".csm-export-")
+		staging, err = hostfs.MkdirTemp(parent, ".csm-export-")
 		if err != nil {
 			return fail(err)
 		}

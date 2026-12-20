@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 // Acquire returns a held shared or exclusive lock. Close the file to release
@@ -17,8 +20,9 @@ func Acquire(ctx context.Context, root *os.Root, name string, mode int, create b
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	path := filepath.Join(root.Name(), name)
 	if info, err := root.Lstat(name); err == nil {
-		if !private(info) {
+		if !hostfs.PrivateFile(path, info) {
 			return nil, fmt.Errorf("%s must be a private single-link 0600 file", name)
 		}
 	} else if !create || !errors.Is(err, fs.ErrNotExist) {
@@ -28,12 +32,12 @@ func Acquire(ctx context.Context, root *os.Root, name string, mode int, create b
 	if create {
 		flags = os.O_RDWR | os.O_CREATE
 	}
-	f, err := root.OpenFile(name, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	f, err := hostfs.OpenAt(root, name, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
 	info, err := f.Stat()
-	if err != nil || !private(info) {
+	if err != nil || !hostfs.PrivateFile(path, info) || !hostfs.SingleFile(f, info) {
 		f.Close()
 		return nil, fmt.Errorf("%s must be a private single-link 0600 file", name)
 	}
@@ -42,11 +46,11 @@ func Acquire(ctx context.Context, root *os.Root, name string, mode int, create b
 			f.Close()
 			return nil, err
 		}
-		err = syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
+		err = hostfs.Lock(f, mode|hostfs.Nonblock)
 		switch {
 		case err == nil:
 			current, err := root.Lstat(name)
-			if err != nil || !private(current) || !os.SameFile(info, current) {
+			if err != nil || !hostfs.PrivateFile(path, current) || !hostfs.SingleFile(f, current) || !os.SameFile(info, current) {
 				f.Close()
 				return nil, fmt.Errorf("%s changed while waiting for the lock", name)
 			}
@@ -63,9 +67,4 @@ func Acquire(ctx context.Context, root *os.Root, name string, mode int, create b
 			return nil, err
 		}
 	}
-}
-
-func private(info os.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return info.Mode() == 0600 && ok && stat.Nlink == 1
 }

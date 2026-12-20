@@ -1,7 +1,7 @@
 """Run the repeatable part of CSM onboarding with full capability auditing. Never invoke a guessed target command."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 from functools import lru_cache
 import hashlib
 import json
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -16,6 +17,8 @@ import uuid
 PLUGIN_ROOT = Path(__file__).resolve().parents[3]  # skills/csm-expand/scripts/onboard.py
 PACKAGE = PLUGIN_ROOT / "csm-package.json"
 GO_MODULE = "github.com/GilbertXD/CSM/sdk/go"
+WINDOWS = os.name == "nt"
+CORE_NAME = "csm.exe" if WINDOWS else "csm"
 
 DEFAULT_CAPABILITY_CATALOG = (
     "core_execution",
@@ -45,6 +48,7 @@ def stop(reason, **detail):
         "bundled_csm_mismatch": "Restore the matching CSM package. The installed binary failed its checksum.",
         "incompatible_csm": "Use Core and skills from the same CSM release.",
         "nested_execution": "Return to the host. Only the host may connect CSM executors.",
+        "use_private_work_directory": "Create a private work directory. On Windows use Python 3.13+ tempfile.mkdtemp().",
         "cli_not_found": "Provide the target CLI path or ask before installing it.",
         "sdk_unavailable": "Use the matching CSM package with sdk/go, or select another CEPP implementation.",
         "go_not_found": "Provide a compatible Go toolchain or ask before installing one.",
@@ -68,8 +72,8 @@ def resolve_core():
     # Source checkouts and legacy skill-only installs rely on PATH. An incomplete
     # release must never fall back to an unrelated global CSM installation.
     if PACKAGE.exists() or PACKAGE.is_symlink():
-        binary = PLUGIN_ROOT / "bin" / "csm"
-        if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+        binary = PLUGIN_ROOT / "bin" / CORE_NAME
+        if is_redirect(binary) or not binary.is_file() or not os.access(binary, os.X_OK):
             stop("bundled_csm_unavailable")
         try:
             package = json.loads(PACKAGE.read_bytes())
@@ -79,7 +83,7 @@ def resolve_core():
         if not isinstance(package, dict) or digest != package.get("core_sha256"):
             stop("bundled_csm_mismatch")
         return str(binary), digest
-    binary = shutil.which("csm")
+    binary = shutil.which(CORE_NAME)
     if not binary:
         stop("csm_not_found")
     return binary, None
@@ -96,12 +100,15 @@ def go_toolchain(work):
     if not required or "module " + GO_MODULE not in text.splitlines():
         stop("sdk_unavailable")
     minimum = required[1]
-    compiler = shutil.which("go")
+    compiler = shutil.which("go.exe" if WINDOWS else "go")
     if not compiler:
         stop("go_not_found", minimum=minimum)
     compiler = os.path.abspath(compiler)
     env = dict(PATH=os.environ.get("PATH", ""), HOME=str(work), GOENV="off",
                GOTOOLCHAIN="local", GOPROXY="off", GOWORK="off")
+    if WINDOWS:
+        env.update(SystemRoot=os.environ["SystemRoot"], USERPROFILE=str(work), TEMP=str(work), TMP=str(work),
+                   LOCALAPPDATA=str(work), APPDATA=str(work))
     try:
         result = subprocess.run([compiler, "env", "GOVERSION"], cwd=work, env=env, timeout=10,
                                 stdin=subprocess.DEVNULL, capture_output=True, check=True)
@@ -198,50 +205,56 @@ def ledger_used_turns(data, executor_name):
     return used
 
 
+@contextmanager
+def _budget_lock(ledger_path):
+    lock_path = ledger_path.with_name(ledger_path.name + ".lock")
+    # Closing this handle releases the lock, including on error. Windows byte
+    # range locks can extend beyond EOF. Give every writer the same byte.
+    with lock_path.open("a+b") as lock_file:
+        if WINDOWS:
+            import msvcrt
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def reserve_live_budget(ledger_path, executor_name, max_turns, required_turns, work_dir):
     ledger_path = Path(ledger_path)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = ledger_path.with_name(ledger_path.name + ".lock")
-    with lock_path.open("a+") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            data = _load_ledger_unlocked(ledger_path)
-            used = ledger_used_turns(data, executor_name)
-            if max_turns > 0 and used + required_turns > max_turns:
-                return None, used
-            attempt_id = uuid.uuid4().hex[:12]
-            data["attempts"].append({
-                "attempt_id": attempt_id,
-                "executor": executor_name,
-                "work": str(work_dir),
-                "reserved_turns": int(required_turns),
-                "actual_turns": None,
-                "status": "dispatched",
-                "started_at": _utc_now(),
-            })
-            _save_ledger_unlocked(ledger_path, data)
-            return attempt_id, used
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    with _budget_lock(ledger_path):
+        data = _load_ledger_unlocked(ledger_path)
+        used = ledger_used_turns(data, executor_name)
+        if max_turns > 0 and used + required_turns > max_turns:
+            return None, used
+        attempt_id = uuid.uuid4().hex[:12]
+        data["attempts"].append({
+            "attempt_id": attempt_id,
+            "executor": executor_name,
+            "work": str(work_dir),
+            "reserved_turns": int(required_turns),
+            "actual_turns": None,
+            "status": "dispatched",
+            "started_at": _utc_now(),
+        })
+        _save_ledger_unlocked(ledger_path, data)
+        return attempt_id, used
 
 
 def finalize_live_budget(ledger_path, attempt_id, actual_turns, status):
     ledger_path = Path(ledger_path)
-    lock_path = ledger_path.with_name(ledger_path.name + ".lock")
-    with lock_path.open("a+") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            data = _load_ledger_unlocked(ledger_path)
-            for entry in data.get("attempts", []):
-                if entry.get("attempt_id") == attempt_id:
-                    entry["actual_turns"] = int(actual_turns) if actual_turns is not None else None
-                    entry["status"] = status
-                    entry["finished_at"] = _utc_now()
-                    break
-            _save_ledger_unlocked(ledger_path, data)
-            return data
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    with _budget_lock(ledger_path):
+        data = _load_ledger_unlocked(ledger_path)
+        for entry in data.get("attempts", []):
+            if entry.get("attempt_id") == attempt_id:
+                entry["actual_turns"] = int(actual_turns) if actual_turns is not None else None
+                entry["status"] = status
+                entry["finished_at"] = _utc_now()
+                break
+        _save_ledger_unlocked(ledger_path, data)
+        return data
 
 
 def dispatch_budget_args(work, max_turns, used):
@@ -308,6 +321,52 @@ def summarize_audit(audit_doc):
     }
 
 
+def is_redirect(path):
+    if not WINDOWS:
+        return path.is_symlink()
+    try:
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except FileNotFoundError:
+        return False
+
+
+def private_work_directory(path):
+    if not path.is_dir() or is_redirect(path):
+        return False
+    if not WINDOWS:
+        info = path.stat()
+        return info.st_uid == os.getuid() and not info.st_mode & 0o077
+    # Windows reports synthetic POSIX mode bits. Inspect the DACL through
+    # Windows PowerShell's built-in .NET APIs, matching the SDK's allowlist.
+    # Never interpolate a caller-supplied path into a command string.
+    root = os.environ["SystemRoot"]
+    shell = Path(root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    check = """
+$ErrorActionPreference = 'Stop'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$trust = @($user, 'S-1-5-18', 'S-1-5-32-544')
+$acl = [IO.Directory]::GetAccessControl($env:CSM_CHECK_DIRECTORY)
+$raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+if ($raw.Owner.Value -notin $trust -or $null -eq $raw.DiscretionaryAcl) { exit 1 }
+# Python 3.13+ mkdir(0700) grants access to OWNER RIGHTS. This SID can
+# only grant rights to the owner already checked above.
+$trust += 'S-1-3-4'
+foreach ($ace in $raw.DiscretionaryAcl) {
+    if ($ace.AceType -eq 'AccessDenied') { continue }
+    if ($ace.AceType -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -notin $trust) { exit 1 }
+}
+exit 0
+"""
+    env = dict(SystemRoot=root, CSM_CHECK_DIRECTORY=str(path), USERPROFILE=str(path),
+               LOCALAPPDATA=str(path), TEMP=str(path), TMP=str(path))
+    try:
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", check],
+                                stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["discover", "stage", "accept", "publish"])
@@ -342,11 +401,11 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", name):
         stop("invalid_name")
     work = args.work.resolve(strict=True)
-    if not work.is_dir() or work.stat().st_uid != os.getuid() or work.stat().st_mode & 0o077:
+    if not private_work_directory(work):
         stop("use_private_work_directory")
     repo = work / "repo"
     repo.mkdir(exist_ok=True)
-    if repo.is_symlink() or not repo.is_dir():
+    if is_redirect(repo) or not repo.is_dir():
         stop("invalid_workspace")
     selection_flags = []
     for key in selectors:
@@ -378,7 +437,7 @@ def main():
         stop("nested_execution")
     destination = csm("plugins", "list")
     store = work / "plugins"
-    if store.resolve() == Path(destination["plugins_dir"]).resolve() or store.is_symlink():
+    if store.resolve() == Path(destination["plugins_dir"]).resolve() or is_redirect(store):
         stop("scratch_store_conflict")
     info = dict(
         cli=str(binary),

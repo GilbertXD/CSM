@@ -14,16 +14,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/dispatchbudget"
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
+	"github.com/GilbertXD/CSM/sdk/go/process"
 	sdkresources "github.com/GilbertXD/CSM/sdk/go/resources"
 )
 
@@ -121,7 +121,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		return result, executionFailure(executor.FailureEnvError, "could not open private session data directory")
 	}
 	sessionInfo, err := os.Lstat(sessionDir)
-	if err != nil || sessionInfo.Mode() != os.ModeDir|0o700 {
+	if err != nil || !hostfs.PrivateDir(sessionDir, sessionInfo) {
 		return result, executionFailure(executor.FailureEnvError, "invalid private session data directory")
 	}
 	secrets = append(secrets, sessionPaths...)
@@ -136,7 +136,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 
 	dir := filepath.Clean(req.Dirs.StepArtifactDir)
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := hostfs.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return result, executionFailure(executor.FailureEnvError, "could not create plugin artifact directory")
 	}
 	root, err := os.OpenRoot(req.Dirs.StepArtifactDir)
@@ -147,7 +147,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	// Inspect the final path component even if the request ends in a separator or dot.
 	pathInfo, pathErr := os.Lstat(dir)
 	rootInfo, rootErr := root.Stat(".")
-	if pathErr != nil || rootErr != nil || !pathInfo.IsDir() || !os.SameFile(pathInfo, rootInfo) || rootInfo.Mode().Perm() != 0o700 {
+	if pathErr != nil || rootErr != nil || !pathInfo.IsDir() || !os.SameFile(pathInfo, rootInfo) || !hostfs.PrivateDir(dir, rootInfo) {
 		return result, executionFailure(executor.FailureEnvError, "plugin artifact directory must be a private 0700 directory")
 	}
 	lock, err := executor.CreateStepProcessLock(filepath.Join(dir, "exec.lock"))
@@ -155,7 +155,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		return result, executionFailure(executor.FailureLockConflict, "could not acquire plugin execution lock")
 	}
 	defer lock.Close()
-	stderrLog, err := root.OpenFile("plugin.stderr.log", os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	stderrLog, err := hostfs.OpenAt(root, "plugin.stderr.log", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return result, executionFailure(executor.FailureEnvError, "could not create plugin stderr log")
 	}
@@ -178,7 +178,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	// AF_UNIX paths are limited to 104 bytes on Darwin. Never grant shared /tmp.
 	var runtimeDir string
 	if scope != nil {
-		runtimeDir, err = os.MkdirTemp("/tmp", "csm-")
+		runtimeDir, err = hostfs.MkdirTemp("/tmp", "csm-")
 		if err != nil {
 			return result, executionFailure(executor.FailureEnvError, "cannot allocate private runtime directory")
 		}
@@ -207,14 +207,12 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		}()
 	}
 	cmd.Dir = filepath.Dir(e.record.EntryPath)
-	cmd.Env = append(minimalEnv(e.opts.VerificationHome), cepp.ExecLockEnv+"="+strconv.Itoa(cepp.ExecLockFD))
+	cmd.Env = minimalEnv(e.opts.VerificationHome)
 	if scope != nil {
 		cmd.Env = append(cmd.Env, "TMPDIR="+dir, "XDG_RUNTIME_DIR="+runtimeDir)
 		result.Observed.SecurityBoundary.SandboxMode = e.record.Manifest.SecurityDefaults.SandboxMode
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin.read, stdout.write, stderr.write
-	cmd.ExtraFiles = []*os.File{lock}
-	executor.ConfigureProcessGroup(cmd)
 	guard, budgetErr := e.resolveDispatchBudget(ctx)
 	if budgetErr != nil {
 		return result, dispatchbudget.ReservationFailure(budgetErr)
@@ -231,9 +229,11 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		}
 	}
 	var started time.Time
+	var group *process.Group
 	err = e.store.start(ctx, e.record, func(string) error {
 		started = time.Now()
-		err := cmd.Start()
+		var err error
+		group, err = process.Start(cmd, lock, true)
 		launched = err == nil
 		return err
 	})
@@ -249,6 +249,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 		}
 		return result, executionFailure(executor.FailureEnvError, "could not start pinned plugin: "+err.Error())
 	}
+	defer group.Close()
 	if lease != nil {
 		defer func() {
 			err = lease.Complete(&result, err)
@@ -264,7 +265,7 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 	emit, finishEvents := executor.DispatchEvents(req.OnEvent, redactor)
 	defer finishEvents()
-	out, tail, failure, waitErr := runExecution(ctx, cmd, req, frame, stdin.write, stdout.read, stderr.read,
+	out, tail, failure, waitErr := runExecution(ctx, cmd, group, req, frame, stdin.write, stdout.read, stderr.read,
 		started, emit, e.Capabilities().StreamingEvents, maxSecretLength(secrets), startupFailure)
 	result.Observed.DurationMs = time.Since(started).Milliseconds()
 	result.Observed.ExitCode = cmd.ProcessState.ExitCode()
@@ -490,7 +491,7 @@ func validateConfigEntries(root *os.Root, r executor.ManagedResources) error {
 			return errors.New("unexpected entry in the immutable executor configuration")
 		}
 		if entry.Name() == "assembly.json" {
-			file, err := openRegular(root, entry.Name(), privateFile)
+			file, err := openRegular(root, entry.Name(), hostfs.PrivateFile)
 			if err != nil {
 				return err
 			}
@@ -507,7 +508,7 @@ func readConfigFile(root *os.Root, name, path, digest string, limit int64) ([]by
 	if filepath.Clean(path) != filepath.Join(root.Name(), name) || !validSHA256(digest) {
 		return nil, fmt.Errorf("invalid %s path or digest", name)
 	}
-	file, err := openRegular(root, name, privateFile)
+	file, err := openRegular(root, name, hostfs.PrivateFile)
 	if err != nil {
 		return nil, err
 	}
@@ -690,7 +691,7 @@ func decodeRunResult(raw json.RawMessage, result *cepp.ExecuteRunResult) error {
 	return result.ValidateOutcome()
 }
 
-func runExecution(ctx context.Context, cmd *exec.Cmd, req executor.ExecuteRequest, frame []byte,
+func runExecution(ctx context.Context, cmd *exec.Cmd, group *process.Group, req executor.ExecuteRequest, frame []byte,
 	stdin, stdout, stderr *os.File, started time.Time, emit func(executor.Event), streaming bool, secretPadding int,
 	failure *executor.ExecutionError,
 ) (out executionOutput, tail []byte, outcome *executor.ExecutionError, waitErr error) {
@@ -773,7 +774,7 @@ func runExecution(ctx context.Context, cmd *exec.Cmd, req executor.ExecuteReques
 		timer.Stop()
 	}
 	stdin.Close()
-	cleanupErr := executor.TerminateProcessGroup(cmd.Process.Pid)
+	cleanupErr := executor.TerminateProcessGroup(group)
 	if waitDone != nil {
 		waitErr = <-waitDone
 	}

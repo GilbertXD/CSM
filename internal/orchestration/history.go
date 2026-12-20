@@ -13,6 +13,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 // Trees, checks and attempts keep their Run-wide indices across graph switches.
@@ -176,12 +177,12 @@ func privateScratch(root string, req workflow.RunRequest, create bool) bool {
 	}
 	for _, name := range []string{parent, req.Workspace} {
 		if create {
-			if err := os.Mkdir(name, 0700); err != nil && !os.IsExist(err) {
+			if err := hostfs.Mkdir(name, 0700); err != nil && !os.IsExist(err) {
 				return false
 			}
 		}
 		info, err := os.Lstat(name)
-		if err != nil || info.Mode() != os.ModeDir|0700 {
+		if err != nil || !hostfs.PrivateDir(name, info) {
 			return false
 		}
 	}
@@ -252,7 +253,7 @@ func (r *Run) BindContinuations(ctx context.Context) error {
 			if ok {
 				path := storage.StepPaths(dir, old.ExecutorSelection, len(s.Attempts)+1, session.EnvID).SessionDataDir
 				info, e := os.Lstat(path)
-				ok = e == nil && info.Mode() == os.ModeDir|0700
+				ok = e == nil && hostfs.PrivateDir(path, info)
 			}
 			if t.Plain() {
 				i := slices.IndexFunc(a.Plan.Tasks, func(v workflow.PlanTask) bool { return v.ID == ref.Node })

@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -29,18 +31,21 @@ func manifestMetadata() PluginMetadata {
 }
 
 func TestBuildAndWriteManifest(t *testing.T) {
-	dir := t.TempDir()
-	entry := filepath.Join(dir, "sample")
+	dir := filepath.Join(t.TempDir(), "staging")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(dir, "sample.exe")
 	binary := []byte("executable contents")
 	if err := os.WriteFile(entry, binary, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	meta := manifestMetadata()
-	manifest, err := BuildManifest(meta, "bin/tools/sample", entry)
+	manifest, err := BuildManifest(meta, "bin/tools/sample.exe", entry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manifest.SchemaVersion != 2 || manifest.Entry != "bin/tools/sample" ||
+	if manifest.SchemaVersion != 2 || manifest.Entry != "bin/tools/sample.exe" ||
 		manifest.EntrySHA256 != fmt.Sprintf("%x", sha256.Sum256(binary)) || !reflect.DeepEqual(manifest.PluginMetadata, meta) {
 		t.Fatalf("unexpected manifest: %+v", manifest)
 	}
@@ -49,7 +54,7 @@ func TestBuildAndWriteManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode() != 0o600 {
+	if err != nil || !hostfs.PrivateFile(path, info) {
 		t.Fatalf("manifest mode: %v (%v)", info, err)
 	}
 	raw, err := os.ReadFile(path)
@@ -74,8 +79,11 @@ func TestBuildAndWriteManifest(t *testing.T) {
 }
 
 func TestStagePackage(t *testing.T) {
-	dir := t.TempDir()
-	source := filepath.Join(dir, "sample")
+	dir := filepath.Join(t.TempDir(), "staging")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "sample.exe")
 	contents := []byte("sample executable")
 	if err := os.WriteFile(source, contents, 0o600); err != nil {
 		t.Fatal(err)
@@ -83,17 +91,32 @@ func TestStagePackage(t *testing.T) {
 	pkg := filepath.Join(dir, "package")
 	meta := manifestMetadata()
 	manifest, err := StagePackage(pkg, meta, source)
-	if err != nil || manifest.Entry != "bin/sample" || manifest.SchemaVersion != ManifestVersion ||
+	if err != nil || manifest.Entry != "bin/sample.exe" || manifest.SchemaVersion != ManifestVersion ||
 		manifest.EntrySHA256 != fmt.Sprintf("%x", sha256.Sum256(contents)) {
 		t.Fatalf("staged manifest: %+v, %v", manifest, err)
 	}
-	for path, want := range map[string]os.FileMode{".": os.ModeDir | 0o700, "bin": os.ModeDir | 0o700, "bin/sample": 0o700, "plugin.json": 0o600} {
-		info, err := os.Lstat(filepath.Join(pkg, filepath.FromSlash(path)))
-		if err != nil || info.Mode() != want {
+	for path, want := range map[string]os.FileMode{".": os.ModeDir | 0o700, "bin": os.ModeDir | 0o700, "bin/sample.exe": 0o700, "plugin.json": 0o600} {
+		name := filepath.Join(pkg, filepath.FromSlash(path))
+		info, err := os.Lstat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		valid := info.Mode() == want
+		if runtime.GOOS == "windows" {
+			switch want {
+			case os.ModeDir | 0o700:
+				valid = hostfs.PrivateDir(name, info)
+			case 0o700:
+				valid = hostfs.PrivateExecutable(name, info)
+			case 0o600:
+				valid = hostfs.PrivateFile(name, info)
+			}
+		}
+		if !valid {
 			t.Fatalf("%s: got %v, %v, want mode %v", path, info, err, want)
 		}
 	}
-	entry, err := isolation.OpenNoFollowRegular(filepath.Join(pkg, "bin", "sample"))
+	entry, err := isolation.OpenNoFollowRegular(filepath.Join(pkg, "bin", "sample.exe"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,8 +140,11 @@ func TestStagePackage(t *testing.T) {
 }
 
 func TestStagePackageRejectsUnsafeDestinationAndCleansFailedWrite(t *testing.T) {
-	dir := t.TempDir()
-	source := filepath.Join(dir, "sample")
+	dir := filepath.Join(t.TempDir(), "staging")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(dir, "sample.exe")
 	if err := os.WriteFile(source, []byte("test"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -130,8 +156,10 @@ func TestStagePackageRejectsUnsafeDestinationAndCleansFailedWrite(t *testing.T) 
 		t.Fatal(err)
 	}
 	meta := manifestMetadata()
-	if _, err := StagePackage(pkg, meta, source); err == nil {
-		t.Fatal("accepted a public package directory")
+	if runtime.GOOS != "windows" {
+		if _, err := StagePackage(pkg, meta, source); err == nil {
+			t.Fatal("accepted a public package directory")
+		}
 	}
 	if err := os.Chmod(pkg, 0o700); err != nil {
 		t.Fatal(err)
@@ -151,7 +179,7 @@ func TestStagePackageRejectsUnsafeDestinationAndCleansFailedWrite(t *testing.T) 
 	if _, err := StagePackage(pkg, invalid, source); err == nil {
 		t.Fatal("accepted an oversized manifest")
 	}
-	if _, err := os.Stat(filepath.Join(bin, "sample")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(bin, "sample.exe")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed stage left an entry: %v", err)
 	}
 	if _, err := StagePackage(pkg, meta, source); err != nil {
@@ -160,12 +188,15 @@ func TestStagePackageRejectsUnsafeDestinationAndCleansFailedWrite(t *testing.T) 
 }
 
 func TestStagePackageConcurrentPublication(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "staging")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
 	pkg := filepath.Join(dir, "package")
 	meta := manifestMetadata()
 	results := make(chan error, 2)
 	var stages sync.WaitGroup
-	for _, name := range []string{"first", "second"} {
+	for _, name := range []string{"first.exe", "second.exe"} {
 		source := filepath.Join(dir, name)
 		if err := os.WriteFile(source, []byte(name), 0o700); err != nil {
 			t.Fatal(err)
@@ -192,8 +223,11 @@ func TestStagePackageConcurrentPublication(t *testing.T) {
 }
 
 func TestManifestRejectsInvalidInputs(t *testing.T) {
-	dir := t.TempDir()
-	entry := filepath.Join(dir, "sample")
+	dir := filepath.Join(t.TempDir(), "staging")
+	if err := isolation.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(dir, "sample.exe")
 	if err := os.WriteFile(entry, []byte("sample"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -215,11 +249,11 @@ func TestManifestRejectsInvalidInputs(t *testing.T) {
 	} {
 		bad := manifestMetadata()
 		change(&bad)
-		if _, err := BuildManifest(bad, "bin/sample", entry); err == nil {
+		if _, err := BuildManifest(bad, "bin/sample.exe", entry); err == nil {
 			t.Errorf("accepted invalid metadata %+v", bad)
 		}
 	}
-	manifest, err := BuildManifest(meta, "bin/sample", entry)
+	manifest, err := BuildManifest(meta, "bin/sample.exe", entry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,8 +264,14 @@ func TestManifestRejectsInvalidInputs(t *testing.T) {
 	if err := os.Chmod(entry, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		entry = filepath.Join(dir, "sample.txt")
+		if err := os.WriteFile(entry, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, path := range []string{alias, entry, dir, filepath.Join(dir, "missing")} {
-		if _, err := BuildManifest(meta, "bin/sample", path); err == nil {
+		if _, err := BuildManifest(meta, "bin/sample.exe", path); err == nil {
 			t.Errorf("accepted unsafe binary %q", path)
 		}
 	}

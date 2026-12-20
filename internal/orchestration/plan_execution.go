@@ -4,20 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/GilbertXD/CSM/internal/execruntime"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/GilbertXD/CSM/internal/execruntime"
 	"github.com/GilbertXD/CSM/internal/executor"
-
 	"github.com/GilbertXD/CSM/internal/roleadapter"
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func (r *Run) Waves() [][]string {
@@ -293,10 +293,10 @@ func (r *Run) checkout(ctx context.Context, task, base string) (int, error) {
 		}
 	}
 	dir := filepath.Join(r.Dir, "trees", r.BranchID(task, gen))
-	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+	if err := hostfs.MkdirAll(filepath.Dir(dir), 0700); err != nil {
 		return 0, err
 	}
-	if err := os.Mkdir(dir, 0700); err != nil {
+	if err := hostfs.Mkdir(dir, 0700); err != nil {
 		return 0, err
 	}
 	spec, err := workspace.CreateWorktree(ctx, s.Repo, dir, r.BranchID(task, gen), base)
@@ -397,7 +397,7 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			s.Events = append(s.Events, "session unavailable before dispatch "+t.ID)
 		} else if statErr != nil {
 			return false, statErr
-		} else if info.Mode() != os.ModeDir|0700 {
+		} else if !hostfs.PrivateDir(path, info) {
 			return false, errors.New("invalid session directory")
 		}
 	}

@@ -7,11 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 func (e *pluginExecutor) reconcile(result executor.ExecuteResult, req executor.ExecuteRequest,
@@ -189,7 +189,7 @@ func confinedArtifacts(dir string, reported cepp.Artifacts, redactor executor.Re
 		components := strings.Split(item.value, "/")
 		for i := 1; i <= len(components); i++ {
 			info, err := root.Lstat(strings.Join(components[:i], "/"))
-			if err != nil || (i == len(components) && !singleLinkArtifact(info)) ||
+			if err != nil || (i == len(components) && !hostfs.SingleAt(root, item.value, info)) ||
 				(i != len(components) && !info.IsDir()) {
 				return executor.Artifacts{}, errors.New("plugin artifact is not a regular file inside the step directory")
 			}
@@ -197,11 +197,6 @@ func confinedArtifacts(dir string, reported cepp.Artifacts, redactor executor.Re
 		*item.dest = filepath.Join(dir, filepath.FromSlash(item.value))
 	}
 	return artifacts, nil
-}
-
-func singleLinkArtifact(info os.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return info.Mode().IsRegular() && ok && stat.Nlink == 1
 }
 
 func reservedArtifact(name string) bool {

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const verificationReportFile = "report.json"
@@ -78,7 +79,7 @@ func loadVerificationReport(dir string, ref workflow.VerificationReportRef) (wor
 	if err != nil {
 		return report, err
 	}
-	if info.Mode().Perm() != 0600 {
+	if !hostfs.PrivateFile(file.Name(), info) {
 		return report, errors.New("verification report must have mode 0600")
 	}
 	data, err := io.ReadAll(file)

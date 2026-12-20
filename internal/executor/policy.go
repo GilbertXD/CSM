@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -166,7 +167,7 @@ func ValidateExecutionDirs(workspace string, dirs ExecutionDirs) error {
 	}
 	info, err := os.Lstat(dirs.StepArtifactDir)
 	switch {
-	case err == nil && (!info.IsDir() || info.Mode().Perm() != 0o700):
+	case err == nil && !hostfs.PrivateDir(dirs.StepArtifactDir, info):
 		return environmentError("step artifact directory must be a private 0700 directory")
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return environmentError(fmt.Sprintf("inspect step artifact directory: %v", err))
@@ -211,7 +212,7 @@ func ValidateExecutionDirsWithProtectedPaths(workspace string, dirs ExecutionDir
 	if dirs.SessionDataDir != "" {
 		info, err := os.Lstat(filepath.Clean(dirs.SessionDataDir))
 		switch {
-		case err == nil && info.Mode() != os.ModeDir|0o700:
+		case err == nil && !hostfs.PrivateDir(dirs.SessionDataDir, info):
 			return environmentError("session data directory must be a private 0700 directory")
 		case err != nil && !errors.Is(err, os.ErrNotExist):
 			return environmentError(fmt.Sprintf("inspect session data directory: %v", err))

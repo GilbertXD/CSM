@@ -23,6 +23,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
 	"github.com/GilbertXD/CSM/internal/workspace"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -814,7 +815,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 		if storeErr != nil {
 			return storeErr
 		}
-		dir, err := os.MkdirTemp("", "csm-res-stage-")
+		dir, err := hostfs.MkdirTemp("", "csm-res-stage-")
 		if err != nil {
 			return err
 		}
@@ -860,7 +861,7 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 				return err
 			}
 		} else {
-			req.Workspace, err = os.MkdirTemp("", "csm-preview-*")
+			req.Workspace, err = hostfs.MkdirTemp("", "csm-preview-*")
 			if err != nil {
 				return err
 			}

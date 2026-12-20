@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -102,7 +103,7 @@ func StageToSession(snapshot LoadedSnapshot, sessionDataDir, workspace, instance
 		}
 	}
 	info, err := os.Lstat(sessionDataDir)
-	if err != nil || info.Mode() != os.ModeDir|0o700 {
+	if err != nil || !hostfs.PrivateDir(sessionDataDir, info) {
 		return StagedPaths{}, errors.New("session data directory must be a private 0700 directory")
 	}
 	root, err := os.OpenRoot(sessionDataDir)
@@ -221,7 +222,7 @@ func writeStable(root *os.Root, name string, data []byte, perm os.FileMode) erro
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		if err == nil && !singleLink(info) {
+		if err == nil && !hostfs.SingleAt(root, name, info) {
 			return errors.New("resource destination must be a regular single-link file")
 		}
 		return err
@@ -230,7 +231,7 @@ func writeStable(root *os.Root, name string, data []byte, perm os.FileMode) erro
 		return err
 	}
 	tmp := filepath.Join(filepath.Dir(name), ".resource-"+rand.Text())
-	file, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := hostfs.OpenAt(root, tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}

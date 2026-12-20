@@ -16,13 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/GilbertXD/CSM/internal/executor"
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/auth"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -429,7 +429,7 @@ func (v *verifier) contract(ctx context.Context) error {
 	if !v.report.CLIVersion.ProbeOK {
 		return errors.New("the host could not establish the target CLI identity")
 	}
-	v.root, err = os.MkdirTemp("", "csm-verify-")
+	v.root, err = hostfs.MkdirTemp("", "csm-verify-")
 	return err
 }
 
@@ -441,7 +441,7 @@ func (v *verifier) validateFixtures(ctx context.Context) error {
 	v.home = filepath.Join(v.root, "home")
 	v.effects = filepath.Join(v.home, "side-effects")
 	for _, dir := range []string{v.home, v.effects} {
-		if err := os.Mkdir(dir, 0o700); err != nil {
+		if err := hostfs.Mkdir(dir, 0o700); err != nil {
 			return fmt.Errorf("create synthetic home and side-effect directories: %w", err)
 		}
 	}
@@ -530,7 +530,7 @@ func (v *verifier) materialize(fixtures registry.VerifyFixturesResult) ([]string
 				return "", err
 			}
 			info, err := root.Lstat(parent)
-			if err != nil || info.Mode() != os.ModeDir|0o700 {
+			if err != nil || !hostfs.PrivateDir(filepath.Join(root.Name(), parent), info) {
 				return "", errors.New("fixture parent is not a private directory")
 			}
 		}
@@ -586,11 +586,11 @@ func (v *verifier) request(label string) (executor.ExecuteRequest, error) {
 	if req.Policy.RequireNetworkIsolation {
 		req.Policy.NetworkAccess = false
 	}
-	if err := os.Mkdir(root, 0o700); err != nil {
+	if err := hostfs.Mkdir(root, 0o700); err != nil {
 		return req, err
 	}
 	for _, dir := range []string{req.Workspace, dirs.InstanceConfigDir, dirs.SessionDataDir, dirs.StepArtifactDir} {
-		if err := os.Mkdir(dir, 0o700); err != nil {
+		if err := hostfs.Mkdir(dir, 0o700); err != nil {
 			return req, err
 		}
 	}
@@ -830,10 +830,7 @@ func (s *treeScanner) walkEntry(parent *os.Root, name, relative string) (bool, e
 }
 
 func (s *treeScanner) scanFile(parent *os.Root, name, relative string, info fs.FileInfo) (bool, error) {
-	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
-		return false, fmt.Errorf("session entry %q must be a single-link regular file", relative)
-	}
-	file, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := hostfs.OpenAt(parent, name, os.O_RDONLY, 0)
 	if err != nil {
 		return false, fmt.Errorf("open session file %q: %w", relative, err)
 	}
@@ -841,6 +838,9 @@ func (s *treeScanner) scanFile(parent *os.Root, name, relative string, info fs.F
 	opened, err := file.Stat()
 	if err := checkSessionEntry(info, opened, err, relative); err != nil {
 		return false, err
+	}
+	if !hostfs.SingleFile(file, opened) {
+		return false, fmt.Errorf("session entry %q must be a single-link regular file", relative)
 	}
 	s.stats.ScannedFiles++
 	found, err := s.scanFileContents(file)
@@ -1146,7 +1146,7 @@ func (v *verifier) layerInputs(label string) (AssemblyRequest, []string, error) 
 		layer *Layer
 	}{{"instance", &req.Instance}, {"run", &req.Run}} {
 		input := filepath.Join(root, item.name)
-		if err := os.MkdirAll(input, 0o700); err != nil {
+		if err := hostfs.MkdirAll(input, 0o700); err != nil {
 			return req, nil, err
 		}
 		if caps.SystemInstruction {
@@ -1167,13 +1167,12 @@ func (v *verifier) layerInputs(label string) (AssemblyRequest, []string, error) 
 		}
 		if caps.ManagedMCP {
 			item.layer.MCPFile = filepath.Join(input, "mcp.json")
-			token := addMarker()
-			script := filepath.Join(input, "mcp.sh")
-			if err := os.WriteFile(script, []byte(mcpProbeScript(token)), 0o700); err != nil {
+			server, err := mcpProbe(input, addMarker())
+			if err != nil {
 				return req, nil, err
 			}
 			data, err := json.Marshal(map[string]any{"schema_version": 1, "servers": map[string]any{
-				item.name + "-verify": map[string]any{"transport": "stdio", "command": script},
+				item.name + "-verify": server,
 			}})
 			if err != nil {
 				return req, nil, err
@@ -1187,27 +1186,10 @@ func (v *verifier) layerInputs(label string) (AssemblyRequest, []string, error) 
 }
 
 func writeProbeInput(path, content string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := hostfs.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	return os.WriteFile(path, []byte(content), 0o600)
-}
-
-// The stdio fixture exposes one read-only MCP tool and uses no network services.
-func mcpProbeScript(token string) string {
-	return `#!/bin/sh
-emit() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -En 's/.*"id"[[:space:]]*:[[:space:]]*("[^"]*"|[0-9]+).*/\1/p')
-  [ -n "$id" ] || continue
-  case "$line" in
-    *'"initialize"'*) emit '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"csm-verify","version":"1"}}' ;;
-    *'"tools/list"'*) emit '{"tools":[{"name":"probe","description":"Return the verification marker","inputSchema":{"type":"object"}}]}' ;;
-    *'"tools/call"'*) emit '{"content":[{"type":"text","text":"` + token + `"}]}' ;;
-    *) emit '{}' ;;
-  esac
-done
-`
 }
 
 func layerPrompt(caps executor.Capabilities, count int) string {

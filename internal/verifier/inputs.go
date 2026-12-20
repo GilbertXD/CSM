@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const maxInput = 32 << 20
@@ -66,7 +68,7 @@ func PinInputs(root string, commands []CommandSpec) error {
 			}
 			digest := fmt.Sprintf("%x", sha256.Sum256(data))
 			dir := filepath.Join(root, "acceptance", digest)
-			if err := os.MkdirAll(dir, 0700); err != nil {
+			if err := hostfs.MkdirAll(dir, 0700); err != nil {
 				return err
 			}
 			dest := filepath.Join(dir, filepath.Base(path))
@@ -79,7 +81,7 @@ func PinInputs(root string, commands []CommandSpec) error {
 				mode = 0500
 				// A script previously passed as data may now be executable.
 				dest = filepath.Join(dir, "exec", filepath.Base(path))
-				if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+				if err := hostfs.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 					return err
 				}
 			}

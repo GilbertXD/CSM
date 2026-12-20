@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 // Scenario identifies the behavior to program into the fixture.
@@ -231,7 +232,7 @@ func newRequest(t *testing.T) executor.ExecuteRequest {
 func makeDir(t *testing.T, parent, name string) string {
 	t.Helper()
 	dir := filepath.Join(parent, name)
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	if err := hostfs.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -277,7 +278,7 @@ func requireSuccess(t *testing.T, ex executor.Executor, req executor.ExecuteRequ
 		t.Fatalf("missing or inconsistent observed execution facts: %+v", obs)
 	}
 	dirInfo, err := os.Stat(req.Dirs.StepArtifactDir)
-	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+	if err != nil || !hostfs.PrivateDir(req.Dirs.StepArtifactDir, dirInfo) {
 		t.Fatalf("step artifact directory must be 0700: %v %v", dirInfo, err)
 	}
 	entries, err := os.ReadDir(req.Dirs.StepArtifactDir)
@@ -367,7 +368,7 @@ func testOutputSchema(t *testing.T, cfg SuiteConfig, caps executor.Capabilities)
 func assertPrivateFile(t *testing.T, path string) {
 	t.Helper()
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if err != nil || !hostfs.PrivateFile(path, info) {
 		t.Fatalf("%s must be a regular 0600 file: %v %v", path, info, err)
 	}
 }

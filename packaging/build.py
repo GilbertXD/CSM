@@ -11,9 +11,11 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = ("darwin/arm64", "darwin/amd64", "linux/arm64", "linux/amd64")
+TARGETS = tuple(f"{system}/{arch}" for system in ("darwin", "linux", "windows")
+                for arch in ("arm64", "amd64"))
 SKILLS = ("csm", "csm-expand", "csm-maintain")
 SKILL_FILES = (
     "skills/csm/references/engineering.md",
@@ -78,7 +80,7 @@ def license_text(component, directory, extra=()):
 def third_party_notices(env, monitor):
     """Use the same target and build constraints as Core, excluding test dependencies."""
     def go(*args):
-        return subprocess.check_output(["go", *args], cwd=ROOT, env=env, text=True)
+        return subprocess.check_output(["go", *args], cwd=ROOT, env=env, encoding="utf-8")
 
     goroot, version = go("env", "GOROOT", "GOVERSION").splitlines()
     goroot = Path(goroot)
@@ -165,7 +167,7 @@ def prepare(directory, version, monitor):
 def stage(directory, target, version, monitor):
     system, cpu = target.split("/")
     env = dict(os.environ, GOOS=system, GOARCH=cpu, CGO_ENABLED="0", GOWORK="off")
-    binary = directory / "payload/bin/csm"
+    binary = directory / "payload/bin" / ("csm.exe" if system == "windows" else "csm")
     binary.parent.mkdir(exist_ok=True)
     subprocess.run(
         ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=true",
@@ -181,8 +183,9 @@ def stage(directory, target, version, monitor):
         "storage_schema_version": 18, "plugin_protocol_version": "cepp/v2",
         "core_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
     })
-    script = (ROOT / "packaging/install.sh").read_text(encoding="utf-8")
-    install = directory / "install.sh"
+    installer = "install.ps1" if system == "windows" else "install.sh"
+    script = (ROOT / "packaging" / installer).read_text(encoding="utf-8")
+    install = directory / installer
     install.write_text(script.replace("@TARGET@", target).replace("@VERSION@", version), encoding="utf-8")
     install.chmod(0o755)
 
@@ -205,13 +208,28 @@ def archive(directory, output, prefix):
     return hashlib.sha256(output.read_bytes()).hexdigest()
 
 
+def windows_archive(directory, output, prefix):
+    """Create an Explorer-compatible ZIP with reproducible metadata."""
+    with zipfile.ZipFile(output, "x") as archive:
+        for src in sorted(directory.rglob("*")):
+            if src.is_symlink():
+                raise ValueError(f"symlink in package: {src}")
+            if src.is_dir():
+                continue
+            info = zipfile.ZipInfo(prefix + "/" + src.relative_to(directory).as_posix())
+            info.create_system = 0
+            info.external_attr = 0x20  # FILE_ATTRIBUTE_ARCHIVE
+            archive.writestr(info, src.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    return hashlib.sha256(output.read_bytes()).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new or empty output directory")
     parser.add_argument("--no-monitor", action="store_true", help="omit optional Node panel")
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--target", choices=TARGETS, action="append", help="repeat for more platforms")
-    targets.add_argument("--all", action="store_true", help="build all four platforms")
+    targets.add_argument("--all", action="store_true", help="build all six platforms")
     args = parser.parse_args()
     outputs = TARGETS if args.all else args.target
     if not outputs:
@@ -224,16 +242,22 @@ def main():
         parser.error("output directory must be empty")
     version = package_version()
     if not args.no_monitor:
-        subprocess.run(["npm", "run", "build"], cwd=ROOT / "monitor", check=True)
+        subprocess.run(["npm.cmd" if os.name == "nt" else "npm", "run", "build"],
+                       cwd=ROOT / "monitor", check=True)
     checksums = []
     with tempfile.TemporaryDirectory(prefix="csm-payload-") as tmp:
-        directory = Path(tmp)
-        prepare(directory, version, not args.no_monitor)
+        shared = Path(tmp) / "shared"
+        prepare(shared, version, not args.no_monitor)
         for target in dict.fromkeys(outputs):
-            stage(directory, target, version, not args.no_monitor)
             prefix = f"csm-{version}-{target.replace('/', '-')}"
-            output = out / (prefix + ".tar.gz")
-            digest = archive(directory, output, prefix)
+            directory = shutil.copytree(shared, Path(tmp) / prefix)
+            stage(directory, target, version, not args.no_monitor)
+            if target.startswith("windows/"):
+                output = out / (prefix + ".zip")
+                digest = windows_archive(directory, output, prefix)
+            else:
+                output = out / (prefix + ".tar.gz")
+                digest = archive(directory, output, prefix)
             checksums.append(f"{digest}  {output.name}\n")
             print(checksums[-1], end="", flush=True)
     (out / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")

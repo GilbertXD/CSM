@@ -3,11 +3,13 @@ package auth
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -23,12 +25,34 @@ type InspectOptions struct {
 }
 
 // RenderIsolatedLoginCommand inserts a shell-escaped auth home into a trusted
-// POSIX command template. Without a placeholder, it supplies an isolated HOME.
+// command template. Windows uses a PowerShell literal for a standalone argument.
+// On Unix a missing placeholder supplies an isolated HOME.
 // Templates with command substitution or multiline shell syntax yield no hint.
 func RenderIsolatedLoginCommand(template, authHome string) string {
 	if template == "" || authHome == "" || strings.ContainsFunc(authHome, unicode.IsControl) ||
 		strings.ContainsAny(template, "`\x00\r\n") || strings.Contains(template, "$(") {
 		return ""
+	}
+	if runtime.GOOS == "windows" {
+		// Adapter templates must offer a separate path argument. Guessing how
+		// to translate arbitrary POSIX shell syntax can produce unsafe hints.
+		words := strings.Fields(template)
+		found := false
+		for i, word := range words {
+			switch word {
+			case "{{auth_home}}", "<auth_home>", `"{{auth_home}}"`, `"<auth_home>"`, "'{{auth_home}}'", "'<auth_home>'":
+				words[i] = "'" + strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛").Replace(authHome) + "'"
+				found = true
+			default:
+				if strings.ContainsAny(word, "'\"&|;<>$`{}()") {
+					return ""
+				}
+			}
+		}
+		if !found {
+			return ""
+		}
+		return strings.Join(words, " ")
 	}
 	singleEscaped := strings.ReplaceAll(authHome, "'", "'\"'\"'")
 	const short, wire = "<auth_home>", "{{auth_home}}"
@@ -120,13 +144,13 @@ func InspectPrerequisites(sel cepp.AuthSelector, opts InspectOptions) cepp.AuthP
 	case cepp.AuthIsolatedLogin:
 		result.AuthHomePath = sel.AuthHome
 		info, err := os.Lstat(sel.AuthHome)
-		result.AuthHomeReady = err == nil && info.Mode() == os.ModeDir|0o700
+		result.AuthHomeReady = err == nil && hostfs.PrivateDir(sel.AuthHome, info)
 		if result.AuthHomeReady && filepath.IsLocal(opts.AuthStateFile) && opts.AuthStateFile != "." {
 			root, err := os.OpenRoot(sel.AuthHome)
 			if err == nil {
 				state, err := root.Lstat(opts.AuthStateFile)
 				root.Close()
-				result.LocalPrerequisitesMet = err == nil && state.Mode().IsRegular() && state.Mode().Perm() == 0o600 && state.Size() <= maxAuthFileSize
+				result.LocalPrerequisitesMet = err == nil && hostfs.PrivateFile(filepath.Join(sel.AuthHome, opts.AuthStateFile), state) && state.Size() <= maxAuthFileSize
 			}
 		}
 		result.LoginRequired = !result.LocalPrerequisitesMet

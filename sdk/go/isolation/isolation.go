@@ -21,16 +21,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 // ExpandProtectedHostPath validates a declaration and expands it against the
 // provided home. Callers can use either the real home or a synthetic home.
 func ExpandProtectedHostPath(homeDir, entry string) (string, error) {
 	relative, ok := strings.CutPrefix(entry, "~/")
-	if !ok || !fs.ValidPath(relative) || relative == "." ||
+	if !ok || !fs.ValidPath(relative) || !filepath.IsLocal(relative) || relative == "." ||
 		strings.EqualFold(relative, ".csm") || strings.ContainsAny(relative, "\\\x00\r\n") {
 		return "", fmt.Errorf("invalid protected host path %q", entry)
 	}
@@ -41,8 +42,12 @@ func ExpandProtectedHostPath(homeDir, entry string) (string, error) {
 }
 
 func ValidateProtectedHostPaths(entries []string) error {
+	root := string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		root = `C:\`
+	}
 	for _, entry := range entries {
-		if _, err := ExpandProtectedHostPath(string(filepath.Separator), entry); err != nil {
+		if _, err := ExpandProtectedHostPath(root, entry); err != nil {
 			return err
 		}
 	}
@@ -136,7 +141,7 @@ func ResolvePath(path string) (string, error) {
 }
 
 func equalSpelling(a, b string) bool {
-	return a == b || (runtime.GOOS == "darwin" && strings.EqualFold(a, b))
+	return a == b || ((runtime.GOOS == "darwin" || runtime.GOOS == "windows") && strings.EqualFold(a, b))
 }
 
 func equalPath(a, b string) bool {
@@ -165,31 +170,22 @@ func pathContains(parent, path string, equal func(string, string) bool) bool {
 	}
 }
 
-func singleLinkRegular(info fs.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return info.Mode().IsRegular() && ok && stat.Nlink == 1
-}
-
 // OpenNoFollowRegular opens a single-link regular file for reading and rejects
 // symlinks at the file itself, special files, and replacement during open.
 func OpenNoFollowRegular(path string) (*os.File, error) {
-	return openRegular(path, os.Lstat, os.OpenFile)
-}
-
-func openRegular(path string, lstat func(string) (fs.FileInfo, error), open func(string, int, fs.FileMode) (*os.File, error)) (*os.File, error) {
-	info, err := lstat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !singleLinkRegular(info) {
+	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%q must be a single-link regular file", path)
 	}
-	file, err := open(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := hostfs.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
 	opened, err := file.Stat()
-	if err != nil || !singleLinkRegular(opened) || !os.SameFile(info, opened) {
+	if err != nil || !hostfs.SingleFile(file, opened) || !os.SameFile(info, opened) {
 		file.Close()
 		return nil, fmt.Errorf("file %q changed while opening", path)
 	}
@@ -204,7 +200,7 @@ func CopyPrivateFile(source, destination string) error {
 		return err
 	}
 	defer input.Close()
-	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	output, err := hostfs.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -225,14 +221,14 @@ func EnsurePrivateDir(path string) error {
 		return errors.New("private directory path is required")
 	}
 	path = filepath.Clean(path)
-	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := hostfs.Mkdir(path, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if info.Mode() != os.ModeDir|0o700 {
+	if !hostfs.PrivateDir(path, info) {
 		return fmt.Errorf("%q must be a private 0700 directory", path)
 	}
 	return nil
@@ -258,6 +254,9 @@ func ValidateEnvVar(name string, reserved ...string) error {
 		return err
 	}
 	upper := strings.ToUpper(name)
+	if windowsReserved(upper) {
+		return fmt.Errorf("reserved environment variable %q", name)
+	}
 	switch upper {
 	case "PATH", "HOME", "TMPDIR", "SHELL", "ENV", "BASH_ENV", "IFS":
 		return fmt.Errorf("reserved environment variable %q", name)
@@ -793,7 +792,7 @@ func checkSnapshotPath(parent *os.Root, name, path, kind string, info fs.FileInf
 }
 
 func openSnapshotFile(parent *os.Root, name, path string, info fs.FileInfo) (*os.File, error) {
-	file, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := hostfs.OpenAt(parent, name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, snapshotOpenError(parent, name, path, info, err)
 	}
@@ -815,7 +814,10 @@ func (w *snapshotWalker) tierFile(parent *os.Root, name, path string, info fs.Fi
 		return err
 	}
 	defer file.Close()
-	entry.stat = snapshotStat(info)
+	entry.stat, err = snapshotHandle(file, info)
+	if err != nil {
+		return err
+	}
 	alwaysHash := w.alwaysHash(path)
 	size := info.Size()
 	hashContent := alwaysHash || (size <= w.tiered.MaxFileContentBytes && size <= w.bytesLeft)
@@ -834,7 +836,7 @@ func (w *snapshotWalker) tierFile(parent *os.Root, name, path string, info fs.Fi
 		}
 		copy(entry.digest[:], hash.Sum(nil))
 	}
-	if err := checkSnapshotFile(file, path, info); err != nil {
+	if err := checkSnapshotFile(file, path, info, entry.stat); err != nil {
 		return err
 	}
 	if err := checkSnapshotPath(parent, name, path, "file", info); err != nil {
@@ -851,12 +853,16 @@ func (w *snapshotWalker) tierFile(parent *os.Root, name, path string, info fs.Fi
 	return nil
 }
 
-func checkSnapshotFile(file *os.File, path string, info fs.FileInfo) error {
+func checkSnapshotFile(file *os.File, path string, info fs.FileInfo, before statFingerprint) error {
 	after, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	if !SameSnapshotFile(info, after) {
+	current, err := snapshotHandle(file, after)
+	if err != nil {
+		return err
+	}
+	if !SameSnapshotFile(info, after) || current != before {
 		return fmt.Errorf("%w: file %q changed during snapshot", ErrSnapshotConcurrentMutation, path)
 	}
 	return nil
@@ -864,14 +870,18 @@ func checkSnapshotFile(file *os.File, path string, info fs.FileInfo) error {
 
 func (w *snapshotWalker) hashFile(parent *os.Root, name, path string, info fs.FileInfo) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
-	if !singleLinkRegular(info) {
-		return digest, fmt.Errorf("%q must be a single-link regular file", path)
-	}
 	file, err := openSnapshotFile(parent, name, path, info)
 	if err != nil {
 		return digest, err
 	}
 	defer file.Close()
+	if !hostfs.SingleFile(file, info) {
+		return digest, fmt.Errorf("%q must be a single-link regular file", path)
+	}
+	before, err := snapshotHandle(file, info)
+	if err != nil {
+		return digest, err
+	}
 	if info.Size() > w.bytesLeft {
 		return digest, errors.New("snapshot exceeds byte limit")
 	}
@@ -883,7 +893,7 @@ func (w *snapshotWalker) hashFile(parent *os.Root, name, path string, info fs.Fi
 	if read != info.Size() {
 		return digest, fmt.Errorf("%w: file %q changed during snapshot", ErrSnapshotConcurrentMutation, path)
 	}
-	if err := checkSnapshotFile(file, path, info); err != nil {
+	if err := checkSnapshotFile(file, path, info, before); err != nil {
 		return digest, err
 	}
 	if err := checkSnapshotPath(parent, name, path, "file", info); err != nil {

@@ -13,11 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/executor/registry"
 	"github.com/GilbertXD/CSM/sdk/go/cepp"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 const (
@@ -159,7 +159,7 @@ func (s *Store) SaveVerification(ctx context.Context, name string, record Verifi
 	if err := record.validate(); err != nil {
 		return err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_EX)
+	root, lock, err := s.lockRoot(ctx, hostfs.Exclusive)
 	if err != nil {
 		return err
 	}
@@ -273,7 +273,7 @@ func (s *Store) loadVerification(ctx context.Context, name string, binding *Veri
 	if err := s.checkName(name); err != nil {
 		return VerificationRecord{}, err
 	}
-	root, lock, err := s.lockRoot(ctx, syscall.LOCK_SH)
+	root, lock, err := s.lockRoot(ctx, hostfs.Shared)
 	if err != nil {
 		return VerificationRecord{}, err
 	}
@@ -316,7 +316,7 @@ func (s *Store) loadVerification(ctx context.Context, name string, binding *Veri
 }
 
 func readVerification(dir *os.Root, path string) (VerificationRecord, error) {
-	file, err := openRegular(dir, path, privateFile)
+	file, err := openRegular(dir, path, hostfs.PrivateFile)
 	if err != nil {
 		return VerificationRecord{}, err
 	}

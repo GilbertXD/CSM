@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/hostfs"
 )
 
 // A task plan is never a compatible checkpoint for the fixed graph.
@@ -151,7 +152,7 @@ func (s *Store) ReservePlanReport(id string, seq int) (string, string, error) {
 	}
 	name := fmt.Sprintf("verify-%03d", seq)
 	path := filepath.Join(artifacts, name)
-	if err = os.Mkdir(path, 0700); err != nil {
+	if err = hostfs.Mkdir(path, 0700); err != nil {
 		return "", "", err
 	}
 	return name, path, syncDirectory(artifacts)

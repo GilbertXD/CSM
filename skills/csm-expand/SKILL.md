@@ -13,7 +13,7 @@ The host builds or reuses a separate adapter for the selected CLI. CSM ships no 
 
 Start with the requested CLI and required outcomes. If the target is unclear, ask which CLI to connect. Only on an explicit inventory request, combine `csm plugins list`, `csm instances list` and executable names on PATH. Never launch candidates, open credential stores or start paid probes to produce a list. Stop after inventory for a discovery-only request.
 
-Resolve the release root two levels above this skill's directory (`skills/csm-expand`). Use its absolute `bin/csm` for every CSM command. The driver uses that binary when `csm-package.json` is present. If it is missing or incompatible, restore the matching package. Source and skill-only installs use a matching CLI on PATH.
+Resolve the release root two levels above this skill's directory (`skills/csm-expand`). Use its absolute `bin/csm` (`bin/csm.exe` on Windows) for every CSM command. The driver uses that binary when `csm-package.json` is present. If it is missing or incompatible, restore the matching package. Source and skill-only installs use a matching CLI on PATH.
 
 Use [onboard.py](scripts/onboard.py) with Python 3. If Python is unavailable, follow the [direct CLI sequence](references/sdk-and-research-guide.md#cost-and-recovery). Set `driver` to the script's absolute path under this installed skill, `name` to the CEPP name, and `cli` to the actual executable name or path. Use a separate private work directory per candidate and keep its path for recovery. Run phases individually.
 
@@ -21,6 +21,13 @@ Use [onboard.py](scripts/onboard.py) with Python 3. If Python is unavailable, fo
 umask 077
 work=$(mktemp -d)
 python3 "$driver" discover "$name" "$cli" --work "$work"
+```
+
+For Windows, use a private directory on a local NTFS volume. Python 3.13+ sets the owner-only ACL on creation. The driver uses Windows PowerShell to check permissions. Use the same Python invocation for subsequent phases. Select the native target executable directly.
+
+```powershell
+$work = python -c "import tempfile; print(tempfile.mkdtemp())"
+python $driver discover $name $cli --work $work
 ```
 
 The driver checks CSM compatibility (cepp/v2, m01.6, schema 18, csm-static-v1), resolves the binary, produces the full default capability matrix, and checks for an existing installation. Keep the same CSM environment and repeat any `--executor-config`, `--auth-mode`, `--auth-source`, `--auth-env-var` or `--auth-home` selectors on each phase. Supply paths and variable names only for authentication. Repeat `--require <capability>` for hard task constraints; `--require` adds mandatory blockers without shrinking the full capability investigation. For an installed plugin, `discover` always runs `csm executors audit <name>` read-only. Even when legacy G1–G8 verification passed, missing capabilities or a pending audit returns `needs_audit` rather than complete `reuse`.
