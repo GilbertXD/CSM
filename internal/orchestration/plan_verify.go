@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -321,13 +322,87 @@ func (r *Run) deliver(ctx context.Context) error {
 		s.Status = workflow.StatusCompleted
 		return nil
 	}
+	if err := r.verifyApproval(ctx, false); err != nil {
+		return err
+	}
+	final := s.Results[r.DAG.Final]
+	tree := s.Trees[final.Source]
+	stat, err := workspace.DiffStatBetween(ctx, tree.Spec, s.Base, final.Commit)
+	if err != nil {
+		return err
+	}
+	s.Delivery = &workflow.DeliverySummary{
+		FinalCommit: final.Commit, VerifiedCommit: final.Commit, GitCommitBound: true,
+		Branch: tree.Spec.Branch, CodeVerified: true, WorktreeClean: true, DiffStat: workflow.DiffStat(stat),
+		VerificationMode: workflow.RoleModeCommand, VerificationNote: "Per-check evidence is in results.",
+		MainRepoDirtyAtStart: s.Dirty, MainRepoDirtyCount: s.DirtyCount, Limitations: s.Limits,
+	}
+	if s.Hold {
+		r.Pause("graph_complete", r.DAG.Final, "confirm verified delivery or continue", final.Commit)
+		return nil
+	}
+	s.Status = workflow.StatusCompleted
+	return nil
+}
+
+// VerifyTreeOwners reconstructs each tree's ID from the Run and creator,
+// including prior generations retained across replans or cleanup.
+func (r *Run) VerifyTreeOwners() error {
+	root, err := filepath.EvalSymlinks(r.Dir)
+	if err != nil {
+		return err
+	}
+	generations := make(map[string]int)
+	for _, tree := range r.Record.Trees {
+		id := r.BranchID(tree.Task, generations[tree.Task])
+		generations[tree.Task]++
+		if tree.Spec.RunID != id || tree.Spec.RepoRoot != r.Record.Repo || tree.Spec.RunDir != filepath.Join(root, "trees", id) {
+			return errors.New("unexpected delivery worktree ownership")
+		}
+	}
+	return nil
+}
+
+// VerifyLanding checks persisted approvals and reports without changing the
+// Run or invoking executors. Explicitly cleaned checkouts can still be proved
+// by their recorded heads and private refs. Resume always requires live trees.
+func (r *Run) VerifyLanding(ctx context.Context) error {
+	s := &r.Record
+	if s.Status != workflow.StatusCompleted || s.Interrupt != nil || len(s.Waiting) != 0 || s.InFlight != "" || s.Unresolved() != nil ||
+		r.DAG.Final == "" || s.Delivery == nil {
+		return errors.New("landing requires a completed, verified Git delivery")
+	}
+	if err := r.VerifyTreeOwners(); err != nil {
+		return err
+	}
+	final, d := s.Results[r.DAG.Final], s.Delivery
+	if final.Source < 0 || final.Source >= len(s.Trees) || !d.GitCommitBound ||
+		!d.WorktreeClean || !d.CodeVerified || d.FinalCommit != final.Commit ||
+		d.VerifiedCommit != final.Commit || s.Trees[final.Source].Spec.Branch != d.Branch {
+		return errors.New("delivery does not match the verified Git result")
+	}
+	if err := verifier.CheckInputs(s.Config.Commands); err != nil {
+		return err
+	}
+	return r.verifyApproval(ctx, true)
+}
+
+func (r *Run) verifyApproval(ctx context.Context, allowCleaned bool) error {
+	s := &r.Record
 	final := s.Results[r.DAG.Final]
 	if final.Approval == "" || len(final.Reports) == 0 {
 		return errors.New("final approval or verification missing")
 	}
 	for _, task := range s.Plan.Tasks {
 		res := s.Results[task.ID]
-		if err := r.Confirm(ctx, res); err != nil {
+		active := true
+		if allowCleaned && res.Source >= 0 && res.Source < len(s.Trees) && s.Trees[res.Source].Cleaned {
+			if s.Trees[res.Source].Head != res.Commit {
+				return errors.New("stale task checkpoint")
+			}
+			active = false
+		}
+		if err := r.confirmResult(ctx, res, active); err != nil {
 			return err
 		}
 		if res.PendingRevalidation {
@@ -345,7 +420,11 @@ func (r *Run) deliver(ctx context.Context) error {
 			if !covered {
 				return fmt.Errorf("missing verified revalidation reports for candidate %s", task.ID)
 			}
-			isAnc, err := workspace.IsAncestor(ctx, s.Trees[final.Source].Spec, res.Commit, final.Commit)
+			tree := s.Trees[final.Source]
+			if allowCleaned && tree.Cleaned {
+				tree.Spec.WorktreePath = tree.Spec.RepoRoot
+			}
+			isAnc, err := workspace.IsAncestor(ctx, tree.Spec, res.Commit, final.Commit)
 			if err != nil {
 				return err
 			}
@@ -381,22 +460,6 @@ func (r *Run) deliver(ctx context.Context) error {
 			}
 		}
 	}
-	tree := s.Trees[final.Source]
-	stat, err := workspace.DiffStatBetween(ctx, tree.Spec, s.Base, final.Commit)
-	if err != nil {
-		return err
-	}
-	s.Delivery = &workflow.DeliverySummary{
-		FinalCommit: final.Commit, VerifiedCommit: final.Commit, GitCommitBound: true,
-		Branch: tree.Spec.Branch, CodeVerified: true, WorktreeClean: true, DiffStat: workflow.DiffStat(stat),
-		VerificationMode: workflow.RoleModeCommand, VerificationNote: "Per-check evidence is in results.",
-		MainRepoDirtyAtStart: s.Dirty, MainRepoDirtyCount: s.DirtyCount, Limitations: s.Limits,
-	}
-	if s.Hold {
-		r.Pause("graph_complete", r.DAG.Final, "confirm verified delivery or continue", final.Commit)
-		return nil
-	}
-	s.Status = workflow.StatusCompleted
 	return nil
 }
 

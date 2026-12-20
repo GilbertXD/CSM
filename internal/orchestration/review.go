@@ -123,13 +123,32 @@ func (r *Run) rollback(ctx context.Context, id, to string) error {
 	return nil
 }
 
+// Preflight every tree before removing any. This also covers earlier graphs.
+func (r *Run) checkCleanup(ctx context.Context, dirty bool) error {
+	if err := r.VerifyTreeOwners(); err != nil {
+		return err
+	}
+	for _, tree := range r.Record.Trees {
+		if tree.Cleaned {
+			continue
+		}
+		if err := workspace.CheckCleanup(ctx, tree.Spec, tree.Head, dirty, tree.Refs...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Run) Cleanup(ctx context.Context, dirty bool) error {
 	s := &r.Record
-	if s.Status == workflow.StatusInterrupted || s.Status == workflow.StatusRunning || s.Status == workflow.StatusPausedLimit {
+	if !s.Status.AllowsWorktreeCleanup() {
 		return errors.New("abort before cleanup")
 	}
 	if dirty && s.Status == workflow.StatusCompleted {
 		return errors.New("cannot discard a completed worktree")
+	}
+	if err := r.checkCleanup(ctx, dirty); err != nil {
+		return err
 	}
 	for i := range s.Trees {
 		tree := &s.Trees[i]

@@ -134,7 +134,9 @@ func TestCLIHelp(t *testing.T) {
 				(f.Name == "from" && slices.Contains([]string{"install", "add", "update"}, spec.Name)) ||
 				(f.Name == "type" && spec.Name == "add") ||
 				(f.Name == "if-version" && spec.Name == "update") ||
-				(f.Name == "run-id" && spec.Name != "run")
+				(spec.Name == "land" && f.Name == "branch") ||
+				(spec.Name == "export" && slices.Contains([]string{"file", "to", "task-id"}, f.Name)) ||
+				(f.Name == "run-id" && !slices.Contains([]string{"run", "usage", "gc"}, spec.Name))
 			if !ok || option.Type != wantType || fmt.Sprint(option.Default) != f.DefValue ||
 				option.Description != f.Usage || option.Required != required {
 				t.Errorf("%s: documented %+v, parsed %s %s (%s), required %t", f.Name, option, wantType, f.DefValue, f.Usage, required)

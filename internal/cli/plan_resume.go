@@ -67,6 +67,9 @@ func nextHint(s *planState, f *flag.FlagSet) string {
 		}
 		return hint
 	}
+	if s.Status == workflow.StatusCompleted && s.Delivery != nil && s.Schema == storage.StaticSchema {
+		return "preview local integration with csm runs land" + run + " --branch BRANCH"
+	}
 	// Only suggest a result when its identity is unambiguous. Large graphs
 	// keep their bounded summary, and invalidated outputs stay out of hints.
 	if s.Status == workflow.StatusCompleted && len(s.Plan.Tasks) == 1 {

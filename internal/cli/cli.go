@@ -24,6 +24,7 @@ import (
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/verifier"
 	"github.com/GilbertXD/CSM/internal/workflow"
+	"github.com/GilbertXD/CSM/sdk/go/cepp"
 	"github.com/GilbertXD/CSM/sdk/go/isolation"
 )
 
@@ -70,6 +71,19 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 	}
 	remaining := args[depth:]
 	flags := cmd.newFlagSet()
+	command := strings.Join(args[:depth], " ")
+	if cmd.AliasFor != "" {
+		command = cmd.AliasFor
+	}
+	// A target CLI may be another copy of the host. Do not let an inherited
+	// executor lease silently turn that child into a new orchestrator.
+	if os.Getenv(cepp.ExecLockEnv) != "" && !helpRequested(flags, remaining) {
+		switch command {
+		case "help", "ping", "version", "status", "runs list", "runs checkpoints", "runs verification", "runs diff", "storage usage":
+		default:
+			return commandError(stdout, stderr, "nested_execution", "an executor cannot delegate to CSM or change CSM state. Return the request to the host")
+		}
+	}
 	if flags.Lookup("plugins-dir") != nil {
 		dir, err := scanPluginsDir(flags, remaining)
 		if err != nil {
@@ -105,12 +119,10 @@ func RunWithRegistry(ctx context.Context, reg *registry.Registry, args []string,
 		}
 	}
 
-	command := strings.Join(args[:depth], " ")
-	if cmd.AliasFor != "" {
-		command = cmd.AliasFor
-	}
 	switch command {
-	case "cancel", "run", "resume", "status", "runs recover", "runs cleanup", "runs checkpoints", "runs verification", "runs diff":
+	case "storage usage", "storage gc":
+		return runStorage(ctx, cmd.Name, flags, remaining, stdout, stderr)
+	case "cancel", "run", "resume", "status", "runs land", "runs export", "runs recover", "runs cleanup", "runs checkpoints", "runs verification", "runs diff":
 		if err := flags.Parse(remaining); err != nil {
 			return commandError(stdout, stderr, "invalid_arguments", err.Error())
 		}

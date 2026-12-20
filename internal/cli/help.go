@@ -164,6 +164,9 @@ func commandError(stdout, stderr io.Writer, code, message string) int {
 
 const skillProtocolVersion = "m01.6"
 
+// packageVersion is set by the archive builder. Source builds use Go module metadata.
+var packageVersion string
+
 func (app application) versionInfo() any {
 	version, commit, goVersion := "(devel)", "unknown", runtime.Version()
 	if build, ok := debug.ReadBuildInfo(); ok {
@@ -179,6 +182,9 @@ func (app application) versionInfo() any {
 				break
 			}
 		}
+	}
+	if packageVersion != "" {
+		version = packageVersion
 	}
 	stateDir, err := defaultCSMPath("runs")
 	if err != nil {

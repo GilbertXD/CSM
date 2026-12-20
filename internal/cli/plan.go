@@ -275,6 +275,12 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		} else {
 			r.DAG = &workflow.TaskGraph{}
 		}
+		if cmd == "runs export" {
+			return r.exportFiles(ctx, f, out, stderr)
+		}
+		if cmd == "runs land" {
+			return r.land(ctx, f, out, stderr)
+		}
 		if flagWasSet(f, "result-version") && (!flagWasSet(f, "result") || flagValue[int](f, "result-version") < 1) {
 			return fail(errors.New("use --result with a positive version"))
 		}

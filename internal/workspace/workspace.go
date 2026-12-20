@@ -512,13 +512,26 @@ func CleanupWorktree(ctx context.Context, spec WorktreeSpec) error {
 // CleanupWorktreeWithOptions checks the recorded HEAD and private checkpoint
 // refs before removing the managed worktree. It leaves all refs in place.
 func CleanupWorktreeWithOptions(ctx context.Context, spec WorktreeSpec, expectedHEAD string, allowDirty bool, refs ...CheckpointRef) error {
+	if err := CheckCleanup(ctx, spec, expectedHEAD, allowDirty, refs...); err != nil {
+		return err
+	}
+	return removeWorktree(ctx, spec)
+}
+
+// CheckCleanup allows preflighting all trees before removing the first one.
+func CheckCleanup(ctx context.Context, spec WorktreeSpec, expectedHEAD string, allowDirty bool, refs ...CheckpointRef) error {
 	if err := VerifyExclusiveState(ctx, spec, expectedHEAD, !allowDirty); err != nil {
 		return err
 	}
 	if err := VerifyCheckpointRefs(ctx, spec, refs); err != nil {
 		return err
 	}
-	return removeWorktree(ctx, spec)
+	if !allowDirty {
+		if err := CheckAutomaticCleanup(ctx, spec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func removeWorktree(ctx context.Context, spec WorktreeSpec) error {

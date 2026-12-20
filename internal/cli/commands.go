@@ -471,8 +471,30 @@ func commandTree() CommandSpec {
 				},
 			},
 			{
+				Name: "storage", Summary: "Inspect local Run storage and preview selective cleanup.",
+				Usage: "csm storage <usage|gc> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm storage usage"},
+				Subcommands: []CommandSpec{
+					{
+						Name: "usage", Summary: "Report logical file bytes by Run without following symlinks.",
+						Usage: "csm storage usage [--run-id ID] [--state-dir DIR]", ExitCodes: basicExitCodes,
+						Flags:    []FlagSpec{stateDirFlag, flagSpec("run-id", "", false, "restrict the report to one Run")},
+						Examples: []string{"csm storage usage"},
+					},
+					{
+						Name: "gc", Summary: "Preview old Run logs and native sessions eligible for removal. Retain results, scratch files and audit records.",
+						Usage: "csm storage gc [--run-id ID] [--older-than DURATION] [--merged-into BRANCH] [--apply --preview-digest SHA] [--state-dir DIR]", ExitCodes: basicExitCodes,
+						Flags: []FlagSpec{stateDirFlag, flagSpec("run-id", "", false, "restrict cleanup to one Run"),
+							flagSpec("older-than", time.Duration(0), false, "minimum time since finish (default 72h for success, 336h for other terminal states, explicit 0s for immediate cleanup)"),
+							flagSpec("merged-into", "", false, "also retire merged, unused CSM refs for the specified Run in this local branch"),
+							flagSpec("apply", false, false, "remove only the exact previewed items"),
+							flagSpec("preview-digest", "", false, "digest returned by the cleanup preview")},
+						Examples: []string{"csm storage gc", "csm storage gc --run-id example --older-than 0s --merged-into main"},
+					},
+				},
+			},
+			{
 				Name: "runs", Summary: "Discover saved runs and review or clean up code delivery.",
-				Usage: "csm runs <list|inspect|verification|checkpoints|diff|cleanup|recover> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
+				Usage: "csm runs <list|inspect|verification|checkpoints|diff|land|export|cleanup|recover> [options]", ExitCodes: basicExitCodes, Examples: []string{"csm runs list"},
 				Subcommands: []CommandSpec{
 					{
 						Name: "list", Summary: "List saved runs, including entries with incompatible or unreadable state.",
@@ -518,6 +540,27 @@ func commandTree() CommandSpec {
 						}),
 						ExitCodes: basicExitCodes,
 						Examples:  []string{"csm runs recover --run-id example"},
+					},
+					{
+						Name: "land", Summary: "Preview a verified fast-forward into an explicitly named local branch. Never push.",
+						Usage: "csm runs land --run-id ID --branch NAME [--apply --expected-head SHA --commit SHA [--cleanup]] [--state-dir DIR]",
+						Flags: []FlagSpec{stateDirFlag, runIDFlag, flagSpec("branch", "", true, "current local target branch"),
+							flagSpec("apply", false, false, "land the exact previewed commit"),
+							flagSpec("expected-head", "", false, "target HEAD from preview"),
+							flagSpec("commit", "", false, "verified delivery commit from preview"),
+							flagSpec("cleanup", false, false, "remove clean managed worktrees and sessions after landing")},
+						ExitCodes: basicExitCodes, Examples: []string{"csm runs land --run-id example --branch main"},
+					},
+					{
+						Name: "export", Summary: "Preview selected files from a completed private task, then publish to a new directory.",
+						Usage: "csm runs export --run-id ID --task-id NODE [--graph N] --file PATH [--file PATH ...] --to NEW_DIR [--apply --preview-digest SHA] [--state-dir DIR]",
+						Flags: slices.Concat(evidenceFlags, []FlagSpec{
+							flagSpec("task-id", "", true, "ordinary task owning the private workspace"),
+							flagSpec("file", []string{}, true, "relative path to one regular file (repeatable)"),
+							flagSpec("to", "", true, "new directory under an existing parent, outside the state root"),
+							flagSpec("apply", false, false, "publish the previewed files without replacing any destination"),
+							flagSpec("preview-digest", "", false, "digest from the previous export preview")}),
+						ExitCodes: basicExitCodes, Examples: []string{"csm runs export --run-id example --task-id task --file report.pdf --to ./report"},
 					},
 					{
 						Name: "cleanup", Summary: "Remove the managed worktree of a terminal run and preserve its delivery branch.",
