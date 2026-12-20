@@ -18,4 +18,6 @@
 
 包内提供 Windows、macOS 和 Linux 的 x64 与 ARM64 原生 Core。无需 WSL、Go 编译器或全局 `csm` 命令。真实执行器需要单独安装并授权。卸载插件会保留运行记录。
 
+任务记录保存在用户目录下的 `.csm`。受限终端可能需要单独授权才能写入，批准前请核对命令和目录。
+
 [项目源码](https://github.com/GilbertXD/CSM) · [反馈问题](https://github.com/GilbertXD/CSM/issues)

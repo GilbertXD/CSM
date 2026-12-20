@@ -50,7 +50,9 @@ def executable(name):
 
 
 def environment(root, cli, pnpm, port):
-    home, temp, tools = root / "home", root / "tmp", root / "tools"
+    home, tools = root / "home", root / "tools"
+    # Keep scratch data under the one isolated writable home granted to the shell.
+    temp = home / "tmp"
     for directory in [home, temp, tools, root / "cwd", root / "dsh"]:
         directory.mkdir()
     if pnpm.suffix in (".js", ".cjs", ".mjs"):
@@ -110,6 +112,20 @@ def model_step(s, payload):
         check("csm run" in text and json.dumps(str(s.core), ensure_ascii=False) in text,
               "skill did not advertise the correct native Core")
         args = "version"
+    elif s.turn == 3 and s.expect_denial:
+        # Low-integrity pwsh cannot create CSM's protected private directories.
+        # This negative test is separate from the mandatory successful task run.
+        body, marker, suffix = text.strip().partition("[exit code: 1]")
+        check(marker and not suffix.strip(), "expected a nonzero exit for a restricted private write")
+        failure = json.loads(body)
+        detail = failure["error"]
+        message = detail["message"]
+        check(failure["status"] == "failed" and failure["ok"] is False and
+              detail["code"] == "invalid_request" and "mkdir " in message and
+              "csm-preview-" in message and "Access is denied" in message,
+              f"expected a Windows private-directory access denial, got {message!r}")
+        check(not (s.home / ".csm/runs/dsh-smoke").exists(), "a denied task created a run")
+        return None
     else:
         try:
             result = json.loads(text)
@@ -212,12 +228,13 @@ def verify(root, cli, pnpm, tarball, slash, server, mode):
         lines = run("headless", "--patch", patch, "--json", "--approval-policy", "never",
                     *permissions, prompt)
         trace = [json.loads(line) for line in lines.splitlines() if line.strip()]
-        expected = [] if name else ["skill", SHELL, SHELL, SHELL]
+        expected = [] if name else ["skill"] + [SHELL] * (2 if server.expect_denial else 3)
         check([e["tool"] for e in trace if e["type"] == "tool_call"] == expected, "unexpected tool sequence")
         final = trace[-1]
         check(server.turn == len(expected) + 1 and final["type"] == "final" and final["reason"]["kind"] == "completed"
               and final["text"] == SUCCESS, "headless run did not complete")
-        print(f"DSH {version} ({mode}) passed", f"/{name}" if name else f"skill(csm), {SHELL} version/run/status")
+        result = "version and private-write rejection" if server.expect_denial else "version/run/status"
+        print(f"DSH {version} ({mode}) passed", f"/{name}" if name else f"skill(csm), {SHELL} {result}")
     run("plugin", "--profile", "headless", "remove", "dsh-plugin-csm", "--offline", "--ignore-scripts")
     check("csm-skills" not in run("headless", "--dump-default-config"), "CSM still mounted")
 
@@ -230,7 +247,11 @@ def main():
     parser.add_argument("--slash", action="store_true", help="also invoke all three / commands")
     parser.add_argument("--permission-mode", choices=("workspace-write", "danger-full-access"),
                         default="workspace-write", help="DSH preset for a trusted disposable test host")
+    parser.add_argument("--expect-private-write-denial", action="store_true",
+                        help="negative test for Windows workspace-write only")
     args = parser.parse_args()
+    if args.expect_private_write_denial and (not WINDOWS or args.permission_mode != "workspace-write"):
+        parser.error("the denial test requires Windows workspace-write")
     cli = executable(args.dsh)
     pnpm = (Path(args.pnpm).resolve(strict=True) if args.pnpm.endswith((".js", ".mjs", ".cjs"))
             else executable(args.pnpm))
@@ -238,6 +259,7 @@ def main():
     # so that the installed bundle remains readable from a sandboxed tool call.
     with (tempfile.TemporaryDirectory(prefix="csm-dsh-", dir=os.getenv("RUNNER_TEMP")) as tmp,
           HTTPServer(("127.0.0.1", 0), Fixture) as server):
+        server.expect_denial = args.expect_private_write_denial
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:

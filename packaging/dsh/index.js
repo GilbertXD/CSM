@@ -52,7 +52,10 @@ export function apply(ctx) {
       const core = await corePath(root, target, manifest.version);
       const raw = await readFile(skill.path, "utf8");
       const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
-      return { ...skill, content: `CSM Core executable (JSON string): ${JSON.stringify(core)}\n\n${body}` };
+      const permissions = "CSM writes to private state and temporary directories. " +
+        "If DSH denies access, stop and explain the blocked operation. " +
+        "Ask for approval for the exact command. Keep the user's permission preset unchanged.";
+      return { ...skill, content: `CSM Core executable (JSON string): ${JSON.stringify(core)}\n\n${permissions}\n\n${body}` };
     },
   }));
 }

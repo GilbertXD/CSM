@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -46,6 +47,15 @@ func processRequest(t *testing.T, scenario string) ProcessRequest {
 	}
 }
 
+func processTestIdleTimeout() time.Duration {
+	// The idle timer includes startup. A Windows ARM64 runner can spend
+	// more than 200 ms launching the helper before its first output.
+	if runtime.GOOS == "windows" {
+		return time.Second
+	}
+	return 200 * time.Millisecond
+}
+
 func TestProcessHelper(t *testing.T) {
 	switch os.Getenv("CSM_PROCESS_HELPER") {
 	case "":
@@ -66,9 +76,10 @@ func TestProcessHelper(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	case "progress":
+		// Keep advancing for longer than one idle window on every platform.
 		for range 10 {
 			fmt.Fprintln(os.Stdout, "advance")
-			time.Sleep(30 * time.Millisecond)
+			time.Sleep(processTestIdleTimeout() / 6)
 		}
 	case "burst":
 		fmt.Print(strings.Repeat("noise\n", 5000))
@@ -235,7 +246,7 @@ func TestProcessBoundsOutputAndIsolatesCallback(t *testing.T) {
 func TestProcessIdleRequiresEffectiveProgress(t *testing.T) {
 	t.Run("noisy logs", func(t *testing.T) {
 		req := processRequest(t, "noisy")
-		req.Policy.IdleTimeout = 200 * time.Millisecond
+		req.Policy.IdleTimeout = processTestIdleTimeout()
 		req.ClassifyLine = func(line string) (Event, bool) {
 			// The classifier's boolean, rather than the incoming event field,
 			// is the authoritative signal.
@@ -250,12 +261,13 @@ func TestProcessIdleRequiresEffectiveProgress(t *testing.T) {
 
 	t.Run("effective progress", func(t *testing.T) {
 		req := processRequest(t, "progress")
-		req.Policy.IdleTimeout = 200 * time.Millisecond
+		req.Policy.IdleTimeout = processTestIdleTimeout()
 		req.ClassifyLine = func(line string) (Event, bool) {
 			return Event{Kind: EventProgress, Message: line}, true
 		}
 		got, err := RunProcess(context.Background(), req)
-		if err != nil || got.EffectiveProgressCount != 10 || got.ExitCode != 0 {
+		if err != nil || got.EffectiveProgressCount != 10 || got.ExitCode != 0 ||
+			got.DurationMs <= req.Policy.IdleTimeout.Milliseconds() {
 			t.Fatalf("RunProcess = %+v, %v", got, err)
 		}
 	})

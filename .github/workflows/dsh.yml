@@ -70,8 +70,12 @@ jobs:
           pnpm --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B packaging/check_dsh_market.py dist/dsh/preview/index.json (Get-Item dist/dsh/*.tgz).FullName
-      - name: Exercise the fixed offline task with explicit write access on the disposable runner
+      - name: Windows PowerShell task with explicit access on an isolated runner
+        if: runner.os == 'Windows'
         run: python -B packaging/check_dsh_headless.py --permission-mode danger-full-access --slash (Get-Item dist/dsh/*.tgz).FullName
-      - name: Run bundled Core through DSH with default workspace permissions
-        if: ${{ !cancelled() }}
+      - name: Windows restricted PowerShell should read the version and refuse private writes
+        if: runner.os == 'Windows'
+        run: python -B packaging/check_dsh_headless.py --slash --expect-private-write-denial (Get-Item dist/dsh/*.tgz).FullName
+      - name: Linux Bash task with a writable temporary home
+        if: runner.os == 'Linux'
         run: python -B packaging/check_dsh_headless.py --slash (Get-Item dist/dsh/*.tgz).FullName

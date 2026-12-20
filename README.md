@@ -6,7 +6,7 @@ CSM (Cursed Spirit Manipulation) is a local orchestration plugin for Codex, Anti
 
 ## Use CSM in a host
 
-**DeepSeek Harness** · [Try the Discover preview](docs/dsh.md) with the local index or the standalone npm tarball. Public distribution is pending.
+**DeepSeek Harness** · [Install CSM through Discover](docs/dsh.md) with the [CSM index](https://raw.githubusercontent.com/GilbertXD/CSM/dsh-index/index.json) or download the [standalone DSH bundle](https://github.com/GilbertXD/CSM/releases/tag/dsh-v0.4.0).
 
 **Windows x64 and ARM64** · [Build or try the native preview](docs/distribution.md#windows) in PowerShell. The Windows ZIPs are separate from the published v0.4.0 archives. No WSL is needed.
 
