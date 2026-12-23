@@ -138,6 +138,8 @@ def estimate(status, prices):
         if legacy and len(raw) == len(attempts):
             item.update(attempt_id=raw[index].get("attempt_id"), mode=raw[index].get("mode"))
         amount, cur, reason = _price(a, rules)
+        if a.get("partial"):
+            item["partial"] = True
         item["estimate"] = None if reason else _fmt(amount)
         if reason:
             item["reason"] = reason
@@ -148,7 +150,8 @@ def estimate(status, prices):
     priced = sum(map(len, totals.values()))
     result = dict(run_id=status.get("run_id"), scope="executor_only", priced_steps=priced,
                   total_steps=len(details), attempts=details)
-    complete = bool(priced) and priced == len(details) and len(totals) == 1
+    complete = (bool(priced) and priced == len(details) and len(totals) == 1
+                and not any(item.get("partial") for item in details))
     if legacy:
         cur = prices["currency"]
         subtotal = _fmt(sum(totals[cur])) if priced else None

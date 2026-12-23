@@ -5,6 +5,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/GilbertXD/CSM/internal/storage"
 	"github.com/GilbertXD/CSM/internal/usage"
@@ -105,6 +106,10 @@ func buildFixedRunUsageSummary(runID string, legacy workflow.RunTokenUsageSummar
 }
 
 func buildTaskPlanUsageSummary(runID string, attempts []taskAttempt, bindings map[string]taskBinding) usage.Summary {
+	return planUsage(runID, attempts, bindings, nil)
+}
+
+func planUsage(runID string, attempts []taskAttempt, bindings map[string]taskBinding, live map[int]usage.Snapshot) usage.Summary {
 	records := make([]usage.RawRecord, 0, len(attempts))
 	for _, att := range attempts {
 		if att.Blocked {
@@ -150,9 +155,50 @@ func buildTaskPlanUsageSummary(runID string, attempts []taskAttempt, bindings ma
 		if att.Usage != nil {
 			applyUsageDetail(&rec, att.Usage.Detail)
 		}
+		if observed, ok := live[att.ID]; ok {
+			observed.Reconcile(&rec)
+		}
 		records = append(records, rec)
 	}
 	return usage.Normalize(records)
+}
+
+// Use the launch directory pinned to each graph. Task IDs can repeat across
+// graphs, and shared sessions can use a previous graph's private RunID.
+func observeAttempts(dir string, s *planState) map[int]usage.Snapshot {
+	if s.Schema != storage.StaticSchema {
+		return nil
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	live := map[int]usage.Snapshot{}
+	for _, a := range s.Attempts {
+		if a.Blocked || a.Step == "" || a.Step != fmt.Sprintf("step-%03d-%s", a.ID, a.Executor) {
+			continue
+		}
+		reqs := s.Requests
+		if a.Revision >= 1 && a.Revision <= len(s.Archives) {
+			reqs = s.Archives[a.Revision-1].Requests
+		}
+		req, ok := reqs[a.Task]
+		if !ok || workflow.ValidateRunID(req.RunID) != nil || req.ExecutorSelection.Builder != a.Executor {
+			continue
+		}
+		path := filepath.Join("tasks", req.RunID, "artifacts", a.Step)
+		step, err := root.OpenRoot(path)
+		if err != nil {
+			continue
+		}
+		obs, ok := usage.Observe(step, a.Step, a.Executor)
+		step.Close()
+		if ok {
+			live[a.ID] = obs
+		}
+	}
+	return live
 }
 
 func loadAndEstimateCost(ratesPath string, summary usage.Summary) (*usage.CostReport, error) {

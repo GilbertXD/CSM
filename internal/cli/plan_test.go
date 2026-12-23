@@ -237,7 +237,8 @@ func TestTaskPlanVerifyRepairs(t *testing.T) {
 		if name == "server" {
 			n++
 			if n < 4 {
-				return os.WriteFile(filepath.Join(req.Workspace, name, "value.txt"), []byte(fmt.Sprintf("broken %d\n", n)), 0600)
+				// Move the first difference forward on every repair. Identical failures pause.
+				return os.WriteFile(filepath.Join(req.Workspace, name, "value.txt"), []byte("ready"[:n]+"!\n"), 0600)
 			}
 		}
 		return nil

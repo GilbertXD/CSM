@@ -13,6 +13,15 @@ description: Use only for an explicit request to use CSM or /csm. Coordinate tas
 - Plan one Run per engagement. In a new chat or host inspect project state and outstanding edits before starting fresh. Resume only a specific existing Run on request or within the current engagement. A host decision can require a new CLI invocation. No background service is implied. After host failure, sleep or restart inspect the current status and ownership before recovery.
 - Explain planned access, model choices and any charges. Translate the user's constraints into graph and dispatch limits. If a hard request or cost cap cannot be enforced, report that gap before dispatch. Ask before a paid probe, widening permissions or changing the user's installation.
 
+## Guard real work
+
+- Share one dispatch ledger across the Runs and resumes of each assignment. Verify preview limits. Dispatch caps cannot bound spend inside a CLI. For metered work without explicit repair approval, set `--max-verify-reworks 0` or plan `budgets.per_task.verify_repairs: 0`.
+- Check `time_limits` and instance policy. New Runs default to 5m idle, 20m per Builder dispatch and 60m of active Run time. Set finite launch limits with `--builder-idle-timeout`, `--builder-timeout` and `--timeout`. Explicit Run deadlines include human pauses.
+- Stop on `quota_exhausted` or auth errors. Report errors and saved work. Never wait, switch accounts/models or relaunch to bypass stops. Inspect `tool_loop` failures and files. Stop, abort or explicitly replan after fixing the cause. Never auto-retry unchanged loops or timeouts.
+- Check Builder dependencies and trusted checks in their sandbox. Never symlink writable caches into protected checkouts.
+- Monitor brief `metered_usage`, full `usage_summary`, completed messages, output growth, repairs and changes. Partial counts are lower bounds. Check ownership before recovering unlocked records.
+- At `verification_blocked`, inspect evidence and category. Keep the commit. After environment fixes, use `csm resume --run-id "$id" --interrupt-id "$pause" --decision reverify --summary "Restored prerequisites"`. This runs checks without dispatching Builders. Replacing `--verify-spec` spends a replan and revises the plan. Use `revise` only with explicit scope, feedback and target. Builder self-tests never replace final verification.
+
 ## Choose and run
 
 Start with an ordinary task for analysis, text or files. Use `csm run --task "$task" --executor "$name" --run-id "$id" --dry-run` with the selected registered executor. Inspect the effective settings, warnings and budget before dispatch. Only use `--allow-weak-isolation` with explicit authorization for that executor. Use a shared ledger and `--max-live-turns` when authorized dispatches are limited. A dispatch can involve multiple provider requests.

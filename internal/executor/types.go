@@ -144,6 +144,7 @@ const (
 	FailureModelUnavailable  FailureKind = "model_unavailable"
 	FailureAuthRejected      FailureKind = "auth_rejected"
 	FailureRequestBudget     FailureKind = "request_budget_exhausted"
+	FailureQuotaExhausted    FailureKind = "quota_exhausted"
 	FailureNone              FailureKind = "none"
 	FailurePolicyUnsupported FailureKind = "policy_unsupported"
 	FailureBinaryNotFound    FailureKind = "binary_not_found"
@@ -153,6 +154,7 @@ const (
 	FailurePausedLimit       FailureKind = "paused_limit"
 	FailureTimeout           FailureKind = "timed_out"
 	FailureIdleTimeout       FailureKind = "idle_timeout"
+	FailureToolLoop          FailureKind = "tool_loop"
 	FailureCanceled          FailureKind = "canceled"
 	FailureExecutionError    FailureKind = "execution_error"
 )

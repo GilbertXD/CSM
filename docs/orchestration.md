@@ -40,7 +40,7 @@ csm resume --run-id survey --graph 2 --interrupt-id "$second_pause" --decision f
 
 Run 在启动时确定交付要求。需要先分析再验收的任务，从第一图就使用 `--delivery engineering`。下一图必须沿用相同的 Run 预算，另行声明本图的每任务额度。总额、重规划计数、授权和截止时间不会因换图重置。正常 `next` 不占用重规划额度。重规划保留原每任务额度和用量。每次只可导入尚有效的已发布版本。跨图默认不继承评审结论。
 
-`--executor` 简写默认使用私有目录。指定 `--workspace-mode worktree --workspace "$repo"` 可以生成单独的 Git 产物。单任务需要在指定目录直接操作时使用 `--workspace-mode direct --workspace "$dir"`。显式 direct 和普通私有目录缺少 Git 回滚依据，传输或协议失败后不会自动重放。单任务工程简写默认允许验证返工 4 次、评审返工 3 次。明确调整时分别使用 `--max-verify-reworks` 和 `--max-review-reworks`。
+`--executor` 简写默认使用私有目录。指定 `--workspace-mode worktree --workspace "$repo"` 可以生成单独的 Git 产物。单任务需要在指定目录直接操作时使用 `--workspace-mode direct --workspace "$dir"`。显式 direct 和普通私有目录缺少 Git 回滚依据，传输或协议失败后不会自动重放。单任务工程简写默认允许验证返工 1 次、评审返工 3 次。明确调整时分别使用 `--max-verify-reworks` 和 `--max-review-reworks`。
 
 ## 从空库进行本地演练
 
@@ -94,7 +94,7 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 
 - 以[样本计划](../internal/cli/testdata/orchestration/plan.json)和[命令文件](../internal/cli/testdata/orchestration/checks.json)为起点。先用 `instances list` 和 `executors list --brief` 选择现有配置。真实验收在独立实例库使用已通过环境验证的真实插件。可用 `--require-live-verified` 要求已有的在线验证绑定。预检不会启动模型或创建工作树。
 - 样本使用 `"version": 1`。要使用资源引用 `resource_refs` 或候选复验 `revalidate_with`，使用 Plan 2 或 3，并核对[复验条件](runtime.md#文件归属与返工)。运行结果的 `revision` 由 CSM 从 1 开始分配，提交或修订计划时都不要填写此字段。未知字段会导致预检失败。
-- 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 3 次、评审返工 1 次、环境及协议重试各 1 次。按实际授权设置预算。重试额度只规定次数上限。已经派发却缺少可靠回执时，干净的 Git 工作树无法证明外部操作可以重复。没有宿主重放安全依据时节点失败，详见[异常恢复](runtime.md#异常恢复)。使用 `--timeout` 设置含暂停时间的总截止时间。
+- 默认并发度 1，可指定 `max_parallel` 和 `executor_limits`，例如 `{"pi":1}`。默认总派发上限 12、重规划上限 1。每个任务默认允许验证返工 1 次、评审返工 1 次。已确认可安全重放的瞬时环境错误和协议错误各最多重试 1 次。按实际授权设置预算。重试额度只规定次数上限。已经派发却缺少可靠回执时，干净的 Git 工作树无法证明外部操作可以重复。没有宿主重放安全依据时节点失败，详见[异常恢复](runtime.md#异常恢复)。默认累计执行时限为 60 分钟。显式传入 `--timeout` 时，截止时间包含暂停时间。详见[执行时限和异常停止](runtime.md#执行时限和异常停止)。
 - Builder 仅支持 `workspace: "worktree"`，省略时使用该默认值。每个 Builder 选择 `instance` 或 `executor` 其中之一。使用已有提交的 Git 仓库，状态根放在仓库外。输入输出为相对路径，目录以斜杠结尾。声明输出时，提交中越界的改动会阻断交付。多个来源先经过 `kind: "join"`。Join 按依赖声明顺序汇合。
 - 任务可使用 `model`、`effort`、`instructions`、`rules_dir`、`skills_dir`、`mcp_file`。使用 `skills` 数组从任务技能目录或宿主 `--run-skills-dir` 中选择名称。单独传任务 `skills_dir` 会加载该目录内全部技能。资源路径按启动命令的工作目录解析。只接受可信的宿主计划和资源。硬性要求可用 `require_native_sandbox`、`require_network_isolation` 和 `require_resume` 声明。
 - Verifier 使用 `checks` 引用宿主 `--verify-spec` 内的命令。检查依赖须在同一 Verifier 中。每个检查的 `targets` 只能指向上游 Builder。评审节点选择 `executor: "external"`，需依赖同版本的验证结果。整个图最终收敛到一位外部 Reviewer。
@@ -116,13 +116,15 @@ pause_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inte
 | `plan_required` | 初次提交使用 `--plan-file plan.json`，不传评审决定。已有图因验收归因不明而请求重规划时，先看失败报告，再以 `--decision replan --summary ... --plan-file ...` 提交新图。 |
 | `merge_conflict` | 检查冲突路径和原分支，定向修复或用 `--decision replan --summary ... --plan-file ...` 提交修订。修订不能改变预算。只有宿主可同时提供新的完整 `--verify-spec` |
 | 计划质疑 | 在评审暂停时指定 `--target api --challenge-file challenge.json`。文件包含 `task_id`、`plan_revision`、`claim`、`evidence` 字符串数组、`proposal` 和 `impact` 任务数组。接受使用 replan，驳回使用 `--decision reject --summary ...`。缺证或重复质疑先补充证据 |
+| `tool_loop` | 同一组工具操作重复失败，已暂停。检查 `recoveries` 中的保护提交和外部影响后，可显式 `replan`、停止当前图或终止 Run。禁止直接 `--resume-build` |
+| `quota_exhausted` | 供应商明确报告额度耗尽。Run 失败，保全工作，不自动重试或切换账号 |
 | `paused_limit` | 确认额度恢复后使用 `--resume-build`。不会自动切换供应商。跨图导入指定 `session: "require"` 时，首轮因限额暂停后仍须使用原会话、私有目录和工作区。无法继续时在派发前失败。`prefer` 允许新建会话 |
 | 进程异常退出 | 先用 `runs recover --run-id ...` 只读检查。可接管时加 `--to-pause`，由程序[核验发布并恢复基线](runtime.md#异常恢复)。出现 `recovered` 后用当前中断 ID 和 `--resume-build` 继续。若返回业务暂停，仅按该项要求处理 |
 | 终止 | 暂停期间用独立的 `resume --abort`。运行中断且无法继续时使用 `runs recover --abort`。核对现场后再执行 `runs cleanup` |
 
 任务的 `depends_on` 要求所有上游成功。检查的 `depends_on` 用来传播影响范围，并确定同一阶段内的顺序。检查命令必须能独立运行。以样本的第二轮验证为例，如果只有 `server/` 变化且上一轮全部通过，先跑 `api-tests` 和 `integration-tests`。两者通过后，在同一提交补跑 `client-tests`，原因为 `complete_coverage`。若优先检查失败，暂缓的检查记作 `omitted_by_scope`，此时 `passed` 为 null。全局路径变化、无法归类的改动等情况会触发全量检查，见[验证优先级与交付检查](../internal/orchestration/plan_verify.go)。
 
-查看 `coverage` 的完整性和通过状态。新集成提交需要完整验证。只改变检查命令时重跑对应检查及依赖检查。同一任务连续验证返工时，默认前两轮在支持且会话相容时续接。可用 `repair_policy.verify_resume_rounds` 调整。评审返工新建会话。任务级状态与检查报告分别校验摘要。用量只统计执行器，未知用量显示为 null。
+查看 `coverage` 的完整性和通过状态。新集成提交需要完整验证。只改变检查命令时重跑对应检查及依赖检查。验证和评审返工默认新建会话。可用 `repair_policy.verify_resume_rounds` 显式设置验证返工的续接次数。遇到 `verification_blocked` 时，先查看失败类型并修复校验环境，再[只复验原提交](runtime.md#验证受阻与复验)。任务级状态与检查报告分别校验摘要。用量只统计执行器，未知用量显示为 null。
 
 工作树共享 Git 数据，私有 HOME 无法保证读取隔离。模型代理可能被工具共享，Shell 可以访问工作区之外的数据。macOS 上绑定 Git 提交的命令验证限制写入，其他平台不提供这项保障。详见[验收输入与边界](runtime.md#run-级验收)。只能对可信仓库、任务和命令使用此入口。Plan 3 的单个普通节点可用 `"workspace":"direct"` 配合明确的 `--workspace`。工程任务使用独立工作树。CSM 不托管通用 MCP 服务，也不会自动提升推理强度。
 

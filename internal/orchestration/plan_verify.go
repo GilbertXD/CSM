@@ -181,11 +181,13 @@ func (r *Run) verify(ctx context.Context, t workflow.PlanTask, input TaskResult,
 		commands[cmd.ID] = cmd
 	}
 	res := TaskResult{Source: input.Source, Commit: tree.Head, Key: key}
+	checkStart := len(s.Checks)
 	failed := map[string][]string{}
 	changedChecks := map[string]bool{}
 	var ambiguous bool
+	var hold string
 	for _, phase := range []bool{true, false} {
-		omit := len(failed) > 0 || ambiguous
+		omit := len(failed) > 0 || ambiguous || hold != ""
 		for _, id := range r.DAG.CheckOrder {
 			if !slices.Contains(t.Checks, id) || (reasons[id] != "") != phase {
 				continue
@@ -233,6 +235,28 @@ func (r *Run) verify(ctx context.Context, t workflow.PlanTask, input TaskResult,
 				}}
 			cp := workflow.CodeCheckpoint{CommitSHA: tree.Head, ID: tree.Active[len(tree.Active)-1], PlanVersion: s.Revision}
 			out, err := adapter.Verify(ctx, workflow.VerifierInput{TaskID: t.ID, Plan: workflow.Plan{Version: s.Revision}, CodeCheckpoint: &cp})
+			if err == nil && !out.Passed && out.Report != nil {
+				diagnosis := verifier.Diagnose(*out.Report)
+				record.Category, record.FailureKey = diagnosis.Category, diagnosis.Fingerprint
+				record.Action = "pause"
+				targets := r.DAG.Checks[id].Targets
+				switch {
+				case !diagnosis.Repairable:
+					hold = id + ": " + diagnosis.Category
+				case r.VerifyOnly:
+					hold = id + ": verification-only check failed"
+				case len(targets) == 1:
+					owner := targets[0]
+					previousFailure := prior.Passed != nil && !*prior.Passed && prior.Graph == s.Revision && prior.Scope == record.Scope && prior.Report != nil && prior.Report.CommandSetSHA256 == digest
+					if previousFailure && (prior.Commit == tree.Head || prior.FailureKey == record.FailureKey) {
+						hold = id + ": repeated failure without progress"
+					} else if noChangeRepair(s, owner) {
+						hold = id + ": repair produced no changes"
+					} else {
+						record.Action = "repair"
+					}
+				}
+			}
 			s.Checks = append(s.Checks, record)
 			s.InFlight = ""
 			if err != nil {
@@ -261,6 +285,20 @@ func (r *Run) verify(ctx context.Context, t workflow.PlanTask, input TaskResult,
 		res.Verdict = "failed"
 		s.publish(t.ID, res)
 		delete(s.Results, t.ID)
+	}
+	if hold != "" || ambiguous {
+		// A verifier can cover several targets. Never queue a partial repair pass
+		// when any check requires host intervention.
+		for i := len(s.Checks) - 1; i >= checkStart; i-- {
+			c := &s.Checks[i]
+			if c.Action == "repair" {
+				c.Action = "pause"
+			}
+		}
+	}
+	if hold != "" {
+		r.Pause("verification_blocked", t.ID, hold+"; inspect verification evidence before rechecking or revising", tree.Head)
+		return false, r.Save()
 	}
 	if ambiguous {
 		for _, cand := range pendingCandidates {
@@ -481,4 +519,14 @@ func (r *Run) VerifyDelivery(ctx context.Context) error {
 	err := r.deliver(ctx)
 	s.Hold = true
 	return err
+}
+
+func noChangeRepair(s *PlanState, owner string) bool {
+	for i := len(s.Attempts) - 1; i >= 0; i-- {
+		a := s.Attempts[i]
+		if a.Revision == s.Revision && a.Task == owner && !a.Blocked {
+			return a.Mode == "verify_repair" && a.Commit != "" && a.Commit == a.Base
+		}
+	}
+	return false
 }

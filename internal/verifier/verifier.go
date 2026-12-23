@@ -571,7 +571,7 @@ func bounded(text string, n int) string {
 func FormatFailureFeedback(report Report) string {
 	var feedback strings.Builder
 	redactor := hostRedactor()
-	feedback.WriteString("Command verification failed. Repair the code and tests against the same verification commands.")
+	feedback.WriteString("Command verification failed.")
 	for _, result := range report.Results {
 		if result.FailureKind == "" {
 			continue

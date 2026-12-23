@@ -642,7 +642,7 @@ func (r *Run) RecoverToPause(ctx context.Context) error {
 		return r.persist(false)
 	}
 	if s.InFlight == "" {
-		if err := r.settle(ctx); err != nil || s.Status == workflow.StatusFailed || s.Status == workflow.StatusMaxStepsExceeded || s.Status == workflow.StatusCanceled {
+		if err := r.settle(ctx, false); err != nil || s.Status == workflow.StatusFailed || s.Status == workflow.StatusMaxStepsExceeded || s.Status == workflow.StatusCanceled {
 			return err
 		}
 		if err := r.ValidatePublications(ctx); err != nil {

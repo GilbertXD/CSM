@@ -295,6 +295,7 @@ type BuilderPolicy struct {
 	RequireNetworkIsolation bool                 `json:"require_network_isolation"`
 	NetworkAccess           bool                 `json:"network_access"`
 	ApprovalMode            string               `json:"approval_mode,omitempty"`
+	TimeoutMs               int64                `json:"timeout_ms,omitempty"`
 	IdleTimeoutMs           int64                `json:"idle_timeout_ms,omitempty"`
 	SessionAction           SessionAction        `json:"session_action,omitempty"`
 }
@@ -419,8 +420,6 @@ const (
 // not establish whether repeating an execution is safe.
 func ClassifyBuilderFault(code string, retryable bool) FaultCategory {
 	switch code {
-	case "idle_timeout":
-		return FaultEnvTransient
 	case "env_error":
 		if retryable {
 			return FaultEnvTransient
@@ -564,7 +563,7 @@ type RunLimits struct {
 
 func DefaultRunLimits() RunLimits {
 	return RunLimits{
-		MaxVerifyReworks: 4,
+		MaxVerifyReworks: 1,
 		MaxReviewReworks: 3,
 		MaxReplans:       2,
 		MaxSteps:         64,

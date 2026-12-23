@@ -1,4 +1,5 @@
 import metadata from "./package.json" with { type: "json" };
+import { createFollower } from "./follow.mjs";
 import { renderPlan } from "./plan-ui.js";
 import { App } from "@modelcontextprotocol/ext-apps";
 
@@ -16,9 +17,9 @@ const icons = [
   "M15 9a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 4 5 5",
   "M5 17V3l11 3-11 4"
 ];
-const statuses = {completed:"已完成",running:"运行中",interrupted:"等待回复",paused_limit:"额度暂停",
+const statuses = {detached:"执行锁已释放 · 待核查",completed:"已完成",running:"运行中",interrupted:"等待回复",paused_limit:"额度暂停",
   failed:"失败",aborted:"已中止",canceled:"已取消",timed_out:"已超时"};
-let current, index, timer, busy = false, revision = 0;
+let current, index, timer;
 const at = step => names.indexOf(step.role);
 const y = i => 27.5 + 51 * i;
 const roles = names.map((name, i) => {
@@ -100,7 +101,16 @@ $("play").onclick = () => {
 };
 
 function render({runs, current: data}) {
-  $("runs").replaceChildren(...runs.map(r => new Option(r.id, r.id)));
+  if (!snapshot) {
+    const following=follower.following;
+    $("follow").setAttribute("aria-pressed",String(following));
+    put("follow",following?"跟随最新":runs[0]?.id!==data?.id?"查看最新":"已固定");
+    put("origin","已更新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}));
+  }
+  const ids=runs.map(r=>r.id);
+  if (ids.length!==$("runs").options.length || ids.some((id,i)=>$("runs").options[i]?.value!==id)) {
+    $("runs").replaceChildren(...ids.map(id=>new Option(id,id)));
+  }
   $("runs").disabled = !!snapshot || !runs.length;
   $("panel").hidden = !data;
   $("message").hidden = !!data;
@@ -142,6 +152,7 @@ function render({runs, current: data}) {
 }
 
 function error() {
+  if (current) { put("origin","刷新失败 · 保留上次数据"); return; }
   stop();
   $("message").hidden = false;
   put("message","未能读取 CSM，检查 CLI 和状态目录后重试。");
@@ -149,19 +160,11 @@ function error() {
   if (current) $("runs").value = current.id;
 }
 
-async function refresh(id) {
-  if (busy) return;
-  busy = true;
-  const rev = ++revision;
-  $("refresh").disabled = $("runs").disabled = true;
-  try {
-    const res = await app.callServerTool({name:"refresh_csm_monitor", arguments:id?{run_id:id}:{}});
-    if (rev !== revision) return;
-    if (res.isError || !res.structuredContent) error();
-    else render(res.structuredContent);
-  } catch { if (rev === revision) error(); }
-  finally { busy = false; $("refresh").disabled = false; $("runs").disabled = !$("runs").options.length; }
-}
+const follower=createFollower(async id=>{
+  const res=await app.callServerTool({name:"refresh_csm_monitor", arguments:id?{run_id:id}:{}});
+  if (res.isError || !res.structuredContent) throw Error("refresh failed");
+  return res.structuredContent;
+},render,error);
 
 window.addEventListener("resize", () => {
   if (current?.plan && !$("panel").hidden) renderPlan(current);
@@ -174,23 +177,28 @@ $("theme").onclick = () => {
 };
 if (snapshot) {
   $("refresh").remove();
+  $("follow").remove();
   put("origin",`CSM ${metadata.version} · 快照`);
   render(JSON.parse(snapshot.textContent));
 } else {
   put("origin",`CSM ${metadata.version} · 只读`);
-  $("refresh").onclick = () => refresh(current?.id);
-  $("runs").onchange = () => refresh($("runs").value);
-  app.ontoolresult = r => {
-    revision++;
-    if (r.structuredContent) render(r.structuredContent); else error();
-  };
+  $("refresh").onclick = follower.refresh;
+  $("runs").onchange = () => follower.select($("runs").value);
+  $("follow").onclick = () => follower.select(follower.following ? current?.id : undefined);
+  app.ontoolresult = r => follower.receive(r.structuredContent);
   app.onhostcontextchanged = ctx => {
     if (ctx.theme) document.documentElement.style.colorScheme = ctx.theme;
   };
   app.connect().then(() => {
-    if (!current) refresh();
-    setInterval(() => {
-      if (!document.hidden && !timer && !busy) refresh(current?.id);
-    }, 5000);
+    let poll;
+    async function update() {
+      clearTimeout(poll);
+      if (document.hidden) return;
+      if (!timer) await follower.refresh();
+      clearTimeout(poll);
+      if (!document.hidden) poll=setTimeout(update,current?.status==="running"?900:1800);
+    }
+    document.addEventListener("visibilitychange",update);
+    update();
   }).catch(error);
 }

@@ -182,6 +182,9 @@ func EstimateCost(summary Summary, card RateCard) (CostReport, error) {
 		formatted := formatDecimal(amount)
 		item.Currency = rule.Currency
 		item.Estimate = &formatted
+		if att.Partial {
+			partialComps = append(partialComps, "incomplete_dispatch")
+		}
 		item.PartialComponents = partialComps
 		partial := len(partialComps) > 0
 		if partial {

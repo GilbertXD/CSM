@@ -119,7 +119,12 @@ func (a *VerifierCommandAdapter) Verify(ctx context.Context, in workflow.Verifie
 	case verifier.WorktreeMutated:
 		return fail("verification_worktree_mutated", runErr)
 	case verifier.EnvError:
-		return fail("verification_env_error", runErr)
+		// A published failure with an intact bound worktree can be rechecked.
+		// Fail closed on unbound checks or missing integrity evidence.
+		if !report.GitCommitBound || !report.Integrity.AfterChecked {
+			return fail("verification_env_error", runErr)
+		}
+		out.Summary = "Verification environment unavailable."
 	case verifier.Canceled:
 		return fail("canceled", runErr)
 	default:

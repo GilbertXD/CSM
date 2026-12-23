@@ -242,6 +242,9 @@ func (p BuilderPolicy) Validate() error {
 	if p.RoleVersion != 0 && RoleContracts(p.RoleVersion) == nil {
 		return errors.New("unsupported role contract version")
 	}
+	if p.TimeoutMs < 0 || p.TimeoutMs > math.MaxInt64/int64(time.Millisecond) {
+		return errors.New("builder timeout is out of range")
+	}
 	if p.IdleTimeoutMs < 0 || p.IdleTimeoutMs > math.MaxInt64/int64(time.Millisecond) {
 		return errors.New("builder idle timeout is out of range")
 	}

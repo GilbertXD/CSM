@@ -78,10 +78,12 @@ func (r *Run) Decide(ctx context.Context, decision, target, summary, feedback, r
 			}
 		}
 		s.Pending[target] = TaskRequest{Mode: workflow.ExecutionModeReviewRework, Feedback: fmt.Sprintf("Issue %s at %s. %s\nRequired: %s", pause.ID, pause.Commit, summary, feedback)}
-		v := s.Results[pause.Task]
-		v.Verdict = "revise"
-		s.publish(pause.Task, v)
-		delete(s.Results, pause.Task)
+		// A blocked verifier has already recorded and removed its failed result.
+		if v, ok := s.Results[pause.Task]; ok {
+			v.Verdict = "revise"
+			s.publish(pause.Task, v)
+			delete(s.Results, pause.Task)
+		}
 
 	default:
 		return errors.New("expected approve, revise, reject or replan")

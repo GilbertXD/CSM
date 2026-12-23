@@ -15,7 +15,7 @@ import (
 func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
 	p := workflow.DefaultTaskPlan()
 	p.Version = 3
-	p.Budgets.PerTask.Verify, p.Budgets.PerTask.Review = 4, 3
+	p.Budgets.PerTask.Review = 3
 	if flagWasSet(f, "max-rework") && flagValue[int](f, "max-rework") < 0 {
 		return p, executorVersionError{"invalid_arguments", "negative max-rework"}
 	}
@@ -114,6 +114,7 @@ func (r *planRun) shorthand(f *flag.FlagSet) (workflow.TaskPlan, error) {
 			if flagValue[string](f, "verify-repair-session-action") == "new" {
 				p.Repair.ResumeRounds = 0
 			} else {
+				p.Repair.ResumeRounds = 2
 				t.RequireResume = true
 			}
 		}

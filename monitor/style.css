@@ -126,3 +126,7 @@ summary { cursor:pointer; margin-top:10px; color:var(--accent); font-size:12px }
   #revision select { font-size:11px; padding-inline:3px }
   .metrics div+div { padding-left:8px }
 }
+.run-picker select { flex:1; min-width:0 }
+#follow { flex:none; font-size:11px; border:1px solid var(--line); min-height:34px; padding-inline:9px }
+#follow[aria-pressed=true] { background:var(--soft); color:var(--fg) }
+#follow[aria-pressed=true]::before { content:""; width:6px; height:6px; border-radius:50%; margin-right:5px; background:light-dark(#16734a,#64d99e) }

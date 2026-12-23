@@ -86,7 +86,8 @@ csm run --dry-run --builder-executor "$name" --workspace "$PWD" --task "$task" \
 2. 决定调用预算后再去掉 `--dry-run`。通过 `--max-live-turns` 限制总派发次数，通过 `--executor-max-turns` 为各执行器设置上限。复用同一个 `--budget-ledger` 的多个 Run 累计计数。一次派发可能包含多次模型请求。
 3. 工作树从已提交的 HEAD 开始，原目录里未提交的改动不会自动带入。工作树共享 Git 数据。请先读[执行环境和协作契约](docs/runtime.md#执行环境和协作契约)。仅在明确接受指定执行器本次运行的弱隔离风险时使用 `--allow-weak-isolation NAME`。
 4. 多节点场景可用 `csm run --plan plan.json --verify-spec checks.json --workspace "$PWD" --dry-run`。工程图的验收命令由宿主控制。评审前核对差异、报告及提交号。
-5. 多次调用沿用同一状态根，优先级为 `--state-dir`、`CSM_STATE_DIR`、`~/.csm/runs`。异常退出后先读恢复评估。确认原进程和遗留进程已停止，再用 `--to-pause` 核对证据。无法确定外部副作用时停止重放。
+5. 新任务默认空闲时限为 5 分钟，单次执行时限为 20 分钟，整个 Run 累计执行时限为 60 分钟。详见[执行时限和异常停止](docs/runtime.md#执行时限和异常停止)。
+6. 多次调用沿用同一状态根，优先级为 `--state-dir`、`CSM_STATE_DIR`、`~/.csm/runs`。异常退出后先读恢复评估。确认原进程和遗留进程已停止，再用 `--to-pause` 核对证据。无法确定外部副作用时停止重放。
 
 ## 版本与兼容性
 
@@ -136,7 +137,7 @@ npm --prefix monitor test
 node monitor/dist/server.mjs --snapshot RUN_ID > monitor-snapshot.html
 ```
 
-Monitor 从最近更新的 30 个 Run 中筛选可读、兼容的记录。切换图后可查看节点依赖、等待原因、尝试、资源、权限和交付依据。窄面板可通过节点选择器和上下游链接导航。面板可见时每 5 秒刷新，回放时暂停刷新。设置 `CSM_MONITOR_RATES` 可加载可信费率表。快照含任务标识和权限等元数据，请在本地保管。
+Monitor 按启动时间列出最多 30 个兼容、可读的 Run，优先跟随最近启动且持有执行锁的任务。手动选择会固定当前任务，点击“查看最新”可恢复跟随。切换图后可查看节点依赖、等待原因、尝试、资源、权限和交付依据。窄面板可通过节点选择器和上下游链接导航。面板可见时，运行中的任务在查询完成约 0.9 秒后刷新，其他状态约 1.8 秒。回放时暂停刷新。用量后的加号表示仅统计了已知部分。设置 `CSM_MONITOR_RATES` 可加载可信费率表。快照含任务标识和权限等元数据，请在本地保管。
 
 [接入宿主面板](README.md#optional-csm-monitor)时，Codex 安装器支持 `--monitor`，从源码手工安装 Antigravity 插件时需要复制构建产物并配置 MCP。服务与终端要使用相同的状态根。
 

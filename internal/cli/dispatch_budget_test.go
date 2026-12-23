@@ -114,7 +114,7 @@ func TestDispatchBudgetBlocksVerifyReworkBeforeSecondExecution(t *testing.T) {
 		"--builder-mode", "executor",
 		"--builder-executor", "fake",
 		"--allow-unverified-env",
-		"--verify-cmd", "false",
+		"--verify-cmd", "cmp README.md .git",
 		"--max-verify-reworks", "3",
 		"--max-live-turns", "1",
 		"--budget-ledger", ledger,

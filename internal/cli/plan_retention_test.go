@@ -333,9 +333,9 @@ func TestCandidateRetentionAmbiguousZeroBudgetAndConsecutiveFailures(t *testing.
 		ff := newForumFixture(t, true, []string{"backend"}, 1)
 		breakingWrite(ff) // backend repair still doesn't set supports_strict
 		r1 := ff.startForum(10, "consec-fail")
-		r2 := ff.resume(2, r1, "revise", "--target", "database", "--feedback", "strict")
-		if r2.Status != workflow.StatusMaxStepsExceeded || len(ff.probe.calls) != 5 || r2.Used["backend"].Verify != 1 || r2.Delivery != nil {
-			t.Fatalf("expected exhaustion after 1 failed repair: status=%s calls=%d used=%+v", r2.Status, len(ff.probe.calls), r2.Used)
+		r2 := ff.resume(10, r1, "revise", "--target", "database", "--feedback", "strict")
+		if r2.Status != workflow.StatusInterrupted || r2.Interrupt.Kind != "verification_blocked" || len(ff.probe.calls) != 5 || r2.Used["backend"].Verify != 1 || r2.Delivery != nil {
+			t.Fatalf("expected a no-progress pause after 1 failed repair: status=%s calls=%d used=%+v", r2.Status, len(ff.probe.calls), r2.Used)
 		}
 	})
 }

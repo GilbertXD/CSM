@@ -266,7 +266,7 @@ func TestRunReworkLimitPrecedence(t *testing.T) {
 		verify int
 		review int
 	}{
-		{nil, 4, 3},
+		{nil, 1, 3},
 		{[]string{"--max-rework=0"}, 0, 0},
 		{[]string{"--max-verify-reworks=0", "--max-rework=6"}, 0, 6},
 		{[]string{"--max-rework=6", "--max-review-reworks=0"}, 6, 0},
@@ -2019,7 +2019,7 @@ func TestCLIBuilderPreLaunchGuardRejectsMidRunDrift(t *testing.T) {
 			writeVersionFixture(t, path, "stub 1.0.0", 0,
 				"/bin/mv \"$0.next\" \"$0\"\n"+successfulStubVersionFixtureBuild)
 			repo, _ := initWorktreeFixtureRepo(t)
-			result, code := runWithTestRegistry(t, reg, "run", "--task", "Fixture", "--run-id", run.id, "--verify-cmd=false", "--builder-executor=stub",
+			result, code := runWithTestRegistry(t, reg, "run", "--task", "Fixture", "--run-id", run.id, "--verify-cmd=cmp source.txt .gitignore", "--builder-executor=stub",
 				stubRunConfigArg(t, path), "--workspace", repo, "--workspace-mode=worktree")
 			assertProcessTerminal(t, result, code, 1, workflow.StatusFailed)
 			if result.Error == nil || result.Error.Code != "executor_version_changed" || result.Error.Node != "task" {

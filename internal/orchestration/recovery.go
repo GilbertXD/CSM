@@ -70,7 +70,7 @@ func (s *PlanState) treeFor(a *TaskAttempt) int {
 // Recovery is serialized under the Run lock, after all worker callbacks
 // return. An interrupted rollback is represented by the same attempt and
 // recovery record on every invocation.
-func (r *Run) settle(ctx context.Context) error {
+func (r *Run) settle(ctx context.Context, stopping bool) error {
 	s := &r.Record
 	var guard *dispatchbudget.Guard
 	var ledgerErr error
@@ -108,7 +108,7 @@ func (r *Run) settle(ctx context.Context) error {
 		case "published", "paused", "challenge", "not_started", "superseded", "retry":
 			continue
 		}
-		if err := r.settleAttempt(ctx, a, guard, ledgerErr); err != nil {
+		if err := r.settleAttempt(ctx, a, guard, ledgerErr, stopping); err != nil {
 			if r.saveErr != nil {
 				return r.saveErr
 			}
@@ -120,8 +120,13 @@ func (r *Run) settle(ctx context.Context) error {
 			}
 			rec := r.recoveryRecord(a)
 			rec.Summary = err.Error()
-			a.Disposition = "failed"
 			a.Finished = finishTime(a.Finished)
+			if stopping && a.Error == "canceled" && (rec.Applied || a.Resolution == "unavailable") {
+				a.Disposition = "canceled"
+				s.Status, s.Interrupt = workflow.StatusCanceled, nil
+				continue
+			}
+			a.Disposition = "failed"
 			r.failRecovery(a.Task, a.Error, err.Error())
 		}
 	}
@@ -154,7 +159,7 @@ func (r *Run) failRecovery(id, code, message string) {
 	s.Events = append(s.Events, fmt.Sprintf("failed %s: %s", id, message))
 }
 
-func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudget.Guard, ledgerErr error) error {
+func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudget.Guard, ledgerErr error, stopping bool) error {
 	var err error
 	s := &r.Record
 	task := r.DAG.Tasks[a.Task]
@@ -223,12 +228,17 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 		return errors.New("recovery intent or receipt changed")
 	}
 	rec.Receipt, rec.ReceiptDigest = receipt, digest
+	loop := !stopping && receipt == "failure" && a.Error == "tool_loop"
 	if task.Plain() {
 		rec.Workspace = task.Workspace
 		if rec.Workspace == "" {
 			rec.Workspace = "private"
 		}
 		a.Resolution = "unavailable"
+		if loop {
+			r.pauseToolLoop(a, "no managed baseline; inspect files and external effects before replanning")
+			return nil
+		}
 		return errors.New("no managed baseline; external effects unconfirmed")
 	}
 	if idx < 0 || s.Trees[idx].Head != a.Base || a.GitGuard == "" {
@@ -288,10 +298,17 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 	}
 	rec.Applied, rec.Stage = true, a.Resolution
 	a.Finished = finishTime(a.Finished)
+	if loop {
+		r.pauseToolLoop(a, "baseline "+a.Resolution+"; inspect preserved work and external effects before replanning")
+		return nil
+	}
 	delete(s.Sessions, a.Task)
 	delete(s.Continued, a.Task)
 	r.invalidateAfterFailure(a.Task)
-	if !a.ReplaySafe || (a.Fault != workflow.FaultProtocol && a.Fault != workflow.FaultEnvTransient) || receipt != "failure" {
+	// Recheck the actual failure code as well as the recorded category.
+	// Older receipts classified idle timeouts as transient.
+	if stopping || !a.ReplaySafe || (a.Fault != workflow.FaultProtocol && a.Fault != workflow.FaultEnvTransient) ||
+		workflow.ClassifyBuilderFault(a.Error, true) != a.Fault || receipt != "failure" {
 		return fmt.Errorf("%s; baseline %s, external effects unconfirmed", a.Error, a.Resolution)
 	}
 	if a.Session == workflow.SessionActionContinue && (task.RequireResume || requiredSessionImport(task) != nil) {
@@ -306,7 +323,7 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 	} else {
 		used.Env++
 	}
-	if used.Env > limit.Env || used.Protocol > limit.Protocol || s.slotsUsed() >= s.Plan.Budgets.Run.MaxAttempts || s.Status == workflow.StatusMaxStepsExceeded {
+	if used.Env > min(limit.Env, 1) || used.Protocol > min(limit.Protocol, 1) || s.slotsUsed() >= s.Plan.Budgets.Run.MaxAttempts || s.Status == workflow.StatusMaxStepsExceeded {
 		a.Disposition = "exhausted"
 		r.exhausted(a.Task + " exhausted retries: " + a.Error)
 		return nil
@@ -332,6 +349,19 @@ func (r *Run) settleAttempt(ctx context.Context, a *TaskAttempt, g *dispatchbudg
 	s.Pending[a.Task], s.Used[a.Task] = request, used
 	a.Disposition = "retry"
 	return nil
+}
+
+func (r *Run) pauseToolLoop(a *TaskAttempt, detail string) {
+	s := &r.Record
+	a.Disposition, a.Finished = "paused", finishTime(a.Finished)
+	delete(s.Sessions, a.Task)
+	delete(s.Continued, a.Task)
+	delete(s.Pending, a.Task)
+	r.invalidateAfterFailure(a.Task)
+	if n := s.Nodes[a.Task]; n != nil {
+		n.State, n.Wait = "waiting", "tool_loop"
+	}
+	r.Pause("tool_loop", a.Task, "repeating failed tool operations without progress; "+detail, a.Base)
 }
 
 func (r *Run) recoveryRecord(a *TaskAttempt) *RecoveryRecord {

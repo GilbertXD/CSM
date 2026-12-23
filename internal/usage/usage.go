@@ -20,6 +20,8 @@ const (
 // RawRecord is one execution attempt's raw observed usage input before
 // normalization, deduplication, and cumulative delta resolution.
 type RawRecord struct {
+	Partial                  bool            `json:"partial,omitempty"`
+	Observation              string          `json:"observation,omitempty"`
 	DispatchID               string          `json:"dispatch_id"`
 	TaskID                   string          `json:"task_id,omitempty"`
 	Executor                 string          `json:"executor"`
@@ -52,6 +54,8 @@ type RawRecord struct {
 // NormalizedAttempt is the authoritative attempt-level usage record after
 // deduplication, cumulative delta conversion, and consistency verification.
 type NormalizedAttempt struct {
+	Partial                  bool            `json:"partial,omitempty"`
+	Observation              string          `json:"observation,omitempty"`
 	DispatchID               string          `json:"dispatch_id"`
 	TaskID                   string          `json:"task_id,omitempty"`
 	Executor                 string          `json:"executor"`
@@ -109,7 +113,7 @@ func (f *FieldCoverage) add(val *int64, unknownReason string) {
 }
 
 func (f *FieldCoverage) finalize() {
-	if f.UnknownCount == 0 && f.KnownCount > 0 {
+	if f.UnknownCount == 0 && f.KnownCount > 0 && !slices.Contains(f.Reasons, "incomplete_dispatch") {
 		v := f.KnownSubtotal
 		f.TotalKnown = &v
 	}
@@ -117,6 +121,7 @@ func (f *FieldCoverage) finalize() {
 
 // Aggregate summarizes normalized attempts at Task, Executor, or Run granularity.
 type Aggregate struct {
+	PartialAttempts      int           `json:"partial_attempts,omitempty"`
 	TotalAttempts        int           `json:"total_attempts"`
 	KnownAttempts        int           `json:"known_attempts"`
 	UnknownAttempts      int           `json:"unknown_attempts"`
@@ -243,6 +248,7 @@ func normalizeOne(raw RawRecord, dispatchID string, baselines map[string]cumulat
 		scope = "unknown"
 	}
 	att := NormalizedAttempt{
+		Partial: raw.Partial, Observation: raw.Observation,
 		DispatchID:               dispatchID,
 		TaskID:                   raw.TaskID,
 		Executor:                 raw.Executor,
@@ -514,6 +520,9 @@ func aggregateAttempts(list []NormalizedAttempt) Aggregate {
 			continue
 		}
 		agg.KnownAttempts++
+		if a.Partial {
+			agg.PartialAttempts++
+		}
 		agg.Input.add(a.InputTokens, "missing_input_tokens")
 		agg.UncachedInput.add(a.UncachedInputTokens, "ambiguous_cache_accounting")
 		agg.CachedInput.add(a.CachedInputTokens, "cached_input_not_reported")
@@ -521,6 +530,13 @@ func aggregateAttempts(list []NormalizedAttempt) Aggregate {
 		agg.Output.add(a.OutputTokens, "missing_output_tokens")
 		agg.Reasoning.add(a.ReasoningTokens, "reasoning_tokens_not_reported")
 		agg.Total.add(a.TotalTokens, "missing_total_tokens")
+	}
+	if agg.PartialAttempts > 0 {
+		for _, field := range []*FieldCoverage{&agg.Input, &agg.CachedInput, &agg.UncachedInput, &agg.CacheWrite, &agg.Output, &agg.Reasoning, &agg.Total, &agg.ModelTurns} {
+			if field.KnownCount > 0 {
+				field.Reasons = append(field.Reasons, "incomplete_dispatch")
+			}
+		}
 	}
 	agg.Input.finalize()
 	agg.UncachedInput.finalize()
@@ -538,7 +554,7 @@ func aggregateAttempts(list []NormalizedAttempt) Aggregate {
 		agg.Completeness = "none"
 	case agg.KnownAttempts == 0:
 		agg.Completeness = "unknown"
-	case agg.UnknownAttempts > 0:
+	case agg.UnknownAttempts > 0 || agg.PartialAttempts > 0:
 		agg.Completeness = "partial"
 	default:
 		agg.Completeness = "complete"

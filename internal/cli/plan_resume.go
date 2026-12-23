@@ -60,6 +60,16 @@ func nextHint(s *planState, f *flag.FlagSet) string {
 	if flagWasSet(f, "state-dir") {
 		run += " --state-dir '" + strings.ReplaceAll(flagValue[string](f, "state-dir"), "'", "'\\''") + "'"
 	}
+	if s.Status == workflow.StatusFailed && s.Error != nil {
+		switch s.Error.Code {
+		case "quota_exhausted":
+			return "provider quota exhausted. Automatic retries stopped. Inspect preserved work with csm status" + run
+		case "auth_rejected":
+			return "authentication failed. Check credentials and preserved work with csm status" + run
+		case "timed_out", "idle_timeout":
+			return "Builder stopped at its time limit. Inspect attempts and recoveries with csm status" + run
+		}
+	}
 	if s.Status == workflow.StatusCanceled || s.Status == workflow.StatusAborted || s.Status == workflow.StatusTimedOut {
 		hint := "this run has ended and cannot resume. Inspect csm status" + run + " before starting a new run"
 		if s.Revision > 0 && len(s.Results) > 0 {
@@ -95,6 +105,10 @@ func nextHint(s *planState, f *flag.FlagSet) string {
 			return base + " --plan-file FILE"
 		}
 		return "inspect csm runs verification" + run + " before " + base + " --decision replan --summary SUMMARY --plan-file FILE"
+	case "tool_loop":
+		return "inspect preserved work and repeated failures before replan, or " + base + " --abort"
+	case "verification_blocked":
+		return "inspect csm runs verification" + run + " before " + base + " --decision reverify --summary SUMMARY (no executor), or revise an upstream builder"
 	case "review_required":
 		return "inspect csm runs diff" + run + " and csm runs verification" + run + " before " + base + " --decision DECISION --summary SUMMARY"
 	case "task_ready", "recovered", "paused_limit":
@@ -201,6 +215,9 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 	summary := strings.TrimSpace(flagValue[string](f, "summary"))
 	feedback := strings.TrimSpace(flagValue[string](f, "feedback"))
 	rollback := flagValue[string](f, "rollback-to")
+	if pause.Kind == "tool_loop" && (decision != "replan" && decision != "stop" || flagWasSet(f, "resume-build") || flagWasSet(f, "challenge-file")) {
+		return false, errors.New("repeated tool failures require explicit replan, stop or abort")
+	}
 	if pause.Kind == "paused_limit" && decision != "stop" && !flagValue[bool](f, "resume-build") {
 		return false, errors.New("a provider limit requires --resume-build or --abort")
 	}
@@ -273,7 +290,7 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 		r.Challenge(c, res.Commit)
 		return false, r.Save()
 	}
-	if decision != "replan" && (flagWasSet(f, "plan-file") || flagWasSet(f, "verify-spec") || flagWasSet(f, "config") || flagWasSet(f, "instances-dir")) {
+	if decision != "replan" && (flagWasSet(f, "plan-file") || (decision != "reverify" && flagWasSet(f, "verify-spec")) || flagWasSet(f, "config") || flagWasSet(f, "instances-dir")) {
 		return false, errors.New("a replacement plan requires replan")
 	}
 	if decision != "revise" && (target != "" || rollback != "") {
@@ -334,6 +351,24 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 			return false, errors.New("decision requires --summary")
 		}
 		switch decision {
+		case "reverify":
+			if pause.Kind != "verification_blocked" || len(s.Waiting) > 0 || feedback != "" {
+				return false, errors.New("reverify requires a single verification pause")
+			}
+			task := r.DAG.Tasks[pause.Task]
+			if task.Role != "verifier" || len(task.Depends) == 0 || pause.Commit == "" || s.Results[task.Depends[0]].Commit != pause.Commit {
+				return false, errors.New("stale verification checkpoint")
+			}
+			if err := r.Confirm(ctx, s.Results[task.Depends[0]]); err != nil {
+				return false, err
+			}
+			r.VerifyOnly = true
+			// A changed contract must use the existing revision and input-pinning path.
+			if flagWasSet(f, "verify-spec") {
+				if err := r.changeGraph(ctx, f, summary); err != nil {
+					return false, err
+				}
+			}
 		case "replan":
 			if err := r.changeGraph(ctx, f, summary); err != nil {
 				return false, err
@@ -354,9 +389,13 @@ func (r *planRun) respond(ctx context.Context, cmd string, f *flag.FlagSet) (boo
 // Preparation stays private to this invocation until the new graph is saved.
 func (r *planRun) changeGraph(ctx context.Context, f *flag.FlagSet, revisionReason string) error {
 	s := &r.Record
-	p, err := readTaskPlan(flagValue[string](f, "plan-file"))
-	if err != nil {
-		return err
+	p := s.Plan
+	var err error
+	if !r.VerifyOnly {
+		p, err = readTaskPlan(flagValue[string](f, "plan-file"))
+		if err != nil {
+			return err
+		}
 	}
 	cfg := workflow.VerifierConfig{}
 	if revisionReason != "" {

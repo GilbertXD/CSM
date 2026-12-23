@@ -55,9 +55,12 @@ const (
 type FailureKind string
 
 const (
-	FailureModelUnavailable  FailureKind = "model_unavailable"
-	FailureAuthRejected      FailureKind = "auth_rejected"
-	FailureRequestBudget     FailureKind = "request_budget_exhausted"
+	FailureModelUnavailable FailureKind = "model_unavailable"
+	FailureAuthRejected     FailureKind = "auth_rejected"
+	FailureRequestBudget    FailureKind = "request_budget_exhausted"
+	// The provider explicitly rejected an execution due to depleted quota.
+	// A generic rate limit or a local dispatch cap does not imply this failure.
+	FailureQuotaExhausted    FailureKind = "quota_exhausted"
 	FailureNone              FailureKind = "none"
 	FailurePolicyUnsupported FailureKind = "policy_unsupported"
 	FailureBinaryNotFound    FailureKind = "binary_not_found"
@@ -94,7 +97,7 @@ func (e ErrorDetail) validFailure() bool {
 		return e.FailureKind == FailurePolicyUnsupported
 	case OutcomeBlocked, OutcomeFailed:
 		switch e.FailureKind {
-		case FailureModelUnavailable, FailureAuthRejected, FailureRequestBudget, FailureBinaryNotFound, FailureEnvError, FailureProtocolError, FailureLockConflict, FailureExecutionError:
+		case FailureModelUnavailable, FailureAuthRejected, FailureRequestBudget, FailureQuotaExhausted, FailureBinaryNotFound, FailureEnvError, FailureProtocolError, FailureLockConflict, FailureExecutionError:
 			return true
 		}
 	}

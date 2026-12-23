@@ -38,7 +38,7 @@ func TestCommandAdapterClassifiesAndPublishesEvidence(t *testing.T) {
 	}{
 		{"pass", "true", "", "", false},
 		{"repair", "false", "", verifier.CommandFailed, false},
-		{"environment", "csm-fixture-no-such-command", "verification_env_error", verifier.EnvError, false},
+		{"environment", "csm-fixture-no-such-command", "", verifier.EnvError, false},
 		{"mutation", "true", "verification_worktree_mutated", verifier.WorktreeMutated, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

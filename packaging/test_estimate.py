@@ -6,6 +6,17 @@ estimate = run_path(str(Path(__file__).resolve().parents[1] / "skills/csm/script
 
 
 class TestEstimate(unittest.TestCase):
+    def test_partial_messages_are_a_subtotal(self):
+        rates = {"currency": "TEST", "per_million": {
+            "demo": {"uncached_input": "2", "cached_input": "1", "output": "4"}}}
+        attempt = dict(known=True, partial=True, executor="demo", input_tokens=30,
+                       cached_input_tokens=20, uncached_input_tokens=10, output_tokens=5,
+                       input_includes_cached=True, output_includes_reasoning=True)
+        status = {"usage_summary": {"attempts": [attempt]}}
+        result = estimate(status, rates)
+        self.assertEqual(result["estimated_subtotal"], "0.00006")
+        self.assertIsNone(result["estimated_total"])
+
     def test_partial_and_repair(self):
         rates = {"currency": "TEST", "per_million": {
             "demo": {"uncached_input": 2, "cached_input": "0.5", "output": 4}}}

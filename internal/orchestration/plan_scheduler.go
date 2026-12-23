@@ -38,12 +38,21 @@ func (r *Run) Advance(ctx context.Context) error {
 			return r.saveErr
 		}
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			if r.settling {
+				// Cancellation must stop dispatch immediately. Once all worker
+				// callbacks have returned, allow only bounded evidence collection
+				// and worktree recovery, without authorizing a retry.
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				recoveryErr := r.settle(cleanup, true)
+				cancel()
+				return errors.Join(err, ctx.Err(), recoveryErr)
+			}
 			return errors.Join(err, ctx.Err())
 		}
 		if !r.settling {
 			return err
 		}
-		if e := r.settle(ctx); e != nil {
+		if e := r.settle(ctx, false); e != nil {
 			return errors.Join(err, e)
 		}
 		if err != nil || s.Status != workflow.StatusRunning {

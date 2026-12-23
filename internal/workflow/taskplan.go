@@ -99,11 +99,11 @@ type PlanCheck struct {
 func DefaultTaskPlan() TaskPlan {
 	var p TaskPlan
 	p.MaxParallel = 1
-	p.Repair.ResumeRounds = 2
+	p.Repair.ResumeRounds = 0
 	p.Repair.ReviewSession = "new"
 	p.Budgets.Run.MaxAttempts = 12
 	p.Budgets.Run.MaxReplans = 1
-	p.Budgets.PerTask = TaskBudget{Verify: 3, Review: 1, Env: 1, Protocol: 1}
+	p.Budgets.PerTask = TaskBudget{Verify: 1, Review: 1, Env: 1, Protocol: 1}
 	return p
 }
 

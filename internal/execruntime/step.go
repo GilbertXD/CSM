@@ -44,11 +44,23 @@ type Receipt struct {
 }
 
 func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
+	// The caller owns the overall Run deadline. Keep an attempt deadline
+	// local so a timeout cannot cancel the worktree preservation path.
+	parent := ctx
+	if a.Policy.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, a.Policy.Timeout)
+		defer cancel()
+	}
 	redactor := executor.NewRedactor(a.Policy.Env)
 	var diagnostics *workflow.FailureDiagnostics
 	var retryable bool
 	replaySafe := true
 	fail := func(code string, err error) (Receipt, error) {
+		if ctx.Err() == context.DeadlineExceeded && parent.Err() == nil {
+			code = string(executor.FailureTimeout)
+			err = &executor.ExecutionError{Kind: executor.FailureTimeout, Outcome: executor.OutcomeTimedOut, Message: "Builder execution deadline exceeded"}
+		}
 		var executionErr *executor.ExecutionError
 		if errors.As(err, &executionErr) && string(executionErr.Kind) == code {
 			retryable = retryable || executionErr.Retryable
@@ -180,6 +192,9 @@ func (a Request) Execute(ctx context.Context) (output Receipt, buildErr error) {
 		}
 	}
 	diagnostics.Session = a.observedSession(observed.Session, step.SessionEnvID)
+	if ctx.Err() != nil {
+		return fail("execution_error", ctx.Err())
+	}
 	if err != nil || !result.OK {
 		if failure, ok := err.(*executor.ExecutionError); ok && !result.OK && result.Outcome != executor.OutcomeCompleted {
 			replaySafe = failure.ReplaySafe

@@ -120,10 +120,14 @@ func authFlags() []FlagSpec {
 }
 
 func executorPolicyFlags(prefix string) []FlagSpec {
+	idle := time.Duration(0)
+	if prefix == "builder-" {
+		idle = 5 * time.Minute
+	}
 	return []FlagSpec{
 		flagSpec(prefix+"model", "", false, "executor model override"),
 		flagSpec(prefix+"effort", "", false, "executor reasoning effort override"),
-		flagSpec(prefix+"idle-timeout", time.Duration(0), false, "executor timeout without effective progress"),
+		flagSpec(prefix+"idle-timeout", idle, false, "executor timeout without effective progress"),
 		flagSpec("require-native-sandbox", false, false, "require the executor to enforce a native sandbox"),
 		flagSpec("require-network-isolation", false, false, "require the executor to isolate the network"),
 		flagSpec(prefix+"sandbox-mode", "", false, "requested executor sandbox mode"),
@@ -153,7 +157,7 @@ func runFlags() []FlagSpec {
 		flagSpec("verify-spec", "", false, "command JSON object, array, or file. Each command requires id, kind (test, lint, build, custom) and argv (string array)"),
 		flagSpec("verify-cmd", []string{}, false, "one complete trusted command string per flag, e.g. 'go test ./...'. Use --verify-spec for complex arguments"),
 		flagSpec("verify-timeout", 2*time.Minute, false, "default timeout per verification command"),
-		flagSpec("verify-repair-session-action", "new", false, "override the first two automatic verification continuations with new or required continue"),
+		flagSpec("verify-repair-session-action", "new", false, "start fresh for verification repairs (default), or require continuation for up to two repairs"),
 		flagSpec("planner-mode", "", false, "removed, use --plan external or --start-paused"),
 		flagSpec("reviewer-mode", "external", false, "engineering delivery uses external review"),
 	}, builderFlags, authFlags(), []FlagSpec{
@@ -173,13 +177,14 @@ func runFlags() []FlagSpec {
 		flagSpec("max-review-reworks", limits.MaxReviewReworks, false, "review rework limit"),
 		flagSpec("max-replans", workflow.DefaultTaskPlan().Budgets.Run.MaxReplans, false, "replan limit"),
 		flagSpec("max-steps", workflow.DefaultTaskPlan().Budgets.Run.MaxAttempts, false, "total dispatch limit for shorthand"),
-		flagSpec("max-env-retries", 0, false, "transient Builder retries (default 1 in worktree mode, 0 in direct mode)"),
-		flagSpec("max-protocol-retries", 0, false, "Builder protocol retries (default 1 in worktree mode, 0 in direct mode)"),
+		flagSpec("max-env-retries", 0, false, "safe transient Builder retries (at most 1, default 0 in direct mode)"),
+		flagSpec("max-protocol-retries", 0, false, "safe Builder protocol retries (at most 1, default 0 in direct mode)"),
 		flagSpec("retry-backoff", time.Second, false, "delay before retrying a transient Builder fault"),
 		maxLiveTurnsFlag,
 		executorMaxTurnsFlag,
 		budgetLedgerFlag,
-		timeoutFlag,
+		flagSpec("timeout", time.Hour, false, "total Run timeout (default 1h excluding pauses, explicit value includes pauses, 0 disables)"),
+		flagSpec("builder-timeout", 20*time.Minute, false, "timeout for each Builder dispatch including retries (0 disables)"),
 		flagSpec("mock-scenario", "happy_path", false, "removed, use --executor fake --executor-config"),
 		flagSpec("mock-config", "", false, "removed, use --executor fake --executor-config"),
 	})
@@ -231,7 +236,7 @@ func commandTree() CommandSpec {
 					flagSpec("plan-file", "", false, "full static graph JSON file"),
 					flagSpec("review-json", "", false, "removed, use --decision and --summary"),
 					flagSpec("review-file", "", false, "removed, use --decision and --summary"),
-					flagSpec("decision", "", false, "approve, revise, reject, replan, stop, next, finish"),
+					flagSpec("decision", "", false, "approve, revise, reverify, reject, replan, stop, next, finish"),
 					flagSpec("summary", "", false, "review summary (with --decision)"),
 					flagSpec("feedback", "", false, "revision feedback"),
 					flagSpec("rollback-to", "", false, "reset the target to base or a checkpoint with revise"),

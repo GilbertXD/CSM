@@ -19,7 +19,9 @@
 </header>
 <main>
   <div class="line eyebrow"><label for="runs">运行记录</label><span id="origin"></span></div>
-  <select id="runs" aria-label="选择运行记录" disabled></select>
+  <div class="line run-picker"><select id="runs" aria-label="选择运行记录" disabled></select>
+    <button id="follow" aria-pressed="true" title="跟随最新启动的任务">跟随最新</button>
+  </div>
   <p id="message" role="status">连接 CSM…</p>
   <div id="panel" hidden>
     <div class="line summary"><strong id="status"></strong><span id="executor"></span></div>

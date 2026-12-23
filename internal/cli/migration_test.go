@@ -325,7 +325,7 @@ func TestCrossProcessP7bCommandVerification(t *testing.T) {
 	binary := buildCSM(t)
 	run := newProcessRun(t, binary)
 	repo, base := initWorktreeFixtureRepo(t)
-	v, c := run.run(t, "--workspace", repo, "--verify-cmd=false", "--max-verify-reworks=0")
+	v, c := run.run(t, "--workspace", repo, "--verify-cmd=cmp source.txt .gitignore", "--max-verify-reworks=0")
 	assertProcessTerminal(t, v, c, 2, workflow.StatusMaxStepsExceeded)
 	var reports struct{ Reports []workflow.VerificationReport }
 	runProcessDiscovery(t, binary, 0, &reports, "runs", "verification", "--run-id", run.id)

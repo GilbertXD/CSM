@@ -60,7 +60,13 @@ func readTaskPlan(name string) (workflow.TaskPlan, error) {
 			t.Workspace = "worktree"
 		}
 	}
+	capSafeRetries(&p)
 	return p, err
+}
+
+func capSafeRetries(p *workflow.TaskPlan) {
+	b := &p.Budgets.PerTask
+	b.Env, b.Protocol = min(b.Env, 1), min(b.Protocol, 1)
 }
 
 func onlyFlags(flags *flag.FlagSet, names ...string) error {
@@ -292,6 +298,9 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 				return fail(err)
 			}
 		}
+		if cmd == "resume" && !aborting {
+			s.ResumeClock(time.Now().UTC())
+		}
 		if cmd == "resume" && !s.Deadline.IsZero() && time.Now().After(s.Deadline) && !aborting {
 			commandError(out, stderr, "timed_out", "Run deadline expired")
 			return 124
@@ -366,6 +375,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 		execute = false
 	}
 	if execute {
+		s.ResumeClock(time.Now().UTC())
 		if !s.Deadline.IsZero() {
 			var stop context.CancelFunc
 			ctx, stop = context.WithDeadline(ctx, s.Deadline)
@@ -422,7 +432,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 			return fail(err)
 		}
 	}
-	result, err := planResponse(s, f)
+	result, err := planResponse(s, f, dir)
 	if err != nil {
 		return fail(err)
 	}
@@ -461,6 +471,7 @@ func (app application) planCommand(ctx context.Context, cmd string, f *flag.Flag
 // changing the marshalled PlanView used for disk records and integrity checks.
 // Direct fields shadow their embedded equivalents in the full JSON response.
 type runResponse struct {
+	TimeLimits   *orchestration.TimeLimits      `json:"time_limits,omitempty"`
 	ID           string                         `json:"run_id"`
 	Status       workflow.Status                `json:"status"`
 	Revision     *int                           `json:"revision,omitempty"`
@@ -471,6 +482,7 @@ type runResponse struct {
 	Next         string                         `json:"next,omitempty"`
 	Mode         string                         `json:"mode,omitempty"`
 	OK           *bool                          `json:"ok,omitempty"`
+	Metered      *usage.Aggregate               `json:"metered_usage,omitempty"`
 	UsageScope   string                         `json:"executor_usage_scope,omitempty"`
 	Schema       int                            `json:"storage_schema_version"`
 	GraphStatus  string                         `json:"graph_status,omitempty"`
@@ -501,15 +513,23 @@ type runResponse struct {
 	CostReport      *usage.CostReport                      `json:"cost_report,omitempty"`
 }
 
-func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
+func planResponse(s *planState, f *flag.FlagSet, dir string) (runResponse, error) {
 	result := runResponse{
 		ID: s.ID, Status: s.Status, Interrupt: s.Interrupt, Error: s.Error, LastDispatchBudget: s.LastDispatchBudget,
 		Schema:      s.Schema,
 		GraphStatus: s.GraphStatus, ActiveLock: s.ActiveLock, DeliveryMode: s.DeliveryMode,
 		WeakExecutor: s.WeakExecutor, RequireLive: s.RequireLive, NodeCount: s.NodeCount, ReworkCount: s.ReworkCount,
-		Delivery: s.Delivery, Usage: s.Usage, Limits: s.Limits,
+		Delivery: s.Delivery, Usage: s.Usage, Limits: s.Limits, TimeLimits: s.TimeLimits,
 	}
+	// Static attempts carry their selected model. Never inherit a later
+	// graph's binding for a node with the same local ID.
+	var legacyBindings map[string]taskBinding
+	if !storage.IsStaticSchema(s.Schema) {
+		legacyBindings = s.Bindings
+	}
+	totals := planUsage(s.ID, s.Attempts, legacyBindings, observeAttempts(dir, s))
 	if flagValue[bool](f, "brief") {
+		result.Metered = &totals.RunTotal
 		result.GraphID = s.Revision
 		result.Archived = s.Revision > 0 && s.Revision <= len(s.Archives)
 		result.UsageScope = "run"
@@ -571,13 +591,6 @@ func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
 		return a.Task
 	})
 	result.UsageByExecutor = groupUsage(s.Attempts, func(a taskAttempt) string { return a.Executor })
-	// Static attempts carry their selected model. An absent value must not
-	// inherit a later graph's binding for a node with the same local ID.
-	var legacyBindings map[string]taskBinding
-	if !storage.IsStaticSchema(s.Schema) {
-		legacyBindings = s.Bindings
-	}
-	totals := buildTaskPlanUsageSummary(s.ID, s.Attempts, legacyBindings)
 	result.UsageSummary = &totals
 	var err error
 	result.CostReport, err = loadAndEstimateCost(flagValue[string](f, "rates"), totals)
@@ -586,7 +599,7 @@ func planResponse(s *planState, f *flag.FlagSet) (runResponse, error) {
 
 func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, timeout time.Duration) error {
 	external := flagValue[string](f, "plan") == "external"
-	allowed := []string{"hold", "delivery", "allow-weak-isolation", "plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
+	allowed := []string{"builder-timeout", "builder-idle-timeout", "hold", "delivery", "allow-weak-isolation", "plan", "run-id", "state-dir", "plugins-dir", "workspace", "dry-run", "verify-spec", "verify-timeout", "require-live-verified", "timeout", "max-live-turns", "executor-max-turns", "budget-ledger"}
 	if !flagWasSet(f, "plan") {
 		allowed = append(allowed, "executor", "task", "task-id", "workspace-mode", "allow-unverified-env", "allow-unverified-cli", "start-paused", "run-instructions", "run-instructions-file", "run-rules-dir", "run-mcp-file", "resource-ref", "max-steps", "max-replans", "max-env-retries", "max-protocol-retries", "max-rework", "max-verify-reworks", "max-review-reworks", "verify-cmd", "verifier-mode", "reviewer-mode", "verify-repair-session-action", "retry-backoff")
 		for _, o := range slices.Concat(builderFlags, authFlags()) {
@@ -598,8 +611,8 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 		if flagWasSet(f, "mock-scenario") || flagWasSet(f, "mock-config") {
 			return errors.New("use --executor fake --executor-config instead of mock workflow scripts")
 		}
-		if flagValue[time.Duration](f, "retry-backoff") < 0 || flagValue[time.Duration](f, "builder-idle-timeout") < 0 {
-			return errors.New("negative timeout or backoff")
+		if flagValue[time.Duration](f, "retry-backoff") < 0 {
+			return errors.New("negative backoff")
 		}
 	}
 	if external {
@@ -609,6 +622,11 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	}
 	if err := onlyFlags(f, allowed...); err != nil {
 		return err
+	}
+	builder := flagValue[time.Duration](f, "builder-timeout")
+	idle := flagValue[time.Duration](f, "builder-idle-timeout")
+	if builder < 0 || idle < 0 {
+		return executorVersionError{"invalid_arguments", "Builder timeouts must be non-negative"}
 	}
 	cfg, err := readVerifierConfig(f)
 	if err != nil {
@@ -664,6 +682,10 @@ func (r *planRun) initialize(ctx context.Context, id string, f *flag.FlagSet, ti
 	if repo.IsGitRepo {
 		s.Limits = append(s.Limits, "Git-bound verification restricts writes on macOS. After checks run, inspect security_boundary with csm runs verification --run-id "+id)
 	}
+	s.TimeLimits = &orchestration.TimeLimits{
+		RunMs: millis(timeout), BuilderMs: millis(builder), IdleMs: millis(idle),
+		IdleOverride: flagWasSet(f, "builder-idle-timeout"), ExcludePauses: !flagWasSet(f, "timeout"),
+	}
 	s.Hold = flagValue[bool](f, "hold")
 	if mode := flagValue[string](f, "delivery"); mode != "" && mode != "ordinary" && mode != "engineering" {
 		return errors.New("invalid delivery mode")
@@ -708,6 +730,7 @@ func (r *planRun) selectTasks(ctx context.Context, name string, f *flag.FlagSet)
 	if err != nil {
 		return err
 	}
+	capSafeRetries(&p)
 	r.DAG, err = p.Compile(s.Config.Commands)
 	if err != nil {
 		return err
@@ -897,8 +920,21 @@ func (r *planRun) resolveTask(ctx context.Context, t workflow.PlanTask, f *flag.
 			return executorVersionError{"invalid_arguments", "instance executor mismatch"}
 		}
 	}
+	if limits := s.TimeLimits; limits != nil && (limits.IdleOverride || def.Policy.IdleTimeoutMs == 0) {
+		if !flagWasSet(opts, "builder-idle-timeout") {
+			if err = opts.Set("builder-idle-timeout", (time.Duration(limits.IdleMs) * time.Millisecond).String()); err != nil {
+				return err
+			}
+		}
+	}
 	if err = app.configureBuilder(ctx, &req, globals, def, opts, base, input, t.Permissions); err != nil {
 		return err
+	}
+	if s.TimeLimits != nil {
+		req.BuilderPolicy.TimeoutMs = s.TimeLimits.BuilderMs
+		if err = req.BuilderPolicy.Validate(); err != nil {
+			return err
+		}
 	}
 	if t.Plain() && t.Workspace != "direct" {
 		req.Workspace = filepath.Join(r.Dir, "scratch", req.RunID)

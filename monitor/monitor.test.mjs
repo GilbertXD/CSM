@@ -307,3 +307,85 @@ test("invalid counts and nonnumeric cost strings are never presented as measurem
   assert.equal(d.cost.USD.known_subtotal,null);
   assert.ok(!JSON.stringify(d).includes("private"));
 });
+
+test("follow newest running launch even after stale updates, never select an unlocked ghost",async()=>{
+  const base={readable:true,compatible:true,status:"running",active_lock:true};
+  const available=[
+    {...base,run_id:"old",started_at:"2026-01-01T10:00:00Z",updated_at:"2026-01-03T10:00:00Z"},
+    {...base,run_id:"lost",started_at:"2026-01-04T10:00:00Z",active_lock:false},
+    {...base,run_id:"new",started_at:"2026-01-02T10:00:00Z"},
+    {...base,run_id:"invalid",compatible:false}
+  ];
+  const read=async(cmd,flag,id)=>cmd==="runs"?{runs:available}:{...available.find(r=>r.run_id===id)};
+  assert.equal((await snapshot(undefined,read)).current.id,"new");
+  assert.equal((await snapshot("old",read)).current.id,"old");
+  assert.equal((await snapshot("lost",read)).current.status,"detached");
+  available.push({...base,run_id:"next",started_at:"2026-01-05T10:00:00Z"});
+  assert.equal((await snapshot(undefined,read)).current.id,"next");
+});
+
+test("only completed message subtotals are shown and marked partial",()=>{
+  const field=n=>({known_count:1,known_subtotal:n,unknown_count:0,reasons:["incomplete_dispatch"]});
+  const d=detail({status:"running",active_lock:true,run_id:"meter",plan:{tasks:[]},usage_summary:{run_total:{
+    known_attempts:1,unknown_attempts:0,partial_attempts:1,completeness:"partial",
+    total_tokens:field(71),input_tokens:field(60),cached_input_tokens:field(50),
+    output_tokens:field(11),reasoning_tokens:field(8),model_turns:field(2)
+  }}});
+  assert.equal(d.partial,true);
+  assert.equal(d.tokens,71);
+  assert.deepEqual(d.plan.turns,{value:2,partial:true});
+  assert.equal(d.plan.requests,null);
+  assert.deepEqual(d.plan.reasoning,{value:8,partial:true});
+  assert.equal(d.plan.cached.value,50);
+});
+
+test("automatic refresh follows launches, a manual pick pins and stale responses cannot overwrite it",async()=>{
+  const {createFollower}=await import("./follow.mjs");
+  const drawn=[],requests=[];
+  let next="a",slow;
+  const view=id=>({runs:[{id:next},{id:"old"}],current:{id}});
+  const follower=createFollower(id=>{
+    requests.push(id);
+    if(slow) return slow.promise;
+    return view(id??next);
+  },data=>drawn.push(data.current.id),()=>assert.fail());
+  follower.receive(view(next));
+  next="b";
+  await follower.refresh();
+  slow={}; slow.promise=new Promise(resolve=>{ slow.resolve=resolve; });
+  const pending=follower.refresh();
+  follower.select("old");
+  slow.resolve(view("b"));
+  slow=null;
+  await pending;
+  next="c";
+  await follower.refresh();
+  assert.equal(follower.following,false);
+  await follower.select();
+  assert.deepEqual(drawn,["a","b","old","old","c"]);
+  assert.deepEqual(requests,[undefined,undefined,"old","old",undefined]);
+  assert.equal(follower.following,true);
+});
+
+test("execution stops expose only the category, effective limits and safe evidence", () => {
+  const doc = {
+    run_id:"protected", graph_version:"csm-static-v1", revision:1, status:"failed",
+    time_limits:{run_ms:3600000, builder_ms:1200000, idle_ms:300000, exclude_pauses:true},
+    plan:{tasks:[{id:"a",role:"builder"}]},
+    bindings:{a:{executor:"pi",resolution:{policy:{idle_timeout_ms:22000}}}},
+    error:{code:"quota_exhausted",message:"sensitive provider output"},
+    attempts:[{task_id:"a",attempt_id:1,plan_revision:1,error:"quota_exhausted"}]
+  };
+  const p = detail(doc).plan;
+  assert.equal(p.stopCode,"quota_exhausted");
+  assert.equal(p.tasks[0].idle,22000);
+  assert.deepEqual(p.timeLimits,{run:3600000,builder:1200000,excludePauses:true});
+  assert.equal(p.attempts[0].error,"quota_exhausted");
+  assert.ok(!JSON.stringify(p).includes("sensitive"));
+  const paused = detail({...doc,error:null,status:"interrupted",
+    interrupt:{task_id:"a",kind:"tool_loop",reason:"sensitive command"}}).plan;
+  assert.equal(paused.pause,"tool_loop");
+  assert.equal(paused.tasks[0].wait,"tool_loop");
+  assert.ok(!JSON.stringify(paused).includes("sensitive"));
+  assert.equal(detail({...doc,time_limits:undefined}).plan.timeLimits,null);
+});

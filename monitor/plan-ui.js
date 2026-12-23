@@ -1,5 +1,8 @@
 const $ = id => document.getElementById(id);
-const names = {graph_complete:"本图已完成",graph_stopped:"本图已停止",task_ready:"任务已就绪",canceled:"已取消",interrupted:"已暂停",uncertain_effects:"旧版中断", recovered:"已核验，等待继续", recovery:"历史续做",
+const names = {
+  quota_exhausted:"供应商额度耗尽，已停止执行", auth_rejected:"认证失败，已停止执行",
+  idle_timeout:"执行器长时间无有效进展", timed_out:"已达到执行时限", tool_loop:"工具重复失败，已暂停",
+  detached:"执行锁已释放",verification_blocked:"验证受阻，等待处理",env_error:"校验环境不可用",command_timed_out:"校验超时",test_skipped:"测试被跳过",zero_tests_executed:"未运行测试",permission_error:"权限受限",sandbox_error:"沙箱限制",dependency_error:"依赖不可用",infrastructure_error:"运行环境异常",network_error:"网络异常",verification_config_error:"验证配置异常",contract_mismatch:"内容不匹配",code_error:"代码错误",test_failure:"测试失败",pause:"暂停",repair:"返工",graph_complete:"本图已完成",graph_stopped:"本图已停止",task_ready:"任务已就绪",canceled:"已取消",interrupted:"已暂停",uncertain_effects:"旧版中断", recovered:"已核验，等待继续", recovery:"历史续做",
   recovery_blocked:"恢复受阻", paused_limit:"等待额度恢复", verify:"检查基线", verified:"基线已核验", restored:"已恢复基线",
   evidence:"检查执行记录", baseline:"检查工作树", preserve:"保全变更", restore:"恢复工作树",
   accept:"接受现场候选",continue:"保留现场继续",rollback:"回滚工作树",abort:"终止",completed:"完成",running:"执行中",verifying:"验证中",ready:"就绪",waiting:"等待",
@@ -23,6 +26,7 @@ const names = {graph_complete:"本图已完成",graph_stopped:"本图已停止",
   run_stopped:"运行暂停或停止",git_refs:"验证占用 Git 引用",previous_attempt:"等待先前尝试",
   provider_requests:"供应商请求",model_turns:"模型回合",retries_included:"含重试请求"};
 const title = s => Object.hasOwn(names,s) ? names[s] : s;
+const limitText = n => n===0 ? "关闭" : n%60000===0 ? n/60000+" 分钟" : duration(n);
 const duration = n => n<1000 ? n+" ms" : n<60000 ? (n/1000).toFixed(1)+" s" : Math.floor(n/60000)+"m "+Math.floor(n%60000/1000)+"s";
 const metric = m => m ? m.value.toLocaleString()+(m.partial?"+":"") : "—";
 const short = s => s.slice(0,10);
@@ -178,6 +182,11 @@ function inspect(p,key) {
   line("等待",[title(t.wait),...t.blocked].filter(Boolean).join(" · "));
   if (t.start && t.ready) line("就绪至启动",duration(t.start-t.ready));
   if (t.executor) line("执行器",[t.executor,t.instance].filter(Boolean).join(" / "));
+  if (p.timeLimits && t.idle!=null) {
+    const limits=["无进展 "+limitText(t.idle)];
+    if (p.timeLimits.builder!=null) limits.push("单次 "+limitText(p.timeLimits.builder));
+    line("超时设置",limits.join(" · "));
+  }
   if (t.role==="builder" || t.role==="executor") {
     if (t.role==="builder") {
       line("输入范围",t.declaredInputs ? t.declaredInputs+" 个声明路径" : "工作树基线");
@@ -202,11 +211,14 @@ function inspect(p,key) {
   }
   for (const a of p.attempts.filter(a=>a.task===key)) {
     const info=["#"+a.seq+" "+title(a.mode),a.executor,a.instance,a.model,a.effort,a.sandbox,
-      a.tokens==null?"Token 未知":a.tokens.toLocaleString()+" tokens",
+      a.tokens==null?"Token 未知":a.tokens.toLocaleString()+(a.partial?"+":"")+" tokens",
+      a.input!=null && "输入 "+a.input.toLocaleString(),a.cached!=null && "含缓存 "+a.cached.toLocaleString(),
+      a.output!=null && "输出 "+a.output.toLocaleString(),a.reasoning!=null && "推理 "+a.reasoning.toLocaleString(),
+      a.mismatch && "日志与回执不一致，采用回执",
       a.requests==null?null:(title(a.scope)||"计数口径未知")+" "+a.requests,
       a.estimate ? "估算 "+a.currency+" "+a.estimate : null,
       a.reported ? "供应商报告 "+a.reportedCurrency+" "+a.reported : null,
-      a.uncertain?"执行结果未确认":null,a.inputs==null?null:"输入版本 "+a.inputs,a.outputs==null?null:"产物版本 "+a.outputs,...a.reports,short(a.commit),a.error];
+      a.uncertain?"执行结果未确认":null,a.inputs==null?null:"输入版本 "+a.inputs,a.outputs==null?null:"产物版本 "+a.outputs,...a.reports,short(a.commit),title(a.error)];
     line("尝试 #"+a.seq+(a.round?" · 第 "+a.round+" 轮 "+a.reason:""),info.filter(Boolean).join(" · "));
   }
   for (const r of t.resolutions) {
@@ -236,11 +248,11 @@ function inspect(p,key) {
     line("保留决策 · v"+r.revision,info.filter(Boolean).join(" · "));
   }
   for(const c of t.checks) {
-    line(c.report||"未执行",[c.name,c.passed==null?"跳过":c.passed?"通过":"失败",c.reason,short(c.commit),c.digest?"SHA-256 "+short(c.digest):""].filter(Boolean).join(" · "));
+    line(c.report||"未执行",[c.name,title(c.category),title(c.action),c.passed==null?"跳过":c.passed?"通过":"失败",c.reason,short(c.commit),c.digest?"SHA-256 "+short(c.digest):""].filter(Boolean).join(" · "));
   }
 }
 
-let selected,run,lastPause,chosen,lastGraph;
+let selected,run,lastPause,chosen,lastGraph,manual;
 export function renderPlan(data) {
   if(run!==data.id) chosen=null;
   const graphs=[...(data.history??[]),data.plan];
@@ -262,7 +274,7 @@ export function renderPlan(data) {
     picker.append(option);
   }
   picker.onchange=()=>{
-    chosen=Number(picker.value);
+    chosen=Number(picker.value)===data.plan.revision ? null : Number(picker.value);
     renderPlan(data);
     $("revision").querySelector("select")?.focus({preventScroll:true});
   };
@@ -282,7 +294,13 @@ export function renderPlan(data) {
   ].filter(Boolean);
   const usage=$("usage");
   usage.replaceChildren();
+  if (p.stopCode) usage.append(el("div",title(p.stopCode),"caution"));
   if (activity.length) usage.append(el("div",activity.join(" · ")));
+  if (p.timeLimits?.run!=null) {
+    const text=p.timeLimits.run===0 ? "运行总时限已关闭" :
+      (p.timeLimits.excludePauses ? "累计执行时限 " : "总时限（含暂停） ")+limitText(p.timeLimits.run);
+    usage.append(el("small",text));
+  }
   if (p.externalUnknown) usage.append(el("div","外部影响未确认。恢复本地文件无法撤销外部操作。","caution"));
   const totals=[
     data.plan.turns && "模型回合 "+metric(data.plan.turns),
@@ -294,7 +312,13 @@ export function renderPlan(data) {
   if ([data.plan.turns,data.plan.requests,data.plan.withRetries].some(m=>m?.partial)||data.partial||cost.includes("+")) {
     usage.append(el("small","＋ 表示仅统计已知部分，— 表示未报告"));
   }
-  const select=(key,reveal=true)=>{
+  const m=data.plan;
+  const input=[m.input && "输入 "+metric(m.input),m.cached && "缓存读取 "+metric(m.cached),m.written && "写入 "+metric(m.written),m.uncached && "未缓存 "+metric(m.uncached)].filter(Boolean);
+  const output=[m.output && "输出 "+metric(m.output),m.reasoning && "推理 "+metric(m.reasoning)].filter(Boolean);
+  for (const row of [input,output]) if (row.length) usage.append(el("small",row.join(" · ")));
+  if (p.attempts.some(a=>a.mismatch)) usage.append(el("small","日志与回执不一致，采用回执","caution"));
+  const select=(key,reveal=true,automatic=false)=>{
+    if (!automatic) manual=true;
     selected=key;
     if (key) {
       inspect(p,key);
@@ -313,11 +337,12 @@ export function renderPlan(data) {
   const paused=p.tasks.find(t=>t.paused);
   const active=paused ?? p.tasks.find(t=>["running","verifying","failed"].includes(t.state));
   const last=p.attempts.findLast(a=>a.mode.endsWith("repair"));
-  if (changed || (paused && lastPause!==paused.key) || !p.tasks.some(t=>t.key===selected)) selected=active?.key ?? last?.task ?? p.tasks[0]?.key;
+  if (changed) manual=false;
+  if (changed || (!manual && active) || (paused && lastPause!==paused.key) || !p.tasks.some(t=>t.key===selected)) selected=active?.key ?? last?.task ?? p.tasks[0]?.key;
   lastPause=paused?.key;
   run=data.id;
   lastGraph=p.revision;
-  select(selected,changed || previous!==selected);
+  select(selected,changed || previous!==selected,true);
   $("delivery").textContent=p.final ? [p.branch,"交付 "+short(p.final),"验证 "+(short(p.verified)||"—")].join(" · ") :
     paused ? [paused.key,title(paused.wait),"尚未交付"].join(" · ") : "";
 }

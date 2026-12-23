@@ -62,6 +62,11 @@ func (e *pluginExecutor) reconcile(result executor.ExecuteResult, req executor.E
 	result.Output = output
 	if !*reply.OK {
 		failure := decodeFailure(&reply.ErrorDetail, redactor)
+		if failure.Kind == executor.FailureQuotaExhausted ||
+			((failure.Kind == executor.FailureExecutionError || failure.Kind == executor.FailurePausedLimit) &&
+				providerQuotaExhausted(failure.Message)) {
+			return result, quotaFailure()
+		}
 		// Older CEPP adapters forward the provider's explicit rejection
 		// as a generic execution error. Never classify agent output.
 		if req.Policy.Model != "" && failure.Kind == executor.FailureExecutionError {

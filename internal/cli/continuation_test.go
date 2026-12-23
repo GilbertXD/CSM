@@ -148,7 +148,7 @@ func TestP8ContinuedRepairs(t *testing.T) {
  {"id":"verify","role":"verifier","depends_on":["api"],"checks":["api-tests"]},
  {"id":"review","role":"reviewer","executor":"external","depends_on":["api","verify"],"task":"review"}]}`)
 	b := f.resume(10, a, "next", "--graph", "1", "--plan-file", plan, "--verify-spec", spec)
-	if len(f.probe.calls) != 3 || len(b.Checks) != 2 || b.Interrupt.Kind != "review_required" || b.Attempts[2].Base != b.Attempts[1].Commit || b.Attempts[1].Session != "continue" || b.Attempts[2].Session != "continue" {
+	if len(f.probe.calls) != 3 || len(b.Checks) != 2 || b.Interrupt.Kind != "review_required" || b.Attempts[2].Base != b.Attempts[1].Commit || b.Attempts[1].Session != "continue" || b.Attempts[2].Session != "new" {
 		t.Fatal(b.Attempts, b.Interrupt)
 	}
 	f.resume(1, b, "revise", "--feedback", "invalid", "--target", "api", "--rollback-to", "cp-001")

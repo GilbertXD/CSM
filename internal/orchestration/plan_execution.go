@@ -156,6 +156,10 @@ func (r *Run) visit(ctx context.Context, t workflow.PlanTask, node *TaskStatus, 
 			return false, nil
 		}
 	}
+	if r.VerifyOnly && t.Dispatch() {
+		r.Pause("task_ready", t.ID, "verification-only resume stopped before a new executor dispatch", "")
+		return false, nil
+	}
 	if t.Plain() {
 		if request.Mode == "" {
 			request.Mode = workflow.ExecutionModeBuild
@@ -630,6 +634,12 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 	if fault == nil || fault.FaultCategory() != workflow.FaultPausedLimit || requiredSessionImport(t) == nil {
 		delete(s.Continued, t.ID)
 	}
+	// The worker has already stopped. Leave an open halt until the scheduler
+	// has also drained siblings and can inspect/preserve their worktrees.
+	if launchCtx.Err() != nil {
+		a.Error = execruntime.ErrorCode(launchCtx.Err(), "canceled")
+		return false, launchCtx.Err()
+	}
 	if err = r.Tasks.RequireNoResidualProcesses(req.RunID); err != nil {
 		return false, err
 	}
@@ -653,7 +663,8 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 		}
 	}
 	if launchCtx.Err() != nil {
-		buildErr, fault = launchCtx.Err(), nil
+		a.Error = execruntime.ErrorCode(launchCtx.Err(), "canceled")
+		return false, launchCtx.Err()
 	}
 	if buildErr != nil {
 		a.Error = execruntime.ErrorCode(buildErr, "execution_error")
@@ -664,10 +675,6 @@ func (r *Run) buildTask(ctx context.Context, t workflow.PlanTask, idx int, key s
 			r.exhausted(buildErr.Error())
 			s.Error = &workflow.ErrorInfo{Code: a.Error, Message: buildErr.Error(), Node: t.ID}
 			return false, nil
-		}
-		if launchCtx.Err() != nil {
-			a.Disposition = "canceled"
-			return false, launchCtx.Err()
 		}
 		if fault != nil {
 			a.Fault = fault.FaultCategory()

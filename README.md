@@ -88,6 +88,7 @@ Review the selected model, permissions, warnings and budgets before removing `--
 - On exit 10, inspect `csm status --run-id "$id" --brief`. Respond with the current interrupt ID. See [review decisions](docs/operations.md#respond-to-a-pause).
 - After a crash, inspect `csm runs recover --run-id "$id"`. For abandoned work, add `--to-pause` to verify publications and restore eligible managed worktrees without dispatch. Resume a `recovered` interrupt with `--resume-build`. Stop on failure even if Git was restored. See [recovery and external effects](docs/operations.md#recover-without-replaying-work).
 - Keep the same state root across commands (`--state-dir`, `CSM_STATE_DIR` or the default `~/.csm/runs`). Use `csm runs list` to find runs, `csm runs verification --run-id "$id"` for reports and `csm status --run-id "$id" --rates rates.json` for cost estimates. Check usage coverage before quoting totals.
+- New Runs default to 5 minutes without effective progress, 20 minutes per Builder dispatch and 60 minutes of active Run time. An explicit `--timeout` includes pauses. See [execution limits and stop conditions](docs/runtime.md#执行时限和异常停止) for overrides, provider rejections and repeated tool failures.
 - Limit dispatches with `--max-live-turns`, `--executor-max-turns` and a shared `--budget-ledger`. A dispatch may include multiple provider requests. See [budget and cost accounting](docs/operations.md#read-the-budget).
 
 ## Documentation and compatibility
@@ -183,9 +184,7 @@ history and the original marketplace directory in place.
 
 ## Optional CSM Monitor
 
-The read-only MCP App filters the 30 most recently updated runs for readable, compatible entries. For task plans, select a DAG node or timeline bar to inspect waits, attempts, resource bindings, permissions, usage and delivery evidence. Set `CSM_MONITOR_RATES` on the server to a trusted rate card path to include Core cost estimates. Historical workflows retain trace replay. The graph selector separates repeated node IDs across graphs. On narrow panels, use the node picker and the direct upstream and downstream links. Each graph keeps its own node count and delivery evidence. It polls every five seconds
-while visible and stops polling during replay. A running workflow can have only
-a previous committed trace. The panel never infers uncommitted steps.
+The read-only MCP App lists up to 30 readable, compatible runs, sorted by start time with active runs first. It follows the newest active run by default. Selecting a run pins it until you resume following. For task plans, select a DAG node or timeline bar to inspect waits, attempts, resource bindings, permissions, usage and delivery evidence. Set `CSM_MONITOR_RATES` on the server to a trusted rate card path to include Core cost estimates. Historical workflows retain trace replay. The graph selector separates repeated node IDs across graphs. On narrow panels, use the node picker and the direct upstream and downstream links. Each graph keeps its own node count and delivery evidence. While visible, the panel polls about 0.9 seconds after each running update and 1.8 seconds after other updates. Replay pauses polling. The panel shows only committed steps and marks partial usage with a plus sign.
 
 Use Node 20+ and npm with a matching CLI on PATH. From a fresh checkout run the commands below. The test command builds the panel first. Replace `RUN_ID` with a saved run ID for an optional snapshot.
 

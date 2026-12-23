@@ -44,7 +44,7 @@ export function detail(doc) {
   if (unified) {
     tokens = unified.known_attempts > 0 ? count(unified.total_tokens?.known_subtotal) : null;
     unknownAttempts = count(unified.unknown_attempts);
-    partial = unknownAttempts > 0 || count(unified.total_tokens?.unknown_count) > 0;
+    partial = unified.completeness==="partial" || count(unified.partial_attempts)>0 || unknownAttempts > 0 || count(unified.total_tokens?.unknown_count) > 0;
     workflowCoverage = label(unified.workflow_coverage);
   } else if (usage) {
     tokens = usage.known_steps > 0 ? count(usage.total_tokens) : null;
@@ -63,7 +63,7 @@ export function detail(doc) {
       )
     : null;
   return {
-    plan, id: doc.run_id, status: label(doc.status), steps: steps.slice(-128),
+    plan, id: doc.run_id, status: doc.status==="running" && doc.active_lock===false ? "detached" : label(doc.status), steps: steps.slice(-128),
     omitted: Math.max(0, steps.length - 128),
     modes: roles.slice(0, 4).map(role => label(doc.role_modes?.[role])),
     verified: doc.delivery?.code_verified === true,
@@ -81,15 +81,20 @@ export function detail(doc) {
 
 export async function snapshot(id, read = cli) {
   if (id !== undefined && !runId.test(id)) throw Error("Invalid run ID");
-  const list = await read("runs", "list", "--limit", "30");
+  // Core lists by last write, which can move old runs above a new one.
+  const list = await read("runs", "list", "--limit", "0");
+  const active = r => Number(r.status==="running" && r.active_lock===true);
+  const start = r => Date.parse(r.started_at) || Date.parse(r.updated_at) || 0;
   const runs = list.runs.filter(r => r.readable && r.compatible && runId.test(r.run_id))
+    .sort((a,b) => active(b)-active(a) || start(b)-start(a))
+    .slice(0,30)
     .map(r => ({id: r.run_id, status: label(r.status), executor: label(r.builder_executor)}));
   const selected = id ?? runs[0]?.id;
   if (!selected) return {runs, current: null};
   const rates = process.env.CSM_MONITOR_RATES;
   const doc = await read("status", "--run-id", selected, ...(rates ? ["--rates", rates] : []));
   if (doc.run_id !== selected) throw Error("Mismatched run ID");
-  if (!runs.some(r => r.id === selected)) runs.unshift({id: selected, status: label(doc.status)});
+  if (!runs.some(r => r.id === selected)) runs.push({id: selected, status: label(doc.status)});
   const current=detail(doc);
   if (doc.graph_version==="csm-static-v1" && current.plan) {
     current.history=[];

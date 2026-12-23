@@ -264,8 +264,27 @@ func (e *pluginExecutor) Execute(ctx context.Context, req executor.ExecuteReques
 	}
 	emit, finishEvents := executor.DispatchEvents(req.OnEvent, redactor)
 	defer finishEvents()
-	out, tail, failure, waitErr := runExecution(ctx, cmd, req, frame, stdin.write, stdout.read, stderr.read,
-		started, emit, e.Capabilities().StreamingEvents, maxSecretLength(secrets), startupFailure)
+	nativeCtx, meter := watchNative(ctx, root, req.Workspace, req.StepID, e.Name())
+	observe := func(event executor.Event) {
+		if event.Kind == executor.EventDiagnostic && event.RawType == cepp.UsageProgressType {
+			meter.Accept(event.Message)
+			return
+		}
+		emit(event)
+	}
+	out, tail, failure, waitErr := runExecution(nativeCtx, cmd, req, frame, stdin.write, stdout.read, stderr.read,
+		started, observe, e.Capabilities().StreamingEvents, maxSecretLength(secrets), startupFailure)
+	// Drain even a short-lived process before classifying its final failure.
+	// A stop detected after successful completion cannot invalidate its receipt.
+	meter.Close()
+	if ctx.Err() == nil && (failure != nil || out.reply.OK == nil || !*out.reply.OK) {
+		switch context.Cause(nativeCtx) {
+		case errToolLoop:
+			failure = executionFailure(executor.FailureToolLoop, errToolLoop.Error())
+		case errNativeQuotaExhausted:
+			failure = quotaFailure()
+		}
+	}
 	result.Observed.DurationMs = time.Since(started).Milliseconds()
 	result.Observed.ExitCode = cmd.ProcessState.ExitCode()
 	result.Observed.EffectiveProgressCount = out.progress

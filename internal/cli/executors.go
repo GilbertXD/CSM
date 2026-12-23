@@ -464,7 +464,8 @@ func reportJSON(stdout, stderr io.Writer, value any) int {
 
 func executionPolicy(policy workflow.BuilderPolicy) executor.Policy {
 	return executor.Policy{HostReadOnly: policy.Permissions != nil && policy.Permissions.Denied("workspace_write"),
-		Model: policy.Model, Effort: policy.Effort, IdleTimeout: time.Duration(policy.IdleTimeoutMs) * time.Millisecond,
+		Timeout: time.Duration(policy.TimeoutMs) * time.Millisecond,
+		Model:   policy.Model, Effort: policy.Effort, IdleTimeout: time.Duration(policy.IdleTimeoutMs) * time.Millisecond,
 		SandboxMode: policy.SandboxMode, NetworkAccess: policy.NetworkAccess, ApprovalMode: policy.ApprovalMode,
 		RequireNativeSandbox: policy.RequireNativeSandbox, RequireNetworkIsolation: policy.RequireNetworkIsolation,
 	}

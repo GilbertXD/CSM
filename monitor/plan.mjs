@@ -20,10 +20,16 @@ function permissions(snapshot) {
 
 function metric(field) {
   const value = number(field?.known_subtotal);
-  return number(field?.known_count) > 0 && value != null ? {value, partial:field.unknown_count>0} : null;
+  return number(field?.known_count) > 0 && value != null ? {value, partial:field.unknown_count>0 || field.reasons?.includes("incomplete_dispatch")===true} : null;
 }
 
 export function planDetail(doc) {
+  const limits=doc.time_limits;
+  const timeLimits=limits ? {
+    run:number(limits.run_ms), builder:number(limits.builder_ms),
+    excludePauses:limits.exclude_pauses===true
+  } : null;
+  const stopCode=["quota_exhausted","tool_loop","timed_out","idle_timeout","auth_rejected"].includes(doc.error?.code) ? doc.error.code : "";
   const planning = doc.graph_version === "csm-static-v1" && doc.revision === 0;
   if (!Array.isArray(doc.plan?.tasks) && !planning) return null;
   const summary = doc.usage_summary;
@@ -41,6 +47,8 @@ export function planDetail(doc) {
     const dispatch = doc.run_id+":attempt-"+a.attempt_id;
     const u = usage.get(dispatch), price=prices.get(dispatch);
     return {
+      partial:u?.partial===true, mismatch:u?.observation==="receipt_mismatch",
+      input:number(u?.input_tokens),cached:number(u?.cached_input_tokens),output:number(u?.output_tokens),reasoning:number(u?.reasoning_tokens),
       uncertain:current && !!a.step_id && (!a.disposition || ["allocating","intent","halt"].includes(a.disposition)),
       task:id(a.task_id), round:number(a.round), reason:id(a.round_reason), seq:number(a.attempt_id), mode:id(a.mode), revision:number(a.plan_revision),
       start:time(a.started_at), end:time(a.finished_at), commit:hash(a.commit), error:id(a.error),
@@ -90,7 +98,7 @@ export function planDetail(doc) {
     const disposition=id(node?.disposition) || (pendingReval ? "pending_revalidation" : latestRet?.disposition || "");
     // Older plan schemas have no scheduler snapshot. Keep unrecorded waits unknown.
     // Never project a pending_revalidation candidate as completed or verified.
-    const state=node?.state==="failed" ? "failed" : paused ? "waiting" : pendingReval ? "pending_revalidation" :
+    const state=doc.active_lock===false && doc.status==="running" && (node?.state==="running" || !node?.state && latest && !latest.end) ? "detached" : node?.state==="failed" ? "failed" : paused ? "waiting" : pendingReval ? "pending_revalidation" :
       id(node?.state) || (doc.invalidated?.includes(key) ? "invalidated" :
       latest?.error ? "failed" : result?.commit ? "completed" :
       latest && !latest.end && doc.status==="running" ? "running" : "unknown");
@@ -98,7 +106,7 @@ export function planDetail(doc) {
       ? hash(latestRet?.disposition==="confirmed" ? latestRet.verifiedCommit : "")
       : (role==="verifier" || role==="reviewer" ? hash(result?.commit) : "");
     return {
-      key, role, resolutions:resolutions.filter(r=>r.task===key), deps:ids(t.depends_on), state, paused, wait:id(paused ? doc.interrupt.kind : node?.wait_reason),
+      key, role, idle:limits && b ? number(r?.policy?.idle_timeout_ms ?? 0) : null, resolutions:resolutions.filter(r=>r.task===key), deps:ids(t.depends_on), state, paused, wait:id(paused ? doc.interrupt.kind : node?.wait_reason),
       disposition, pendingRevalidation:pendingReval, revalidateWith:ids(t.revalidate_with),
       retentions:taskRetentions, verifiedCommit,
       declaredInputs:Array.isArray(t.inputs) ? t.inputs.length : 0, declaredOutputs:Array.isArray(t.outputs) ? t.outputs.length : 0,
@@ -111,7 +119,7 @@ export function planDetail(doc) {
       resources:(res?.pinned_resources ?? []).map(x=>({name:ref(x.id),version:number(x.version)})),
       branch:ref(tree?.spec?.Branch), cleaned:tree?.cleaned===true, checkpoints:ids(tree?.active_chain),
       checks:(doc.checks ?? []).filter(c=>c.task_id===key && (!current || c.graph_id===doc.revision)).map(c=>({
-        name:id(c.id), reason:id(c.reason), passed:typeof c.passed==="boolean"?c.passed:null,
+        name:id(c.id), reason:id(c.reason), category:id(c.failure_category),action:id(c.repair_action), passed:typeof c.passed==="boolean"?c.passed:null,
         report:id(c.report?.verify_id), digest:hash(c.report?.report_sha256), commit:hash(c.commit)
       }))
     };
@@ -148,8 +156,10 @@ export function planDetail(doc) {
     confirmed:retentions.filter(r=>r.disposition==="confirmed").length,
     failed:retentions.filter(r=>r.disposition==="failed_revalidation" || r.reason.startsWith("verify_failed_")).length
   };
-  return {tasks, attempts, operations, retentions, stats, verifiedDelivery:doc.delivery?.code_verified===true, pause:id(doc.interrupt?.kind), externalUnknown:resolutions.some(r=>r.external==="unknown"), revision:number(doc.revision), parallel:number(doc.plan?.max_parallel), executorLimits,
+  return {tasks, attempts, operations, retentions, stats, timeLimits, stopCode, verifiedDelivery:doc.delivery?.code_verified===true, pause:id(doc.interrupt?.kind), externalUnknown:resolutions.some(r=>r.external==="unknown"), revision:number(doc.revision), parallel:number(doc.plan?.max_parallel), executorLimits,
     reworks:number(doc.rework_count) ?? attempts.filter(a=>["verify_repair","review_repair"].includes(a.mode)).length,
+    input:metric(totals?.input_tokens),cached:metric(totals?.cached_input_tokens),uncached:metric(totals?.uncached_input_tokens),
+    written:metric(totals?.cache_write_tokens),output:metric(totals?.output_tokens),reasoning:metric(totals?.reasoning_tokens),
     turns:metric(totals?.model_turns),
     // Legacy CLI totals combined incompatible units. Never relabel them as requests.
     requests:totals?.model_turns ? metric(totals.provider_requests) : null,

@@ -106,6 +106,10 @@ type TaskRequest struct {
 	Retry    string                 `json:"retry,omitempty"`
 }
 type CheckRecord struct {
+	Category   string `json:"failure_category,omitempty"`
+	FailureKey string `json:"failure_fingerprint,omitempty"`
+	Action     string `json:"repair_action,omitempty"`
+
 	Revoked bool                            `json:"revoked,omitempty"`
 	Graph   int                             `json:"graph_id,omitempty"`
 	Scope   string                          `json:"scope_sha256,omitempty"`
@@ -128,7 +132,19 @@ type TaskStatus struct {
 	Disposition string    `json:"disposition,omitempty"`
 	RetentionID int       `json:"retention_id,omitempty"`
 }
+
+// TimeLimits is pinned once for all graphs, including external plans.
+// A nil record retains the policy of Runs created before this feature.
+type TimeLimits struct {
+	RunMs         int64 `json:"run_ms"`
+	BuilderMs     int64 `json:"builder_ms"`
+	IdleMs        int64 `json:"idle_ms"`
+	IdleOverride  bool  `json:"idle_override,omitempty"`
+	ExcludePauses bool  `json:"exclude_pauses,omitempty"`
+}
+
 type PlanView struct {
+	TimeLimits         *TimeLimits              `json:"time_limits,omitempty"`
 	LastDispatchBudget *dispatchbudget.Snapshot `json:"last_dispatch_budget,omitempty"`
 
 	Recoveries   []RecoveryRecord    `json:"recoveries,omitempty"`
@@ -213,10 +229,13 @@ type PlanState struct {
 	FailedRetentions map[string]bool          `json:"failed_retentions,omitempty"`
 	Started          time.Time
 	Deadline         time.Time
+	PausedAt         time.Time `json:"paused_at,omitzero"`
 	Backoff          time.Duration
 	InFlight         string
 }
 type Run struct {
+	// Transient gate for explicit verification-only resumes. No executor may launch.
+	VerifyOnly   bool
 	Store, Tasks *storage.Store
 	Dir          string
 	DAG          *workflow.TaskGraph
@@ -286,9 +305,33 @@ func (r *Run) persist(publish bool) error {
 	return r.saveErr
 }
 
+// Explicit --timeout deadlines retain their wall-clock semantics.
+func (s *PlanState) ResumeClock(now time.Time) {
+	if s.TimeLimits != nil && s.TimeLimits.ExcludePauses && !s.PausedAt.IsZero() && !s.Deadline.IsZero() {
+		if now.After(s.PausedAt) {
+			s.Deadline = s.Deadline.Add(now.Sub(s.PausedAt))
+		}
+		s.PausedAt = time.Time{}
+	}
+}
+
 func (r *Run) save(publish bool) error {
 	r.Record.UpdateCounters()
 	s := &r.Record
+	if s.TimeLimits != nil && s.TimeLimits.ExcludePauses && s.Interrupt != nil && s.PausedAt.IsZero() &&
+		(s.Status == workflow.StatusInterrupted || s.Status == workflow.StatusPausedLimit) {
+		// A parallel sibling may still be consuming execution time.
+		waiting := true
+		for _, node := range s.Nodes {
+			if node != nil && (node.State == "running" || node.State == "verifying") {
+				waiting = false
+				break
+			}
+		}
+		if waiting {
+			s.PausedAt = time.Now().UTC()
+		}
+	}
 	// Revocation outlives the repair request until this exact node has
 	// successfully recomputed or revalidated its dependency identities.
 	previous := s.Invalidated
@@ -334,9 +377,28 @@ func (r *Run) Pause(kind, task, reason, commit string) {
 	if s.Status == workflow.StatusMaxStepsExceeded {
 		return
 	}
-	if current := s.Interrupt; current != nil && current.Task != task && task != "" && current.Task != "" && (current.Kind == "plan_challenge" || current.Kind == "challenge_evidence_required" || current.Kind == "paused_limit" || current.Kind == "session_required") {
-		s.Waiting = append(s.Waiting, pause)
-		return
+	if current := s.Interrupt; current != nil && current.Task != task && task != "" && current.Task != "" {
+		// A loop requires one graph decision. Keep it last so independent
+		// task decisions can be resolved without dispatching any more work.
+		last := len(s.Waiting) - 1
+		loopQueued := last >= 0 && s.Waiting[last].Kind == "tool_loop"
+		if kind == "tool_loop" {
+			if current.Kind != "tool_loop" && !loopQueued {
+				s.Waiting = append(s.Waiting, pause)
+			}
+			return
+		}
+		switch current.Kind {
+		case "tool_loop":
+			s.Waiting = append(s.Waiting, *current)
+		case "plan_challenge", "challenge_evidence_required", "paused_limit", "session_required", "verification_blocked":
+			if loopQueued {
+				s.Waiting = slices.Insert(s.Waiting, last, pause)
+			} else {
+				s.Waiting = append(s.Waiting, pause)
+			}
+			return
+		}
 	}
 	s.showPause(pause)
 }

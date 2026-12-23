@@ -335,3 +335,16 @@ func writeFrame(w io.Writer, frame []byte) error {
 	}
 	return err
 }
+
+// Usage reports completed model messages without signaling engineering
+// progress. Callers must still return the normal final usage receipt.
+func (e *EventEmitter) Usage(p cepp.UsageProgress) error {
+	if !p.Valid() {
+		return cepp.ErrInvalidBody
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return e.Emit(cepp.ExecuteEventParams{Kind: cepp.EventDiagnostic, RawType: cepp.UsageProgressType, Message: string(data)})
+}
